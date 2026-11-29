@@ -461,6 +461,22 @@ impl<T: Target> Emit<T> for VectorBinaryKind {
                 Emit::emit(&50u16, writer)?;
                 Ok(())
             }
+            Self::RecipStepFused => {
+                Emit::emit(&51u16, writer)?;
+                Ok(())
+            }
+            Self::RsqrtStepFused => {
+                Emit::emit(&52u16, writer)?;
+                Ok(())
+            }
+            Self::RecipStepStandard => {
+                Emit::emit(&53u16, writer)?;
+                Ok(())
+            }
+            Self::RsqrtStepStandard => {
+                Emit::emit(&54u16, writer)?;
+                Ok(())
+            }
         }
     }
 }
@@ -1459,6 +1475,10 @@ impl<T: Target> Emit<T> for FloatDotRule {
             }
             Self::Fp8 => {
                 Emit::emit(&3u16, writer)?;
+                Ok(())
+            }
+            Self::RoundToOdd => {
+                Emit::emit(&4u16, writer)?;
                 Ok(())
             }
         }

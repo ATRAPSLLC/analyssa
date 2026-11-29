@@ -21,9 +21,10 @@
 //!
 //! - **Protected blocks**: Exception handler entry blocks and Leave targets are
 //!   never removed, even if empty, to preserve valid exception handling.
-//! - **Orphaned phi operands**: When a removed block's kept predecessors
-//!   can't be determined, orphaned operands are distributed to unaccounted-for
-//!   predecessors as a best-effort recovery.
+//! - **Orphaned phi operands**: An operand from a removed block no kept
+//!   block flowed into is dropped. Nothing says which edge its value would
+//!   arrive on, so it is attributed to none; a phi left without an operand
+//!   for one of its block's edges is malformed, and verification reports it.
 //! - **All-code-removed**: If after stripping, the method has no useful code
 //!   (only jumps between empty blocks), the entry block is replaced with a
 //!   simple `Return` to produce valid IL.
@@ -127,7 +128,7 @@ impl<T: Target> SsaFunction<T> {
         // Protect the first block of every clause part. Read through the total
         // `parts()` view, so a clause the verifier would reject still keeps its
         // boundaries alive.
-        for handler in &self.exception_handlers {
+        for handler in self.exception_handlers.iter() {
             for (_, range) in handler.parts() {
                 if range.start() < block_count {
                     protected_blocks.insert(range.start());
@@ -241,34 +242,17 @@ impl<T: Target> SsaFunction<T> {
 
         // Phase 5: Update PHI node predecessors.
         // When a predecessor block is removed, we find the kept blocks that would have
-        // flowed into the removed block and use those as the new predecessors.
-        //
-        // Special case: Some PHI operands may reference orphaned blocks (blocks with no
-        // predecessors). This happens when deobfuscation passes modify the CFG without
-        // properly updating PHI predecessors. We try to recover these by assigning
-        // orphaned values to unaccounted-for predecessors.
+        // flowed into the removed block and use those as the new predecessors. An
+        // operand from a removed block no kept block flowed into is dropped.
 
         // Process each block's PHI nodes
         for block_idx in 0..self.blocks.len() {
-            // Get the predecessors of THIS block (the one containing the PHI)
-            // These are the OLD indices of blocks that jump to this block.
-            let phi_block_preds: Vec<usize> =
-                predecessors.get(&block_idx).cloned().unwrap_or_default();
-
-            // Also compute the NEW indices of kept predecessors
-            let kept_phi_block_preds: Vec<usize> = phi_block_preds
-                .iter()
-                .filter_map(|&old_pred| block_remap.get(old_pred).and_then(|opt| *opt))
-                .collect();
-
             let Some(block) = self.blocks.get_mut(block_idx) else {
                 continue;
             };
             for phi in block.phi_nodes_mut() {
                 // Collect changes first (to avoid borrow issues)
                 let mut changes: Vec<(usize, Option<PhiOperand>, Vec<PhiOperand>)> = Vec::new();
-                // Track orphaned values (removed operands with no replacement)
-                let mut orphaned_values: Vec<SsaVarId> = Vec::new();
 
                 for (op_idx, operand) in phi.operands().iter().enumerate() {
                     let old_pred = operand.predecessor();
@@ -298,11 +282,6 @@ impl<T: Target> SsaFunction<T> {
                             &block_remap,
                             &redirect_map,
                         );
-
-                        if kept_preds.is_empty() {
-                            // Orphaned operand - track the value for potential recovery below
-                            orphaned_values.push(value);
-                        }
 
                         let replacements: Vec<PhiOperand> = kept_preds
                             .into_iter()
@@ -335,29 +314,6 @@ impl<T: Target> SsaFunction<T> {
                         }
                     }
                 }
-
-                // Post-processing: try to recover orphaned values by assigning them
-                // to unaccounted-for predecessors.
-                if !orphaned_values.is_empty() {
-                    // Get the predecessors that are currently accounted for in the
-                    // PHI, by the terminator edges its normal operands name.
-                    let accounted_preds: BTreeSet<usize> =
-                        phi.normal_operands().map(PhiOperand::predecessor).collect();
-
-                    // Find predecessors that are NOT accounted for
-                    let unaccounted_preds: Vec<usize> = kept_phi_block_preds
-                        .iter()
-                        .copied()
-                        .filter(|pred| !accounted_preds.contains(pred))
-                        .collect();
-
-                    // Assign orphaned values to unaccounted predecessors
-                    for (orphan_val, &unaccounted_pred) in
-                        orphaned_values.iter().zip(unaccounted_preds.iter())
-                    {
-                        phi.add_operand(PhiOperand::new(*orphan_val, unaccounted_pred));
-                    }
-                }
             }
         }
 
@@ -374,11 +330,11 @@ impl<T: Target> SsaFunction<T> {
             block.set_id(new_idx);
         }
 
-        *self.blocks = kept_blocks;
+        **self.blocks = kept_blocks;
         self.remap_variable_def_sites_after_block_compaction(&block_remap);
 
         // Phase 7: Remap exception handler block indices.
-        for handler in &mut self.exception_handlers {
+        for handler in self.exception_handlers.iter_mut() {
             handler.remap_block_indices(&block_remap);
         }
 
@@ -455,7 +411,7 @@ impl<T: Target> SsaFunction<T> {
             }
         }
 
-        for var in &mut self.variables {
+        for var in self.variables.iter_mut() {
             let site = var.def_site();
             let is_function_entry = site == DefSite::entry() && !old_entry_phis.contains(&var.id());
             if !is_function_entry {
@@ -463,7 +419,7 @@ impl<T: Target> SsaFunction<T> {
             }
         }
 
-        for handler in &mut self.exception_handlers {
+        for handler in self.exception_handlers.iter_mut() {
             handler.remap_block_indices(&block_remap);
         }
 
@@ -579,7 +535,7 @@ impl<T: Target> SsaFunction<T> {
         // the verifier must be able to see through. See
         // `SsaFunction::collect_read_variables`.
         let still_read = self.collect_read_variables();
-        for var in &mut self.variables {
+        for var in self.variables.iter_mut() {
             let site = var.def_site();
             let readable = still_read.contains(var.id());
             let Some(Some(new_block)) = block_remap.get(site.block()) else {
@@ -725,9 +681,54 @@ impl<T: Target> SsaFunction<T> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ir::{block::SsaBlock, function::SsaFunction, instruction::SsaInstruction, ops::SsaOp},
-        testing::MockTarget,
+        ir::{
+            block::SsaBlock,
+            function::SsaFunction,
+            instruction::SsaInstruction,
+            ops::SsaOp,
+            phi::{PhiNode, PhiOperand},
+            variable::{DefSite, VariableOrigin},
+        },
+        testing::{MockTarget, MockType},
     };
+
+    /// **An operand nothing carries is dropped, not given another edge.** The
+    /// join `B2` is entered from `B0`, and its phi names only the empty `B1`,
+    /// which nothing enters. Removing `B1` leaves its operand on no edge:
+    /// nothing says `B0` brings that value, so the phi does not claim it does.
+    #[test]
+    fn an_operand_nothing_carries_is_dropped() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 1);
+        let held = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let merged =
+            ssa.create_variable(VariableOrigin::Local(0), 0, DefSite::phi(2), MockType::I32);
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
+        ssa.add_block(entry);
+        ssa.add_block(SsaBlock::new(1));
+        let mut join = SsaBlock::new(2);
+        let mut phi = PhiNode::new(merged, VariableOrigin::Local(0));
+        phi.add_operand(PhiOperand::new(held, 1));
+        join.add_phi(phi);
+        join.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(merged))));
+        ssa.add_block(join);
+        ssa.recompute_uses();
+
+        ssa.canonicalize();
+
+        let operands: Vec<usize> = ssa
+            .blocks()
+            .iter()
+            .flat_map(|block| block.phi_nodes())
+            .flat_map(|phi| phi.operands().iter().map(PhiOperand::predecessor))
+            .collect();
+        assert_eq!(operands, Vec::<usize>::new(), "{ssa}");
+    }
 
     /// An edge redirected past an empty block that still stands for a host
     /// block - a host whose blocks fall through, emptied - passes through it.

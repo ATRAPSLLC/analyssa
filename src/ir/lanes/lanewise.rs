@@ -42,17 +42,19 @@ impl VectorConst {
     /// them.
     ///
     /// Float lanes ([`VectorElementKind::is_float`]) add, subtract, multiply,
-    /// divide, take the minimum and maximum, as [`FloatBits`] computes them,
-    /// rounding as the element states, else as the `environment` does
+    /// negate a product, take an absolute difference, divide, take the
+    /// minimum and maximum, as [`FloatBits`] computes them, rounding as the
+    /// element states, else as the `environment` does
     /// ([`VectorElement::rounding_in`]), else by the program's mode
-    /// ([`FloatRounding::decide`]); a NaN lane folds nothing. Integer lanes
-    /// compute every kind whose result the lanes decide, at the lane's width:
-    /// wrapping arithmetic, the logic, shifts by a lane's count, the saturating
-    /// sums, the minimum, maximum, average, absolute difference, quotient and
-    /// remainder of lanes read as the element's signedness states, the
-    /// extremes by magnitude of lanes read signed, the high halves of
-    /// products, and the variable shifts by a count's signed low byte. A kind that depends on a signedness the element does not state, or
-    /// on anything but the lanes, folds nothing.
+    /// ([`FloatRounding::decide`]); a NaN lane folds nothing.
+    /// Integer lanes compute every kind whose result the lanes decide, at the
+    /// lane's width: wrapping arithmetic, the logic, shifts by a lane's count,
+    /// the saturating sums, the minimum, maximum, average, absolute
+    /// difference, quotient and remainder of lanes read as the element's
+    /// signedness states, the extremes by magnitude of lanes read signed, the
+    /// high halves of products, and the variable shifts by a count's signed
+    /// low byte. A kind that depends on a signedness the element does not
+    /// state, or on anything but the lanes, folds nothing.
     ///
     /// The lane width is the element's where it states one and the operands'
     /// otherwise; `element.scalar` computes lane 0 and keeps `self`'s other
@@ -164,9 +166,36 @@ impl VectorConst {
                         VectorBinaryKind::Mul => {
                             arithmetic(FloatBinary::Multiply, a.checked_mul(b, rounding))?
                         }
+                        // The product rounds, then its sign flips, a NaN's
+                        // included: a directed rounding rounds the product,
+                        // not its negation (ARM `vnmul`, AArch64 `fnmul`).
+                        VectorBinaryKind::MulNegate => {
+                            arithmetic(FloatBinary::Multiply, a.checked_mul(b, rounding))?.negate()
+                        }
+                        // The difference rounds, then its sign clears, a
+                        // NaN's included (AArch64 `fabd`, ARM `vabd.f32`).
+                        VectorBinaryKind::AbsDiff => {
+                            arithmetic(FloatBinary::Subtract, a.checked_sub(b, rounding))?.abs()
+                        }
                         VectorBinaryKind::Div => {
                             arithmetic(FloatBinary::Divide, a.checked_div(b, rounding))?
                         }
+                        VectorBinaryKind::RecipStepFused | VectorBinaryKind::RsqrtStepFused => {
+                            FloatBits::arm_step_fused(
+                                a,
+                                b,
+                                kind == VectorBinaryKind::RsqrtStepFused,
+                                rounding,
+                                &rules,
+                            )?
+                        }
+                        VectorBinaryKind::RecipStepStandard
+                        | VectorBinaryKind::RsqrtStepStandard => FloatBits::arm_step_standard(
+                            a,
+                            b,
+                            kind == VectorBinaryKind::RsqrtStepStandard,
+                            &rules,
+                        )?,
                         _ => kind.float_extreme(a, b)?,
                     };
                     // A flush mode the program may set reads a subnormal
@@ -188,6 +217,31 @@ impl VectorConst {
                 // A count past the lane shifts every bit out.
                 let count = u32::try_from(b).unwrap_or(u32::MAX).min(bits);
                 let pair = || Some((read(&left, index)?, read(&right, index)?));
+                // `floor((x * y + add) / 2^bits)`, exact for lanes of at most
+                // 64 bits (a product of two then needs at most 128, which
+                // `u128` holds whatever the signs); wider lanes need 256 and
+                // are not folded. `add` is a rounding constant, never negative.
+                let high = |x: i128, y: i128, add: i128| -> Option<i128> {
+                    if bits > 64 || add < 0 {
+                        return None;
+                    }
+                    let magnitude = x.unsigned_abs().checked_mul(y.unsigned_abs())?;
+                    let add = add.cast_unsigned();
+                    if (x < 0) == (y < 0) || magnitude <= add {
+                        let total = if (x < 0) == (y < 0) {
+                            magnitude.checked_add(add)?
+                        } else {
+                            add.checked_sub(magnitude)?
+                        };
+                        i128::try_from(total >> bits).ok()
+                    } else {
+                        // A negative total floors away from zero.
+                        let below = magnitude.checked_sub(add)?;
+                        let ceiling = 1u128.checked_shl(bits)?.checked_sub(1)?;
+                        let quotient = below.checked_add(ceiling)? >> bits;
+                        i128::try_from(quotient).ok().map(i128::wrapping_neg)
+                    }
+                };
                 Some(match kind {
                     VectorBinaryKind::Add => a.wrapping_add(b),
                     VectorBinaryKind::Sub => a.wrapping_sub(b),
@@ -268,13 +322,13 @@ impl VectorConst {
                     }
                     VectorBinaryKind::MulHigh => {
                         let (x, y) = pair()?;
-                        (x.checked_mul(y)? >> bits).cast_unsigned()
+                        high(x, y, 0)?.cast_unsigned()
                     }
                     // `(a * b + 2^(n - 1)) >> n`.
                     VectorBinaryKind::MulHighRound => {
                         let (x, y) = pair()?;
                         let round = 1i128.checked_shl(bits.checked_sub(1)?)?;
-                        (x.checked_mul(y)?.checked_add(round)? >> bits).cast_unsigned()
+                        high(x, y, round)?.cast_unsigned()
                     }
                     // `sat((2ab + round) >> n)` of signed lanes: only two
                     // minimums double past the range.
@@ -292,7 +346,7 @@ impl VectorConst {
                         } else {
                             0
                         };
-                        let doubled = x.checked_mul(y)?.checked_mul(2)?.checked_add(round)? >> bits;
+                        let doubled = high(x, y.checked_mul(2)?, round)?;
                         let saturates = matches!(
                             kind,
                             VectorBinaryKind::MulHighDoubleSat
@@ -440,6 +494,14 @@ impl VectorConst {
                             .filter(|_| value.invalid_sqrt())
                             .and_then(|nan| nan.of(format))
                     })?,
+                    VectorUnaryKind::GetExponent => value.exponent()?,
+                    // Estimates: one kind for instructions whose values
+                    // differ (`frecpe` against `vrcp14`, and `vrcpps` between
+                    // processors), so no one constant is the program's.
+                    VectorUnaryKind::Reciprocal
+                    | VectorUnaryKind::ReciprocalSqrt
+                    | VectorUnaryKind::Exp2
+                    | VectorUnaryKind::Log2 => return None,
                     _ => return None,
                 };
                 // The sign operations are bit operations no flush mode reads;

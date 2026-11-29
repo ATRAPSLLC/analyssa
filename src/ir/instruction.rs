@@ -49,16 +49,19 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum InstructionRole {
-    /// A store that keeps the caller's state, to give it back: the save of a
-    /// register the convention obliges the function to preserve, of the
-    /// return address, or of the caller's stack pointer a realigning prologue
-    /// restores the stack pointer from.
+    /// A store that keeps a value only to restore it from its fixed place: the
+    /// caller's state the function gives back (the save of a register the
+    /// convention obliges it to preserve, of the return address, or of the
+    /// caller's stack pointer a realigning prologue restores the stack pointer
+    /// from), or a register's value the convention reloads after the calls
+    /// that may change it (o32's `$gp` in its cprestore word, PowerPC64's TOC
+    /// pointer in its save word).
     ///
-    /// A frame cell every store to which is such a save is the caller's state
-    /// and no object of the function's, so nothing reaches it but the restore
-    /// that reads it back at its fixed place: a callee reads its stack
-    /// arguments, which a caller stages below its locals, never the saves
-    /// above them, and an address of a local reaches that local. A call the
+    /// A frame cell every store to which is such a save is no object of the
+    /// function's, so nothing reaches it but the restore that reads it back at
+    /// its fixed place: a callee reads its stack arguments, which a caller
+    /// stages below its locals, never the saves above them, and an address of
+    /// a local reaches that local. A call the
     /// host did not describe, or memory an address escaped to, therefore does
     /// not keep such a cell's store alive, and a save nothing restores is
     /// removed even in a function that calls.
@@ -75,7 +78,7 @@ pub enum InstructionRole {
     ///   their restores.
     /// - **A save is no argument.** A store into the area a call reads its
     ///   stack arguments from would be read, and the role says it is not.
-    CallerStateSave,
+    Save,
 }
 
 /// An SSA instruction wrapping a decomposed operation and original host instruction.

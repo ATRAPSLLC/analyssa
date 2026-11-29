@@ -303,9 +303,7 @@ impl<T: Target> SsaFunctionBuilder<T> {
             .block_mut(block_idx)
             .ok_or_else(|| Error::new(format!("block {block_idx} does not exist")))?;
         let phi = block
-            .phi_nodes_mut()
-            .iter_mut()
-            .find(|phi| phi.result() == phi_result)
+            .find_phi_defining_mut(phi_result)
             .ok_or_else(|| Error::new(format!("phi result {phi_result} not found")))?;
         phi.add_operand(PhiOperand::new(value, predecessor));
         Ok(())
@@ -889,122 +887,7 @@ impl<'a, T: Target> SsaBlockBuilder<'a, T> {
         right: SsaVarId,
         unsigned: bool,
     ) -> Result<SsaVarId> {
-        self.emit_def(def, |dest| match kind {
-            BinaryOpKind::Add => SsaOp::Add {
-                dest,
-                left,
-                right,
-                flags: None,
-            },
-            BinaryOpKind::AddOvf => SsaOp::AddOvf {
-                dest,
-                left,
-                right,
-                unsigned,
-                flags: None,
-            },
-            BinaryOpKind::Sub => SsaOp::Sub {
-                dest,
-                left,
-                right,
-                flags: None,
-            },
-            BinaryOpKind::SubOvf => SsaOp::SubOvf {
-                dest,
-                left,
-                right,
-                unsigned,
-                flags: None,
-            },
-            BinaryOpKind::Mul => SsaOp::Mul {
-                dest,
-                left,
-                right,
-                flags: None,
-            },
-            BinaryOpKind::MulOvf => SsaOp::MulOvf {
-                dest,
-                left,
-                right,
-                unsigned,
-                flags: None,
-            },
-            BinaryOpKind::Div => SsaOp::Div {
-                dest,
-                left,
-                right,
-                unsigned,
-                flags: None,
-            },
-            BinaryOpKind::Rem => SsaOp::Rem {
-                dest,
-                left,
-                right,
-                unsigned,
-                flags: None,
-            },
-            BinaryOpKind::And => SsaOp::And {
-                dest,
-                left,
-                right,
-                flags: None,
-            },
-            BinaryOpKind::Or => SsaOp::Or {
-                dest,
-                left,
-                right,
-                flags: None,
-            },
-            BinaryOpKind::Xor => SsaOp::Xor {
-                dest,
-                left,
-                right,
-                flags: None,
-            },
-            BinaryOpKind::Shl => SsaOp::Shl {
-                dest,
-                value: left,
-                amount: right,
-                flags: None,
-            },
-            BinaryOpKind::Shr => SsaOp::Shr {
-                dest,
-                value: left,
-                amount: right,
-                unsigned,
-                flags: None,
-            },
-            BinaryOpKind::Ceq => SsaOp::Ceq {
-                dest,
-                left,
-                right,
-                signaling: false,
-            },
-            BinaryOpKind::Clt => SsaOp::Clt {
-                dest,
-                left,
-                right,
-                unsigned,
-                signaling: false,
-            },
-            BinaryOpKind::Cgt => SsaOp::Cgt {
-                dest,
-                left,
-                right,
-                unsigned,
-                signaling: false,
-            },
-            BinaryOpKind::Rol => SsaOp::Rol {
-                dest,
-                value: left,
-                amount: right,
-            },
-            BinaryOpKind::Ror => SsaOp::Ror {
-                dest,
-                value: left,
-                amount: right,
-            },
-        })
+        self.emit_def(def, |dest| kind.op(dest, left, right, unsigned, None))
     }
 
     /// Emits a scalar binary operation with a secondary flags output.
@@ -1022,121 +905,16 @@ impl<'a, T: Target> SsaBlockBuilder<'a, T> {
         right: SsaVarId,
         unsigned: bool,
     ) -> Result<(SsaVarId, SsaVarId)> {
-        match kind {
-            BinaryOpKind::Add
-            | BinaryOpKind::AddOvf
-            | BinaryOpKind::Sub
-            | BinaryOpKind::SubOvf
-            | BinaryOpKind::Mul
-            | BinaryOpKind::MulOvf
-            | BinaryOpKind::Div
-            | BinaryOpKind::Rem
-            | BinaryOpKind::And
-            | BinaryOpKind::Or
-            | BinaryOpKind::Xor
-            | BinaryOpKind::Shl
-            | BinaryOpKind::Shr => self.emit_two_defs(value_def, flags_def, |dest, flags| {
-                let flags = Some(flags);
-                match kind {
-                    BinaryOpKind::Add => SsaOp::Add {
-                        dest,
-                        left,
-                        right,
-                        flags,
-                    },
-                    BinaryOpKind::AddOvf => SsaOp::AddOvf {
-                        dest,
-                        left,
-                        right,
-                        unsigned,
-                        flags,
-                    },
-                    BinaryOpKind::Sub => SsaOp::Sub {
-                        dest,
-                        left,
-                        right,
-                        flags,
-                    },
-                    BinaryOpKind::SubOvf => SsaOp::SubOvf {
-                        dest,
-                        left,
-                        right,
-                        unsigned,
-                        flags,
-                    },
-                    BinaryOpKind::Mul => SsaOp::Mul {
-                        dest,
-                        left,
-                        right,
-                        flags,
-                    },
-                    BinaryOpKind::MulOvf => SsaOp::MulOvf {
-                        dest,
-                        left,
-                        right,
-                        unsigned,
-                        flags,
-                    },
-                    BinaryOpKind::Div => SsaOp::Div {
-                        dest,
-                        left,
-                        right,
-                        unsigned,
-                        flags,
-                    },
-                    BinaryOpKind::Rem => SsaOp::Rem {
-                        dest,
-                        left,
-                        right,
-                        unsigned,
-                        flags,
-                    },
-                    BinaryOpKind::And => SsaOp::And {
-                        dest,
-                        left,
-                        right,
-                        flags,
-                    },
-                    BinaryOpKind::Or => SsaOp::Or {
-                        dest,
-                        left,
-                        right,
-                        flags,
-                    },
-                    BinaryOpKind::Xor => SsaOp::Xor {
-                        dest,
-                        left,
-                        right,
-                        flags,
-                    },
-                    BinaryOpKind::Shl => SsaOp::Shl {
-                        dest,
-                        value: left,
-                        amount: right,
-                        flags,
-                    },
-                    BinaryOpKind::Shr => SsaOp::Shr {
-                        dest,
-                        value: left,
-                        amount: right,
-                        unsigned,
-                        flags,
-                    },
-                    BinaryOpKind::Ceq
-                    | BinaryOpKind::Clt
-                    | BinaryOpKind::Cgt
-                    | BinaryOpKind::Rol
-                    | BinaryOpKind::Ror => unreachable!("filtered above"),
-                }
-            }),
-            BinaryOpKind::Ceq
-            | BinaryOpKind::Clt
-            | BinaryOpKind::Cgt
-            | BinaryOpKind::Rol
-            | BinaryOpKind::Ror => Err(Error::new(format!(
+        // A kind without a flags-producing form is refused before anything is
+        // emitted, and only here.
+        if !kind.has_flags_form() {
+            return Err(Error::new(format!(
                 "{kind} does not have a flags-producing SSA form"
-            ))),
+            )));
         }
+        self.emit_two_defs(value_def, flags_def, |dest, flags| {
+            kind.op(dest, left, right, unsigned, Some(flags))
+        })
     }
 
     /// Emits a scalar unary operation selected by [`UnaryOpKind`].
@@ -1150,25 +928,7 @@ impl<'a, T: Target> SsaBlockBuilder<'a, T> {
         kind: UnaryOpKind,
         operand: SsaVarId,
     ) -> Result<SsaVarId> {
-        self.emit_def(def, |dest| match kind {
-            UnaryOpKind::Neg => SsaOp::Neg {
-                dest,
-                operand,
-                flags: None,
-            },
-            UnaryOpKind::Not => SsaOp::Not {
-                dest,
-                operand,
-                flags: None,
-            },
-            UnaryOpKind::Ckfinite => SsaOp::Ckfinite { dest, operand },
-            UnaryOpKind::BSwap => SsaOp::BSwap { dest, src: operand },
-            UnaryOpKind::BRev => SsaOp::BRev { dest, src: operand },
-            UnaryOpKind::BitScanForward => SsaOp::BitScanForward { dest, src: operand },
-            UnaryOpKind::BitScanReverse => SsaOp::BitScanReverse { dest, src: operand },
-            UnaryOpKind::Popcount => SsaOp::Popcount { dest, src: operand },
-            UnaryOpKind::Parity => SsaOp::Parity { dest, src: operand },
-        })
+        self.emit_def(def, |dest| kind.op(dest, operand, None))
     }
 
     /// Emits a scalar unary operation with a secondary flags output.
@@ -1184,38 +944,16 @@ impl<'a, T: Target> SsaBlockBuilder<'a, T> {
         kind: UnaryOpKind,
         operand: SsaVarId,
     ) -> Result<(SsaVarId, SsaVarId)> {
-        match kind {
-            UnaryOpKind::Neg | UnaryOpKind::Not => {
-                self.emit_two_defs(value_def, flags_def, |dest, flags| match kind {
-                    UnaryOpKind::Neg => SsaOp::Neg {
-                        dest,
-                        operand,
-                        flags: Some(flags),
-                    },
-                    UnaryOpKind::Not => SsaOp::Not {
-                        dest,
-                        operand,
-                        flags: Some(flags),
-                    },
-                    UnaryOpKind::Ckfinite
-                    | UnaryOpKind::BSwap
-                    | UnaryOpKind::BRev
-                    | UnaryOpKind::BitScanForward
-                    | UnaryOpKind::BitScanReverse
-                    | UnaryOpKind::Popcount
-                    | UnaryOpKind::Parity => unreachable!("filtered above"),
-                })
-            }
-            UnaryOpKind::Ckfinite
-            | UnaryOpKind::BSwap
-            | UnaryOpKind::BRev
-            | UnaryOpKind::BitScanForward
-            | UnaryOpKind::BitScanReverse
-            | UnaryOpKind::Popcount
-            | UnaryOpKind::Parity => Err(Error::new(format!(
+        // A kind without a flags-producing form is refused before anything is
+        // emitted, and only here.
+        if !kind.has_flags_form() {
+            return Err(Error::new(format!(
                 "{kind} does not have a flags-producing SSA form"
-            ))),
+            )));
         }
+        self.emit_two_defs(value_def, flags_def, |dest, flags| {
+            kind.op(dest, operand, Some(flags))
+        })
     }
 
     /// Emits an addition operation.

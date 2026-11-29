@@ -1071,6 +1071,8 @@ fn every_whole_value_kernel_is_an_identity() {
             | Kernel::PointerAuth(_)
             | Kernel::ScalarCipher(_)
             | Kernel::FloatToIntModular
+            | Kernel::DecimalToFloat
+            | Kernel::FloatToDecimal
             | Kernel::MemoryTag(_)
             | Kernel::VectorShapeSupported
             | Kernel::VectorLengthChoice
@@ -1110,6 +1112,8 @@ fn every_whole_value_kernel_is_an_identity() {
         Kernel::PointerAuth(PacKind::Sign),
         Kernel::ScalarCipher(ScalarCipherKind::Aes32EncryptByte),
         Kernel::FloatToIntModular,
+        Kernel::DecimalToFloat,
+        Kernel::FloatToDecimal,
         Kernel::MemoryTag(MemoryTagKind::Add),
         Kernel::VectorShapeSupported,
         Kernel::VectorLengthChoice,
@@ -6613,6 +6617,45 @@ fn a_conversion_prints_its_extension_and_its_check() {
     assert_eq!(to_int.to_string(), "v1 = floattoint.ovf.i32 v0");
 }
 
+/// **The operands an operation takes only as integers are its arithmetic's,
+/// not its addresses'.** A product's two factors, a shift's value and count, a
+/// wide quotient's dividend and divisor and a switch's selector; an addition,
+/// which address arithmetic computes with, and a load take none.
+#[test]
+fn the_operands_an_operation_takes_only_as_integers_are_its_arithmetics() {
+    let v = SsaVarId::from_index;
+    let mul: SsaOp<MockTarget> = SsaOp::Mul {
+        dest: v(0),
+        left: v(1),
+        right: v(2),
+        flags: None,
+    };
+    assert_eq!(mul.integer_operands(), vec![v(1), v(2)]);
+    let shl: SsaOp<MockTarget> = SsaOp::Shl {
+        dest: v(0),
+        value: v(3),
+        amount: v(4),
+        flags: None,
+    };
+    assert_eq!(shl.integer_operands(), vec![v(3), v(4)]);
+    let switch: SsaOp<MockTarget> = SsaOp::Switch {
+        value: v(5),
+        targets: vec![1, 2],
+        default: 3,
+    };
+    assert_eq!(switch.integer_operands(), vec![v(5)]);
+    let add: SsaOp<MockTarget> = SsaOp::Add {
+        dest: v(0),
+        left: v(1),
+        right: v(2),
+        flags: None,
+    };
+    assert!(
+        add.integer_operands().is_empty(),
+        "an address computes with it"
+    );
+}
+
 /// A float raise defines its flags alone and reads what its operation reads:
 /// the constructor makes the operation's definition the raise's, a rename of
 /// an operand reaches into the operation, and the raise is pure.
@@ -7867,4 +7910,116 @@ fn a_read_check_write_check_is_arms_rcwcheck() {
     assert_eq!(wide.status(valid, valid | (1 << 60), u128::MAX, 0), 0b0110);
     assert_eq!(wide.status(valid, valid | (1 << 100), u128::MAX, 0), 0b0010);
     assert_eq!(wide.status(valid, valid | (1 << 40), 1 << 16, 0), 0b0010);
+}
+
+/// **Both classifications agree with the terminators and the effects, for
+/// every variant.** An operation is `Control` in either classification
+/// exactly where it ends a block, the debug break aside (a `Control`
+/// operation that falls through); and the similarity classes of memory follow
+/// the effect kinds: an atomic, a fence, a write and a read-write are classed
+/// as such and nothing else is, a call's effect is a call's class, and a read
+/// is classed a memory read, type flow (reading an argument or a local) or a
+/// conversion (a type test reading the object's type).
+#[test]
+fn both_classifications_agree_with_terminators_and_effects() {
+    for op in all_sample_ops() {
+        let breaks = matches!(op, SsaOp::Break(_));
+        let control = op.is_terminator() || breaks;
+        assert_eq!(op.class() == SsaOpClass::Control, control, "{op:?}");
+        assert_eq!(
+            op.similarity_class() == SsaSimilarityClass::Control,
+            control,
+            "{op:?}"
+        );
+        let kind = op.effects().kind;
+        let similarity = op.similarity_class();
+        for (effect, class) in [
+            (SsaEffectKind::Atomic, SsaSimilarityClass::Atomic),
+            (SsaEffectKind::Fence, SsaSimilarityClass::Fence),
+            (SsaEffectKind::Write, SsaSimilarityClass::MemoryWrite),
+            (
+                SsaEffectKind::ReadWrite,
+                SsaSimilarityClass::MemoryReadWrite,
+            ),
+        ] {
+            assert_eq!(kind == effect, similarity == class, "{op:?}");
+        }
+        assert_eq!(
+            kind == SsaEffectKind::Atomic,
+            op.class() == SsaOpClass::Atomic,
+            "{op:?}"
+        );
+        if kind == SsaEffectKind::Call {
+            assert_eq!(similarity, SsaSimilarityClass::Call, "{op:?}");
+        }
+        if kind == SsaEffectKind::Read {
+            assert!(
+                matches!(
+                    similarity,
+                    SsaSimilarityClass::MemoryRead
+                        | SsaSimilarityClass::TypeFlow
+                        | SsaSimilarityClass::Conversion
+                ),
+                "{op:?}"
+            );
+        }
+        if similarity == SsaSimilarityClass::MemoryRead {
+            assert!(
+                matches!(kind, SsaEffectKind::Read | SsaEffectKind::Pure),
+                "{op:?}"
+            );
+        }
+    }
+}
+
+/// **Every reference-reading and heap-allocating operation may throw.** The
+/// family, one rule: a field, its address, an element, its address, an
+/// array's length and a virtual method's pointer read through a reference that
+/// may be null; an object, an array and a box allocate. A stack allocation
+/// does not throw, and so stays removable when unused.
+#[test]
+fn every_reference_reading_and_allocating_operation_may_throw() {
+    let v = SsaVarId::from_index(0);
+    let f = 0u32;
+    let throwing: Vec<SsaOp<MockTarget>> = vec![
+        SsaOp::LoadField {
+            dest: v,
+            object: v,
+            field: f,
+            access: AccessQualifiers::default(),
+        },
+        SsaOp::LoadFieldAddr {
+            dest: v,
+            object: v,
+            field: f,
+        },
+        SsaOp::LoadElementAddr {
+            dest: v,
+            array: v,
+            index: v,
+            elem_type: 0,
+            readonly: false,
+        },
+        SsaOp::ArrayLength { dest: v, array: v },
+        SsaOp::LoadVirtFunctionPtr {
+            dest: v,
+            object: v,
+            method: 0,
+        },
+        SsaOp::Box {
+            dest: v,
+            value: v,
+            value_type: 0,
+        },
+    ];
+    for op in &throwing {
+        assert!(op.may_throw(), "{op:?}");
+        assert!(!op.is_pure(), "{op:?}");
+    }
+    let alloca: SsaOp<MockTarget> = SsaOp::LocalAlloc {
+        dest: v,
+        size: v,
+        zeroed: false,
+    };
+    assert!(!alloca.may_throw());
 }

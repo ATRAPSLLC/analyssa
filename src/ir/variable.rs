@@ -49,7 +49,7 @@ use std::{cmp::Ordering, fmt, num::NonZeroU32};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::target::Target;
+use crate::{ir::shared::Shared, target::Target};
 
 /// Unique identifier for an SSA variable.
 ///
@@ -720,7 +720,7 @@ pub struct SsaVariable<T: Target> {
     /// [`crate::ir::function::SsaFunction::recompute_uses`].
     /// Enables dead code elimination (empty uses = dead) and use-based
     /// analyses.
-    uses: Vec<UseSite>,
+    uses: Shared<Vec<UseSite>>,
 
     /// Whether this variable's address has been taken via `ldarga`/`ldloca`.
     ///
@@ -883,7 +883,7 @@ impl<T: Target> SsaVariable<T> {
             version,
             def_site,
             var_type,
-            uses: Vec::new(),
+            uses: Shared::default(),
             address_taken: false,
             role: None,
             facts: T::VariableFacts::default(),
@@ -1007,12 +1007,17 @@ impl<T: Target> SsaVariable<T> {
         self.uses.push(use_site);
     }
 
+    /// Sets this variable's use sites to `uses`.
+    pub fn set_uses(&mut self, uses: Vec<UseSite>) {
+        self.uses.replace(uses);
+    }
+
     /// Clears all use sites for this variable.
     ///
     /// This is used when recomputing use information after SSA transformations
     /// that may have invalidated the use tracking.
     pub fn clear_uses(&mut self) {
-        self.uses.clear();
+        self.uses.replace(Vec::new());
     }
 
     /// Releases the capacity the use list grew past its length.
@@ -1020,7 +1025,9 @@ impl<T: Target> SsaVariable<T> {
     /// Uses are appended one at a time, so the list ends up with up to twice the
     /// room it holds. Cheap to call once the uses have stopped changing.
     pub fn shrink_to_fit(&mut self) {
-        self.uses.shrink_to_fit();
+        if let Some(uses) = self.uses.unshared_mut() {
+            uses.shrink_to_fit();
+        }
     }
 
     /// Marks this variable as having its address taken.

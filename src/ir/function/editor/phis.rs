@@ -309,11 +309,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         };
 
         let mut changed = false;
-        if let Some(phi) = block
-            .phi_nodes_mut()
-            .iter_mut()
-            .find(|phi| phi.result() == phi_result)
-        {
+        if let Some(phi) = block.find_phi_defining_mut(phi_result) {
             let before = phi.operands().len();
             phi.operands_mut()
                 .retain(|operand| !old_preds.contains(&operand.predecessor()));
@@ -420,7 +416,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the block or phi node does not exist.
+    /// Returns an error if the block or phi node does not exist, or if a use
+    /// `source` cannot take still reads the phi, which then stays with every
+    /// other use rewritten.
     pub fn simplify_phi_to_copy(
         &mut self,
         block_idx: usize,
@@ -436,8 +434,13 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             return Err(Error::new(format!("missing phi B{block_idx}:P{phi_idx}")));
         }
 
-        if self.ssa.simplify_phi_to_copy(block_idx, phi_idx, source) {
-            self.mark_changed(SsaEditScope::InstructionsOnly);
+        // Changed either way: the phi's uses its source can take are
+        // rewritten before the phi is judged removable, and a phi some use
+        // still reads stays with the others rewritten, which the session's
+        // repair has to see.
+        let removed = self.ssa.simplify_phi_to_copy(block_idx, phi_idx, source);
+        self.mark_changed(SsaEditScope::InstructionsOnly);
+        if removed {
             Ok(())
         } else {
             Err(Error::new(format!(

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     VectorConst,
+    float::FloatFormat,
     integer::BitWidth,
     ops::{
         BcdAdjustKind, CarrylessPart, ControlledKind, CrcPolynomial, FlagsMask, FpHelperKind,
@@ -376,6 +377,20 @@ pub enum Kernel {
     /// low bits of that unbounded integer kept, an infinity or NaN giving zero
     /// (AArch64 `fjcvtzs`, RISC-V `fcvtmod.w.d`).
     FloatToIntModular,
+    /// The value an x87 packed-decimal integer holds, read from its ten bytes
+    /// as an extended float ([`FloatBits::from_packed_decimal`]; x87 `fbld`):
+    /// a digit above nine leaves it undefined.
+    ///
+    /// [`FloatBits::from_packed_decimal`]: crate::ir::float::FloatBits::from_packed_decimal
+    DecimalToFloat,
+    /// A float's x87 packed-decimal integer, rounded toward zero, as ten
+    /// bytes ([`FloatBits::packed_decimal`]; x87 `fbstp` after its round by
+    /// the control word): a value with none is the packed-decimal indefinite
+    /// ([`FloatBits::PACKED_DECIMAL_INDEFINITE`]), and raises invalid.
+    ///
+    /// [`FloatBits::packed_decimal`]: crate::ir::float::FloatBits::packed_decimal
+    /// [`FloatBits::PACKED_DECIMAL_INDEFINITE`]: crate::ir::float::FloatBits::PACKED_DECIMAL_INDEFINITE
+    FloatToDecimal,
     /// An Arm Memory Tagging Extension allocation-tag computation on an
     /// address ([`MemoryTagKind`]); choosing a random tag reads a generator.
     MemoryTag(MemoryTagKind),
@@ -565,6 +580,16 @@ impl Kernel {
         }
     }
 
+    /// Returns the float format a whole-value kernel computes in, where the
+    /// kernel fixes it: the packed-decimal conversions' x87 extended format.
+    #[must_use]
+    pub const fn fixed_float_format(self) -> Option<FloatFormat> {
+        match self {
+            Self::DecimalToFloat | Self::FloatToDecimal => Some(FloatFormat::X87Extended),
+            _ => None,
+        }
+    }
+
     /// Returns the kernel's IR name, the words of the operation it is, such
     /// as `crc32c`, `bcd.adjust.add` or `aes.enc`.
     #[must_use]
@@ -643,6 +668,8 @@ impl Kernel {
             Self::ScalarCipher(ScalarCipherKind::Sm4EncryptByte) => "sm4.enc.byte",
             Self::ScalarCipher(ScalarCipherKind::Sm4KeyByte) => "sm4.key.byte",
             Self::FloatToIntModular => "convert.f2i.mod",
+            Self::DecimalToFloat => "convert.dec2f",
+            Self::FloatToDecimal => "convert.f2dec",
             Self::MemoryTag(kind) => kind.mnemonic(),
             Self::VectorShapeSupported => "vector.shape.supported",
             Self::VectorLengthChoice => "vector.length.choice",
@@ -716,6 +743,8 @@ impl Kernel {
             Self::CarrylessMultiply { part } => part.kind_str(),
             Self::ScalarCipher(kind) => kind.kind_str(),
             Self::FloatToIntModular => "compute.f2i_modular",
+            Self::DecimalToFloat => "compute.dec2f",
+            Self::FloatToDecimal => "compute.f2dec",
             Self::MemoryTag(kind) => kind.kind_str(),
             Self::VectorShapeSupported => "compute.vector.shape.supported",
             Self::VectorLengthChoice => "compute.vector.length.choice",
@@ -786,6 +815,8 @@ impl Kernel {
             },
             Self::Random { from_entropy: true },
             Self::FloatToIntModular,
+            Self::DecimalToFloat,
+            Self::FloatToDecimal,
             Self::VectorShapeSupported,
             Self::VectorLengthChoice,
             Self::VectorFloatSupported,

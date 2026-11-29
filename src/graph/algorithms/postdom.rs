@@ -50,16 +50,13 @@
 //! the exit. Reach for [`PostDominatorTree::as_dominator_tree`] on the rare
 //! occasion the exit itself is the question.
 
-use crate::{
-    bitset::BitSet,
-    graph::{
-        NodeId,
-        algorithms::{
-            dominators::{DominatorTree, compute_dominance_frontiers, compute_dominators},
-            scc::strongly_connected_components,
-        },
-        traits::{GraphBase, Successors},
+use crate::graph::{
+    NodeId,
+    algorithms::{
+        dominators::{DominatorTree, compute_dominance_frontiers, compute_dominators},
+        scc::strongly_connected_components,
     },
+    traits::{GraphBase, Successors},
 };
 
 /// A control-flow graph reversed and rooted at a virtual exit.
@@ -209,15 +206,14 @@ impl ReverseGraph {
         // copy is exact because the source rows provably hold no bit for the
         // virtual exit: a node enters a frontier row only when it has two or
         // more predecessors, and the exit has none in the reversed graph.
-        let rows = frontiers
-            .iter()
-            .take(real)
-            .map(|row| {
-                let mut narrowed = BitSet::new(real);
-                for bit in row.iter().filter(|bit| *bit < real) {
-                    narrowed.insert_checked(bit);
-                }
-                narrowed
+        let rows = (0..real)
+            .map(|node| {
+                frontiers
+                    .of(node)
+                    .iter()
+                    .copied()
+                    .filter(|controller| *controller < real)
+                    .collect()
             })
             .collect();
 
@@ -325,11 +321,13 @@ impl PostDominatorTree {
 
 /// Control dependences over a graph's real nodes.
 ///
-/// Carries exactly `node_count` rows, each `node_count` bits wide.
+/// Carries exactly `node_count` rows, each the nodes controlling one,
+/// ascending: as large as the dependences are, where a bit per node for
+/// every node is the square of the graph.
 #[derive(Debug, Clone)]
 pub struct ControlDependences {
     /// One row per real node.
-    rows: Vec<BitSet>,
+    rows: Vec<Vec<usize>>,
 }
 
 impl ControlDependences {
@@ -339,17 +337,17 @@ impl ControlDependences {
         self.rows.len()
     }
 
-    /// The nodes whose branch decides whether `node` executes.
+    /// The nodes whose branch decides whether `node` executes, ascending.
     #[must_use]
-    pub fn controllers(&self, node: NodeId) -> Option<&BitSet> {
-        self.rows.get(node.index())
+    pub fn controllers(&self, node: NodeId) -> Option<&[usize]> {
+        self.rows.get(node.index()).map(Vec::as_slice)
     }
 
     /// Whether `node`'s execution is decided by a branch in `on`.
     #[must_use]
     pub fn is_control_dependent(&self, node: NodeId, on: NodeId) -> bool {
         self.controllers(node)
-            .is_some_and(|row| row.contains_checked(on.index()))
+            .is_some_and(|row| row.binary_search(&on.index()).is_ok())
     }
 
     /// Whether `node` is control dependent on itself.
@@ -371,14 +369,15 @@ impl ControlDependences {
     pub fn strict_controllers(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         self.controllers(node)
             .into_iter()
-            .flat_map(BitSet::iter)
+            .flatten()
+            .copied()
             .map(NodeId::new)
             .filter(move |controller| *controller != node)
     }
 
     /// Every row, indexed by node.
     #[must_use]
-    pub fn rows(&self) -> &[BitSet] {
+    pub fn rows(&self) -> &[Vec<usize>] {
         &self.rows
     }
 }
@@ -457,7 +456,8 @@ mod tests {
             "arm 2 is control dependent on the branch"
         );
         assert!(
-            cd.controllers(NodeId::new(3)).is_some_and(BitSet::is_empty),
+            cd.controllers(NodeId::new(3))
+                .is_some_and(<[usize]>::is_empty),
             "the join runs whenever the function does: {:?}",
             cd.controllers(NodeId::new(3))
         );
@@ -634,7 +634,7 @@ mod tests {
         assert!(
             control_dependences(&g)
                 .controllers(NodeId::new(0))
-                .is_some_and(BitSet::is_empty)
+                .is_some_and(<[usize]>::is_empty)
         );
     }
 
@@ -679,11 +679,10 @@ mod tests {
         assert_eq!(cd.node_count(), 4);
         assert_eq!(cd.rows().len(), 4);
         for row in cd.rows() {
-            // `union_with` asserts equal width, so this aborts outright if a
-            // row is still `node_count + 1` bits wide. That abort is the whole
-            // point of the assertion: it is what a caller would hit.
-            let mut real_width = BitSet::new(4);
-            real_width.union_with(row);
+            assert!(
+                row.iter().all(|controller| *controller < 4),
+                "a row names the virtual exit: {row:?}"
+            );
         }
     }
 

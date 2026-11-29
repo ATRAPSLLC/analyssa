@@ -1,5 +1,7 @@
 //! Comparisons of constants: equality and the signed and unsigned orderings.
 
+use std::cmp::Ordering;
+
 use crate::{
     PointerSize,
     ir::{integer::BitWidth, ops::CmpKind, value::ConstValue},
@@ -35,13 +37,16 @@ impl<T: Target> ConstValue<T> {
         }
     }
 
-    /// Returns whether `self cmp other` holds, compared as the constants'
-    /// own operations compare them (`ceq_at`, `clt`, `cgt` and their unsigned
-    /// forms): `<=` and `>=` as the negation of `>` and `<`. `None` where the
-    /// operation does not decide the relation.
+    /// Returns whether `self cmp other` holds. `None` where the operands do
+    /// not decide the relation.
     ///
-    /// A float relation is the caller's to decide first where it has a
-    /// policy for unordered or subnormal operands.
+    /// Two floats of one format compare as IEEE 754 orders them: a NaN is
+    /// unordered, so every ordered comparison of it is false and every
+    /// unordered one (`unsigned`) true; equality is false and inequality true
+    /// either way. Floats of two formats are not compared. Other constants
+    /// compare as their own operations compare them (`ceq_at`, `clt`, `cgt`
+    /// and their unsigned forms), totally ordered, so `<=` is the negation of
+    /// `>` and `>=` of `<`.
     #[must_use]
     pub fn relation(
         &self,
@@ -50,6 +55,21 @@ impl<T: Target> ConstValue<T> {
         unsigned: bool,
         ptr_size: PointerSize,
     ) -> Option<bool> {
+        if let (Self::Float(left), Self::Float(right)) = (self, other) {
+            if left.format() != right.format() {
+                return None;
+            }
+            let order = left.compare(*right);
+            return Some(match cmp {
+                CmpKind::Eq => order == Some(Ordering::Equal),
+                CmpKind::Ne => order != Some(Ordering::Equal),
+                _ if order.is_none() => unsigned,
+                CmpKind::Lt => order == Some(Ordering::Less),
+                CmpKind::Le => order != Some(Ordering::Greater),
+                CmpKind::Gt => order == Some(Ordering::Greater),
+                CmpKind::Ge => order != Some(Ordering::Less),
+            });
+        }
         let holds = |value: Option<Self>| value.and_then(|value| value.as_bool());
         let less = || {
             holds(if unsigned {
@@ -84,13 +104,18 @@ impl<T: Target> ConstValue<T> {
         self.ceq_at(other, PointerSize::Bit64)
     }
 
-    /// Compares integer register patterns at their common width and floats by IEEE equality.
+    /// Compares integers as the order comparisons read them, and floats by IEEE
+    /// equality.
     ///
-    /// Narrow primitives extend by their carrier signedness; scalar packets
-    /// supply their unsigned bits. Native payloads are read at `ptr_size`.
-    /// Equal-width integer patterns are independent of carrier signedness.
-    /// Multi-lane vectors compare as whole bit sequences. Null and booleans
-    /// compare within their own classes; unrelated classes remain unknown.
+    /// Two integers are equal where they are one number read both ways the
+    /// order comparisons read them ([`Self::clt`], [`Self::clt_un`]): each at
+    /// its own width, signed and unsigned. Equal both ways they are equal,
+    /// unequal both ways unequal; where the two readings disagree (`I8(-1)`
+    /// and `I32(-1)`: the same signed, not unsigned) equality is unknown, so
+    /// no pair is both equal and ordered. Integers of one width are one number
+    /// read either way. Native payloads are read at `ptr_size`. Multi-lane
+    /// vectors compare as whole bit sequences. Null and booleans compare
+    /// within their own classes; unrelated classes remain unknown.
     ///
     /// # Arguments
     ///
@@ -125,21 +150,25 @@ impl<T: Target> ConstValue<T> {
             (Self::NativeUInt(a), Self::NativeUInt(b)) => Some(Self::from_bool(
                 ptr_size.mask_unsigned(*a) == ptr_size.mask_unsigned(*b),
             )),
-            (Self::Float(a), Self::Float(b)) if a.format() == b.format() => Some(Self::from_bool(
-                a.compare(*b) == Some(core::cmp::Ordering::Equal),
-            )),
+            (Self::Float(a), Self::Float(b)) if a.format() == b.format() => {
+                Some(Self::from_bool(a.compare(*b) == Some(Ordering::Equal)))
+            }
             (Self::Null, Self::Null) | (Self::True, Self::True) | (Self::False, Self::False) => {
                 Some(Self::True)
             }
             (Self::True, Self::False) | (Self::False, Self::True) => Some(Self::False),
             _ => {
-                let (_, left_width) = self.scalar_integer_pattern(ptr_size)?;
-                let (_, right_width) = other.scalar_integer_pattern(ptr_size)?;
-                let width = left_width.max(right_width);
-                Some(Self::from_bool(
-                    self.scalar_pattern_at_width(width, ptr_size)?
-                        == other.scalar_pattern_at_width(width, ptr_size)?,
-                ))
+                let same = |unsigned: bool| {
+                    Some(
+                        self.wide_order_key(unsigned, ptr_size)?
+                            == other.wide_order_key(unsigned, ptr_size)?,
+                    )
+                };
+                match (same(false)?, same(true)?) {
+                    (true, true) => Some(Self::True),
+                    (false, false) => Some(Self::False),
+                    _ => None,
+                }
             }
         }
     }
@@ -245,9 +274,9 @@ impl<T: Target> ConstValue<T> {
         match (self, other) {
             (Self::Float(a), Self::Float(b)) if a.format() == b.format() => {
                 let wanted = if greater {
-                    core::cmp::Ordering::Greater
+                    Ordering::Greater
                 } else {
-                    core::cmp::Ordering::Less
+                    Ordering::Less
                 };
                 return Some(Self::from_bool(match a.compare(*b) {
                     Some(order) => order == wanted,
@@ -297,5 +326,85 @@ impl<T: Target> ConstValue<T> {
         } else {
             i128::from(Self::sign_extend(raw, width))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PointerSize, ir::value::ConstValue, testing::MockTarget};
+
+    /// **No pair of integers is both equal and ordered.** For every pair of
+    /// integer carriers of widths 8 to 64, signed and unsigned, holding the
+    /// edges of their ranges: the order comparisons read each operand at its
+    /// own width as the reference does (signed or unsigned), and equality is
+    /// decided only where both readings agree on it, so wherever `==` holds
+    /// neither `<` nor `>` does.
+    #[test]
+    fn no_pair_of_integers_is_both_equal_and_ordered() {
+        type V = ConstValue<MockTarget>;
+        let width = PointerSize::Bit64;
+        // (value, bits, the carrier's number)
+        let values: Vec<(V, u32, i128)> = vec![
+            (V::I8(-1), 8, -1),
+            (V::I8(i8::MIN), 8, i128::from(i8::MIN)),
+            (V::I8(5), 8, 5),
+            (V::U8(u8::MAX), 8, i128::from(u8::MAX)),
+            (V::U8(5), 8, 5),
+            (V::I16(-1), 16, -1),
+            (V::U16(u16::MAX), 16, i128::from(u16::MAX)),
+            (V::I32(-1), 32, -1),
+            (V::I32(i32::MIN), 32, i128::from(i32::MIN)),
+            (V::U32(u32::MAX), 32, i128::from(u32::MAX)),
+            (V::I64(-1), 64, -1),
+            (V::I64(5), 64, 5),
+            (V::U64(u64::MAX), 64, i128::from(u64::MAX)),
+        ];
+        let reading = |number: i128, bits: u32, unsigned: bool| -> i128 {
+            let pattern = number.rem_euclid(1i128 << bits);
+            if unsigned || pattern < 1i128 << (bits - 1) {
+                pattern
+            } else {
+                pattern - (1i128 << bits)
+            }
+        };
+        for (left, left_bits, left_number) in &values {
+            for (right, right_bits, right_number) in &values {
+                let both = [false, true].map(|unsigned| {
+                    reading(*left_number, *left_bits, unsigned)
+                        == reading(*right_number, *right_bits, unsigned)
+                });
+                let equal = left.ceq_at(right, width).and_then(|value| value.as_bool());
+                let context = format!("{left:?} vs {right:?}");
+                assert_eq!(
+                    equal,
+                    match both {
+                        [true, true] => Some(true),
+                        [false, false] => Some(false),
+                        _ => None,
+                    },
+                    "equality, {context}"
+                );
+                for unsigned in [false, true] {
+                    let a = reading(*left_number, *left_bits, unsigned);
+                    let b = reading(*right_number, *right_bits, unsigned);
+                    let (less, greater) = if unsigned {
+                        (left.clt_un(right, width), left.cgt_un(right, width))
+                    } else {
+                        (left.clt(right, width), left.cgt(right, width))
+                    };
+                    let less = less.and_then(|value| value.as_bool());
+                    let greater = greater.and_then(|value| value.as_bool());
+                    assert_eq!(less, Some(a < b), "less, {context} unsigned={unsigned}");
+                    assert_eq!(
+                        greater,
+                        Some(a > b),
+                        "greater, {context} unsigned={unsigned}"
+                    );
+                    if equal == Some(true) {
+                        assert_eq!((less, greater), (Some(false), Some(false)), "{context}");
+                    }
+                }
+            }
+        }
     }
 }

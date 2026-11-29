@@ -1815,6 +1815,48 @@ mod tests {
             ),
             Some(vec![1])
         );
+        // The high half is exact at 64-bit lanes whatever the signs: umulh of
+        // (2^64 - 1)^2 is 2^64 - 2, smulh of -3 * 5 floors to -1, and sqdmulh
+        // of the minimum by itself saturates. A 128-bit lane, whose product
+        // needs 256 bits, is not folded (and does not panic).
+        let wide = |bits: u32, a: &[u128], b: &[u128], kind, signed| {
+            lanes(bits, a)
+                .binary(
+                    &lanes(bits, b),
+                    kind,
+                    integer(signed),
+                    None,
+                    FloatRules::default(),
+                )
+                .map(|vector| vector.lane_values().collect::<Vec<_>>())
+        };
+        let all = u128::from(u64::MAX);
+        assert_eq!(
+            wide(64, &[all], &[all], VectorBinaryKind::MulHigh, Some(false)),
+            Some(vec![all - 1])
+        );
+        assert_eq!(
+            wide(64, &[all - 2], &[5], VectorBinaryKind::MulHigh, Some(true)),
+            Some(vec![all])
+        );
+        let minimum = 1u128 << 63;
+        assert_eq!(
+            wide(
+                64,
+                &[minimum],
+                &[minimum],
+                VectorBinaryKind::MulHighDoubleSat,
+                Some(true)
+            ),
+            Some(vec![minimum - 1])
+        );
+        for kind in [
+            VectorBinaryKind::MulHigh,
+            VectorBinaryKind::MulHighRound,
+            VectorBinaryKind::MulHighDoubleSat,
+        ] {
+            assert_eq!(wide(128, &[1], &[1], kind, Some(true)), None, "{kind:?}");
+        }
         // A variable shift's negative count shifts right.
         assert_eq!(
             words(
@@ -1933,6 +1975,113 @@ mod tests {
             Some(single(&[bits(1.0)]))
         );
         assert_eq!(fold(VectorBinaryKind::Min, &[QUIET], &[bits(1.0)]), None);
+    }
+
+    /// **Arm's reciprocal steps fold as Arm states them** (`FPRecipStepFused`,
+    /// `FPRSqrtStepFused`, `FPRecipStep`, `FPRSqrtStep`). With `a = b = 1 +
+    /// 2^-12` the product `1 + 2^-11 + 2^-24` ties to `1 + 2^-11` when it is
+    /// rounded first: AArch64's fused `frecps` gives `1 - 2^-11 - 2^-24`,
+    /// AArch32's `vrecps`, under the standard FPSCR, `1 - 2^-11`. An infinity
+    /// times a zero is 2.0, or 1.5 for the square-root steps. The fused step
+    /// negates its first operand, a NaN of it propagated negated; the
+    /// standard one gives the default NaN of any NaN and reads a subnormal
+    /// operand as zero, so `2^-140 * 2^126` is `2.0` there and `2 - 2^-14`
+    /// fused. Lowered to the 3DNow!-named steps, none of them folded.
+    #[test]
+    fn arm_reciprocal_steps_fold_as_arm_states_them() {
+        let rules = FloatRules {
+            nan_operands: Some(NanOperands::First),
+            default_nan: Some(DefaultNan::Positive),
+            ..FloatRules::NONE
+        };
+        let single = |value: u32| lanes(32, &[u128::from(value)]);
+        let fold = |kind, a: u32, b: u32| {
+            single(a)
+                .binary(&single(b), kind, float(32), NEAREST, rules)
+                .map(|folded| folded.lane(0) as u32)
+        };
+        let near_one = 1.0f32 + f32::powi(2.0, -12);
+        let x = near_one.to_bits();
+        let fused = |square_root: bool| {
+            let product = f64::from(near_one) * f64::from(near_one);
+            let exact = if square_root {
+                (3.0 - product) / 2.0
+            } else {
+                2.0 - product
+            };
+            (exact as f32).to_bits()
+        };
+        let standard = |square_root: bool| {
+            let product = f64::from(near_one * near_one);
+            let exact = if square_root {
+                (3.0 - product) / 2.0
+            } else {
+                2.0 - product
+            };
+            (exact as f32).to_bits()
+        };
+        assert_eq!(
+            fold(VectorBinaryKind::RecipStepFused, x, x),
+            Some(fused(false))
+        );
+        assert_eq!(
+            fold(VectorBinaryKind::RsqrtStepFused, x, x),
+            Some(fused(true))
+        );
+        assert_eq!(
+            fold(VectorBinaryKind::RecipStepStandard, x, x),
+            Some(standard(false))
+        );
+        assert_eq!(
+            fold(VectorBinaryKind::RsqrtStepStandard, x, x),
+            Some(standard(true))
+        );
+        assert_ne!(fused(false), standard(false), "the two recipes differ here");
+        let (infinity, zero) = (f32::INFINITY.to_bits(), 0.0f32.to_bits());
+        for (kind, expected) in [
+            (VectorBinaryKind::RecipStepFused, 2.0f32),
+            (VectorBinaryKind::RsqrtStepFused, 1.5),
+            (VectorBinaryKind::RecipStepStandard, 2.0),
+            (VectorBinaryKind::RsqrtStepStandard, 1.5),
+        ] {
+            assert_eq!(
+                fold(kind, infinity, zero),
+                Some(expected.to_bits()),
+                "{kind:?}"
+            );
+            assert_eq!(
+                fold(kind, zero, infinity),
+                Some(expected.to_bits()),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            fold(VectorBinaryKind::RecipStepFused, infinity, 2.0f32.to_bits()),
+            Some(f32::NEG_INFINITY.to_bits()),
+            "an infinity is the negated product's"
+        );
+        let quiet = 0x7fc0_0001;
+        assert_eq!(
+            fold(VectorBinaryKind::RecipStepFused, quiet, x),
+            Some(quiet | 0x8000_0000),
+            "the first operand's NaN, negated"
+        );
+        assert_eq!(
+            fold(VectorBinaryKind::RecipStepStandard, quiet, x),
+            Some(0x7fc0_0000),
+            "the default NaN"
+        );
+        // `2^-140`, the subnormal of `2^9` units of the least.
+        let (tiny, huge) = (1u32 << 9, f32::powi(2.0, 126).to_bits());
+        assert_eq!(
+            fold(VectorBinaryKind::RecipStepStandard, tiny, huge),
+            Some(2.0f32.to_bits()),
+            "a subnormal operand is zero"
+        );
+        assert_eq!(
+            fold(VectorBinaryKind::RecipStepFused, tiny, huge),
+            Some((2.0f32 - f32::powi(2.0, -14)).to_bits())
+        );
     }
 
     /// **The IEEE 754-2019 minimum and maximum forms fold every pair of
@@ -2433,6 +2582,41 @@ mod tests {
             None,
             "Arm: a subnormal its flush decides"
         );
+        // A32's standard bfloat16 arithmetic (`vdot.bf16`) rounds each step to
+        // odd whatever the program says: the sum `1 + 3 * 2^-25` that FPCR's
+        // rounding would decide is `1 + 2^-23`, toward zero with its last bit
+        // set; a subnormal accumulator reads as zero.
+        let odd = FloatDotRule::RoundToOdd;
+        assert_eq!(
+            dot(1.0f32.to_bits(), [2.0, 1.5], [0.5, 2.0], odd),
+            Some(oracle(1.0, [2.0, 1.5], [0.5, 2.0])),
+            "odd: exact"
+        );
+        assert_eq!(
+            dot(1.0f32.to_bits(), [tiny, tiny], [tiny, tiny / 2.0], odd),
+            Some(single(1.0 + 2f32.powi(-23))),
+            "odd: the inexact sum rounded to odd"
+        );
+        assert_eq!(dot(1, [0.0, 0.0], [0.0, 0.0], odd), Some(0), "odd: flushed");
+        // Each product `2^-128` is a subnormal single, written as zero, so the
+        // least normal accumulator stays as it is rather than growing by
+        // half.
+        let small = 2f32.powi(-64);
+        assert_eq!(
+            dot(
+                f32::MIN_POSITIVE.to_bits(),
+                [small, small],
+                [small, small],
+                odd
+            ),
+            Some(single(f32::MIN_POSITIVE)),
+            "odd: subnormal products written as zero"
+        );
+        assert_eq!(
+            dot(1.0f32.to_bits(), [f32::NAN, 1.0], [1.0, 1.0], odd),
+            None,
+            "odd: a NaN"
+        );
     }
 
     /// **A half-precision dot product folds where every rounding agrees.**
@@ -2558,6 +2742,76 @@ mod tests {
             single(&[f32::NAN]).compare(&single(&[1.0]), VectorCompareKind::Eq, open),
             None,
             "a compare of a NaN"
+        );
+    }
+
+    /// **A negated product rounds the product, then flips its sign.** ARM
+    /// `vnmul` and AArch64 `fnmul` negate the rounded product. `(1 + 2^-23)^2`
+    /// is `1 + 2^-22 + 2^-46`: rounded up and negated it is `-(1 + 3 * 2^-23)`
+    /// (`0xbf800003`), rounded down `-(1 + 2^-22)` (`0xbf800002`); rounding
+    /// the negated product would swap the two.
+    #[test]
+    fn a_negated_product_rounds_the_product_then_flips_its_sign() {
+        let factor = lanes(32, &[0x3f80_0001]);
+        let negated = |rounding| {
+            factor
+                .binary(
+                    &factor,
+                    VectorBinaryKind::MulNegate,
+                    float(32),
+                    Some(rounding),
+                    FloatRules::default(),
+                )
+                .map(|lanes| lanes.lane(0))
+        };
+        assert_eq!(negated(FloatRounding::Up), Some(0xbf80_0003));
+        assert_eq!(negated(FloatRounding::Down), Some(0xbf80_0002));
+        assert_eq!(negated(FloatRounding::NearestEven), Some(0xbf80_0002));
+        assert!(
+            VectorBinaryKind::MulNegate.reads_rounding(),
+            "so the environment's mode reaches it"
+        );
+    }
+
+    /// **A float absolute difference rounds the difference, then clears its
+    /// sign.** AArch64 `fabd` and ARM `vabd.f32`: `1 - -2^-25` rounds up to
+    /// `1 + 2^-23` (`0x3f800001`) and down to 1; `-1 - 2^-25` rounds up to
+    /// `-1`, so 1, and down to `-(1 + 2^-23)`, so `1 + 2^-23`. Rounding the
+    /// magnitude would round both the same way.
+    #[test]
+    fn a_float_absolute_difference_rounds_the_difference_then_clears_its_sign() {
+        let difference = |a: u32, b: u32, rounding| {
+            lanes(32, &[u128::from(a)])
+                .binary(
+                    &lanes(32, &[u128::from(b)]),
+                    VectorBinaryKind::AbsDiff,
+                    float(32),
+                    Some(rounding),
+                    FloatRules::default(),
+                )
+                .map(|lanes| lanes.lane(0))
+        };
+        let (one, minus_one, tiny, minus_tiny) =
+            (0x3f80_0000, 0xbf80_0000, 0x3300_0000, 0xb300_0000);
+        assert_eq!(
+            difference(one, minus_tiny, FloatRounding::Up),
+            Some(0x3f80_0001)
+        );
+        assert_eq!(
+            difference(one, minus_tiny, FloatRounding::Down),
+            Some(0x3f80_0000)
+        );
+        assert_eq!(
+            difference(minus_one, tiny, FloatRounding::Up),
+            Some(0x3f80_0000)
+        );
+        assert_eq!(
+            difference(minus_one, tiny, FloatRounding::Down),
+            Some(0x3f80_0001)
+        );
+        assert!(
+            VectorBinaryKind::AbsDiff.reads_rounding(),
+            "so the environment's mode reaches it"
         );
     }
 

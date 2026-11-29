@@ -29,7 +29,6 @@ use crate::{
         exceptions::FunctionRoots,
         verifier::{SsaVerifier, VerifierError, VerifyLevel},
     },
-    bitset::BitSet,
     error::{Error, Result},
     facts::{Substitution, VariableFacts},
     graph::{
@@ -93,22 +92,12 @@ pub enum SsaEditScope {
     /// The control-flow graph changed, and the caller has not said that the
     /// values the change disturbed are restored.
     ///
-    /// Finishing this scope fails, and the session's rollback policy decides
-    /// what becomes of its edits: an edge carries values only the editing
+    /// Finishing this scope fails, and the session is undone: an edge carries
+    /// values only the editing
     /// caller knows, so the caller restores them and declares it
     /// ([`SsaEditor::declare_repaired`]), which makes the scope
     /// [`Self::CfgRepaired`].
     CfgModifying,
-}
-
-/// Rollback behavior for [`SsaFunction::edit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SsaRollbackPolicy {
-    /// Never clone the original function and never roll back automatically.
-    Never,
-    /// Clone the original function and restore it if the edit, repair, rebuild,
-    /// or optional verifier step fails.
-    OnFailure,
 }
 
 /// Options controlling a checked SSA edit session.
@@ -127,18 +116,15 @@ pub struct SsaEditOptions {
     /// with [`Self::with_verify_level`] where the O(n²) dominance pass is too
     /// expensive.
     pub verify_level: VerifyLevel,
-    /// Whether to restore the original function when the edit fails.
-    pub rollback: SsaRollbackPolicy,
 }
 
 impl SsaEditOptions {
-    /// Creates edit options with no verification and no rollback.
+    /// Creates edit options with no verification.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             verify: false,
             verify_level: VerifyLevel::Full,
-            rollback: SsaRollbackPolicy::Never,
         }
     }
 
@@ -155,13 +141,6 @@ impl SsaEditOptions {
     #[must_use]
     pub const fn with_verify(mut self, verify: bool) -> Self {
         self.verify = verify;
-        self
-    }
-
-    /// Sets rollback behavior for the edit session.
-    #[must_use]
-    pub const fn with_rollback(mut self, rollback: SsaRollbackPolicy) -> Self {
-        self.rollback = rollback;
         self
     }
 }
@@ -255,11 +234,13 @@ impl CheckedReplaceResult {
     }
 }
 
-/// The function an edit session changes, and the rollback copy of it.
+/// The function an edit session changes, and the copy a failed session is
+/// restored from.
 ///
 /// Reads go straight through. The first access that can change the function
-/// takes the copy a rollback would restore, when the session asked for one, so
-/// a session that changes nothing never pays for it. Every mutation of the
+/// takes the copy, so a session that changes nothing never pays for it, and
+/// one that does pays for the headers of its blocks and variables: what they
+/// hold is shared with the copy until written. Every mutation of the
 /// function goes through [`DerefMut`], and recording a change without mutating
 /// (see [`SsaEditor::mark_cfg_changed`]) takes the copy too, so the copy exists
 /// before the first change of either kind and holds the function exactly as the
@@ -267,16 +248,14 @@ impl CheckedReplaceResult {
 struct EditTarget<'a, T: Target> {
     /// Function being edited.
     ssa: &'a mut SsaFunction<T>,
-    /// Whether the session wants a copy to restore on failure.
-    keeps_original: bool,
     /// The function as the session found it, once something asked to change it.
     original: Option<SsaFunction<T>>,
 }
 
 impl<T: Target> EditTarget<'_, T> {
-    /// Takes the rollback copy if the session wants one and has none yet.
+    /// Takes the copy the session is restored from, if it has none yet.
     fn keep_original(&mut self) {
-        if self.keeps_original && self.original.is_none() {
+        if self.original.is_none() {
             self.original = Some(self.ssa.clone());
         }
     }
@@ -319,6 +298,40 @@ pub struct SsaEditor<'a, T: Target> {
     /// Whether the caller restored every value its CFG edits disturbed; see
     /// [`Self::declare_repaired`].
     repaired: bool,
+    /// Who enters each block, while only folds that drop edges changed the
+    /// graph since it was read ([`Entries`]); `None` until a fold needs it,
+    /// and after any other change.
+    entries: Option<Entries>,
+}
+
+/// Who enters each block of the function a session edits: how many
+/// terminator edges, and the throws [`FunctionRoots`] states. Read once and
+/// kept while the session only drops edges, which
+/// [`SsaEditor::fold_terminator_pruning_phis`] counts off itself, so a fold
+/// asks whether a block is still entered without reading the function.
+struct Entries {
+    /// The terminator edges into each block, one per edge a terminator names.
+    terminator: Vec<usize>,
+    /// The function's exception roots.
+    roots: FunctionRoots,
+}
+
+impl Entries {
+    /// Who enters each block of `ssa`.
+    fn of<T: Target>(ssa: &SsaFunction<T>) -> Self {
+        let mut terminator = vec![0usize; ssa.blocks().len()];
+        for block in ssa.blocks() {
+            for successor in block.successors() {
+                if let Some(count) = terminator.get_mut(successor) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        Self {
+            terminator,
+            roots: FunctionRoots::of(ssa),
+        }
+    }
 }
 
 impl<T: Target> SsaFunction<T> {
@@ -331,7 +344,7 @@ impl<T: Target> SsaFunction<T> {
     ///
     /// # Arguments
     ///
-    /// * `options` - Verification toggle, verify level, and rollback policy for
+    /// * `options` - Verification toggle and verify level for
     ///   the session.
     /// * `edit` - Closure that performs the mutations through the editor.
     ///
@@ -343,11 +356,9 @@ impl<T: Target> SsaFunction<T> {
     /// # Errors
     ///
     /// Returns an error if the edit closure fails, SSA rebuild fails, or
-    /// verification is enabled and detects malformed SSA. If
-    /// [`SsaRollbackPolicy::OnFailure`] is selected, the original function is
-    /// restored before returning the error. Otherwise any edit made before the
-    /// failure stays applied, and the function is marked dirty (see
-    /// [`SsaFunction::take_edit_dirty`]).
+    /// verification is enabled and detects malformed SSA. The function is
+    /// then as the session found it: a session is applied whole or not at
+    /// all.
     pub fn edit<F>(&mut self, options: SsaEditOptions, edit: F) -> Result<SsaEditReport>
     where
         F: FnOnce(&mut SsaEditor<T>) -> Result<()>,
@@ -356,7 +367,6 @@ impl<T: Target> SsaFunction<T> {
             let mut editor = SsaEditor {
                 ssa: EditTarget {
                     ssa: self,
-                    keeps_original: matches!(options.rollback, SsaRollbackPolicy::OnFailure),
                     original: None,
                 },
                 changed: false,
@@ -366,6 +376,7 @@ impl<T: Target> SsaFunction<T> {
                 // replacement pays one `recompute_uses` to establish the index.
                 uses_indexed: false,
                 repaired: false,
+                entries: None,
             };
             let result = edit(&mut editor);
             let changed = editor.changed;
@@ -375,38 +386,25 @@ impl<T: Target> SsaFunction<T> {
                 editor.scope
             };
             let original = editor.ssa.original.take();
-            let result = result
-                .map(|_| SsaEditReport { changed, scope })
-                .map_err(|error| (error, changed));
+            let result = result.map(|()| SsaEditReport { changed, scope });
             (result, original)
         };
 
         let report = match edit_result {
             Ok(report) => report,
-            Err((error, changed)) => {
-                // A closure that mutated and then failed leaves its edits in
-                // place unless the rollback below restores the snapshot. The
-                // caller's "did anything change" cannot be trusted on an error
-                // path any more than on a success path, so the flag records it
-                // here; a restored snapshot carries its own pre-edit flag.
-                if changed {
-                    self.mark_edit_dirty();
-                }
-                restore_on_failure(self, original, &error, changed);
+            Err(error) => {
+                restore_on_failure(self, original);
                 return Err(error);
             }
         };
 
         if report.changed {
-            // Set before boundary repair can fail. Under
-            // `SsaRollbackPolicy::Never` a failed repair leaves these edits
-            // applied, and the caller's own "changed" return has repeatedly
-            // been written to say otherwise - so the pass group reads this
-            // instead of trusting it. A rollback below replaces the whole
-            // function with its pre-edit clone, which clears the flag.
+            // What the pass group reads of whether the function changed,
+            // whatever the pass reports; a restore below brings back the
+            // function's own flag.
             self.mark_edit_dirty();
             if let Err(error) = finish_edit_scope(self, report.scope) {
-                restore_on_failure(self, original, &error, true);
+                restore_on_failure(self, original);
                 return Err(error);
             }
         }
@@ -415,7 +413,7 @@ impl<T: Target> SsaFunction<T> {
             let errors = SsaVerifier::new(self).verify(options.verify_level);
             if !errors.is_empty() {
                 let error = Error::new(format_verifier_errors(&errors));
-                restore_on_failure(self, original, &error, report.changed);
+                restore_on_failure(self, original);
                 return Err(error);
             }
         }
@@ -773,6 +771,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         // Conservative: only the replacement path below knows how to keep the
         // use lists exact, and it re-sets this immediately afterwards.
         self.uses_indexed = false;
+        // Likewise: only a fold that drops edges keeps who enters each block,
+        // and it puts it back once it has counted its own edges off.
+        self.entries = None;
     }
 }
 
@@ -781,21 +782,12 @@ fn use_site_key(site: UseSite) -> (usize, usize, bool) {
     (site.block(), site.index(), site.is_phi_operand())
 }
 
-/// Restores the original function when a rollback snapshot exists, and
-/// otherwise records the failure on it when the session had changed it (see
-/// [`SsaFunction::take_edit_failure`]).
-fn restore_on_failure<T: Target>(
-    ssa: &mut SsaFunction<T>,
-    original: Option<SsaFunction<T>>,
-    error: &Error,
-    mutated: bool,
-) {
-    match original {
-        Some(original) => *ssa = original,
-        // No snapshot to restore: whatever the session changed stays, and the
-        // function says so for whoever runs the pass.
-        None if mutated => ssa.mark_edit_failed(error),
-        None => {}
+/// Restores the function a failed session found: the copy exists whenever
+/// the session changed anything, and a session that changed nothing has
+/// nothing to restore.
+fn restore_on_failure<T: Target>(ssa: &mut SsaFunction<T>, original: Option<SsaFunction<T>>) {
+    if let Some(original) = original {
+        *ssa = original;
     }
 }
 
@@ -839,7 +831,7 @@ fn finish_edit_scope<T: Target>(ssa: &mut SsaFunction<T>, scope: SsaEditScope) -
             let live = FunctionRoots::of(ssa).live_blocks(&cfg);
             drop(cfg);
             for block_idx in 1..ssa.block_count() {
-                if !live.contains_checked(block_idx)
+                if !live.contains(block_idx)
                     && let Some(block) = ssa.block_mut(block_idx)
                 {
                     block.clear();
@@ -1100,7 +1092,7 @@ pub trait Rewiring<T: Target> {
     /// * `new_var` - The variable substituted at each accepted use site.
     /// * `dominators` - Optional precomputed dominator tree reused across a
     ///   batch; when `None`, a cross-block use that would need one is skipped.
-    /// * `within` - The blocks whose uses may be rewritten, an instruction's
+    /// * `within` - Whether a block's uses may be rewritten, an instruction's
     ///   where it lies in one and a phi operand's where its edge leaves one;
     ///   `None` for every block.
     ///
@@ -1113,7 +1105,7 @@ pub trait Rewiring<T: Target> {
         old_var: SsaVarId,
         new_var: SsaVarId,
         dominators: Option<&DominatorTree>,
-        within: Option<&BitSet>,
+        within: Option<&dyn Fn(usize) -> bool>,
     ) -> CheckedReplaceResult;
 }
 
@@ -1123,9 +1115,9 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
         old_var: SsaVarId,
         new_var: SsaVarId,
         dominators: Option<&DominatorTree>,
-        within: Option<&BitSet>,
+        within: Option<&dyn Fn(usize) -> bool>,
     ) -> CheckedReplaceResult {
-        let inside = |block: usize| within.is_none_or(|blocks| blocks.contains(block));
+        let inside = |block: usize| within.is_none_or(|within| within(block));
         // What each reader takes in where it then computes in `old_var`'s
         // place ([`Self::substituted_facts`]).
         let carried = self.substituted_facts(old_var, new_var);
@@ -1392,7 +1384,7 @@ mod tests {
             function::{SsaDefSpec, SsaFunctionBuilder},
             instruction::SsaInstruction,
             ops::SsaOp,
-            phi::PhiNode,
+            phi::{PhiNode, PhiOperand},
             value::ConstValue,
             variable::{DefSite, SsaVariable, VariableOrigin},
         },
@@ -1406,6 +1398,92 @@ mod tests {
     /// Returns a test variable ID by dense index.
     fn var(index: usize) -> SsaVarId {
         SsaVarId::from_index(index)
+    }
+
+    /// **A block is coalesced into its jump only where that jump is its one
+    /// way in.** `B0` jumps to `B1`, which computes and returns: they merge.
+    /// Each case breaking a condition the merge's soundness rests on is an
+    /// error, and leaves the function as it was: `B1` absorbing itself, `B1`
+    /// entered from `B2` too, `B1` starting a handler the runtime enters, and
+    /// a phi of `B1` taking a value from a block other than `B0`.
+    #[test]
+    fn a_block_is_coalesced_only_into_its_one_way_in() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            Plain,
+            Itself,
+            EnteredFromAnother,
+            StartsAHandler,
+            PhiFromElsewhere,
+        }
+        let build = |case: Case| {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 2);
+            let held = ssa.create_variable(
+                VariableOrigin::EntryLiveIn,
+                0,
+                DefSite::entry(),
+                MockType::I32,
+            );
+            let merged =
+                ssa.create_variable(VariableOrigin::Local(0), 1, DefSite::phi(1), MockType::I32);
+            let mut b0 = SsaBlock::new(0);
+            b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+            ssa.add_block(b0);
+            let mut b1 = SsaBlock::new(1);
+            let mut phi = PhiNode::new(merged, VariableOrigin::Local(0));
+            let from = if case == Case::PhiFromElsewhere { 2 } else { 0 };
+            phi.add_operand(PhiOperand::new(held, from));
+            b1.add_phi(phi);
+            if case == Case::Itself {
+                b1.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+            } else {
+                b1.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(merged))));
+            }
+            ssa.add_block(b1);
+            let mut b2 = SsaBlock::new(2);
+            if case == Case::EnteredFromAnother {
+                b2.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+            } else {
+                b2.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+            }
+            ssa.add_block(b2);
+            if case == Case::StartsAHandler {
+                ssa.set_exception_handlers(vec![SsaExceptionHandler {
+                    flags: 0,
+                    try_offset: 0,
+                    try_length: 0,
+                    handler_offset: 0,
+                    handler_length: 0,
+                    class_token_or_filter: 0,
+                    protected_range: BlockRange::new(2, 3),
+                    handler_range: BlockRange::new(1, 2),
+                    filter_range: None,
+                    selector: None,
+                }]);
+            }
+            ssa.recompute_uses();
+            ssa
+        };
+        for case in [
+            Case::Plain,
+            Case::Itself,
+            Case::EnteredFromAnother,
+            Case::StartsAHandler,
+            Case::PhiFromElsewhere,
+        ] {
+            let mut ssa = build(case);
+            let (from, into) = if case == Case::Itself { (1, 1) } else { (0, 1) };
+            let mut outcome = None;
+            let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+                outcome = Some(editor.coalesce_unconditional_successor(from, into));
+                Ok(())
+            });
+            let outcome = outcome.unwrap_or_else(|| process::abort());
+            match case {
+                Case::Plain => assert!(matches!(outcome, Ok(true)), "{case:?}: {outcome:?}"),
+                _ => assert!(outcome.is_err(), "{case:?}: {outcome:?}"),
+            }
+        }
     }
 
     /// `B0` defines `early` and enters the protected `B1`, which defines `late`
@@ -1763,17 +1841,12 @@ mod tests {
     fn a_session_removes_what_its_fold_left_unread() {
         let (mut ssa, _) = two_way();
         let report = ssa
-            .edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(SsaRollbackPolicy::OnFailure),
-                |editor| {
-                    editor.fold_terminator_pruning_phis(0, SsaOp::Jump { target: 1 })?;
-                    let removed = editor.remove_unread_instructions([(0, 0)]);
-                    assert_eq!(removed.len(), 1, "the condition is no longer read");
-                    Ok(())
-                },
-            )
+            .edit(SsaEditOptions::new().with_verify(true), |editor| {
+                editor.fold_terminator_pruning_phis(0, SsaOp::Jump { target: 1 })?;
+                let removed = editor.remove_unread_instructions([(0, 0)]);
+                assert_eq!(removed.len(), 1, "the condition is no longer read");
+                Ok(())
+            })
             .unwrap_or_else(|_| process::abort());
         assert_eq!(report.scope, SsaEditScope::InstructionsOnly);
         let ops: Vec<&SsaOp<MockTarget>> = ssa
@@ -1850,10 +1923,9 @@ mod tests {
 
         let (mut ssa, _) = two_way();
         let before = format!("{ssa:?}");
-        let refused = ssa.edit(
-            SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| editor.replace_terminator_op(0, SsaOp::Jump { target: 1 }),
-        );
+        let refused = ssa.edit(SsaEditOptions::new(), |editor| {
+            editor.replace_terminator_op(0, SsaOp::Jump { target: 1 })
+        });
         assert!(refused.is_err(), "an unrepaired graph change is refused");
         assert_eq!(format!("{ssa:?}"), before, "and rolled back");
     }
@@ -2266,26 +2338,16 @@ mod tests {
         );
     }
 
-    /// With `OnFailure` rollback, a verification failure restores the original
-    /// function unchanged.
+    /// A verification failure restores the original function unchanged.
     #[test]
     fn editor_rolls_back_when_verification_fails() {
         let mut ssa = same_block_late_def_function();
         let original = ssa.clone();
 
-        let result = ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                editor.replace_instruction_op(
-                    0,
-                    4,
-                    SsaOp::returns(Some(SsaVarId::from_index(999))),
-                )?;
-                Ok(())
-            },
-        );
+        let result = ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+            editor.replace_instruction_op(0, 4, SsaOp::returns(Some(SsaVarId::from_index(999))))?;
+            Ok(())
+        });
 
         assert!(result.is_err());
         assert_eq!(ssa.variable_count(), original.variable_count());
@@ -2555,26 +2617,20 @@ mod tests {
             .map(|_| ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::I32));
 
         let mut replaced = None;
-        ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                for (value, dest) in (100..).zip(padding) {
-                    editor.insert_instruction(
-                        0,
-                        0,
-                        SsaInstruction::synthetic(SsaOp::Const {
-                            dest,
-                            value: ConstValue::I32(value),
-                        }),
-                    )?;
-                }
-                replaced =
-                    Some(editor.replace_uses_checked_with(old, new, None, Substitution::Host));
-                Ok(())
-            },
-        )
+        ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+            for (value, dest) in (100..).zip(padding) {
+                editor.insert_instruction(
+                    0,
+                    0,
+                    SsaInstruction::synthetic(SsaOp::Const {
+                        dest,
+                        value: ConstValue::I32(value),
+                    }),
+                )?;
+            }
+            replaced = Some(editor.replace_uses_checked_with(old, new, None, Substitution::Host));
+            Ok(())
+        })
         .expect("the edit is valid");
 
         let result = replaced.expect("the edit ran");
@@ -2691,50 +2747,40 @@ mod tests {
         .expect("the edit is valid");
     }
 
-    /// A closure that edits and then fails leaves the function marked dirty
-    /// when its edits stay applied, and clean when they are rolled back.
-    ///
-    /// The scheduler reads the flag rather than the pass's own "changed"
-    /// return, so an edit that survives a failed session has to be visible
-    /// there, and one that was undone must not be.
+    /// **A session that edits and then fails is undone.** The insertion
+    /// goes with the session, and the function is in the state it was: the
+    /// scheduler reads the state rather than the pass's own "changed" return,
+    /// and an undone edit changed nothing.
     #[test]
-    fn a_failed_edit_session_marks_the_function_dirty_only_when_its_edits_stay() {
-        for (policy, expect_dirty) in [
-            (SsaRollbackPolicy::Never, true),
-            (SsaRollbackPolicy::OnFailure, false),
-        ] {
-            let (mut ssa, _) = late_replacement_function();
-            let padding =
-                ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::I32);
-            let _ = ssa.take_edit_dirty();
-            let outcome = ssa.edit(SsaEditOptions::new().with_rollback(policy), |editor| {
-                editor.insert_instruction(
-                    0,
-                    0,
-                    SsaInstruction::synthetic(SsaOp::Const {
-                        dest: padding,
-                        value: ConstValue::I32(0),
-                    }),
-                )?;
-                Err(Error::new("the pass gives up after editing"))
-            });
+    fn a_failed_edit_session_is_undone_and_leaves_the_function_clean() {
+        let (mut ssa, _) = late_replacement_function();
+        let padding = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::I32);
+        let state = ssa.state();
+        let outcome = ssa.edit(SsaEditOptions::new(), |editor| {
+            editor.insert_instruction(
+                0,
+                0,
+                SsaInstruction::synthetic(SsaOp::Const {
+                    dest: padding,
+                    value: ConstValue::I32(0),
+                }),
+            )?;
+            Err(Error::new("the pass gives up after editing"))
+        });
 
-            assert!(outcome.is_err());
-            assert_eq!(
-                ssa.block(0).map(|block| block.instructions().len()),
-                Some(if expect_dirty { 6 } else { 5 }),
-                "{policy:?}: the insertion stays only without rollback"
-            );
-            assert_eq!(ssa.take_edit_dirty(), expect_dirty, "{policy:?}");
-        }
+        assert!(outcome.is_err());
+        assert_eq!(
+            ssa.block(0).map(|block| block.instructions().len()),
+            Some(5)
+        );
+        assert_eq!(ssa.state(), state);
     }
 
     /// A session that changes nothing has nothing to restore, so a failure at
-    /// its boundary leaves the function exactly as it was and records no failed
-    /// edit.
+    /// its boundary leaves the function exactly as it was.
     #[test]
     fn a_failed_session_that_changed_nothing_leaves_the_function_alone() {
-        for policy in [SsaRollbackPolicy::Never, SsaRollbackPolicy::OnFailure] {
+        {
             let (mut ssa, _) = late_replacement_function();
             // A defect the session did not cause, which its verification finds.
             let ghost = ssa.create_variable(
@@ -2760,34 +2806,23 @@ mod tests {
             }
             ssa.refresh_def_sites();
             ssa.recompute_uses();
-            let _ = ssa.take_edit_dirty();
             let before = format!("{ssa:?}");
+            let state = ssa.state();
 
-            let outcome = ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(policy),
-                |_| Ok(()),
-            );
+            let outcome = ssa.edit(SsaEditOptions::new().with_verify(true), |_| Ok(()));
 
-            assert!(outcome.is_err(), "{policy:?}: the defect is found");
-            assert_eq!(format!("{ssa:?}"), before, "{policy:?}");
-            assert!(!ssa.take_edit_dirty(), "{policy:?}");
-            assert!(ssa.take_edit_failure().is_none(), "{policy:?}");
+            assert!(outcome.is_err(), "the defect is found");
+            assert_eq!(format!("{ssa:?}"), before);
+            assert_eq!(ssa.state(), state);
         }
     }
 
     /// A session whose only change is the declaration that the control-flow
     /// graph changed still has the function it found restored when its
-    /// boundary fails: the declaration takes the rollback copy, as a mutation
-    /// does. Without rollback the failure stays on the function, which the
-    /// restored case must not carry.
+    /// boundary fails: the declaration takes the copy, as a mutation does.
     #[test]
     fn a_declared_cfg_change_alone_is_rolled_back() {
-        for (policy, restored) in [
-            (SsaRollbackPolicy::OnFailure, true),
-            (SsaRollbackPolicy::Never, false),
-        ] {
+        {
             let mut ssa = diamond_phi_fixture();
             // A defect the session did not cause: block 1 reads a variable
             // nothing defines.
@@ -2814,24 +2849,17 @@ mod tests {
             }
             ssa.refresh_def_sites();
             ssa.recompute_uses();
-            let _ = ssa.take_edit_dirty();
-            let _ = ssa.take_edit_failure();
             let before = format!("{ssa:?}");
+            let state = ssa.state();
 
-            let outcome = ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(policy),
-                |editor| {
-                    editor.mark_cfg_changed();
-                    Ok(())
-                },
-            );
+            let outcome = ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+                editor.mark_cfg_changed();
+                Ok(())
+            });
 
-            assert!(outcome.is_err(), "{policy:?}: the defect is found");
-            assert_eq!(format!("{ssa:?}") == before, restored, "{policy:?}");
-            assert_eq!(ssa.take_edit_dirty(), !restored, "{policy:?}");
-            assert_eq!(ssa.take_edit_failure().is_some(), !restored, "{policy:?}");
+            assert!(outcome.is_err(), "the defect is found");
+            assert_eq!(format!("{ssa:?}"), before);
+            assert_eq!(ssa.state(), state);
         }
     }
 
@@ -2845,61 +2873,50 @@ mod tests {
         let before_padding = format!("{ssa:?}");
         assert_ne!(before, before_padding);
 
-        let outcome = ssa.edit(
-            SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                // Reads first: nothing has changed yet.
-                assert!(editor.function().block(0).is_some());
-                for _ in 0..3 {
-                    editor.insert_instruction(
-                        0,
-                        0,
-                        SsaInstruction::synthetic(SsaOp::Const {
-                            dest: padding,
-                            value: ConstValue::I32(0),
-                        }),
-                    )?;
-                }
-                Err(Error::new("the pass gives up after several edits"))
-            },
-        );
+        let outcome = ssa.edit(SsaEditOptions::new(), |editor| {
+            // Reads first: nothing has changed yet.
+            assert!(editor.function().block(0).is_some());
+            for _ in 0..3 {
+                editor.insert_instruction(
+                    0,
+                    0,
+                    SsaInstruction::synthetic(SsaOp::Const {
+                        dest: padding,
+                        value: ConstValue::I32(0),
+                    }),
+                )?;
+            }
+            Err(Error::new("the pass gives up after several edits"))
+        });
 
         assert!(outcome.is_err());
         assert_eq!(format!("{ssa:?}"), before_padding);
     }
 
-    /// An edit that changes the function and then fails verification is undone
-    /// under rollback, and stays, flagged, without it.
+    /// An edit that changes the function and then fails verification is
+    /// undone.
     #[test]
-    fn an_edit_that_fails_verification_is_undone_only_under_rollback() {
-        for (policy, undone) in [
-            (SsaRollbackPolicy::OnFailure, true),
-            (SsaRollbackPolicy::Never, false),
-        ] {
+    fn an_edit_that_fails_verification_is_undone() {
+        {
             let (mut ssa, _) = late_replacement_function();
             let before = format!("{ssa:?}");
             let dangling = SsaVarId::from_index(ssa.variables().len().saturating_add(5));
 
-            let outcome = ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(policy),
-                |editor| {
-                    editor
-                        .insert_instruction(
-                            0,
-                            0,
-                            SsaInstruction::synthetic(SsaOp::Copy {
-                                dest: SsaVarId::from_index(0),
-                                src: dangling,
-                            }),
-                        )
-                        .map(|_| ())
-                },
-            );
+            let outcome = ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+                editor
+                    .insert_instruction(
+                        0,
+                        0,
+                        SsaInstruction::synthetic(SsaOp::Copy {
+                            dest: SsaVarId::from_index(0),
+                            src: dangling,
+                        }),
+                    )
+                    .map(|_| ())
+            });
 
-            assert!(outcome.is_err(), "{policy:?}: the dangling read is found");
-            assert_eq!(format!("{ssa:?}") == before, undone, "{policy:?}");
+            assert!(outcome.is_err(), "the dangling read is found");
+            assert_eq!(format!("{ssa:?}"), before);
         }
     }
 

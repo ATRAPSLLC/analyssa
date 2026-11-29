@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    bitset::BitSet,
     error::Result,
     facts::Substitution,
     graph::algorithms::DominatorTree,
@@ -66,8 +65,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     /// # Errors
     ///
     /// Returns an error when a phi the reconstruction needs has a predecessor
-    /// the value does not reach; the session's rollback policy then decides
-    /// what happens to the edit that asked.
+    /// the value does not reach, and the session that asked is undone.
     pub fn reconstruct_values(&mut self, updates: &[ValueUpdate]) -> Result<Reconstruction> {
         let reconstruction = self.ssa.reconstruct_values(updates)?;
         if reconstruction.changed() {
@@ -161,7 +159,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     ///
     /// * `old_var` - The variable whose uses in `within` are rewritten.
     /// * `new_var` - The variable substituted at each accepted use site.
-    /// * `within` - The blocks the rewrite reaches.
+    /// * `within` - Whether the rewrite reaches a block.
     /// * `dominators` - Dominator tree reused across the batch, or `None` to
     ///   skip cross-block uses that would require one.
     ///
@@ -172,7 +170,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         &mut self,
         old_var: SsaVarId,
         new_var: SsaVarId,
-        within: &BitSet,
+        within: impl Fn(usize) -> bool,
         dominators: Option<&DominatorTree>,
     ) -> CheckedReplaceResult {
         if !self.uses_indexed {
@@ -181,7 +179,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
         let result =
             self.ssa
-                .replace_uses_checked_indexed(old_var, new_var, dominators, Some(within));
+                .replace_uses_checked_indexed(old_var, new_var, dominators, Some(&within));
         if result.replaced > 0 {
             self.mark_changed(SsaEditScope::UsesOnly);
             self.uses_indexed = true;

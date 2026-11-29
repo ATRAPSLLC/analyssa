@@ -49,10 +49,7 @@
 
 use std::mem;
 
-use crate::{
-    BitSet,
-    graph::{NodeId, Successors},
-};
+use crate::graph::{NodeId, Successors};
 
 /// Result of dominator tree computation.
 ///
@@ -86,9 +83,9 @@ use crate::{
 pub struct DominatorTree {
     /// The entry (root) node of the dominator tree
     entry: NodeId,
-    /// Immediate dominator for each node (indexed by node ID)
-    /// Entry node maps to itself (or we could use Option, but this simplifies queries)
-    idom: Vec<NodeId>,
+    /// Immediate dominator for each node (indexed by node ID): `None` for the
+    /// entry and for a node the entry does not reach, which have none.
+    idom: Vec<Option<NodeId>>,
     /// Pre-computed children for each node (indexed by node ID)
     /// `children[i]` is the list of nodes whose immediate dominator is node `i`.
     children: Vec<Vec<NodeId>>,
@@ -115,17 +112,13 @@ impl DominatorTree {
         self.entry
     }
 
-    /// Returns the immediate dominator of a node, or `None` for the entry node
-    /// or for nodes whose index is out of bounds.
+    /// Returns the immediate dominator of a node: `None` for the entry node,
+    /// for a node the entry does not reach, and for an index out of bounds.
     ///
     /// The immediate dominator is the closest strict dominator of the node.
     #[inline]
     pub fn immediate_dominator(&self, node: NodeId) -> Option<NodeId> {
-        if node == self.entry {
-            None
-        } else {
-            self.idom.get(node.index()).copied()
-        }
+        self.idom.get(node.index()).copied().flatten()
     }
 
     /// Marks a node that the dominator-tree DFS never reached, i.e. one
@@ -251,18 +244,11 @@ impl DominatorTree {
     pub fn depth(&self, node: NodeId) -> usize {
         let mut depth: usize = 0;
         let mut current = node;
-        while current != self.entry {
-            let Some(&idom) = self.idom.get(current.index()) else {
-                return depth;
-            };
-            // Sentinel idom (== current) means unreachable: stop walking.
-            if idom == current {
-                return depth;
-            }
+        while let Some(idom) = self.immediate_dominator(current) {
             current = idom;
             depth = depth.saturating_add(1);
         }
-        depth
+        if current == self.entry { depth } else { 0 }
     }
 
     /// Returns all children of a node in the dominator tree.
@@ -297,28 +283,12 @@ impl Iterator for DominatorIterator<'_> {
     /// Yields the current node, then advances to its immediate dominator.
     ///
     /// The walk climbs immediate-dominator pointers until it yields the entry,
-    /// which is its own terminator. A node unreachable from the entry stores the
-    /// internal sentinel in `idom`; the `filter` on `node_count` drops it so the
-    /// iterator ends after the unreachable node itself rather than emitting a
-    /// `NodeId` that indexes nothing.
+    /// which has none; a node unreachable from the entry has none either, so
+    /// the iterator ends after the node itself.
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.current?;
 
-        if current == self.tree.entry {
-            self.current = None;
-            return Some(current);
-        }
-
-        // An unreachable node has no immediate dominator, and `idom` stores the
-        // internal sentinel there. Yielding it would hand callers a `NodeId` that
-        // indexes nothing - the same sentinel `dominates` already tests for
-        // rather than trusting.
-        self.current = self
-            .tree
-            .idom
-            .get(current.index())
-            .copied()
-            .filter(|next| next.index() < self.tree.node_count());
+        self.current = self.tree.immediate_dominator(current);
         Some(current)
     }
 }
@@ -421,9 +391,23 @@ where
         }
     }
     let (tin, tout) = compute_dfs_intervals(entry, &children, node_count);
+    // The algorithm's sentinel for a node it never reached stays inside it:
+    // the tree states "no immediate dominator" for such a node, as for the
+    // entry.
+    let idom = lt
+        .idom
+        .iter()
+        .enumerate()
+        .map(|(index, parent)| {
+            let reached = tin
+                .get(index)
+                .is_some_and(|time| *time != DominatorTree::UNVISITED);
+            (index != entry.index() && reached && parent.index() < node_count).then_some(*parent)
+        })
+        .collect();
     DominatorTree {
         entry,
-        idom: lt.idom,
+        idom,
         children,
         node_count,
         predecessors,
@@ -828,6 +812,52 @@ impl LengauerTarjan {
     }
 }
 
+/// The dominance frontier of every node of a graph: for each, the nodes
+/// where a path from a node it dominates meets one it does not, ascending,
+/// each once.
+///
+/// As large as the frontiers are: a row per node and an entry per member,
+/// where a bit per node for every node is the square of the graph however
+/// little the frontiers hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DominanceFrontiers {
+    /// Each node's frontier, ascending.
+    rows: Vec<Vec<usize>>,
+}
+
+impl DominanceFrontiers {
+    /// The frontier of `node`, ascending: empty for a node with none, or
+    /// one the graph does not have.
+    #[must_use]
+    pub fn of(&self, node: usize) -> &[usize] {
+        self.rows.get(node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `member` is in the frontier of `node`.
+    #[must_use]
+    pub fn contains(&self, node: usize, member: usize) -> bool {
+        self.of(node).binary_search(&member).is_ok()
+    }
+
+    /// How many nodes the graph has, each with a row.
+    #[must_use]
+    pub const fn node_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The frontiers `rows` state, one per node, each put in ascending order
+    /// and its repeats dropped: the frontiers of several trees over one graph
+    /// merged, each node's from the tree it lies in.
+    #[must_use]
+    pub fn from_rows(mut rows: Vec<Vec<usize>>) -> Self {
+        for row in &mut rows {
+            row.sort_unstable();
+            row.dedup();
+        }
+        Self { rows }
+    }
+}
+
 /// Computes dominance frontiers for all nodes.
 ///
 /// The dominance frontier of a node `n` is the set of all nodes `m` such that:
@@ -843,7 +873,7 @@ impl LengauerTarjan {
 ///
 /// # Returns
 ///
-/// A vector where `result[i]` contains the dominance frontier of node `i`.
+/// Each node's frontier ([`DominanceFrontiers`]).
 ///
 /// # Complexity
 ///
@@ -851,9 +881,7 @@ impl LengauerTarjan {
 ///   membership it records, so the total is the summed frontier size, not
 ///   `O(V + E)` - a spine `b1→b2→…→bn` where every `bi` also branches to one
 ///   common join is Θ(V²).
-/// - Space: Θ(V + Σ|DF(v)|). Rows are allocated on first insert
-///   ([`BitSet::lazy`]), so nodes with an empty frontier cost only a `Vec`
-///   header; the dense worst case is still `O(V²)` bits.
+/// - Space: Θ(V + Σ|DF(v)|): an entry per membership.
 ///
 /// # Examples
 ///
@@ -876,27 +904,16 @@ impl LengauerTarjan {
 /// let frontiers = compute_dominance_frontiers(&graph, &dom_tree);
 ///
 /// // The dominance frontier of 'left' includes 'join' (where paths merge)
-/// assert!(frontiers[left.index()].contains(join.index()));
+/// assert!(frontiers.contains(left.index(), join.index()));
 /// // The dominance frontier of 'right' includes 'join'
-/// assert!(frontiers[right.index()].contains(join.index()));
+/// assert!(frontiers.contains(right.index(), join.index()));
 /// ```
-pub fn compute_dominance_frontiers<G>(graph: &G, dom_tree: &DominatorTree) -> Vec<BitSet>
+pub fn compute_dominance_frontiers<G>(graph: &G, dom_tree: &DominatorTree) -> DominanceFrontiers
 where
     G: Successors,
 {
     let n = graph.node_count();
-    // Per-node frontier bitsets. Consumers (notably the SSA rebuilder) merge
-    // handler dominance frontiers via `BitSet` union, so the set representation
-    // has to stay - but the rows are allocated lazily. Real dominance frontiers
-    // are sparse: most nodes are not on any runner walk and keep an empty
-    // frontier forever, so eagerly allocating `n` rows of `n` bits costs
-    // `O(V²)` bytes of memset to store almost nothing.
-    //
-    // This matters because `SsaRebuilder::merge_handler_dom_trees` calls this
-    // once per exception-handler root, and handler tables come from the input
-    // binary. A 20k-block function with 500 handler roots would otherwise
-    // memset ~50 MB per call, ~25 GB for the function.
-    let mut frontiers = vec![BitSet::lazy(n); n];
+    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     // Reuse the predecessor lists cached on the dominator tree when they match
     // this graph (the normal case - the tree was computed from it), avoiding a
@@ -918,38 +935,31 @@ where
             continue; // Not a join point
         }
 
+        // A block the entry does not reach is in no frontier, and contributes
+        // none: no path from the entry runs through it.
+        if !dom_tree.is_reachable(node) {
+            continue;
+        }
+
         // For each predecessor, walk up its dominators until we reach idom(node)
         let idom_node = dom_tree.immediate_dominator(node);
 
-        for &pred in preds {
-            let mut runner = pred;
-            // Guard against unreachable nodes (their index may be invalid/sentinel)
-            while Some(runner) != idom_node && runner != dom_tree.entry() && runner.index() < n {
-                if let Some(slot) = frontiers.get_mut(runner.index()) {
-                    slot.insert(node.index());
+        for &pred in preds.iter().filter(|pred| dom_tree.is_reachable(**pred)) {
+            let mut runner = Some(pred);
+            while let Some(at) = runner.filter(|at| Some(*at) != idom_node) {
+                if let Some(row) = rows.get_mut(at.index()) {
+                    row.push(node.index());
                 }
-                if let Some(idom) = dom_tree.immediate_dominator(runner) {
-                    // Check for sentinel value (unreachable node)
-                    if idom.index() >= n {
-                        break;
-                    }
-                    runner = idom;
-                } else {
-                    break;
-                }
-            }
-            // Also check entry if needed (guard against invalid index)
-            if Some(runner) != idom_node
-                && runner == dom_tree.entry()
-                && runner.index() < n
-                && let Some(slot) = frontiers.get_mut(runner.index())
-            {
-                slot.insert(node.index());
+                runner = dom_tree.immediate_dominator(at);
             }
         }
     }
+    for row in &mut rows {
+        row.sort_unstable();
+        row.dedup();
+    }
 
-    frontiers
+    DominanceFrontiers { rows }
 }
 
 #[cfg(test)]
@@ -995,7 +1005,7 @@ mod tests {
         }
         let mut current = b;
         while current != tree.entry {
-            let Some(&idom) = tree.idom.get(current.index()) else {
+            let Some(idom) = tree.idom.get(current.index()).copied().flatten() else {
                 return false;
             };
             if idom == a {
@@ -1067,6 +1077,57 @@ mod tests {
             tree.dominators(reachable).collect::<Vec<_>>(),
             vec![reachable, entry]
         );
+    }
+
+    /// **A node the entry does not reach has no immediate dominator and no
+    /// frontier.** `orphan` joins `entry`'s successor `join` with `side`; it
+    /// is unreachable, so it has no immediate dominator, belongs to no
+    /// frontier and holds none: `join`'s frontier membership comes from the
+    /// reachable paths alone, and `orphan`'s own join (`side`, entered from
+    /// `orphan` and `entry`) is no one's frontier through it.
+    #[test]
+    fn an_unreachable_node_has_no_dominator_and_no_frontier() {
+        let mut graph: DirectedGraph<&str, ()> = DirectedGraph::new();
+        let entry = graph.add_node("entry");
+        let left = graph.add_node("left");
+        let right = graph.add_node("right");
+        let join = graph.add_node("join");
+        let orphan = graph.add_node("orphan");
+        let lost = graph.add_node("lost");
+        for (from, to) in [
+            (entry, left),
+            (entry, right),
+            (left, join),
+            (right, join),
+            (orphan, join),
+            (orphan, lost),
+            (lost, orphan),
+        ] {
+            let _ = graph.add_edge(from, to, ());
+        }
+        let tree = compute_dominators(&graph, entry);
+        assert_eq!(tree.immediate_dominator(orphan), None);
+        assert_eq!(tree.immediate_dominator(lost), None);
+        assert_eq!(tree.immediate_dominator(join), Some(entry));
+        assert_eq!(tree.depth(orphan), 0);
+        assert_eq!(tree.depth(join), 1);
+
+        let frontiers = compute_dominance_frontiers(&graph, &tree);
+        for index in 0..frontiers.node_count() {
+            for unreachable in [orphan.index(), lost.index()] {
+                assert!(
+                    !frontiers.contains(index, unreachable),
+                    "node {index}'s frontier names unreachable {unreachable}"
+                );
+            }
+        }
+        for unreachable in [orphan, lost] {
+            assert!(
+                frontiers.of(unreachable.index()).is_empty(),
+                "unreachable {unreachable:?} holds a frontier"
+            );
+        }
+        assert!(frontiers.contains(left.index(), join.index()));
     }
 
     #[test]
@@ -1436,18 +1497,18 @@ mod tests {
         let frontiers = compute_dominance_frontiers(&graph, &dom_tree);
 
         // entry has no dominance frontier
-        assert!(frontiers[entry.index()].is_empty());
+        assert!(frontiers.of(entry.index()).is_empty());
 
         // left's dominance frontier is {join}
-        assert!(frontiers[left.index()].contains(join.index()));
-        assert_eq!(frontiers[left.index()].count(), 1);
+        assert!(frontiers.contains(left.index(), join.index()));
+        assert_eq!(frontiers.of(left.index()).len(), 1);
 
         // right's dominance frontier is {join}
-        assert!(frontiers[right.index()].contains(join.index()));
-        assert_eq!(frontiers[right.index()].count(), 1);
+        assert!(frontiers.contains(right.index(), join.index()));
+        assert_eq!(frontiers.of(right.index()).len(), 1);
 
         // join has no dominance frontier (no successors)
-        assert!(frontiers[join.index()].is_empty());
+        assert!(frontiers.of(join.index()).is_empty());
     }
 
     /// A loop body has its header in its dominance frontier, via the back edge.
@@ -1469,7 +1530,7 @@ mod tests {
         let frontiers = compute_dominance_frontiers(&graph, &dom_tree);
 
         // body's dominance frontier includes header (the loop header)
-        assert!(frontiers[body.index()].contains(header.index()));
+        assert!(frontiers.contains(body.index(), header.index()));
     }
 
     /// Nested joins land in the dominance frontiers of the blocks that reach them along one arm.
@@ -1513,12 +1574,12 @@ mod tests {
         let frontiers = compute_dominance_frontiers(&graph, &dom_tree);
 
         // c and d have join1 in their dominance frontier
-        assert!(frontiers[c.index()].contains(join1.index()));
-        assert!(frontiers[d.index()].contains(join1.index()));
+        assert!(frontiers.contains(c.index(), join1.index()));
+        assert!(frontiers.contains(d.index(), join1.index()));
 
         // join1 and e have join2 in their dominance frontier
-        assert!(frontiers[join1.index()].contains(join2.index()));
-        assert!(frontiers[e.index()].contains(join2.index()));
+        assert!(frontiers.contains(join1.index(), join2.index()));
+        assert!(frontiers.contains(e.index(), join2.index()));
     }
 
     /// Strict dominance excludes the reflexive self-case that plain dominance allows.
@@ -1715,7 +1776,9 @@ mod tests {
         );
         let tree = compute_dominators(&graph, NodeId::new(0));
         let rows = compute_dominance_frontiers(&graph, &tree);
-        let actual: Vec<Vec<usize>> = rows.iter().map(|row| row.iter().collect()).collect();
+        let actual: Vec<Vec<usize>> = (0..rows.node_count())
+            .map(|node| rows.of(node).to_vec())
+            .collect();
         let expected: Vec<Vec<usize>> = vec![
             vec![],
             vec![3],
@@ -1727,8 +1790,8 @@ mod tests {
             vec![],
         ];
         assert_eq!(actual, expected);
-        assert!(rows[0].is_empty());
-        assert!(rows[7].is_empty());
+        assert!(rows.of(0).is_empty());
+        assert!(rows.of(7).is_empty());
     }
 
     /// Frontier construction reconstructs absent predecessor rows with one edge scan.
@@ -1742,7 +1805,7 @@ mod tests {
         tree.predecessors.clear();
         graph.inspected.set(0);
         let rows = compute_dominance_frontiers(&graph, &tree);
-        assert!(rows.iter().all(|row| row.is_empty()));
+        assert!((0..rows.node_count()).all(|node| rows.of(node).is_empty()));
         assert_eq!(graph.inspected.get(), 4095);
     }
 

@@ -73,14 +73,28 @@ impl AccessMode {
 
 /// How much memory a [`CallLocation::Pointee`] covers, from the address the
 /// argument holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum PointeeExtent {
     /// A fixed number of bytes: a `RECT *` out parameter covers 16.
     Bytes(u64),
-    /// As many bytes as argument `n` says: `memcpy`'s destination covers its
-    /// third argument's worth.
-    InArgument(u32),
+    /// As many elements as argument `index` says, each `element_bytes` wide:
+    /// `memcpy`'s destination covers its third argument's worth of bytes,
+    /// `fgets`'s buffer its second's of `char`s, `poll`'s `fds` its second's
+    /// of `struct pollfd`s.
+    InArgument {
+        /// The argument holding the count, by position.
+        index: u32,
+        /// The bytes one element takes.
+        element_bytes: u32,
+    },
+    /// One object of a record the declaration lays out, `bytes` long:
+    /// `stat`'s buffer is one `struct stat`. An object, not a count of
+    /// bytes: what it holds is the record's members.
+    Object {
+        /// The record's size.
+        bytes: u64,
+    },
     /// An amount the summary cannot bound: a string, a buffer ended by a
     /// terminator.
     Unbounded,
@@ -99,14 +113,48 @@ impl PointeeExtent {
     #[must_use]
     pub fn at_call(self, args: &[SsaVarId], constant: impl Fn(SsaVarId) -> Option<u64>) -> Self {
         match self {
-            Self::InArgument(index) => usize::try_from(index)
+            Self::InArgument {
+                index,
+                element_bytes,
+            } => usize::try_from(index)
                 .ok()
                 .and_then(|index| args.get(index))
                 .and_then(|count| constant(*count))
+                .and_then(|count| count.checked_mul(u64::from(element_bytes)))
                 .map_or(self, Self::Bytes),
-            Self::Bytes(_) | Self::Unbounded => self,
+            Self::Bytes(_) | Self::Object { .. } | Self::Unbounded => self,
         }
     }
+
+    /// This extent once the call's arguments move: `moved` gives each
+    /// argument's new position, `None` for one the call no longer passes. An
+    /// extent counted by an argument no longer passed is no longer bounded.
+    #[must_use]
+    pub fn moved(self, moved: impl Fn(u32) -> Option<u32>) -> Self {
+        match self {
+            Self::InArgument {
+                index,
+                element_bytes,
+            } => moved(index).map_or(Self::Unbounded, |index| Self::InArgument {
+                index,
+                element_bytes,
+            }),
+            Self::Bytes(_) | Self::Object { .. } | Self::Unbounded => self,
+        }
+    }
+}
+
+/// How far a call reaches through one of its pointer arguments, as its
+/// declaration bounds it ([`CallEffects::reaches`]): a fact of the argument
+/// whatever else the call touches, so it holds beside memory nobody
+/// described ([`CallMemory::Unknown`]) as well as beside a list of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PointerReach {
+    /// The argument's position in the call's argument list.
+    pub arg: u32,
+    /// How far from the address it holds the callee reaches.
+    pub extent: PointeeExtent,
 }
 
 /// The point a [`CallLocation::Frame`] is measured from.
@@ -317,6 +365,20 @@ pub struct CallEffects<T: Target> {
     pub returns_twice: bool,
     /// Whether it may throw an exception into the caller.
     pub may_throw: bool,
+    /// How far it reaches through its pointer arguments, where a declaration
+    /// bounds it: true whatever [`Self::memory`] says, which a declaration
+    /// does not make the whole of what the call touches (a prototype says
+    /// nothing of `errno`, of state the callee keeps, or of a pointer it
+    /// keeps and writes through later).
+    ///
+    /// Kept sorted by argument and then extent, each reach once
+    /// ([`Self::with_reach`]), so that two producers stating the same reaches
+    /// in another order state equal effects with one content hash.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub reaches: Vec<PointerReach>,
 }
 
 impl<T: Target> CallEffects<T> {
@@ -331,6 +393,7 @@ impl<T: Target> CallEffects<T> {
             termination: CallTermination::MayNotReturn,
             returns_twice: false,
             may_throw: true,
+            reaches: Vec::new(),
         }
     }
 
@@ -346,6 +409,7 @@ impl<T: Target> CallEffects<T> {
             termination: CallTermination::Returns,
             returns_twice: false,
             may_throw: false,
+            reaches: Vec::new(),
         }
     }
 
@@ -355,9 +419,9 @@ impl<T: Target> CallEffects<T> {
     /// Effects name arguments by position, so whatever rewrites a call's
     /// argument list says where each went. Memory reached through an argument
     /// no longer passed is no longer reached, since the callee is not handed
-    /// the pointer; an extent counted by one is no longer bounded; and an
-    /// argument the call did not keep is the same argument at its new
-    /// position.
+    /// the pointer, and neither is its reach; an extent counted by one is no
+    /// longer bounded; and an argument the call did not keep is the same
+    /// argument at its new position.
     #[must_use]
     pub fn moved(mut self, moved: impl Fn(u32) -> Option<u32>) -> Self {
         if let CallMemory::Only(accesses) = &mut self.memory {
@@ -369,15 +433,69 @@ impl<T: Target> CallEffects<T> {
                     return false;
                 };
                 *arg = position;
-                if let PointeeExtent::InArgument(index) = extent {
-                    *extent =
-                        moved(*index).map_or(PointeeExtent::Unbounded, PointeeExtent::InArgument);
-                }
+                *extent = extent.moved(&moved);
                 true
             });
         }
+        self.reaches.retain_mut(|reach| {
+            let Some(position) = moved(reach.arg) else {
+                return false;
+            };
+            reach.arg = position;
+            reach.extent = reach.extent.moved(&moved);
+            true
+        });
+        self.reaches.sort_unstable();
+        self.reaches.dedup();
         self.captures = self.captures.moved(moved);
         self
+    }
+
+    /// Returns these effects with the call stated to reach `extent` through
+    /// argument `arg` ([`Self::reaches`]), in its place among the others; a
+    /// reach stated already is stated once.
+    #[must_use]
+    pub fn with_reach(mut self, arg: u32, extent: PointeeExtent) -> Self {
+        let reach = PointerReach { arg, extent };
+        if let Err(at) = self.reaches.binary_search(&reach) {
+            self.reaches.insert(at, reach);
+        }
+        self
+    }
+
+    /// Returns these effects with `reaches` the call's reaches in place of
+    /// those stated ([`Self::reaches`]), put in their order, each once.
+    #[must_use]
+    pub fn with_reaches(mut self, reaches: impl IntoIterator<Item = PointerReach>) -> Self {
+        self.reaches = reaches.into_iter().collect();
+        self.reaches.sort_unstable();
+        self.reaches.dedup();
+        self
+    }
+
+    /// How far the call reaches through argument `arg`, where something
+    /// states it: its declaration's bound, or the extent its memory list
+    /// gives the argument's pointee.
+    pub fn reach_of(&self, arg: u32) -> impl Iterator<Item = PointeeExtent> + '_ {
+        let listed = match &self.memory {
+            CallMemory::Only(accesses) => accesses.as_slice(),
+            CallMemory::Unknown => &[],
+        };
+        self.reaches
+            .iter()
+            .filter(move |reach| reach.arg == arg)
+            .map(|reach| reach.extent)
+            .chain(
+                listed
+                    .iter()
+                    .filter_map(move |access| match access.location {
+                        CallLocation::Pointee {
+                            arg: pointer,
+                            extent,
+                        } if pointer == arg => Some(extent),
+                        _ => None,
+                    }),
+            )
     }
 
     /// Returns these effects with `access` added to the memory touched. Adding
@@ -415,6 +533,22 @@ impl<T: Target> CallEffects<T> {
     pub fn writes_memory(&self) -> bool {
         self.accesses()
             .is_none_or(|accesses| accesses.iter().any(|a| a.access.writes()))
+    }
+
+    /// Reports whether the call may change memory a read after it observes:
+    /// any write but of the caller's frame bytes the callee owns
+    /// ([`CallLocation::Frame`] written, which hold nothing of the caller's
+    /// once the call returns). Moving a read of memory across such a call
+    /// cannot change what the read sees.
+    #[must_use]
+    pub fn changes_observed_memory(&self) -> bool {
+        self.accesses().is_none_or(|accesses| {
+            accesses.iter().any(|access| {
+                access.access.writes()
+                    && !(matches!(access.location, CallLocation::Frame { .. })
+                        && access.access == AccessMode::Write)
+            })
+        })
     }
 
     /// Reports whether the call may read any memory.
@@ -1070,6 +1204,7 @@ impl<T: Target> Emit<T> for CallEffects<T> {
             termination,
             returns_twice,
             may_throw,
+            reaches,
         } = self;
         Emit::emit(memory, writer)?;
         Emit::emit(world, writer)?;
@@ -1078,6 +1213,19 @@ impl<T: Target> Emit<T> for CallEffects<T> {
         Emit::emit(termination, writer)?;
         Emit::emit(returns_twice, writer)?;
         Emit::emit(may_throw, writer)?;
+        Emit::emit(reaches, writer)?;
+        Ok(())
+    }
+}
+
+impl<T: Target> Emit<T> for PointerReach {
+    fn emit<S: ContentSink<T> + ?Sized>(
+        &self,
+        writer: &mut ContentWriter<'_, T, S>,
+    ) -> Result<(), S::Error> {
+        let Self { arg, extent } = self;
+        Emit::emit(arg, writer)?;
+        Emit::emit(extent, writer)?;
         Ok(())
     }
 }
@@ -1189,13 +1337,22 @@ impl<T: Target> Emit<T> for PointeeExtent {
                 Emit::emit(field_0, writer)?;
                 Ok(())
             }
-            Self::InArgument(field_0) => {
+            Self::InArgument {
+                index,
+                element_bytes,
+            } => {
                 Emit::emit(&1u16, writer)?;
-                Emit::emit(field_0, writer)?;
+                Emit::emit(index, writer)?;
+                Emit::emit(element_bytes, writer)?;
                 Ok(())
             }
             Self::Unbounded => {
                 Emit::emit(&2u16, writer)?;
+                Ok(())
+            }
+            Self::Object { bytes } => {
+                Emit::emit(&3u16, writer)?;
+                Emit::emit(bytes, writer)?;
                 Ok(())
             }
         }
@@ -1209,14 +1366,180 @@ mod tests {
 
     type Effects = CallEffects<MockTarget>;
 
+    /// **A counted extent is its count of elements, each as wide as it
+    /// states.** `poll(fds, 3)` reaches three 8-byte records through `fds`,
+    /// `memcpy(d, s, 16)` sixteen bytes; a count that is no constant leaves
+    /// the extent counted, and a declared object is its record whatever the
+    /// arguments are.
+    #[test]
+    fn a_counted_extent_is_its_count_of_elements() {
+        let args = [SsaVarId::from_index(0), SsaVarId::from_index(1)];
+        let constant = |value: SsaVarId| (value == SsaVarId::from_index(1)).then_some(3);
+        let records = PointeeExtent::InArgument {
+            index: 1,
+            element_bytes: 8,
+        };
+        assert_eq!(records.at_call(&args, constant), PointeeExtent::Bytes(24));
+        let bytes = PointeeExtent::InArgument {
+            index: 1,
+            element_bytes: 1,
+        };
+        assert_eq!(bytes.at_call(&args, constant), PointeeExtent::Bytes(3));
+        let unknown_count = PointeeExtent::InArgument {
+            index: 0,
+            element_bytes: 8,
+        };
+        assert_eq!(unknown_count.at_call(&args, constant), unknown_count);
+        let object = PointeeExtent::Object { bytes: 144 };
+        assert_eq!(object.at_call(&args, constant), object);
+    }
+
+    /// **A declared reach holds beside memory nobody described, and moves
+    /// with its argument.** `fgets(buf, n, f)` reaches `n` chars through
+    /// `buf` whatever else it touches; moved so that `buf` and `n` swap
+    /// places, the reach follows both, and one whose pointer is no longer
+    /// passed is gone, as one whose count is not passed is no longer bounded.
+    #[test]
+    fn a_declared_reach_holds_beside_unknown_memory_and_moves_with_its_argument() {
+        let counted = PointeeExtent::InArgument {
+            index: 1,
+            element_bytes: 1,
+        };
+        let effects = Effects::unknown()
+            .with_reach(0, counted)
+            .with_reach(2, PointeeExtent::Object { bytes: 16 });
+        assert!(effects.accesses().is_none(), "memory stays unknown");
+        assert_eq!(effects.reach_of(0).collect::<Vec<_>>(), vec![counted]);
+        let swapped = effects.clone().moved(|arg| match arg {
+            0 => Some(1),
+            1 => Some(0),
+            other => Some(other),
+        });
+        assert_eq!(
+            swapped.reach_of(1).collect::<Vec<_>>(),
+            vec![PointeeExtent::InArgument {
+                index: 0,
+                element_bytes: 1,
+            }]
+        );
+        let narrowed = effects.moved(|arg| (arg != 1 && arg != 2).then_some(arg));
+        assert_eq!(
+            narrowed.reach_of(0).collect::<Vec<_>>(),
+            vec![PointeeExtent::Unbounded],
+            "the count is no longer passed"
+        );
+        assert!(
+            narrowed.reaches.iter().all(|reach| reach.arg != 2),
+            "the pointer is not passed"
+        );
+    }
+
+    /// **Reaches stated in any order are one fact.** `memcpy(dst, src, n)`
+    /// stated as its destination's reach then its source's, or the other way
+    /// round, or with one reach stated twice, are equal effects, so one
+    /// content; arguments a move swaps are put back in order.
+    #[test]
+    fn reaches_stated_in_any_order_are_one_fact() {
+        let counted = PointeeExtent::InArgument {
+            index: 2,
+            element_bytes: 1,
+        };
+        let forward = Effects::unknown()
+            .with_reach(0, counted)
+            .with_reach(1, counted);
+        let backward = Effects::unknown()
+            .with_reach(1, counted)
+            .with_reach(0, counted)
+            .with_reach(1, counted);
+        assert_eq!(forward, backward, "equal effects emit one content");
+        let restated = Effects::unknown()
+            .with_reach(3, PointeeExtent::Unbounded)
+            .with_reaches([
+                PointerReach {
+                    arg: 1,
+                    extent: counted,
+                },
+                PointerReach {
+                    arg: 0,
+                    extent: counted,
+                },
+                PointerReach {
+                    arg: 1,
+                    extent: counted,
+                },
+            ]);
+        assert_eq!(
+            restated, forward,
+            "a list stated whole replaces the held one"
+        );
+        let swapped = forward.moved(|arg| match arg {
+            0 => Some(1),
+            1 => Some(0),
+            other => Some(other),
+        });
+        assert!(
+            swapped
+                .reaches
+                .windows(2)
+                .all(|pair| pair.first() < pair.get(1)),
+            "{:?}",
+            swapped.reaches
+        );
+    }
+
     #[test]
     fn an_unstated_call_may_do_anything() {
         let unknown = Effects::unknown();
         assert!(unknown.accesses().is_none());
         assert!(unknown.reads_memory() && unknown.writes_memory());
+        assert!(unknown.changes_observed_memory());
         assert!(!unknown.is_pure());
         assert_eq!(unknown.summary().kind, SsaEffectKind::Call);
         assert!(unknown.summary().may_throw);
+    }
+
+    /// **Writing the frame bytes a callee owns changes nothing a read after
+    /// the call observes.** A call that reads its argument and writes its
+    /// home area writes memory, but leaves nothing a later read sees; one that
+    /// updates a frame word (a stack argument the caller left there for it) or
+    /// writes anything else does.
+    #[test]
+    fn writing_owned_frame_bytes_changes_nothing_observed() {
+        let frame = |access| CallAccess {
+            location: CallLocation::Frame {
+                origin: FrameOrigin::Entry,
+                offset: -48,
+                bytes: 16,
+            },
+            access,
+        };
+        let only = |accesses: Vec<CallAccess<MockTarget>>| Effects {
+            memory: CallMemory::Only(accesses),
+            calls_back: false,
+            ..Effects::unknown()
+        };
+        let reads = CallAccess {
+            location: CallLocation::Pointee {
+                arg: 0,
+                extent: PointeeExtent::Unbounded,
+            },
+            access: AccessMode::Read,
+        };
+        let owned = only(vec![reads.clone(), frame(AccessMode::Write)]);
+        assert!(owned.writes_memory());
+        assert!(!owned.changes_observed_memory());
+        assert!(only(vec![reads.clone(), frame(AccessMode::Update)]).changes_observed_memory());
+        assert!(
+            only(vec![
+                reads,
+                frame(AccessMode::Write),
+                CallAccess {
+                    location: CallLocation::Escaped,
+                    access: AccessMode::Update,
+                },
+            ])
+            .changes_observed_memory()
+        );
     }
 
     /// **A call spares the arguments it is told it does not keep.** Sparing
@@ -1256,14 +1579,20 @@ mod tests {
             .with_access(
                 CallLocation::Pointee {
                     arg: 1,
-                    extent: PointeeExtent::InArgument(0),
+                    extent: PointeeExtent::InArgument {
+                        index: 0,
+                        element_bytes: 1,
+                    },
                 },
                 AccessMode::Read,
             )
             .with_access(
                 CallLocation::Pointee {
                     arg: 2,
-                    extent: PointeeExtent::InArgument(1),
+                    extent: PointeeExtent::InArgument {
+                        index: 1,
+                        element_bytes: 1,
+                    },
                 },
                 AccessMode::Read,
             );
@@ -1278,7 +1607,13 @@ mod tests {
             moved.memory,
             CallMemory::Only(vec![
                 pointee(1, PointeeExtent::Unbounded),
-                pointee(0, PointeeExtent::InArgument(1)),
+                pointee(
+                    0,
+                    PointeeExtent::InArgument {
+                        index: 1,
+                        element_bytes: 1
+                    }
+                ),
             ])
         );
         assert_eq!(moved.captures, Capture::AnyBut(vec![1]));

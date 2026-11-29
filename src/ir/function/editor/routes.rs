@@ -602,8 +602,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             return Ok(0);
         }
 
-        let mut updated = 0usize;
-        for phi in block.phi_nodes_mut() {
+        // Every phi is judged before any is rewritten, so a refusal leaves
+        // the block as it was.
+        for phi in block.phi_nodes() {
             // The edge being replaced is a terminator's. An operand for a throw
             // from the same block describes a different arrival, which the
             // redirect does not touch.
@@ -648,6 +649,17 @@ impl<'a, T: Target> SsaEditor<'a, T> {
                     )));
                 }
             }
+        }
+
+        let mut updated = 0usize;
+        for phi in block.phi_nodes_mut() {
+            let Some(value) = phi
+                .normal_operands()
+                .find(|operand| operand.predecessor() == old_pred)
+                .map(|operand| operand.value())
+            else {
+                continue;
+            };
             phi.operands_mut()
                 .retain(|operand| operand.is_exceptional() || operand.predecessor() != old_pred);
             updated = updated.saturating_add(1);

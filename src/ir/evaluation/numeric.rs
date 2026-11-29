@@ -10,7 +10,10 @@ use std::fmt;
 
 use crate::{
     PointerSize,
-    ir::value::{ConstValue, RegisterBitCount},
+    ir::{
+        ops::CmpKind,
+        value::{ConstValue, RegisterBitCount},
+    },
     target::Target,
 };
 
@@ -95,6 +98,25 @@ pub enum NumericOp {
 }
 
 impl NumericOp {
+    /// The relation a comparison tests and whether it compares unsigned (for
+    /// a float, unordered); `None` for an operation that is no comparison.
+    #[must_use]
+    pub const fn comparison(self) -> Option<(CmpKind, bool)> {
+        Some(match self {
+            Self::Eq => (CmpKind::Eq, false),
+            Self::Ne => (CmpKind::Ne, false),
+            Self::LtS => (CmpKind::Lt, false),
+            Self::LtU => (CmpKind::Lt, true),
+            Self::GtS => (CmpKind::Gt, false),
+            Self::GtU => (CmpKind::Gt, true),
+            Self::LeS => (CmpKind::Le, false),
+            Self::LeU => (CmpKind::Le, true),
+            Self::GeS => (CmpKind::Ge, false),
+            Self::GeU => (CmpKind::Ge, true),
+            _ => return None,
+        })
+    }
+
     /// Checks if this operation is commutative.
     ///
     /// Commutative operations produce the same result regardless of operand order:
@@ -161,8 +183,8 @@ impl NumericOp {
     /// Evaluates a unary operation on a borrowed constant carrier.
     ///
     /// Carrier widths determine integer semantics. Unsupported inputs and
-    /// operations without a defined value return `None`. Bit counts use the
-    /// default 32-bit result carrier; SSA consumers apply their result layout.
+    /// operations without a defined value return `None`. Bit counts are
+    /// all 32-bit signed integers; SSA consumers apply their result layout.
     /// Floating operations establish no unspecified target NaN policy.
     #[inline]
     pub fn evaluate_unary<T: Target>(
@@ -177,11 +199,7 @@ impl NumericOp {
             Self::BRev => value.bit_reverse(ptr_size),
             Self::BitScanForward | Self::BitScanReverse | Self::Popcount | Self::Parity => {
                 let count = self.bit_count(value, ptr_size)?;
-                if self == Self::BitScanReverse {
-                    Some(ConstValue::U32(count))
-                } else {
-                    Some(ConstValue::I32(i32::try_from(count).ok()?))
-                }
+                Some(ConstValue::I32(i32::try_from(count).ok()?))
             }
             Self::Add
             | Self::Sub
@@ -216,8 +234,8 @@ impl NumericOp {
     /// Widths, signedness, out-of-range shift refusal and rotate counts follow
     /// the shared constant kernels. Comparisons return booleans. No operand
     /// clone, host metadata comparison or temporary SSA operation is needed.
-    /// An inclusive relation is the complement of its strict opposite,
-    /// including that opposite's ordered or unordered floating convention.
+    /// Every comparison is [`ConstValue::relation`]'s, so a float with a NaN
+    /// is unordered by all of them alike.
     #[inline]
     pub fn evaluate_binary<T: Target>(
         self,
@@ -241,26 +259,20 @@ impl NumericOp {
             Self::ShrU => left.shr(right, true, ptr_size),
             Self::Rol => left.rotate(right, false, ptr_size),
             Self::Ror => left.rotate(right, true, ptr_size),
-            Self::Eq => left.ceq_at(right, ptr_size),
-            Self::LtS => left.clt(right, ptr_size),
-            Self::LtU => left.clt_un(right, ptr_size),
-            Self::GtS => left.cgt(right, ptr_size),
-            Self::GtU => left.cgt_un(right, ptr_size),
-            Self::Ne => Some(ConstValue::from_bool(
-                !left.ceq_at(right, ptr_size)?.as_bool()?,
-            )),
-            Self::LeS => Some(ConstValue::from_bool(
-                !left.cgt(right, ptr_size)?.as_bool()?,
-            )),
-            Self::LeU => Some(ConstValue::from_bool(
-                !left.cgt_un(right, ptr_size)?.as_bool()?,
-            )),
-            Self::GeS => Some(ConstValue::from_bool(
-                !left.clt(right, ptr_size)?.as_bool()?,
-            )),
-            Self::GeU => Some(ConstValue::from_bool(
-                !left.clt_un(right, ptr_size)?.as_bool()?,
-            )),
+            Self::Eq
+            | Self::Ne
+            | Self::LtS
+            | Self::LtU
+            | Self::GtS
+            | Self::GtU
+            | Self::LeS
+            | Self::LeU
+            | Self::GeS
+            | Self::GeU => {
+                let (cmp, unsigned) = self.comparison()?;
+                left.relation(right, cmp, unsigned, ptr_size)
+                    .map(ConstValue::from_bool)
+            }
             Self::Neg
             | Self::Not
             | Self::BSwap

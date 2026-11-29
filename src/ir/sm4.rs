@@ -8,6 +8,8 @@
 //! scalar steps compute one byte at a time. The vector steps compute four
 //! whole rounds of a 128-bit block.
 
+use std::array;
+
 /// The SM4 S-box.
 ///
 /// It is the affine map of the circulant matrix with first row `0xa7` and the
@@ -96,9 +98,9 @@ impl Transform {
     #[must_use]
     pub fn constants(group: u8) -> [u32; 4] {
         let first = (group & 7).wrapping_mul(16);
-        std::array::from_fn(|word| {
+        array::from_fn(|word| {
             let index = first.wrapping_add(u8::try_from(word).unwrap_or(0).wrapping_mul(4));
-            u32::from_be_bytes(std::array::from_fn(|byte| {
+            u32::from_be_bytes(array::from_fn(|byte| {
                 index
                     .wrapping_add(u8::try_from(byte).unwrap_or(0))
                     .wrapping_mul(7)

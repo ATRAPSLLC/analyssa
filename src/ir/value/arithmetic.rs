@@ -1,6 +1,8 @@
 //! Arithmetic of constants: sums, products, quotients and remainders, checked and
 //! wrapping, at a width or double it.
 
+use std::{borrow::Cow, cmp::Ordering};
+
 use crate::{
     PointerSize,
     ir::{
@@ -15,6 +17,45 @@ use crate::{
 };
 
 impl<T: Target> ConstValue<T> {
+    /// This constant and `other` at their common width, as every two-operand
+    /// integer kernel reads them: where two scalar integers' widths differ,
+    /// the narrower is extended by its own signedness and carried as the
+    /// wider is (its variant, or a one-lane bitvector past 64 bits), which is
+    /// what C's usual conversions and a split constant's halves (`movz`/`movk`,
+    /// `lui`/`ori`) make of them. Operands of one width, and any that is no
+    /// scalar integer, are returned as they are; the operation then reads the
+    /// pair at its own signedness.
+    fn at_common_width<'v>(
+        &'v self,
+        other: &'v Self,
+        ptr_size: PointerSize,
+    ) -> (Cow<'v, Self>, Cow<'v, Self>) {
+        let unchanged = (Cow::Borrowed(self), Cow::Borrowed(other));
+        let (Some((_, left)), Some((_, right))) = (
+            self.scalar_integer_pattern(ptr_size),
+            other.scalar_integer_pattern(ptr_size),
+        ) else {
+            return unchanged;
+        };
+        let (narrow, wide, width) = match left.cmp(&right) {
+            Ordering::Equal => return unchanged,
+            Ordering::Less => (self, other, right),
+            Ordering::Greater => (other, self, left),
+        };
+        let carried = narrow
+            .scalar_pattern_at_width(width, ptr_size)
+            .and_then(|bits| match wide {
+                Self::Vector(_) => Self::of_lane(width, bits),
+                _ if width <= 64 => wide.with_integer_bits(bits as u64, ptr_size),
+                _ => Self::of_lane(width, bits),
+            });
+        match carried {
+            Some(carried) if left < right => (Cow::Owned(carried), Cow::Borrowed(other)),
+            Some(carried) => (Cow::Borrowed(self), Cow::Owned(carried)),
+            None => unchanged,
+        }
+    }
+
     /// Attempts to add two constants.
     #[must_use]
     pub fn add(&self, other: &Self, ptr_size: PointerSize) -> Option<Self> {
@@ -125,7 +166,9 @@ impl<T: Target> ConstValue<T> {
     /// Adds integer constants with overflow checking at their common width.
     ///
     /// Signedness is selected by `unsigned`, independently of the constant
-    /// variants. Returns `None` on overflow, unequal widths or non-integers.
+    /// variants. Operands of different widths are read at the wider, the
+    /// narrower extended by its own signedness. Returns `None` on overflow or
+    /// non-integers.
     #[must_use]
     pub fn add_checked(&self, other: &Self, unsigned: bool, ptr_size: PointerSize) -> Option<Self> {
         self.checked_arithmetic(other, unsigned, ptr_size, CheckedArithmetic::Add)
@@ -134,7 +177,9 @@ impl<T: Target> ConstValue<T> {
     /// Subtracts integer constants with overflow checking at their common width.
     ///
     /// Signedness is selected by `unsigned`, independently of the constant
-    /// variants. Returns `None` on overflow, unequal widths or non-integers.
+    /// variants. Operands of different widths are read at the wider, the
+    /// narrower extended by its own signedness. Returns `None` on overflow or
+    /// non-integers.
     #[must_use]
     pub fn sub_checked(&self, other: &Self, unsigned: bool, ptr_size: PointerSize) -> Option<Self> {
         self.checked_arithmetic(other, unsigned, ptr_size, CheckedArithmetic::Sub)
@@ -143,7 +188,9 @@ impl<T: Target> ConstValue<T> {
     /// Multiplies integer constants with overflow checking at their common width.
     ///
     /// Signedness is selected by `unsigned`, independently of the constant
-    /// variants. Returns `None` on overflow, unequal widths or non-integers.
+    /// variants. Operands of different widths are read at the wider, the
+    /// narrower extended by its own signedness. Returns `None` on overflow or
+    /// non-integers.
     #[must_use]
     pub fn mul_checked(&self, other: &Self, unsigned: bool, ptr_size: PointerSize) -> Option<Self> {
         self.checked_arithmetic(other, unsigned, ptr_size, CheckedArithmetic::Mul)
@@ -157,7 +204,9 @@ impl<T: Target> ConstValue<T> {
         ptr_size: PointerSize,
         op: CheckedArithmetic,
     ) -> Option<Self> {
-        let (left, width) = self.scalar_integer_pattern(ptr_size)?;
+        let (left_value, right_value) = self.at_common_width(other, ptr_size);
+        let (this, other) = (left_value.as_ref(), right_value.as_ref());
+        let (left, width) = this.scalar_integer_pattern(ptr_size)?;
         let (right, right_width) = other.scalar_integer_pattern(ptr_size)?;
         if width != right_width {
             return None;
@@ -185,19 +234,21 @@ impl<T: Target> ConstValue<T> {
             }
             result.cast_unsigned() & mask
         };
-        if width > 64 || matches!(self, Self::Vector(_)) {
+        if width > 64 || matches!(this, Self::Vector(_)) {
             VectorConst::from_lanes(width, [result]).map(Self::Vector)
         } else {
-            self.with_integer_bits(result as u64, ptr_size)
+            this.with_integer_bits(result as u64, ptr_size)
         }
     }
 
     /// Divides two constants, signed: integers are read as signed values of
     /// their shared width, whatever their variants, as CIL's `div` and a native
     /// signed division read them, so `U32(0xFFFF_FFF8) / U32(3)` is `-8 / 3 =
-    /// -2`. Scalar quotient overflow (the width's minimum over -1), a zero
-    /// divisor, different operand widths and non-numbers answer `None`;
-    /// floats divide by IEEE 754 rules.
+    /// -2`. Operands of different widths are read at the wider, the narrower
+    /// extended by its own signedness and carried as the wider is, as the
+    /// wrapping operations combine them. Scalar quotient overflow (the width's
+    /// minimum over -1), a zero divisor and non-numbers answer `None`; floats
+    /// divide by IEEE 754 rules.
     ///
     /// A scalar result retains the left carrier where it can represent the
     /// full register width; wider native results use one scalar lane.
@@ -237,20 +288,22 @@ impl<T: Target> ConstValue<T> {
         ptr_size: PointerSize,
         rules: DivisionRules,
     ) -> Evaluation<Self> {
+        let (left_value, right_value) = self.at_common_width(other, ptr_size);
+        let (this, other) = (left_value.as_ref(), right_value.as_ref());
         let result = match (unsigned, remainder) {
-            (false, false) => self.div(other, ptr_size),
-            (false, true) => self.rem(other, ptr_size),
-            (true, false) => self.div_un(other, ptr_size),
-            (true, true) => self.rem_un(other, ptr_size),
+            (false, false) => this.div(other, ptr_size),
+            (false, true) => this.rem(other, ptr_size),
+            (true, false) => this.div_un(other, ptr_size),
+            (true, true) => this.rem_un(other, ptr_size),
         };
         if let Some(value) = result {
             return Evaluation::Value(value);
         }
         match (
-            self.scalar_integer_pattern(ptr_size),
+            this.scalar_integer_pattern(ptr_size),
             other.scalar_integer_pattern(ptr_size),
         ) {
-            (Some((_, width)), Some((0, other_width))) if width == other_width => self
+            (Some((_, width)), Some((0, other_width))) if width == other_width => this
                 .division_failure(
                     if remainder {
                         rules.remainder_zero
@@ -266,7 +319,7 @@ impl<T: Target> ConstValue<T> {
                     && left == 1u128.wrapping_shl(width.saturating_sub(1))
                     && right == BitWidth::new(width).mask_u128() =>
             {
-                self.division_failure(
+                this.division_failure(
                     if remainder {
                         rules.remainder_overflow
                     } else {
@@ -303,10 +356,11 @@ impl<T: Target> ConstValue<T> {
     ///
     /// The unsigned counterpart of [`Self::div`], for `div.un` and `udiv`: both
     /// operands' bit patterns are read as unsigned at the operands' width, so
-    /// `I32(-8) / I32(2)` is `0xFFFF_FFF8 / 2 = 0x7FFF_FFFC`, not `-4`. The
-    /// result keeps the left carrier where it represents the complete width;
-    /// wider native results use one scalar lane. Operands of different widths,
-    /// non-integers, and a zero divisor answer `None`.
+    /// `I32(-8) / I32(2)` is `0xFFFF_FFF8 / 2 = 0x7FFF_FFFC`, not `-4`.
+    /// Operands of different widths are read at the wider, as [`Self::div`]
+    /// reads them. The result keeps the left carrier where it represents the
+    /// complete width; wider native results use one scalar lane.
+    /// Non-integers and a zero divisor answer `None`.
     ///
     /// # Arguments
     ///
@@ -358,14 +412,16 @@ impl<T: Target> ConstValue<T> {
         other: &Self,
         ptr_size: PointerSize,
     ) -> Option<Self> {
+        let (left_value, right_value) = self.at_common_width(other, ptr_size);
+        let (this, other) = (left_value.as_ref(), right_value.as_ref());
         let (Some((left, width)), Some((right, right_width))) = (
-            self.integer_extended(ptr_size),
+            this.integer_extended(ptr_size),
             other.integer_extended(ptr_size),
         ) else {
-            return self.wide_scalar_division(other, ptr_size, true, REMAINDER);
+            return this.wide_scalar_division(other, ptr_size, true, REMAINDER);
         };
         if width != right_width || width > 64 {
-            return self.wide_scalar_division(other, ptr_size, true, REMAINDER);
+            return this.wide_scalar_division(other, ptr_size, true, REMAINDER);
         }
         let mask = BitWidth::new(width).mask();
         let (left, right) = (left & mask, right & mask);
@@ -374,7 +430,7 @@ impl<T: Target> ConstValue<T> {
         } else {
             left.checked_div(right)?
         };
-        self.with_integer_bits(result, ptr_size)
+        this.with_integer_bits(result, ptr_size)
     }
 
     /// Computes the signed remainder of two constants; see [`Self::div`] for
@@ -415,14 +471,16 @@ impl<T: Target> ConstValue<T> {
         ptr_size: PointerSize,
         remainder: bool,
     ) -> Option<Self> {
+        let (left_value, right_value) = self.at_common_width(other, ptr_size);
+        let (this, other) = (left_value.as_ref(), right_value.as_ref());
         let (Some((left, width)), Some((right, right_width))) = (
-            self.integer_extended(ptr_size),
+            this.integer_extended(ptr_size),
             other.integer_extended(ptr_size),
         ) else {
-            return self.wide_scalar_division(other, ptr_size, false, remainder);
+            return this.wide_scalar_division(other, ptr_size, false, remainder);
         };
         if width != right_width || width > 64 {
-            return self.wide_scalar_division(other, ptr_size, false, remainder);
+            return this.wide_scalar_division(other, ptr_size, false, remainder);
         }
         let dividend = Self::sign_extend(left, width);
         let divisor = Self::sign_extend(right, width);
@@ -435,7 +493,7 @@ impl<T: Target> ConstValue<T> {
         } else {
             quotient
         };
-        self.with_integer_bits(result.cast_unsigned(), ptr_size)
+        this.with_integer_bits(result.cast_unsigned(), ptr_size)
     }
 
     /// Divides complete scalar bitvectors without a 64-bit intermediate.
@@ -446,7 +504,9 @@ impl<T: Target> ConstValue<T> {
         unsigned: bool,
         remainder: bool,
     ) -> Option<Self> {
-        let (left, width) = self.scalar_integer_pattern(ptr_size)?;
+        let (left_value, right_value) = self.at_common_width(other, ptr_size);
+        let (this, other) = (left_value.as_ref(), right_value.as_ref());
+        let (left, width) = this.scalar_integer_pattern(ptr_size)?;
         let (right, other_width) = match other {
             Self::True | Self::False => return None,
             _ => other.register_pattern(ptr_size)?,
@@ -474,9 +534,9 @@ impl<T: Target> ConstValue<T> {
                 quotient.cast_unsigned()
             }
         };
-        match self {
+        match this {
             Self::Vector(_) => VectorConst::from_lanes(width, [result]).map(Self::Vector),
-            _ if width <= 64 => self.with_integer_bits(result as u64, ptr_size),
+            _ if width <= 64 => this.with_integer_bits(result as u64, ptr_size),
             _ => Self::of_lane(width, result),
         }
     }
@@ -531,14 +591,16 @@ impl<T: Target> ConstValue<T> {
     ///
     /// # Arguments
     ///
-    /// * `other` - The other factor, of `self`'s width.
+    /// * `other` - The other factor; one of another width is read at the
+    ///   wider, the narrower extended by its own signedness, as the other
+    ///   two-operand kernels read it.
     /// * `unsigned` - Whether the factors are unsigned.
     /// * `ptr_size` - The width of the native variants.
     ///
     /// # Returns
     ///
-    /// `(low, high)`, or `None` when either is not an integer or the widths
-    /// differ.
+    /// `(low, high)`, each of the wider factor's type, or `None` when either
+    /// is not an integer.
     ///
     /// [`SsaOp::WideMul`]: crate::ir::ops::SsaOp::WideMul
     #[must_use]
@@ -548,7 +610,9 @@ impl<T: Target> ConstValue<T> {
         unsigned: bool,
         ptr_size: PointerSize,
     ) -> Option<(Self, Self)> {
-        let bits = self.bit_width(ptr_size)?;
+        let (left_value, right_value) = self.at_common_width(other, ptr_size);
+        let (this, other) = (left_value.as_ref(), right_value.as_ref());
+        let bits = this.bit_width(ptr_size)?;
         if other.bit_width(ptr_size)? != bits {
             return None;
         }
@@ -562,12 +626,12 @@ impl<T: Target> ConstValue<T> {
         };
         // Two factors of at most 64 bits: the product fits 128 bits, signed
         // or not, so neither the multiplication nor the shift wraps.
-        let product = read(self)?.wrapping_mul(read(other)?);
+        let product = read(this)?.wrapping_mul(read(other)?);
         let low = product.cast_unsigned() as u64;
         let high = product.wrapping_shr(bits).cast_unsigned() as u64;
         Some((
-            self.of_same_type_from_bits(low, bits)?,
-            self.of_same_type_from_bits(high, bits)?,
+            this.of_same_type_from_bits(low, bits)?,
+            this.of_same_type_from_bits(high, bits)?,
         ))
     }
 

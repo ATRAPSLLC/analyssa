@@ -2,11 +2,10 @@
 //! targets, with the phis the folds strand.
 
 use crate::{
-    analysis::exceptions::FunctionRoots,
     error::{Error, Result},
     ir::{
         block::SsaBlock,
-        function::editor::{SsaEditScope, SsaEditor},
+        function::editor::{Entries, SsaEditScope, SsaEditor},
         instruction::SsaInstruction,
         ops::SsaOp,
         variable::SsaVarId,
@@ -127,7 +126,23 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             )));
         }
 
+        // Who enters each block, kept across the rewrite: the edges it drops
+        // are counted off below, and no other edge changes.
+        let mut entries = self.entries.take();
         self.replace_instruction_op(block_idx, last_idx, new_op)?;
+        if let Some(entries) = entries.as_mut() {
+            for successor in &before {
+                if let Some(count) = entries.terminator.get_mut(*successor) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            for successor in &after {
+                if let Some(count) = entries.terminator.get_mut(*successor) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        self.entries = entries;
 
         // Prune only the edges this fold actually removed. A successor that
         // still has another edge from this block (e.g. `Branch(c, A, A)`)
@@ -163,7 +178,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             self.settle_stranded_phis(successor);
         }
 
+        let entries = self.entries.take();
         self.mark_changed(SsaEditScope::InstructionsOnly);
+        self.entries = entries;
         Ok(pruned)
     }
 
@@ -194,15 +211,15 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             .ssa
             .block(block_idx)
             .is_some_and(|block| !block.phi_nodes().is_empty());
-        if !has_phis
-            || self
-                .ssa
-                .blocks()
-                .iter()
-                .any(|block| block.successors().contains(&block_idx))
-            || !FunctionRoots::of(&self.ssa)
-                .exceptional_predecessors(block_idx)
-                .is_empty()
+        if !has_phis {
+            return;
+        }
+        let entries = self.entries.get_or_insert_with(|| Entries::of(&self.ssa));
+        if entries
+            .terminator
+            .get(block_idx)
+            .is_some_and(|count| *count > 0)
+            || !entries.roots.exceptional_predecessors(block_idx).is_empty()
         {
             return;
         }

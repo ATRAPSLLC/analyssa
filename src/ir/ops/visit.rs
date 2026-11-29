@@ -23,12 +23,13 @@ use crate::{
     ir::{
         float::{FloatExceptionLayout, FloatExceptions},
         ops::{
-            calls::{CallData, CallInput, Callee},
+            calls::{CallData, CallEffects, CallInput, CallLocation, CallMemory, Callee},
             def::SsaOp,
             kinds::{CompareBlkData, OperandRole},
             operands::KindedOperands,
             vector::VectorShuffleSelector,
         },
+        value::ConstValue,
         variable::SsaVarId,
     },
     target::Target,
@@ -318,6 +319,16 @@ impl<T: Target> SsaOp<T> {
             raises,
             layout,
         }
+    }
+
+    /// Whether this operation sets flags something reads, `read` saying which
+    /// values are.
+    ///
+    /// A rewrite that builds its replacement without flags may take an
+    /// operation whose flags nothing reads: a lifter emits flags for nearly
+    /// every arithmetic instruction while only a few feed a branch.
+    pub fn sets_read_flags(&self, read: impl Fn(SsaVarId) -> bool) -> bool {
+        self.flags_dest().is_some_and(read)
     }
 
     /// Returns the flags destination if this operation defines flags.
@@ -2926,6 +2937,481 @@ impl<T: Target> SsaOp<T> {
         count
     }
 
+    /// Calls `visit` for every type this operation states: a conversion's
+    /// target, an access's value type, an element's, a vector's, an atomic
+    /// pair's two, a variadic step's.
+    ///
+    /// Exhaustive over the variants, as [`Self::visit_operands_mut`] is: a
+    /// variant added later states whether it holds a type before it compiles,
+    /// so a rewrite of every type a function names (a host restating one
+    /// inferred record as another) misses none.
+    pub fn visit_types_mut(&mut self, mut visit: impl FnMut(&mut T::Type)) {
+        match self {
+            Self::IntConv { target, .. } => {
+                visit(target);
+            }
+            Self::IntToPtr { target, .. } => {
+                visit(target);
+            }
+            Self::PtrToInt { target, .. } => {
+                visit(target);
+            }
+            Self::IntToFloat { target, .. } => {
+                visit(target);
+            }
+            Self::FloatToInt { target, .. } => {
+                visit(target);
+            }
+            Self::FloatConv { target, .. } => {
+                visit(target);
+            }
+            Self::Bitcast { target, .. } => {
+                visit(target);
+            }
+            Self::PtrAdd { result_type, .. } => {
+                visit(result_type);
+            }
+            Self::VectorLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorMaskedLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorMaskedStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorBroadcastLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorGather { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorFaultingLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorSegmentLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorScatter { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorSegmentStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorSplat { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorCast { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorReinterpret { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorPack { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorPackLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorPackStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::LoadElement { elem_type, .. } => {
+                visit(elem_type);
+            }
+            Self::StoreElement { elem_type, .. } => {
+                visit(elem_type);
+            }
+            Self::LoadIndirect { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::StoreIndirect { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::ArgNext { ty, .. } => {
+                visit(ty);
+            }
+            Self::ArgStep { ty, .. } => {
+                visit(ty);
+            }
+            Self::AtomicLoad { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::AtomicStore { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::AtomicStoreConditional { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::AtomicPairLoad {
+                first_type,
+                second_type,
+                ..
+            } => {
+                visit(first_type);
+                visit(second_type);
+            }
+            Self::AtomicPairStoreConditional {
+                first_type,
+                second_type,
+                ..
+            } => {
+                visit(first_type);
+                visit(second_type);
+            }
+            Self::VectorSlice { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorInsertSlice { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorConcat { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::Const { .. }
+            | Self::Add { .. }
+            | Self::AddOvf { .. }
+            | Self::Sub { .. }
+            | Self::SubOvf { .. }
+            | Self::Mul { .. }
+            | Self::MulOvf { .. }
+            | Self::WideMul { .. }
+            | Self::Div { .. }
+            | Self::Rem { .. }
+            | Self::FloatCompareFlags { .. }
+            | Self::FloatRaise { .. }
+            | Self::WideDiv { .. }
+            | Self::Neg { .. }
+            | Self::And { .. }
+            | Self::Or { .. }
+            | Self::Xor { .. }
+            | Self::Not { .. }
+            | Self::Shl { .. }
+            | Self::Shr { .. }
+            | Self::Rol { .. }
+            | Self::Ror { .. }
+            | Self::BSwap { .. }
+            | Self::BRev { .. }
+            | Self::BitScanForward { .. }
+            | Self::BitScanReverse { .. }
+            | Self::Popcount { .. }
+            | Self::Parity { .. }
+            | Self::Ceq { .. }
+            | Self::Clt { .. }
+            | Self::Cgt { .. }
+            | Self::BoolAnd { .. }
+            | Self::BoolOr { .. }
+            | Self::BoolXor { .. }
+            | Self::BoolNot { .. }
+            | Self::Select { .. }
+            | Self::ReadFlags { .. }
+            | Self::MergeFlags { .. }
+            | Self::InsertFlag { .. }
+            | Self::VectorUnary { .. }
+            | Self::VectorBinary { .. }
+            | Self::VectorTernary { .. }
+            | Self::VectorPredicatedUnary { .. }
+            | Self::VectorPredicatedBinary { .. }
+            | Self::VectorPredicatedTernary { .. }
+            | Self::VectorCompare { .. }
+            | Self::VectorExtract { .. }
+            | Self::VectorInsert { .. }
+            | Self::VectorShuffle { .. }
+            | Self::VectorReduce { .. }
+            | Self::VectorBitmask { .. }
+            | Self::Jump { .. }
+            | Self::Branch { .. }
+            | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
+            | Self::Switch { .. }
+            | Self::IndirectBranch { .. }
+            | Self::Return { .. }
+            | Self::LoadField { .. }
+            | Self::StoreField { .. }
+            | Self::LoadStaticField { .. }
+            | Self::StoreStaticField { .. }
+            | Self::LoadFieldAddr { .. }
+            | Self::LoadStaticFieldAddr { .. }
+            | Self::LoadElementAddr { .. }
+            | Self::ArrayLength { .. }
+            | Self::NewObj { .. }
+            | Self::NewArr { .. }
+            | Self::CastClass { .. }
+            | Self::IsInst { .. }
+            | Self::Box { .. }
+            | Self::Unbox { .. }
+            | Self::UnboxAny { .. }
+            | Self::SizeOf { .. }
+            | Self::LoadToken { .. }
+            | Self::ArgList { .. }
+            | Self::MakeTypedRef { .. }
+            | Self::TypedRefValue { .. }
+            | Self::TypedRefType { .. }
+            | Self::Call(..)
+            | Self::LoadFunctionPtr { .. }
+            | Self::LoadVirtFunctionPtr { .. }
+            | Self::LoadArg { .. }
+            | Self::LoadLocal { .. }
+            | Self::LoadArgAddr { .. }
+            | Self::LoadLocalAddr { .. }
+            | Self::Copy { .. }
+            | Self::Pop { .. }
+            | Self::Throw { .. }
+            | Self::Rethrow
+            | Self::EndFinally
+            | Self::EndFilter { .. }
+            | Self::RuntimeValue { .. }
+            | Self::InterruptReturn
+            | Self::Unreachable
+            | Self::Leave { .. }
+            | Self::InitBlk { .. }
+            | Self::MoveBlk { .. }
+            | Self::CopyBlk { .. }
+            | Self::Fence { .. }
+            | Self::SystemOp(..)
+            | Self::Contract(..)
+            | Self::VectorPredicateWhile(..)
+            | Self::VectorExtendInLane(..)
+            | Self::VectorElementCount(..)
+            | Self::VectorStructLoadReplicate(..)
+            | Self::VectorSveCompute(..)
+            | Self::CompareBlk(..)
+            | Self::ScanBlk { .. }
+            | Self::LoadBlk { .. }
+            | Self::CallClobber { .. }
+            | Self::AtomicExchange { .. }
+            | Self::AtomicLockRmw { .. }
+            | Self::AtomicCondRmw { .. }
+            | Self::AtomicCmpXchg { .. }
+            | Self::AtomicPairCmpXchg { .. }
+            | Self::AtomicPairRmw { .. }
+            | Self::AtomicCheckedRmw { .. }
+            | Self::InitObj { .. }
+            | Self::CopyObj { .. }
+            | Self::LoadObj { .. }
+            | Self::StoreObj { .. }
+            | Self::Nop
+            | Self::Break(..)
+            | Self::Ckfinite { .. }
+            | Self::FpClassify { .. }
+            | Self::FloatFunction(..)
+            | Self::FpuControl(..)
+            | Self::LocalAlloc { .. }
+            | Self::Phi { .. }
+            | Self::Compute(..) => {}
+        }
+    }
+
+    /// Calls `visit` for every field reference this operation holds: a field
+    /// access's, a field handle constant's, and a call's stated access to a
+    /// field.
+    ///
+    /// Exhaustive over the variants, as [`Self::visit_types_mut`] is.
+    pub fn visit_fields_mut(&mut self, mut visit: impl FnMut(&mut T::FieldRef)) {
+        match self {
+            Self::Const { value, .. } => {
+                if let ConstValue::FieldHandle(field) = value {
+                    visit(field);
+                }
+            }
+            Self::LoadField { field, .. } => {
+                visit(field);
+            }
+            Self::StoreField { field, .. } => {
+                visit(field);
+            }
+            Self::LoadStaticField { field, .. } => {
+                visit(field);
+            }
+            Self::StoreStaticField { field, .. } => {
+                visit(field);
+            }
+            Self::LoadFieldAddr { field, .. } => {
+                visit(field);
+            }
+            Self::LoadStaticFieldAddr { field, .. } => {
+                visit(field);
+            }
+            Self::Call(call) => {
+                if let Some(CallEffects {
+                    memory: CallMemory::Only(accesses),
+                    ..
+                }) = &mut call.effects
+                {
+                    for access in accesses {
+                        if let CallLocation::Field(field) = &mut access.location {
+                            visit(field);
+                        }
+                    }
+                }
+            }
+            Self::Add { .. }
+            | Self::AddOvf { .. }
+            | Self::Sub { .. }
+            | Self::SubOvf { .. }
+            | Self::Mul { .. }
+            | Self::MulOvf { .. }
+            | Self::WideMul { .. }
+            | Self::Div { .. }
+            | Self::Rem { .. }
+            | Self::FloatCompareFlags { .. }
+            | Self::FloatRaise { .. }
+            | Self::WideDiv { .. }
+            | Self::Neg { .. }
+            | Self::And { .. }
+            | Self::Or { .. }
+            | Self::Xor { .. }
+            | Self::Not { .. }
+            | Self::Shl { .. }
+            | Self::Shr { .. }
+            | Self::Rol { .. }
+            | Self::Ror { .. }
+            | Self::BSwap { .. }
+            | Self::BRev { .. }
+            | Self::BitScanForward { .. }
+            | Self::BitScanReverse { .. }
+            | Self::Popcount { .. }
+            | Self::Parity { .. }
+            | Self::Ceq { .. }
+            | Self::Clt { .. }
+            | Self::Cgt { .. }
+            | Self::BoolAnd { .. }
+            | Self::BoolOr { .. }
+            | Self::BoolXor { .. }
+            | Self::BoolNot { .. }
+            | Self::IntConv { .. }
+            | Self::IntToPtr { .. }
+            | Self::PtrToInt { .. }
+            | Self::IntToFloat { .. }
+            | Self::FloatToInt { .. }
+            | Self::FloatConv { .. }
+            | Self::Bitcast { .. }
+            | Self::PtrAdd { .. }
+            | Self::Select { .. }
+            | Self::ReadFlags { .. }
+            | Self::MergeFlags { .. }
+            | Self::InsertFlag { .. }
+            | Self::VectorUnary { .. }
+            | Self::VectorBinary { .. }
+            | Self::VectorTernary { .. }
+            | Self::VectorPredicatedUnary { .. }
+            | Self::VectorPredicatedBinary { .. }
+            | Self::VectorPredicatedTernary { .. }
+            | Self::VectorCompare { .. }
+            | Self::VectorLoad { .. }
+            | Self::VectorStore { .. }
+            | Self::VectorMaskedLoad { .. }
+            | Self::VectorMaskedStore { .. }
+            | Self::VectorBroadcastLoad { .. }
+            | Self::VectorGather { .. }
+            | Self::VectorFaultingLoad { .. }
+            | Self::VectorSegmentLoad { .. }
+            | Self::VectorScatter { .. }
+            | Self::VectorSegmentStore { .. }
+            | Self::VectorExtract { .. }
+            | Self::VectorInsert { .. }
+            | Self::VectorSplat { .. }
+            | Self::VectorShuffle { .. }
+            | Self::VectorCast { .. }
+            | Self::VectorReinterpret { .. }
+            | Self::VectorPack { .. }
+            | Self::VectorPackLoad { .. }
+            | Self::VectorPackStore { .. }
+            | Self::VectorReduce { .. }
+            | Self::VectorBitmask { .. }
+            | Self::Jump { .. }
+            | Self::Branch { .. }
+            | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
+            | Self::Switch { .. }
+            | Self::IndirectBranch { .. }
+            | Self::Return { .. }
+            | Self::LoadElement { .. }
+            | Self::StoreElement { .. }
+            | Self::LoadElementAddr { .. }
+            | Self::ArrayLength { .. }
+            | Self::LoadIndirect { .. }
+            | Self::StoreIndirect { .. }
+            | Self::NewObj { .. }
+            | Self::NewArr { .. }
+            | Self::CastClass { .. }
+            | Self::IsInst { .. }
+            | Self::Box { .. }
+            | Self::Unbox { .. }
+            | Self::UnboxAny { .. }
+            | Self::SizeOf { .. }
+            | Self::LoadToken { .. }
+            | Self::ArgList { .. }
+            | Self::ArgNext { .. }
+            | Self::ArgStep { .. }
+            | Self::MakeTypedRef { .. }
+            | Self::TypedRefValue { .. }
+            | Self::TypedRefType { .. }
+            | Self::LoadFunctionPtr { .. }
+            | Self::LoadVirtFunctionPtr { .. }
+            | Self::LoadArg { .. }
+            | Self::LoadLocal { .. }
+            | Self::LoadArgAddr { .. }
+            | Self::LoadLocalAddr { .. }
+            | Self::Copy { .. }
+            | Self::Pop { .. }
+            | Self::Throw { .. }
+            | Self::Rethrow
+            | Self::EndFinally
+            | Self::EndFilter { .. }
+            | Self::RuntimeValue { .. }
+            | Self::InterruptReturn
+            | Self::Unreachable
+            | Self::Leave { .. }
+            | Self::InitBlk { .. }
+            | Self::MoveBlk { .. }
+            | Self::CopyBlk { .. }
+            | Self::Fence { .. }
+            | Self::SystemOp(..)
+            | Self::Contract(..)
+            | Self::VectorPredicateWhile(..)
+            | Self::VectorExtendInLane(..)
+            | Self::VectorElementCount(..)
+            | Self::VectorStructLoadReplicate(..)
+            | Self::VectorSveCompute(..)
+            | Self::CompareBlk(..)
+            | Self::ScanBlk { .. }
+            | Self::LoadBlk { .. }
+            | Self::CallClobber { .. }
+            | Self::AtomicLoad { .. }
+            | Self::AtomicStore { .. }
+            | Self::AtomicStoreConditional { .. }
+            | Self::AtomicPairLoad { .. }
+            | Self::AtomicPairStoreConditional { .. }
+            | Self::AtomicExchange { .. }
+            | Self::AtomicLockRmw { .. }
+            | Self::AtomicCondRmw { .. }
+            | Self::AtomicCmpXchg { .. }
+            | Self::AtomicPairCmpXchg { .. }
+            | Self::AtomicPairRmw { .. }
+            | Self::AtomicCheckedRmw { .. }
+            | Self::InitObj { .. }
+            | Self::CopyObj { .. }
+            | Self::LoadObj { .. }
+            | Self::StoreObj { .. }
+            | Self::Nop
+            | Self::Break(..)
+            | Self::Ckfinite { .. }
+            | Self::FpClassify { .. }
+            | Self::FloatFunction(..)
+            | Self::FpuControl(..)
+            | Self::LocalAlloc { .. }
+            | Self::Phi { .. }
+            | Self::VectorSlice { .. }
+            | Self::VectorInsertSlice { .. }
+            | Self::VectorConcat { .. }
+            | Self::Compute(..) => {}
+        }
+    }
+
     /// Creates a clone of this operation with all variable IDs remapped.
     ///
     /// This is used for block duplication where all variable references
@@ -2964,11 +3450,93 @@ mod tests {
     use super::*;
     use crate::{
         ir::ops::{
-            AccessQualifiers, VectorBinaryKind, VectorElement, VectorFaultMode, VectorMaskMode,
-            VectorPackKind, VectorSegmentLayout, VectorTernaryKind, VectorUnaryKind,
+            AccessMode, AccessQualifiers, AtomicAccessWidth, AtomicOrdering, VectorBinaryKind,
+            VectorElement, VectorFaultMode, VectorMaskMode, VectorPackKind, VectorSegmentLayout,
+            VectorTernaryKind, VectorUnaryKind,
         },
         testing::{MockTarget, MockType},
     };
+
+    /// **Every type and field an operation states is visited.** A host
+    /// restating one inferred record as another rewrites each type a function
+    /// names and each field reference: an access's value type, both of an
+    /// atomic pair's, a field access's reference, a field handle constant's,
+    /// and a call's stated access to a field. An operation stating neither is
+    /// visited for nothing.
+    #[test]
+    fn every_type_and_field_an_operation_states_is_visited() {
+        let var = SsaVarId::from_index;
+        let types = |mut op: SsaOp<MockTarget>| {
+            let mut seen = Vec::new();
+            op.visit_types_mut(|ty| {
+                seen.push(*ty);
+                *ty = MockType::I64;
+            });
+            let mut rewritten = Vec::new();
+            op.visit_types_mut(|ty| rewritten.push(*ty));
+            (seen, rewritten)
+        };
+        let fields = |mut op: SsaOp<MockTarget>| {
+            let mut seen = Vec::new();
+            op.visit_fields_mut(|field| {
+                seen.push(*field);
+                *field += 100;
+            });
+            let mut rewritten = Vec::new();
+            op.visit_fields_mut(|field| rewritten.push(*field));
+            (seen, rewritten)
+        };
+        let load = SsaOp::LoadIndirect {
+            dest: var(0),
+            addr: var(1),
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        };
+        assert_eq!(types(load), (vec![MockType::I32], vec![MockType::I64]));
+        let pair = SsaOp::AtomicPairLoad {
+            first: var(0),
+            second: var(1),
+            addr: var(2),
+            first_type: MockType::I32,
+            second_type: MockType::I16,
+            ordering: AtomicOrdering::SeqCst,
+            width: AtomicAccessWidth::Bits64,
+            access: AccessQualifiers::FLAT,
+        };
+        assert_eq!(
+            types(pair),
+            (
+                vec![MockType::I32, MockType::I16],
+                vec![MockType::I64, MockType::I64]
+            )
+        );
+        let field = SsaOp::LoadField {
+            dest: var(0),
+            object: var(1),
+            field: 7,
+            access: AccessQualifiers::FLAT,
+        };
+        assert_eq!(fields(field), (vec![7], vec![107]));
+        let handle = SsaOp::Const {
+            dest: var(0),
+            value: ConstValue::FieldHandle(8),
+        };
+        assert_eq!(fields(handle), (vec![8], vec![108]));
+        let call = SsaOp::Call(Box::new(
+            CallData::new(None, Callee::Direct(1), Vec::new()).with_effects(
+                CallEffects::pure().with_access(CallLocation::Field(9), AccessMode::Read),
+            ),
+        ));
+        assert_eq!(fields(call), (vec![9], vec![109]));
+        let add = SsaOp::Add {
+            dest: var(0),
+            left: var(1),
+            right: var(2),
+            flags: None,
+        };
+        assert_eq!(types(add.clone()), (Vec::new(), Vec::new()));
+        assert_eq!(fields(add), (Vec::new(), Vec::new()));
+    }
 
     /// The operands name the operation's width only when they agree on it.
     ///

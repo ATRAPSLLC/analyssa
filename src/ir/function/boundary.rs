@@ -27,14 +27,15 @@ use std::{
 };
 
 use crate::{
-    BitSet,
     analysis::{
         cfg::SsaCfg,
         phis::{PhiPlacementConfig, place_pruned_phis},
     },
     graph::{
         NodeId,
-        algorithms::{DominatorTree, compute_dominance_frontiers, compute_dominators},
+        algorithms::{
+            DominanceFrontiers, DominatorTree, compute_dominance_frontiers, compute_dominators,
+        },
     },
     ir::{
         function::SsaFunction,
@@ -453,14 +454,10 @@ impl<T: Target> SsaFunction<T> {
         } else {
             blocks
         };
-        let block_count = self.block_count();
-        let mut def_blocks: BTreeMap<u32, BitSet> = BTreeMap::new();
+        let mut def_blocks: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
         for (block_idx, boundary) in blocks.iter().enumerate() {
             for (group, _) in &boundary.writes {
-                def_blocks
-                    .entry(*group)
-                    .or_insert_with(|| BitSet::new(block_count))
-                    .insert(block_idx);
+                def_blocks.entry(*group).or_default().insert(block_idx);
             }
         }
         if def_blocks.is_empty() && blocks.iter().all(|boundary| boundary.reads.is_empty()) {
@@ -476,7 +473,7 @@ impl<T: Target> SsaFunction<T> {
             predecessors,
             throwing,
         } = self.boundary_cfg();
-        let live_in: BTreeMap<u32, BitSet> = BTreeMap::new();
+        let live_in: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
         let group_filter = |_| true;
         let group_to_origin = |_| VariableOrigin::Phi;
         let placements = place_pruned_phis(
@@ -493,12 +490,23 @@ impl<T: Target> SsaFunction<T> {
         );
         let phi_results = self.allocate_boundary_phis(&placements);
 
+        // What the phis ask of the walk: each predecessor's value on exit,
+        // and each throwing block's on entry.
+        let mut asked = Asked::default();
+        for (block_idx, group) in phi_results.keys() {
+            for pred in predecessors.get(*block_idx).into_iter().flatten() {
+                asked.exits.insert((*pred, *group));
+            }
+            for source in throwing.get(*block_idx).into_iter().flatten() {
+                asked.entries.insert((*source, *group));
+            }
+        }
         let mut entry = EntryValues::default();
-        let walk = boundary_walk(blocks, &dom_tree, block_count, &phi_results, &mut entry);
+        let walk = boundary_walk(blocks, &dom_tree, &phi_results, &asked, &mut entry);
         self.fill_boundary_phis(
             &phi_results,
             &predecessors,
-            &walk.exit_values,
+            &walk.exits,
             &mut entry,
             &entry_type,
         );
@@ -581,11 +589,7 @@ impl<T: Target> SsaFunction<T> {
             };
             let mut operands: Vec<(usize, SsaVarId)> = Vec::new();
             for source in sources {
-                let on_entry = match walk
-                    .entry_values
-                    .get(*source)
-                    .and_then(|state| state.get(group))
-                {
+                let on_entry = match walk.entries.get(&(*source, *group)) {
                     Some(value) => *value,
                     None => entry.arriving(self, *group, entry_type),
                 };
@@ -599,10 +603,7 @@ impl<T: Target> SsaFunction<T> {
                 operands.extend(written);
             }
             if let Some(block) = self.block_mut(*block_idx)
-                && let Some(phi) = block
-                    .phi_nodes_mut()
-                    .iter_mut()
-                    .find(|phi| phi.result() == *result)
+                && let Some(phi) = block.find_phi_defining_mut(*result)
             {
                 // Every throwing block owes one, the phi's own value
                 // included: a block a resumption entry dominates throws back
@@ -621,6 +622,10 @@ impl<T: Target> SsaFunction<T> {
         placements: &[(usize, u32)],
     ) -> BTreeMap<(usize, u32), SsaVarId> {
         let mut results = BTreeMap::new();
+        // The fresh results of each block's placed phis, in placement order:
+        // each goes to the next phi of the block still holding the
+        // placeholder, in one walk over its phis.
+        let mut placed: BTreeMap<usize, Vec<SsaVarId>> = BTreeMap::new();
         for (block_idx, group) in placements {
             let result = self.create_variable(
                 VariableOrigin::Phi,
@@ -628,15 +633,24 @@ impl<T: Target> SsaFunction<T> {
                 DefSite::phi(*block_idx),
                 T::unknown_type(),
             );
-            if let Some(block) = self.block_mut(*block_idx)
-                && let Some(phi) = block
-                    .phi_nodes_mut()
-                    .iter_mut()
-                    .find(|phi| phi.result() == SsaVarId::PLACEHOLDER)
+            placed.entry(*block_idx).or_default().push(result);
+            results.insert((*block_idx, *group), result);
+        }
+        for (block_idx, fresh) in placed {
+            let Some(block) = self.block_mut(block_idx) else {
+                continue;
+            };
+            let mut fresh = fresh.into_iter();
+            for phi in block
+                .phi_nodes_mut()
+                .iter_mut()
+                .filter(|phi| phi.result() == SsaVarId::PLACEHOLDER)
             {
+                let Some(result) = fresh.next() else {
+                    break;
+                };
                 phi.set_result(result);
             }
-            results.insert((*block_idx, *group), result);
         }
         results
     }
@@ -647,7 +661,7 @@ impl<T: Target> SsaFunction<T> {
         &mut self,
         phi_results: &BTreeMap<(usize, u32), SsaVarId>,
         predecessors: &[Vec<usize>],
-        exit_values: &[BTreeMap<u32, SsaVarId>],
+        exits: &BTreeMap<(usize, u32), SsaVarId>,
         entry: &mut EntryValues,
         entry_type: &impl Fn(u32) -> T::Type,
     ) {
@@ -658,7 +672,7 @@ impl<T: Target> SsaFunction<T> {
             let mut operands: Vec<(usize, SsaVarId)> = Vec::with_capacity(preds.len());
             let mut unreached: Vec<usize> = Vec::new();
             for pred in preds {
-                match exit_values.get(*pred).and_then(|state| state.get(group)) {
+                match exits.get(&(*pred, *group)) {
                     Some(value) => operands.push((*pred, *value)),
                     None => unreached.push(*pred),
                 }
@@ -672,10 +686,7 @@ impl<T: Target> SsaFunction<T> {
                 operands.extend(unreached.into_iter().map(|pred| (pred, arriving)));
             }
             if let Some(block) = self.block_mut(*block_idx)
-                && let Some(phi) = block
-                    .phi_nodes_mut()
-                    .iter_mut()
-                    .find(|phi| phi.result() == *result)
+                && let Some(phi) = block.find_phi_defining_mut(*result)
             {
                 for (pred, value) in operands {
                     phi.set_operand(pred, value);
@@ -735,28 +746,36 @@ impl<T: Target> SsaFunction<T> {
     }
 }
 
-/// What each group holds when each block exits, by block.
-type ExitValues = Vec<BTreeMap<u32, SsaVarId>>;
-
 /// The graph facts construction reads ([`SsaFunction::boundary_cfg`]).
 struct BoundaryCfg {
     /// Dominance over every edge, a throw's included.
     dom_tree: DominatorTree,
     /// Each block's dominance frontier.
-    frontiers: Vec<BitSet>,
+    frontiers: DominanceFrontiers,
     /// Each block's predecessors whose terminator transfers to it, once each.
     predecessors: Vec<Vec<usize>>,
     /// Each handler's blocks that may throw to it.
     throwing: Vec<Vec<usize>>,
 }
 
+/// What the phis ask of the dominator-tree walk ([`boundary_walk`]): the
+/// `(block, group)` pairs whose value on exit, and on entry, they read.
+#[derive(Default)]
+struct Asked {
+    /// The values asked on a block's exit.
+    exits: BTreeSet<(usize, u32)>,
+    /// The values asked on a block's entry.
+    entries: BTreeSet<(usize, u32)>,
+}
+
 /// What the dominator-tree walk established ([`boundary_walk`]).
 struct BoundaryWalk {
-    /// What each group holds when each block is entered: its phis, and the
-    /// values that reach it from its dominator or from the function's entry.
-    entry_values: ExitValues,
-    /// What each group holds when each block exits.
-    exit_values: ExitValues,
+    /// What a group holds when a block is entered, for each pair asked: its
+    /// phis, and the values that reach it from its dominator or from the
+    /// function's entry.
+    entries: BTreeMap<(usize, u32), SsaVarId>,
+    /// What a group holds when a block exits, for each pair asked.
+    exits: BTreeMap<(usize, u32), SsaVarId>,
     /// The answer each outside read was given.
     replacements: Vec<(SsaVarId, SsaVarId)>,
 }
@@ -805,42 +824,82 @@ impl EntryValues {
     }
 }
 
-/// Walks the dominator tree carrying what each group holds, returning each
-/// block's exit values and the answer each outside read was given.
+/// Walks the dominator tree carrying what each group holds, returning the
+/// values `asked` names and the answer each outside read was given.
 ///
 /// Per block: what its immediate dominator held on exit, then its own phis,
 /// then its outside reads answered from that - or from the group's entry value
-/// where nothing reaches - then its writes in order.
+/// where nothing reaches - then its writes in order. One state is carried, a
+/// block's changes undone when the walk leaves the part of the tree it
+/// dominates, so a block costs what it changes and what is asked of it, not a
+/// copy of every group's value.
 fn boundary_walk(
     blocks: &[BlockBoundary],
     dom_tree: &DominatorTree,
-    block_count: usize,
     phi_results: &BTreeMap<(usize, u32), SsaVarId>,
+    asked: &Asked,
     entry: &mut EntryValues,
 ) -> BoundaryWalk {
-    let mut phis_by_block: Vec<Vec<(u32, SsaVarId)>> = vec![Vec::new(); block_count];
-    for ((block_idx, group), result) in phi_results {
-        if let Some(bucket) = phis_by_block.get_mut(*block_idx) {
-            bucket.push((*group, *result));
-        }
+    /// A step of the walk.
+    enum Step {
+        /// A block entered.
+        Enter(NodeId),
+        /// The part of the tree a block dominates left: the undo log back
+        /// to this length.
+        Leave(usize),
     }
-    let mut entry_values: ExitValues = vec![BTreeMap::new(); block_count];
-    let mut exit_values: ExitValues = vec![BTreeMap::new(); block_count];
+    let mut phis_by_block: BTreeMap<usize, Vec<(u32, SsaVarId)>> = BTreeMap::new();
+    for ((block_idx, group), result) in phi_results {
+        phis_by_block
+            .entry(*block_idx)
+            .or_default()
+            .push((*group, *result));
+    }
+    let mut entries: BTreeMap<(usize, u32), SsaVarId> = BTreeMap::new();
+    let mut exits: BTreeMap<(usize, u32), SsaVarId> = BTreeMap::new();
     let mut replacements: Vec<(SsaVarId, SsaVarId)> = Vec::new();
-    let mut stack: Vec<NodeId> = vec![NodeId::new(0)];
-    while let Some(node) = stack.pop() {
-        let block_idx = node.index();
-        let mut current = if block_idx == 0 {
-            BTreeMap::new()
-        } else {
-            dom_tree
-                .immediate_dominator(node)
-                .and_then(|idom| exit_values.get(idom.index()).cloned())
-                .unwrap_or_default()
+    let mut current: BTreeMap<u32, SsaVarId> = BTreeMap::new();
+    // What each change replaced, to undo it when its block's subtree is left.
+    let mut undo: Vec<(u32, Option<SsaVarId>)> = Vec::new();
+    let set = |current: &mut BTreeMap<u32, SsaVarId>,
+               undo: &mut Vec<(u32, Option<SsaVarId>)>,
+               group: u32,
+               value: SsaVarId| {
+        undo.push((group, current.insert(group, value)));
+    };
+    // The values asked of `block_idx` in `wanted`, from what is held now.
+    let answer = |block_idx: usize,
+                  wanted: &BTreeSet<(usize, u32)>,
+                  current: &BTreeMap<u32, SsaVarId>,
+                  into: &mut BTreeMap<(usize, u32), SsaVarId>| {
+        for &(_, group) in wanted.range((block_idx, 0)..=(block_idx, u32::MAX)) {
+            if let Some(value) = current.get(&group) {
+                into.insert((block_idx, group), *value);
+            }
+        }
+    };
+    let mut steps: Vec<Step> = vec![Step::Enter(NodeId::new(0))];
+    while let Some(step) = steps.pop() {
+        let node = match step {
+            Step::Leave(mark) => {
+                while undo.len() > mark {
+                    let Some((group, before)) = undo.pop() else {
+                        break;
+                    };
+                    match before {
+                        Some(value) => current.insert(group, value),
+                        None => current.remove(&group),
+                    };
+                }
+                continue;
+            }
+            Step::Enter(node) => node,
         };
-        if let Some(bucket) = phis_by_block.get(block_idx) {
+        let block_idx = node.index();
+        let mark = undo.len();
+        if let Some(bucket) = phis_by_block.get(&block_idx) {
             for (group, result) in bucket {
-                current.insert(*group, *result);
+                set(&mut current, &mut undo, *group, *result);
             }
         }
         if let Some(boundary) = blocks.get(block_idx) {
@@ -859,31 +918,28 @@ fn boundary_walk(
                         if arriving != *placeholder {
                             replacements.push((*placeholder, arriving));
                         }
-                        current.insert(*group, arriving);
+                        set(&mut current, &mut undo, *group, arriving);
                     }
                 }
             }
             // Every outside read was answered by what the block was entered
             // with, so this is the block's state before its first write.
-            if let Some(slot) = entry_values.get_mut(block_idx) {
-                *slot = current.clone();
-            }
+            answer(block_idx, &asked.entries, &current, &mut entries);
             for (group, value) in &boundary.writes {
-                current.insert(*group, *value);
+                set(&mut current, &mut undo, *group, *value);
             }
-        } else if let Some(slot) = entry_values.get_mut(block_idx) {
-            *slot = current.clone();
+        } else {
+            answer(block_idx, &asked.entries, &current, &mut entries);
         }
-        if let Some(slot) = exit_values.get_mut(block_idx) {
-            *slot = current;
-        }
+        answer(block_idx, &asked.exits, &current, &mut exits);
+        steps.push(Step::Leave(mark));
         for child in dom_tree.children(node) {
-            stack.push(*child);
+            steps.push(Step::Enter(*child));
         }
     }
     BoundaryWalk {
-        entry_values,
-        exit_values,
+        entries,
+        exits,
         replacements,
     }
 }

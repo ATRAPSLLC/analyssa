@@ -397,6 +397,13 @@ impl<T: Target> SsaOp<T> {
     }
 
     /// Returns `true` if this operation may throw an exception.
+    ///
+    /// Every operation that reads through a reference that may be null (a
+    /// field, its address, an element, its address, an array's length, a
+    /// virtual method's pointer) may throw, as may one that allocates on the
+    /// heap (an object, an array, a box). A stack allocation does not: on
+    /// native code it moves the stack pointer, which faults nothing, and a
+    /// managed stack overflow is no exception a handler sees.
     #[must_use]
     pub fn may_throw(&self) -> bool {
         if let Some(effects) = self.stated_call_effects() {
@@ -420,11 +427,15 @@ impl<T: Target> SsaOp<T> {
                 }
                 | Self::LoadField { .. }
                 | Self::StoreField { .. }
+                | Self::LoadFieldAddr { .. }
                 | Self::LoadStaticField { .. }
                 | Self::StoreStaticField { .. }
                 | Self::LoadElement { .. }
                 | Self::StoreElement { .. }
                 | Self::LoadElementAddr { .. }
+                | Self::ArrayLength { .. }
+                | Self::LoadVirtFunctionPtr { .. }
+                | Self::Box { .. }
                 | Self::LoadIndirect { .. }
                 | Self::ArgStep { .. }
                 | Self::StoreIndirect { .. }

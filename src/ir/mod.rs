@@ -59,8 +59,10 @@ pub mod lanes;
 pub mod ops;
 pub mod phi;
 mod sha;
+mod shared;
 mod sm3;
 mod sm4;
+mod stamps;
 pub mod value;
 pub mod variable;
 pub mod varstore;
@@ -74,8 +76,7 @@ pub use exception::{
 pub use function::{
     CheckedReplaceResult, FunctionKind, MethodPurity, ReplacementSkipReason, ReturnInfo,
     SkippedReplacement, SsaBlockBuilder, SsaDefSpec, SsaEditOptions, SsaEditReport, SsaEditScope,
-    SsaEditor, SsaFunction, SsaFunctionBuilder, SsaRollbackPolicy, TrivialPhiOptions,
-    VariableRemap,
+    SsaEditor, SsaFunction, SsaFunctionBuilder, TrivialPhiOptions, VariableRemap,
 };
 pub use instruction::{InstrId, InstructionRole, SsaInstruction};
 pub use integer::IntegerType;
@@ -97,7 +98,7 @@ pub use self::{
     ops::{
         AccessMode, BinaryOpInfo, BinaryOpKind, CallAccess, CallData, CallEffects, CallInput,
         CallInputKey, CallLocation, CallMemory, CallOutput, CallResult, CallTermination, Callee,
-        Capture, CmpKind, FlagCondition, FlagsMask, FrameOrigin, PointeeExtent, ReturnTransfer,
-        RuntimeValueKind, SsaOp, StagedValue, UnaryOpInfo, UnaryOpKind,
+        Capture, CmpKind, FlagCondition, FlagsMask, FrameOrigin, PointeeExtent, PointerReach,
+        ReturnTransfer, RuntimeValueKind, SsaOp, StagedValue, UnaryOpInfo, UnaryOpKind,
     },
 };

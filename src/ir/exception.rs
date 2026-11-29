@@ -231,7 +231,7 @@ impl BlockRange {
         }
         let mut bits = BitSet::new(width);
         for block in self.iter() {
-            bits.insert_checked(block);
+            bits.insert(block);
         }
         Some(bits)
     }

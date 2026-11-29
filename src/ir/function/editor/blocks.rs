@@ -80,7 +80,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             };
             for phi in block.phi_nodes() {
                 for operand in phi.operands() {
-                    if reachable.contains_checked(operand.predecessor()) {
+                    if reachable.contains(operand.predecessor()) {
                         read_from_reachable.insert(operand.value());
                     }
                 }
@@ -96,7 +96,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         let mut needs_rebuild = false;
         let mut cleared = Vec::new();
         for block_idx in 0..block_count {
-            if reachable.contains_checked(block_idx) {
+            if reachable.contains(block_idx) {
                 continue;
             }
             let Some(block) = self.ssa.block(block_idx) else {

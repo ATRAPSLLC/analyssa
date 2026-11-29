@@ -1528,7 +1528,12 @@ mod tests {
 
     use super::{encoding::EncodedBytes, *};
     use crate::{
-        ir::{CmpKind, variable::SsaVarId},
+        ir::{
+            CmpKind,
+            division::DivisionRules,
+            evaluation::{ArithmeticTrap, Evaluation},
+            variable::SsaVarId,
+        },
         target::{Endianness, TypeLayout},
         testing::{FactfulTarget, MockTarget, MockType},
     };
@@ -1600,7 +1605,8 @@ mod tests {
     /// **A double-width product is both halves of the exact product.** At each
     /// width, signed and unsigned, at the extremes where a narrower product
     /// would wrap: `u64::MAX²` is `2^128 - 2^65 + 1`, `i64::MIN²` is `2^126`,
-    /// `-1 * -1` is `1`, and the mixed widths and non-integers have no value.
+    /// `-1 * -1` is `1`; factors of two widths multiply at the wider, and
+    /// non-integers have no value.
     #[test]
     fn a_wide_product_is_both_halves_of_the_exact_product() {
         let b64 = PointerSize::Bit64;
@@ -1637,7 +1643,11 @@ mod tests {
             Cv::NativeUInt(u64::MAX).wide_mul(&Cv::NativeUInt(2), true, b64),
             Some((Cv::NativeUInt(u64::MAX - 1), Cv::NativeUInt(1)))
         );
-        assert_eq!(Cv::U32(1).wide_mul(&Cv::U64(1), true, b64), None);
+        assert_eq!(
+            Cv::U32(0xFFFF_FFFF).wide_mul(&Cv::U64(u64::MAX), true, b64),
+            Some((Cv::U64(0xFFFF_FFFF_0000_0001), Cv::U64(0xFFFF_FFFE))),
+            "mixed widths multiply at the wider"
+        );
         assert_eq!(
             Cv::from(1.0f64).wide_mul(&Cv::from(1.0f64), true, b64),
             None
@@ -2037,8 +2047,61 @@ mod tests {
             Some(Cv::NativeInt(0x7FFF_FFFF))
         );
         assert_eq!(Cv::U32(7).div_un(&Cv::U32(0), ptr), None);
-        assert_eq!(Cv::I32(7).div_un(&Cv::I64(2), ptr), None, "mixed widths");
+        // Mixed widths divide at the wider, the narrower extended by its own
+        // signedness: `I32(-8)` is `-8` at 64 bits, unsigned `2^64 - 8`.
+        assert_eq!(Cv::I32(7).div_un(&Cv::I64(2), ptr), Some(Cv::I64(3)));
+        assert_eq!(
+            Cv::I32(-8).div_un(&Cv::U64(2), ptr),
+            Some(Cv::U64(0x7FFF_FFFF_FFFF_FFFC))
+        );
+        assert_eq!(
+            Cv::U32(0xFFFF_FFF8).div_un(&Cv::I64(2), ptr),
+            Some(Cv::I64(0x7FFF_FFFC))
+        );
         assert_eq!(Cv::from(1.0f64).div_un(&Cv::from(2.0f64), ptr), None);
+    }
+
+    /// **Every two-operand integer kernel reads mixed widths at the wider.**
+    /// The checked forms decide overflow there, not at the narrower width:
+    /// `I32(-1) + I64(1)` is `I64(0)` and `U32::MAX + U64(1)` fits 64 bits,
+    /// while `i32::MAX + 1` at one width still overflows. A division's
+    /// failures are classified there too: a zero divisor of another width
+    /// traps or takes the rules' value as one of the same width does, and
+    /// `i32::MIN / -1` at 64 bits is no overflow.
+    #[test]
+    fn mixed_widths_are_read_at_the_wider_by_every_kernel() {
+        let ptr = PointerSize::Bit64;
+        assert_eq!(
+            Cv::I32(-1).add_checked(&Cv::I64(1), false, ptr),
+            Some(Cv::I64(0))
+        );
+        assert_eq!(
+            Cv::U32(u32::MAX).add_checked(&Cv::U64(1), true, ptr),
+            Some(Cv::U64(0x1_0000_0000))
+        );
+        assert_eq!(
+            Cv::I16(-2).mul_checked(&Cv::I32(0x4000_0000), false, ptr),
+            Some(Cv::I32(i32::MIN))
+        );
+        assert_eq!(Cv::I32(i32::MAX).add_checked(&Cv::I32(1), false, ptr), None);
+        assert_eq!(
+            Cv::I32(7).division_outcome(&Cv::I64(0), false, false, ptr, DivisionRules::CHECKED),
+            Evaluation::Trap(ArithmeticTrap::DivideByZero)
+        );
+        assert_eq!(
+            Cv::I32(7).division_outcome(&Cv::I64(0), true, false, ptr, DivisionRules::ARM),
+            Evaluation::Value(Cv::I64(0))
+        );
+        assert_eq!(
+            Cv::I32(i32::MIN).division_outcome(
+                &Cv::I64(-1),
+                false,
+                false,
+                ptr,
+                DivisionRules::CHECKED
+            ),
+            Evaluation::Value(Cv::I64(0x8000_0000))
+        );
     }
 
     /// A shift count held in any integer variant is honoured.
@@ -2967,7 +3030,10 @@ mod tests {
         assert_eq!(Cv::I8(i8::MIN).rem(&Cv::I8(-1), ptr), None);
         assert_eq!(Cv::I64(i64::MIN).div(&Cv::I64(-1), ptr), None);
         assert_eq!(Cv::I32(5).div(&Cv::I32(0), ptr), None);
-        assert_eq!(Cv::I32(5).div(&Cv::I64(1), ptr), None, "mixed widths");
+        assert_eq!(Cv::I32(5).div(&Cv::I64(1), ptr), Some(Cv::I64(5)));
+        assert_eq!(Cv::I8(-6).div(&Cv::I32(4), ptr), Some(Cv::I32(-1)));
+        assert_eq!(Cv::U8(0xFA).rem(&Cv::I32(4), ptr), Some(Cv::I32(2)));
+        assert_eq!(Cv::I32(5).div(&Cv::I64(0), ptr), None, "a zero divisor");
         assert_eq!(
             Cv::NativeUInt(0xFFFF_FFFE).div(&Cv::NativeUInt(2), PointerSize::Bit32),
             Some(Cv::NativeUInt(0xFFFF_FFFF)),
@@ -3217,9 +3283,10 @@ mod tests {
         );
     }
 
-    /// Unsupported operand shapes do not masquerade as overflow.
+    /// Unsupported operand shapes do not masquerade as overflow, and two
+    /// widths are read at the wider rather than refused.
     #[test]
-    fn checked_integer_layouts_reject_non_scalars_and_unequal_widths() {
+    fn checked_integer_layouts_reject_non_scalars_and_read_two_widths_at_the_wider() {
         let vector = Cv::Vector(VectorConst::from_lanes(8, [1, 2]).expect("two lanes"));
         let too_wide = Cv::Vector(VectorConst::zeroed(256, 1).expect("noncomputing wide lane"));
         for value in [
@@ -3237,7 +3304,7 @@ mod tests {
         }
         assert_eq!(
             Cv::I16(1).mul_checked(&Cv::I8(1), false, PointerSize::Bit64),
-            None
+            Some(Cv::I16(1))
         );
     }
 

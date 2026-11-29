@@ -113,7 +113,8 @@ mod traversal;
 pub use cycles::{find_cycle, has_cycle};
 #[allow(unused_imports)]
 pub use dominators::{
-    DominatorIterator, DominatorTree, compute_dominance_frontiers, compute_dominators,
+    DominanceFrontiers, DominatorIterator, DominatorTree, compute_dominance_frontiers,
+    compute_dominators,
 };
 pub use liveness::BlockLiveness;
 pub use postdom::{

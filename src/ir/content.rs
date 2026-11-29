@@ -155,11 +155,12 @@ pub mod tests {
         ir::{
             float::{FloatExceptionLayout, FloatExceptions},
             ops::{
-                AccessPermission, AccessQualifiers, CallData, CallEffects, CallInput, CallInputKey,
-                CallMemory, CallOutput, CallTermination, Callee, Capture, Computation,
-                FpuControlKind, Kernel, LaneControl, Locality, ReturnTransfer, VectorBinaryKind,
-                VectorCryptoKind, VectorElement, VectorInactivePolicy, VectorPredicateLayout,
-                VectorRounding, VectorStatus,
+                AccessPermission, AccessQualifiers, AtomicAccessWidth, AtomicOrdering,
+                AtomicStatus, CallData, CallEffects, CallInput, CallInputKey, CallMemory,
+                CallOutput, CallTermination, Callee, Capture, Computation, FpuControlKind, Kernel,
+                LaneControl, Locality, ReturnTransfer, VectorBinaryKind, VectorCryptoKind,
+                VectorElement, VectorInactivePolicy, VectorPredicateLayout, VectorRounding,
+                VectorStatus,
             },
             value::{ConstValue, DecryptedArrayData},
             variable::SsaVarId,
@@ -384,6 +385,7 @@ pub mod tests {
                             termination: CallTermination::NeverReturns,
                             returns_twice: true,
                             may_throw: false,
+                            reaches: Vec::new(),
                         }),
                     ] {
                         let effect_bytes = match effects.as_ref() {
@@ -392,15 +394,20 @@ pub mod tests {
                                 vec![1, 1, 0],
                                 0u64.to_le_bytes().to_vec(),
                                 vec![0, 0, 0, 0, 0, 0, 0],
+                                // No reaches.
+                                0u64.to_le_bytes().to_vec(),
                             ]
                             .concat(),
-                            Some(effect) if effect == &CallEffects::unknown() => {
-                                vec![1, 0, 0, 1, 1, 1, 1, 0, 0, 1]
-                            }
+                            Some(effect) if effect == &CallEffects::unknown() => [
+                                vec![1, 0, 0, 1, 1, 1, 1, 0, 0, 1],
+                                0u64.to_le_bytes().to_vec(),
+                            ]
+                            .concat(),
                             Some(_) => [
                                 vec![1, 1, 0],
                                 0u64.to_le_bytes().to_vec(),
                                 vec![1, 0, 1, 2, 0, 1, 0],
+                                0u64.to_le_bytes().to_vec(),
                             ]
                             .concat(),
                         };
@@ -987,8 +994,8 @@ pub mod tests {
                     size: SsaVarId::from_index(13),
                     element_bytes: width,
                     backward,
-                    src_access: crate::ir::ops::AccessQualifiers::FLAT,
-                    dest_access: crate::ir::ops::AccessQualifiers::FLAT,
+                    src_access: AccessQualifiers::FLAT,
+                    dest_access: AccessQualifiers::FLAT,
                 };
                 let flag = backward.map_or_else(Vec::new, |_| 17u64.to_le_bytes().to_vec());
                 let prefix = [
@@ -1081,10 +1088,10 @@ pub mod tests {
     fn atomic_status_encodings_have_distinct_canonical_content() {
         let mut encodings = Vec::new();
         for encoding in [
-            crate::ir::ops::AtomicStatus::Unspecified,
-            crate::ir::ops::AtomicStatus::ZeroNonzero,
-            crate::ir::ops::AtomicStatus::ZeroOne,
-            crate::ir::ops::AtomicStatus::OneZero,
+            AtomicStatus::Unspecified,
+            AtomicStatus::ZeroNonzero,
+            AtomicStatus::ZeroOne,
+            AtomicStatus::OneZero,
         ] {
             let op = SsaOp::<MockTarget>::AtomicStoreConditional {
                 status: SsaVarId::from_index(0),
@@ -1093,9 +1100,9 @@ pub mod tests {
                 addr: SsaVarId::from_index(1),
                 value: SsaVarId::from_index(2),
                 value_type: MockType::U32,
-                success_ordering: crate::ir::ops::AtomicOrdering::Release,
-                failure_ordering: crate::ir::ops::AtomicOrdering::Relaxed,
-                width: crate::ir::ops::AtomicAccessWidth::Bits32,
+                success_ordering: AtomicOrdering::Release,
+                failure_ordering: AtomicOrdering::Relaxed,
+                width: AtomicAccessWidth::Bits32,
                 access: AccessQualifiers::default(),
             };
             let mut probe = Probe::new(usize::MAX);
@@ -1135,7 +1142,7 @@ pub mod tests {
                 assert!(matches!(
                     decoded,
                     SsaOp::AtomicStoreConditional {
-                        status_encoding: crate::ir::ops::AtomicStatus::Unspecified,
+                        status_encoding: AtomicStatus::Unspecified,
                         consumes_reservation: false,
                         ..
                     }

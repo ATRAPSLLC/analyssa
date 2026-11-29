@@ -34,6 +34,41 @@ use crate::{
 };
 
 impl<T: Target> SsaOp<T> {
+    /// The operands the operation takes only as integers: what arithmetic no
+    /// pointer, float or vector takes computes with. A product, a quotient, a
+    /// remainder, an exclusive or, a negation or a complement, a shift or a
+    /// rotate and its count, a byte swap or bit reversal, a population count,
+    /// a parity or a bit scan, the halves of a wide product or quotient, and a
+    /// switch's selector. An addition, a subtraction and a mask are absent:
+    /// address arithmetic computes with them.
+    #[must_use]
+    pub fn integer_operands(&self) -> Vec<SsaVarId> {
+        match self {
+            Self::Xor { left, right, .. }
+            | Self::Mul { left, right, .. }
+            | Self::MulOvf { left, right, .. }
+            | Self::Div { left, right, .. }
+            | Self::Rem { left, right, .. }
+            | Self::WideMul { left, right, .. } => vec![*left, *right],
+            Self::Neg { operand, .. } | Self::Not { operand, .. } => vec![*operand],
+            Self::Shl { value, amount, .. }
+            | Self::Shr { value, amount, .. }
+            | Self::Rol { value, amount, .. }
+            | Self::Ror { value, amount, .. } => vec![*value, *amount],
+            Self::BSwap { src, .. }
+            | Self::BRev { src, .. }
+            | Self::Popcount { src, .. }
+            | Self::Parity { src, .. }
+            | Self::BitScanForward { src, .. }
+            | Self::BitScanReverse { src, .. } => vec![*src],
+            Self::WideDiv {
+                high, low, divisor, ..
+            } => vec![*high, *low, *divisor],
+            Self::Switch { value, .. } => vec![*value],
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether the operation may compute on floats in a way that raises an
     /// exception, and so is what a [`Self::FloatRaise`] of an instruction is
     /// of: float arithmetic and its square root, rounds, estimates, compares,
@@ -163,7 +198,7 @@ impl<T: Target> SsaOp<T> {
             Self::Contract(data) => data.kind.raises_float_exceptions(),
             // A lane computation reports what it raises in its status result.
             Self::Compute(data) => match data.kind.kernel {
-                Kernel::FloatHelper(_) => true,
+                Kernel::FloatHelper(_) | Kernel::FloatToIntModular | Kernel::FloatToDecimal => true,
                 Kernel::FloatControlled { kind, .. } => kind != ControlledKind::Classify,
                 _ => false,
             },
@@ -180,8 +215,14 @@ impl<T: Target> SsaOp<T> {
     /// name alone: flag-producing arithmetic (an `Add`/`Sub`/`Shl`/... whose
     /// `flags` field is `Some`) classifies as [`SsaOpClass::Flags`], while the
     /// same opcode without a flags destination is [`SsaOpClass::Scalar`].
+    ///
+    /// [`Self::is_terminator`] decides `Control` first, so neither
+    /// classification can place a terminator anywhere else.
     #[must_use]
     pub const fn class(&self) -> SsaOpClass {
+        if self.is_terminator() {
+            return SsaOpClass::Control;
+        }
         match self {
             Self::Nop
             | Self::Phi { .. }
@@ -196,10 +237,9 @@ impl<T: Target> SsaOp<T> {
             | Self::BoolNot { .. } => SsaOpClass::Boolean,
 
             Self::FloatRaise { .. } => SsaOpClass::Flags,
-            Self::ReadFlags { .. }
-            | Self::BranchFlags { .. }
-            | Self::MergeFlags { .. }
-            | Self::InsertFlag { .. } => SsaOpClass::Flags,
+            Self::ReadFlags { .. } | Self::MergeFlags { .. } | Self::InsertFlag { .. } => {
+                SsaOpClass::Flags
+            }
 
             Self::VectorUnary { .. }
             | Self::VectorBinary { .. }
@@ -286,6 +326,7 @@ impl<T: Target> SsaOp<T> {
             Self::Jump { .. }
             | Self::Branch { .. }
             | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
             | Self::IndirectBranch { .. }
             | Self::Switch { .. }
             | Self::Return { .. }
@@ -482,9 +523,15 @@ impl<T: Target> SsaOp<T> {
     /// and separates memory reads, writes, read-write operations, calls,
     /// atomics, fences, native opaque side effects, and vector instructions.
     /// Host crates can use this for deterministic feature extraction without
-    /// relying on formatted opcode text.
+    /// relying on formatted opcode text. [`Self::is_terminator`] decides
+    /// `Control` first, as for [`Self::class`], and the memory families follow
+    /// [`SsaOp::effects`]' kinds, which the operation tests check for every
+    /// variant.
     #[must_use]
     pub const fn similarity_class(&self) -> SsaSimilarityClass {
+        if self.is_terminator() {
+            return SsaSimilarityClass::Control;
+        }
         match self {
             Self::Nop
             | Self::Phi { .. }
@@ -513,7 +560,6 @@ impl<T: Target> SsaOp<T> {
             | Self::Shl { flags: Some(_), .. }
             | Self::Shr { flags: Some(_), .. }
             | Self::ReadFlags { .. }
-            | Self::BranchFlags { .. }
             | Self::MergeFlags { .. }
             | Self::InsertFlag { .. }
             | Self::FloatRaise { .. } => SsaSimilarityClass::Flags,
@@ -597,6 +643,7 @@ impl<T: Target> SsaOp<T> {
             | Self::VectorFaultingLoad { .. }
             | Self::VectorSegmentLoad { .. }
             | Self::VectorPackLoad { .. }
+            | Self::VectorStructLoadReplicate(_)
             | Self::CompareBlk(_)
             | Self::ScanBlk { .. }
             | Self::LoadBlk { .. } => SsaSimilarityClass::MemoryRead,
@@ -643,6 +690,7 @@ impl<T: Target> SsaOp<T> {
             Self::Jump { .. }
             | Self::Branch { .. }
             | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
             | Self::IndirectBranch { .. }
             | Self::Switch { .. }
             | Self::Return { .. }
@@ -677,7 +725,6 @@ impl<T: Target> SsaOp<T> {
             | Self::VectorPredicateWhile(_)
             | Self::VectorExtendInLane(_)
             | Self::VectorElementCount(_)
-            | Self::VectorStructLoadReplicate(_)
             | Self::VectorSveCompute(_)
             | Self::VectorBitmask { .. } => SsaSimilarityClass::Vector,
 
@@ -703,7 +750,9 @@ impl<T: Target> SsaOp<T> {
                 | Kernel::VectorFloatSupported
                 | Kernel::VectorCryptoSupported
                 | Kernel::DecimalAdjust { .. } => SsaSimilarityClass::Arithmetic,
-                Kernel::FloatToIntModular => SsaSimilarityClass::Conversion,
+                Kernel::FloatToIntModular | Kernel::DecimalToFloat | Kernel::FloatToDecimal => {
+                    SsaSimilarityClass::Conversion
+                }
                 Kernel::Random { .. } | Kernel::MemoryTag(MemoryTagKind::Random) => {
                     SsaSimilarityClass::Call
                 }

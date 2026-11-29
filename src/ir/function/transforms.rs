@@ -49,7 +49,11 @@ use std::{
 use crate::{
     BitSet, Result,
     analysis::{
-        cfg::SsaCfg, context::AnalysisContext, defuse::DefUseIndex, exceptions::FunctionRoots,
+        budget::{Allowance, Exhaustion, Unfinished},
+        cfg::SsaCfg,
+        context::AnalysisContext,
+        defuse::DefUseIndex,
+        exceptions::FunctionRoots,
         memory::MemorySsa,
     },
     facts::{InstructionFacts, Rewrite, Substitution},
@@ -57,12 +61,12 @@ use crate::{
         DirectedGraph, NodeId,
         algorithms::{compute_dominators, strongly_connected_components},
     },
+    interrupt::Interrupted,
     ir::{
         block::ReplaceResult,
         exception::{HandlerKind, SsaExceptionHandler},
         function::{
-            MachinePoint, SsaEditOptions, SsaFunction, SsaRollbackPolicy, StatedRegister, Widening,
-            editor::Rewiring,
+            MachinePoint, SsaEditOptions, SsaFunction, StatedRegister, Widening, editor::Rewiring,
         },
         identity::InstrId,
         instruction::SsaInstruction,
@@ -70,7 +74,7 @@ use crate::{
             OperandRole, RuntimeValueKind, SsaOp,
             calls::{CallInput, CallInputKey},
         },
-        phi::PhiOperand,
+        phi::{PhiNode, PhiOperand},
         value::ConstValue,
         variable::{DefSite, SsaVarId, SsaVariable, UseSite, VariableOrigin},
         varstore::VarSet,
@@ -186,7 +190,7 @@ impl VariableCensus {
             }
         }
 
-        for var in &mut ssa.variables {
+        for var in ssa.variables.iter_mut() {
             let id = var.id();
             if !id.is_placeholder()
                 && !defined.contains(id)
@@ -265,7 +269,7 @@ impl VariableCensus {
         // The values the caller supplies, by id: a row that supplies its id
         // keeps every row that shares it.
         let mut supplied = VarSet::new(ssa.var_id_bound());
-        for var in &ssa.variables {
+        for var in ssa.variables.iter() {
             if supplies_entry_value(var) {
                 supplied.insert(var.id());
             }
@@ -328,6 +332,18 @@ pub struct CopyPropagationResult {
     /// Set of copy destinations that still have remaining instruction uses
     /// (due to self-referential guard). These copies must be kept alive.
     pub partially_propagated: VarSet,
+}
+
+/// What [`SsaFunction::release_execution_operands`] removed with the
+/// operands it released.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    /// How many definitions went with the operands.
+    pub removed: usize,
+    /// The budgets the analyses the removals were judged by ran out of, each
+    /// once at the greatest demand: each left in place what only it would
+    /// have shown unread.
+    pub exhausted: Vec<Exhaustion>,
 }
 
 /// Reports whether `var` is still read anywhere in the function, counting phi
@@ -484,25 +500,49 @@ impl<T: Target> SsaFunction<T> {
     /// * `execution_input` - Whether a call input's key names one only
     ///   execution reads.
     ///
+    /// Memory SSA and the value ranges the reloads and the saves are judged
+    /// by run within `context`'s budget: a reload or a save only an analysis
+    /// that ran out would show unread stays, and the budget is reported
+    /// ([`Released::exhausted`]).
+    ///
     /// # Errors
     ///
     /// Returns an error where repairing the function after the removals
     /// fails; the function is then as it was before them, the operands
-    /// released.
+    /// released. Returns [`Interrupted`] where `context`'s interrupt stopped
+    /// an analysis the removals are judged by: the work this was part of is
+    /// to be discarded.
     ///
     /// # Returns
     ///
-    /// How many definitions went with the operands, or `None` where the
-    /// function held no operand only execution reads. Even where none went,
-    /// the values the operands read are read less, which a rewrite that
-    /// counts a value's reads may now act on.
+    /// What went with the operands, or `None` where the function held no
+    /// operand only execution reads. Even where nothing went, the values the
+    /// operands read are read less, which a rewrite that counts a value's
+    /// reads may now act on.
     pub fn release_execution_operands(
         &mut self,
         context: &AnalysisContext<'_>,
         execution_input: impl Fn(CallInputKey) -> bool,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<Released>> {
         self.machine.clear();
-        let dead_before = dead_frame_stores(self, &MemorySsa::build(self, context), context);
+        // The budgets the analyses ran out of; the interrupt fails the
+        // release instead.
+        let refused = Allowance::new(*context.budget());
+        let finished = |unfinished: Option<Unfinished>| -> Result<bool> {
+            match unfinished {
+                None => Ok(true),
+                Some(Unfinished::Exhausted(exhaustion)) => {
+                    refused.refuse(exhaustion);
+                    Ok(false)
+                }
+                Some(Unfinished::Interrupted) => Err(Interrupted.into()),
+            }
+        };
+        // The saves dead before anything is released, which are not the
+        // release's to remove.
+        let before = MemorySsa::build(self, context);
+        finished(before.unfinished())?;
+        let dead_before = dead_frame_stores(self, &before, context);
         let mut released: Vec<SsaVarId> = Vec::new();
         for block in self.blocks_mut() {
             for instruction in block.instructions_mut() {
@@ -532,8 +572,14 @@ impl<T: Target> SsaFunction<T> {
         if released.is_empty() {
             return Ok(None);
         }
+        let released_with = |removed: usize| {
+            Ok(Some(Released {
+                removed,
+                exhausted: refused.exhausted(),
+            }))
+        };
         self.recompute_uses();
-        let options = SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure);
+        let options = SsaEditOptions::new();
         // Every definition the released values reach through what defines
         // them, and through what a save that goes with them read: each a
         // candidate the removal settles, which one still read elsewhere
@@ -571,7 +617,8 @@ impl<T: Target> SsaFunction<T> {
             let mut unchanged: Option<MemorySsa<T>> = None;
             loop {
                 let memory = MemorySsa::build(self, context);
-                let loads = unread_loads(self, &memory, context);
+                let (loads, unfinished) = unread_loads(self, &memory, context);
+                finished(unfinished)?;
                 let mut sites: Vec<(usize, usize)> = Vec::new();
                 for (block_idx, block) in self.blocks().iter().enumerate() {
                     for (instr_idx, instruction) in block.instructions().iter().enumerate() {
@@ -601,11 +648,18 @@ impl<T: Target> SsaFunction<T> {
                 removed = removed.saturating_add(round);
             }
             if removed == 0 {
-                return Ok(Some(0));
+                return released_with(0);
             }
             // The saves only the removed reloads observed, and what they
             // read in turn.
+            // No load goes but by a Memory SSA that finished, and releasing
+            // the operands changes no access, so a Memory SSA that ran out
+            // before the release runs out here too: no save goes that was
+            // dead before.
             let memory = unchanged.unwrap_or_else(|| MemorySsa::build(self, context));
+            if !finished(memory.unfinished())? {
+                return released_with(removed);
+            }
             let saves: BTreeSet<InstrId> = dead_frame_stores(self, &memory, context)
                 .difference(&dead_before)
                 .copied()
@@ -620,7 +674,7 @@ impl<T: Target> SsaFunction<T> {
                 }
             }
             if sites.is_empty() {
-                return Ok(Some(removed));
+                return released_with(removed);
             }
             let mut round = 0;
             self.edit(options, |editor| {
@@ -628,7 +682,7 @@ impl<T: Target> SsaFunction<T> {
                 Ok(())
             })?;
             if round == 0 {
-                return Ok(Some(removed));
+                return released_with(removed);
             }
             removed = removed.saturating_add(round);
         }
@@ -711,7 +765,7 @@ impl<T: Target> SsaFunction<T> {
         }
 
         let mut copies: Vec<(usize, usize, SsaVarId, SsaVarId)> = Vec::with_capacity(plan.len());
-        let options = SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure);
+        let options = SsaEditOptions::new();
         self.edit(options, |editor| {
             for &(block, phi_idx, value) in &plan {
                 let Some(variable) = editor.function().variable(value) else {
@@ -850,7 +904,7 @@ impl<T: Target> SsaFunction<T> {
 
         let mut copies: Vec<(usize, usize, SsaVarId, usize, SsaVarId)> =
             Vec::with_capacity(plan.len());
-        let options = SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure);
+        let options = SsaEditOptions::new();
         self.edit(options, |editor| {
             for &(block, phi_idx, value, from) in &plan {
                 let Some(var_type) = editor
@@ -1321,49 +1375,49 @@ impl<T: Target> SsaFunction<T> {
         // throw was pruned whenever the phi had one other operand to keep - a
         // `finally` entered by `leave` then saw only the value the `leave`
         // brought, whatever the throw left.
-        let block_count = self.blocks.len();
-        let cfg = SsaCfg::from_ssa(self);
-        let mut actual_predecessors: BTreeMap<usize, BitSet> = BTreeMap::new();
-        for block_idx in reachable.iter() {
-            let mut preds = BitSet::new(block_count);
-            for &pred in cfg.block_predecessors(block_idx) {
-                if reachable.contains_checked(pred) {
-                    preds.insert(pred);
-                }
-            }
-            actual_predecessors.insert(block_idx, preds);
-        }
-        drop(cfg);
+        //
+        // Each block's predecessors are its sorted row of the graph, held once
+        // for the whole function and asked by search: a set per block as wide
+        // as the function cost the square of its block count.
+        let predecessors = SsaCfg::from_ssa(self).to_predecessor_sets();
 
         let mut pruned: usize = 0;
 
-        for block_idx in reachable.iter() {
+        // Predicate for operands worth keeping, per block: from a reachable
+        // predecessor of a reachable block.
+        let keeps = |block_idx: usize, op: &PhiOperand| -> bool {
+            let pred = op.predecessor();
+            reachable.contains(block_idx)
+                && reachable.contains(pred)
+                && predecessors
+                    .get(block_idx)
+                    .is_some_and(|preds| preds.binary_search(&pred).is_ok())
+        };
+        // Only a phi with an operand to drop, and some to keep, is written:
+        // a block nothing is pruned from stays as it is, shared with any
+        // snapshot of the function rather than copied for nothing.
+        let prunable = |block_idx: usize, phi: &PhiNode| {
+            let operands = phi.operands();
+            let kept = operands.iter().filter(|op| keeps(block_idx, op)).count();
+            kept > 0 && kept < operands.len()
+        };
+        let blocks: Vec<usize> = reachable
+            .iter()
+            .filter(|&block_idx| {
+                self.block(block_idx).is_some_and(|block| {
+                    block.phi_nodes().iter().any(|phi| prunable(block_idx, phi))
+                })
+            })
+            .collect();
+        for block_idx in blocks {
             if let Some(block) = self.block_mut(block_idx) {
-                let preds = actual_predecessors.get(&block_idx);
-
                 for phi in block.phi_nodes_mut() {
+                    if !prunable(block_idx, phi) {
+                        continue;
+                    }
                     let operands = phi.operands_mut();
                     let original_len = operands.len();
-
-                    if original_len == 0 {
-                        continue;
-                    }
-
-                    // Predicate for operands worth keeping; evaluated without
-                    // materializing a per-phi `Vec<bool>`.
-                    let keeps = |op: &PhiOperand| -> bool {
-                        let pred = op.predecessor();
-                        pred < block_count && preds.is_some_and(|p| p.contains(pred))
-                    };
-
-                    // Never leave a PHI completely empty.
-                    let keep_count = operands.iter().filter(|op| keeps(op)).count();
-                    if keep_count == 0 {
-                        continue;
-                    }
-
-                    operands.retain(keeps);
-
+                    operands.retain(|op| keeps(block_idx, op));
                     pruned = pruned.saturating_add(original_len.saturating_sub(operands.len()));
                 }
             }
@@ -1377,35 +1431,39 @@ impl<T: Target> SsaFunction<T> {
     /// This should be called after SSA transformations that may have invalidated
     /// the use tracking.
     pub fn recompute_uses(&mut self) {
-        let variables = &mut self.variables;
-
-        // Step 1: Clear all existing uses
-        for var in variables.iter_mut() {
-            var.clear_uses();
-        }
-
-        // Step 2: Scan instructions to record uses
+        // Every variable's uses, read from the blocks: each instruction's
+        // operands, then each phi's, block by block.
+        let mut fresh: Vec<Vec<UseSite>> = vec![Vec::new(); self.variables.len()];
         for (block_idx, block) in self.blocks.iter().enumerate() {
-            // Record uses from instructions
             for (instr_idx, instr) in block.instructions().iter().enumerate() {
                 instr.op().for_each_use(|use_var| {
-                    let var = use_var.index();
-                    if let Some(slot) = variables.get_mut(var) {
-                        let use_site = UseSite::instruction(block_idx, instr_idx);
-                        slot.add_use(use_site);
+                    if let Some(uses) = fresh.get_mut(use_var.index()) {
+                        uses.push(UseSite::instruction(block_idx, instr_idx));
                     }
                 });
             }
-
-            // Record uses from phi nodes
             for (phi_idx, phi) in block.phi_nodes().iter().enumerate() {
                 for operand in phi.operands() {
-                    let var = operand.value().index();
-                    if let Some(slot) = variables.get_mut(var) {
-                        let use_site = UseSite::phi_operand(block_idx, phi_idx);
-                        slot.add_use(use_site);
+                    if let Some(uses) = fresh.get_mut(operand.value().index()) {
+                        uses.push(UseSite::phi_operand(block_idx, phi_idx));
                     }
                 }
+            }
+        }
+        // Written only where they differ: lists that already say this are
+        // left alone, so recomputing exact lists changes nothing, shares
+        // what a snapshot holds and renews no stamp.
+        if self
+            .variables
+            .iter()
+            .zip(&fresh)
+            .all(|(variable, uses)| variable.uses() == uses.as_slice())
+        {
+            return;
+        }
+        for (variable, uses) in self.variables.iter_mut().zip(fresh) {
+            if variable.uses() != uses.as_slice() {
+                variable.set_uses(uses);
             }
         }
     }
@@ -1562,22 +1620,20 @@ impl<T: Target> SsaFunction<T> {
     /// reads it: its definition's, and, through every operand that definition
     /// alone reads, those operands' computations in turn. A value in `kept`
     /// is still read where the computation's result is, and keeps its own; a
-    /// phi, or a value nothing defines, ends a computation; so does the bound
-    /// on how many definitions one computation spans.
+    /// phi, or a value nothing defines, ends a computation. Each definition
+    /// is read once, and goes with the computation it is read for, so the
+    /// walk costs what the substitution deletes.
     #[must_use]
     fn computation_facts(
         &self,
         var: SsaVarId,
         kept: &BTreeSet<SsaVarId>,
     ) -> Vec<T::InstructionFacts> {
-        // As many definitions as a folded address chain or a forwarded load's
-        // address computation spans, with room to spare.
-        const MAX_DEFINITIONS: usize = 64;
         let mut facts = Vec::new();
         let mut seen: BTreeSet<SsaVarId> = BTreeSet::new();
         let mut pending = vec![var];
         while let Some(var) = pending.pop() {
-            if facts.len() >= MAX_DEFINITIONS || kept.contains(&var) || !seen.insert(var) {
+            if kept.contains(&var) || !seen.insert(var) {
                 continue;
             }
             let Some(site) = self.variable(var).map(SsaVariable::def_site) else {
@@ -1802,7 +1858,9 @@ impl<T: Target> SsaFunction<T> {
     /// one operand, typed apart from it by what it joined before. Left as it
     /// was, its uses refuse the source as a value of another type, and the
     /// phi stays a copy of what it is. Integers of two widths are a join that
-    /// extends its operand, and keep their types.
+    /// extends its operand, and keep their types. So does a truth value and
+    /// an integer of its storage width: they differ in what they hold (0 or 1
+    /// against any byte), not in a sign.
     fn take_sign_of(&mut self, phi: SsaVarId, source: SsaVarId) {
         let (Some(phi_type), Some(source_type)) = (
             self.variable(phi)
@@ -1815,8 +1873,10 @@ impl<T: Target> SsaFunction<T> {
         if phi_type != source_type
             && T::is_integer(&phi_type)
             && T::is_integer(&source_type)
-            && T::operand_width(&phi_type).is_some()
-            && T::operand_width(&phi_type) == T::operand_width(&source_type)
+            && !T::is_boolean(&phi_type)
+            && !T::is_boolean(&source_type)
+            && T::bit_width(&phi_type).is_some()
+            && T::bit_width(&phi_type) == T::bit_width(&source_type)
             && let Some(variable) = self.variable_mut(phi)
         {
             variable.set_type(source_type);
@@ -1861,31 +1921,23 @@ impl<T: Target> SsaFunction<T> {
     pub fn eliminate_trivial_phis(&mut self, options: &TrivialPhiOptions) -> (usize, bool) {
         let mut total_eliminated: usize = 0;
         let mut changed = false;
-        let block_count = self.blocks.len();
 
-        // Precompute reachability data if in reachable mode. Build the full
-        // predecessor relation in one O(V+E) pass instead of calling
-        // `block_predecessors` per block (which is O(V) each → O(V²)).
-        let reachable_preds: Option<BTreeMap<usize, BitSet>> = options.reachable.map(|reachable| {
-            let all_preds = SsaCfg::from_ssa(self).to_predecessor_sets();
-            let mut map = BTreeMap::new();
-            for block in self.blocks.iter() {
-                let block_idx = block.id();
-                if !reachable.contains(block_idx) {
-                    continue;
-                }
-                let mut preds = BitSet::new(block_count);
-                if let Some(plist) = all_preds.get(block_idx) {
-                    for &p in plist {
-                        if reachable.contains(p) {
-                            preds.insert(p);
-                        }
-                    }
-                }
-                map.insert(block_idx, preds);
-            }
-            map
-        });
+        // In reachable mode, every block's predecessors, held once as the
+        // graph's sorted rows and asked by search with the reachable set: a set
+        // per block as wide as the function cost the square of its block count.
+        let reachable_preds: Option<(Vec<Vec<usize>>, &BitSet)> = options
+            .reachable
+            .map(|reachable| (SsaCfg::from_ssa(self).to_predecessor_sets(), reachable));
+        // Whether `pred` is a reachable predecessor of the reachable `block`.
+        let reachable_pred = |block: usize, pred: usize| {
+            reachable_preds.as_ref().is_some_and(|(preds, reachable)| {
+                reachable.contains(block)
+                    && reachable.contains(pred)
+                    && preds
+                        .get(block)
+                        .is_some_and(|row| row.binary_search(&pred).is_ok())
+            })
+        };
 
         let var_def_block: Option<BTreeMap<SsaVarId, usize>> = options.reachable.map(|_| {
             let mut map = BTreeMap::new();
@@ -1905,8 +1957,9 @@ impl<T: Target> SsaFunction<T> {
 
             for block in self.blocks.iter() {
                 let block_idx = block.id();
-                let block_reachable_preds =
-                    reachable_preds.as_ref().and_then(|rp| rp.get(&block_idx));
+                let in_reachable_mode = options
+                    .reachable
+                    .is_some_and(|reachable| reachable.contains(block_idx));
 
                 for phi in block.phi_nodes() {
                     let result = phi.result();
@@ -1936,16 +1989,11 @@ impl<T: Target> SsaFunction<T> {
 
                     // Reachable-only second pass: filter out operands from
                     // unreachable predecessors and check triviality again
-                    if matches!(sources, SoleSource::Many)
-                        && let Some(rpreds) = block_reachable_preds
-                    {
+                    if matches!(sources, SoleSource::Many) && in_reachable_mode {
                         let reachable_sources = SoleSource::of(
                             phi.operands()
                                 .iter()
-                                .filter(|op| {
-                                    let pred = op.predecessor();
-                                    pred < block_count && rpreds.contains(pred)
-                                })
+                                .filter(|op| reachable_pred(block_idx, op.predecessor()))
                                 .map(PhiOperand::value),
                             result,
                         );
@@ -1962,10 +2010,10 @@ impl<T: Target> SsaFunction<T> {
                                 trivial_phis.push((result, source));
                             }
                         } else if matches!(reachable_sources, SoleSource::None)
-                            && phi.operands().iter().any(|op| {
-                                let pred = op.predecessor();
-                                pred < block_count && rpreds.contains(pred)
-                            })
+                            && phi
+                                .operands()
+                                .iter()
+                                .any(|op| reachable_pred(block_idx, op.predecessor()))
                         {
                             trivial_phis.push((result, result));
                         }
@@ -1981,12 +2029,7 @@ impl<T: Target> SsaFunction<T> {
             // its cycle carries, which is no other phi.
             let cycles: BTreeMap<SsaVarId, SsaVarId> = self
                 .redundant_phi_cycles(|block_idx, operand| {
-                    reachable_preds.as_ref().is_none_or(|preds| {
-                        preds.get(&block_idx).is_some_and(|preds| {
-                            let pred = operand.predecessor();
-                            pred < block_count && preds.contains(pred)
-                        })
-                    })
+                    reachable_preds.is_none() || reachable_pred(block_idx, operand.predecessor())
                 })
                 .into_iter()
                 .collect();
@@ -2010,22 +2053,14 @@ impl<T: Target> SsaFunction<T> {
             let bound = self.var_id_bound();
 
             if options.reachable.is_none() {
-                // Repair mode: resolve chains among trivial phis.
-                let trivial_map: BTreeMap<SsaVarId, SsaVarId> =
-                    trivial_phis.iter().copied().collect();
+                // Repair mode: resolve chains among trivial phis, each once
+                // ([`resolve_chains`]); a phi on a cycle of them keeps its
+                // source.
+                let resolved = resolve_chains(&trivial_phis);
                 for entry in &mut trivial_phis {
-                    if entry.0 == entry.1 {
-                        continue;
+                    if let Some(&end) = resolved.get(&entry.0) {
+                        entry.1 = end;
                     }
-                    let mut current = entry.1;
-                    let mut visited = BTreeSet::new();
-                    while let Some(&next) = trivial_map.get(&current) {
-                        if next == current || !visited.insert(current) {
-                            break;
-                        }
-                        current = next;
-                    }
-                    entry.1 = current;
                 }
 
                 // Replace instruction uses through the checked path and only
@@ -2154,37 +2189,21 @@ impl<T: Target> SsaFunction<T> {
                 // map back-to-front reproduces that exactly - when an entry is
                 // resolved every later entry is already final, and earlier ones
                 // must not be followed.
-                let resolved = {
-                    // Every substitution target must be a variable that survives
-                    // this round. Composing back-to-front only resolves a source
-                    // through entries already inserted, so a chain
-                    // `p1 -> p2 -> x` can leave `p1 -> p2` while `p2` is retired
-                    // in the same round - the rewrite then points uses of `p1` at
-                    // `p2`, which is deleted moments later, and those uses are
-                    // stranded on a variable nothing defines. Walk each chain to
-                    // its end instead, exactly as the repair branch above does.
-                    let direct: BTreeMap<SsaVarId, SsaVarId> = trivial_phis
-                        .iter()
-                        .filter(|(result, source)| result != source)
-                        .copied()
-                        .collect();
-                    let mut resolved: BTreeMap<SsaVarId, SsaVarId> = BTreeMap::new();
-                    for (result, source) in &direct {
-                        let mut current = *source;
-                        let mut visited: BTreeSet<SsaVarId> = BTreeSet::new();
-                        visited.insert(*result);
-                        while let Some(&next) = direct.get(&current) {
-                            if !visited.insert(current) {
-                                break;
-                            }
-                            current = next;
-                        }
-                        if current != *result {
-                            resolved.insert(*result, current);
-                        }
-                    }
-                    resolved
-                };
+                // Every substitution target must be a variable that survives
+                // this round: each chain is walked to its end, once for every
+                // phi on it ([`resolve_chains`]), so a chain `p1 -> p2 -> x`
+                // sends `p1` to `x`, not to `p2`, which is retired in the same
+                // round. A phi whose chain comes back to it has no other value
+                // to be rewritten to, and is left out.
+                let direct: Vec<(SsaVarId, SsaVarId)> = trivial_phis
+                    .iter()
+                    .filter(|(result, source)| result != source)
+                    .copied()
+                    .collect();
+                let resolved: BTreeMap<SsaVarId, SsaVarId> = resolve_chains(&direct)
+                    .into_iter()
+                    .filter(|(result, end)| result != end)
+                    .collect();
                 if !resolved.is_empty() {
                     for block in self.blocks.iter_mut() {
                         for instr in block.instructions_mut() {
@@ -2318,9 +2337,12 @@ impl<T: Target> SsaFunction<T> {
     pub fn eliminate_dead_phis(&mut self) -> bool {
         let bound = self.var_id_bound();
         let mut all_phi_results = VarSet::new(bound);
-        for block in self.blocks.iter() {
-            for phi in block.phi_nodes() {
+        // Where each phi stands, so liveness reaches a phi from its result.
+        let mut phi_at: BTreeMap<SsaVarId, (usize, usize)> = BTreeMap::new();
+        for (block_idx, block) in self.blocks.iter().enumerate() {
+            for (phi_idx, phi) in block.phi_nodes().iter().enumerate() {
                 all_phi_results.insert(phi.result());
+                phi_at.insert(phi.result(), (block_idx, phi_idx));
             }
         }
 
@@ -2334,12 +2356,14 @@ impl<T: Target> SsaFunction<T> {
 
         // Phase 1: Mark phis as live if used by any non-phi instruction
         let mut live_phis = VarSet::new(bound);
+        // The phis made live whose operands are still to be read.
+        let mut pending: Vec<SsaVarId> = Vec::new();
         for block in self.blocks.iter() {
             for instr in block.instructions() {
                 // Direct SSA uses
                 instr.for_each_use(|u| {
-                    if all_phi_results.contains(u) {
-                        live_phis.insert(u);
+                    if all_phi_results.contains(u) && live_phis.insert(u) {
+                        pending.push(u);
                     }
                 });
 
@@ -2354,7 +2378,9 @@ impl<T: Target> SsaFunction<T> {
                             .get(&origin)
                         {
                             for &phi_result in phi_results {
-                                live_phis.insert(phi_result);
+                                if live_phis.insert(phi_result) {
+                                    pending.push(phi_result);
+                                }
                             }
                         }
                     }
@@ -2365,7 +2391,9 @@ impl<T: Target> SsaFunction<T> {
                             .get(&origin)
                         {
                             for &phi_result in phi_results {
-                                live_phis.insert(phi_result);
+                                if live_phis.insert(phi_result) {
+                                    pending.push(phi_result);
+                                }
                             }
                         }
                     }
@@ -2374,20 +2402,21 @@ impl<T: Target> SsaFunction<T> {
             }
         }
 
-        // Phase 2: Propagate liveness through phi operands
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for block in self.blocks.iter() {
-                for phi in block.phi_nodes() {
-                    if live_phis.contains(phi.result()) {
-                        for op in phi.operands() {
-                            let value = op.value();
-                            if all_phi_results.contains(value) && live_phis.insert(value) {
-                                changed = true;
-                            }
-                        }
-                    }
+        // Phase 2: Propagate liveness through phi operands, each live phi's
+        // operands read once. A sweep of the blocks in order until nothing
+        // changed made one more phi of a chain live per sweep where the chain
+        // runs against the order: the square of the chain.
+        while let Some(result) = pending.pop() {
+            let Some(phi) = phi_at
+                .get(&result)
+                .and_then(|(block_idx, phi_idx)| self.blocks.get(*block_idx)?.phi(*phi_idx))
+            else {
+                continue;
+            };
+            for op in phi.operands() {
+                let value = op.value();
+                if all_phi_results.contains(value) && live_phis.insert(value) {
+                    pending.push(value);
                 }
             }
         }
@@ -2448,7 +2477,7 @@ impl<T: Target> SsaFunction<T> {
         let mut max_local_idx: Option<u16> = None;
 
         // From variables
-        for var in &self.variables {
+        for var in self.variables.iter() {
             if let VariableOrigin::Local(idx) = var.origin() {
                 max_local_idx = Some(max_local_idx.map_or(idx, |cur| cur.max(idx)));
             }
@@ -2478,7 +2507,7 @@ impl<T: Target> SsaFunction<T> {
         }
 
         let needed = max_local_idx.map_or(0, |idx| (idx as usize).saturating_add(1));
-        self.num_locals = needed.max(self.original_num_locals);
+        *self.num_locals = needed.max(self.original_num_locals.held());
     }
 
     /// Shrinks a candidate removal set until nothing it removes is still read.
@@ -2888,7 +2917,7 @@ impl<T: Target> Cleanup<T> for SsaFunction<T> {
         // `collect_read_variables`.
         if !stripped.is_empty() {
             let still_read = self.collect_read_variables();
-            for var in &mut self.variables {
+            for var in self.variables.iter_mut() {
                 let site = var.def_site();
                 let Some(old_instr) = site.index() else {
                     continue;
@@ -2915,7 +2944,7 @@ impl<T: Target> Cleanup<T> for SsaFunction<T> {
         // Validate remaining DefSites are in-bounds. Catches stale DefSites
         // that existed before strip_nops was called (e.g., from passes that
         // modified instructions without updating DefSites).
-        for var in &mut self.variables {
+        for var in self.variables.iter_mut() {
             let site = var.def_site();
             if let Some(instr_idx) = site.index() {
                 let out_of_bounds = match self.blocks.get(site.block()) {
@@ -2935,11 +2964,50 @@ mod tests {
     use super::*;
     use crate::{
         ir::{
-            CallData, Callee, block::SsaBlock, exception::BlockRange, instruction::SsaInstruction,
-            phi::PhiNode,
+            CallData, Callee,
+            block::SsaBlock,
+            exception::BlockRange,
+            instruction::SsaInstruction,
+            phi::{PhiNode, PhiOperand},
         },
-        testing::{MockTarget, MockType},
+        testing::{MockTarget, MockType, memory_effect_fixture},
     };
+
+    /// **Recomputing use lists that already say what the blocks do writes
+    /// nothing.** An editor session that needs the use index recomputes it
+    /// on its first replacement; over exact lists that leaves the function in
+    /// its state, sharing what a snapshot holds, and over stale lists it
+    /// writes the lists the blocks state.
+    #[test]
+    fn recomputing_exact_uses_writes_nothing() {
+        let mut ssa = memory_effect_fixture();
+        ssa.recompute_uses();
+        let exact = ssa.state();
+        ssa.recompute_uses();
+        assert_eq!(ssa.state(), exact, "exact lists are left alone");
+
+        let read = ssa
+            .variables()
+            .iter()
+            .position(|variable| !variable.uses().is_empty())
+            .unwrap_or_default();
+        let listed = ssa
+            .variables()
+            .get(read)
+            .map(|variable| variable.uses().to_vec());
+        if let Some(variable) = ssa.variables_mut().get_mut(read) {
+            variable.clear_uses();
+        }
+        let stale = ssa.state();
+        ssa.recompute_uses();
+        assert_ne!(ssa.state(), stale, "stale lists are written");
+        assert_eq!(
+            ssa.variables()
+                .get(read)
+                .map(|variable| variable.uses().to_vec()),
+            listed
+        );
+    }
 
     /// A machine state naming a view of a value reads the value once the
     /// view is retired: as it is where the view is as wide, extended where
@@ -3471,6 +3539,65 @@ mod tests {
         }
     }
 
+    /// **Liveness reaches every phi of a chain in one call, whatever the
+    /// block order.** Two chains run through blocks `1..=6`, each block's phi
+    /// reading the one in the block before it: `x` is returned at the end,
+    /// `y` is read by nothing. Every `x` stays and every `y` goes, though each
+    /// `x` is made live by the one in the block after it.
+    #[test]
+    fn dead_phis_are_found_along_a_chain_against_the_block_order() {
+        const LAST: usize = 6;
+        let mut ssa = SsaFunction::<MockTarget>::new(1, 0);
+        let seed = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::LoadArg {
+            dest: seed,
+            arg_index: 0,
+        }));
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(entry);
+        let (mut x, mut y) = (seed, seed);
+        let mut live = Vec::new();
+        for block_idx in 1..=LAST {
+            let mut block = SsaBlock::new(block_idx);
+            let previous = block_idx.saturating_sub(1);
+            for (chain, slot) in [(x, &mut x), (y, &mut y)] {
+                let result = ssa.create_variable(
+                    VariableOrigin::Phi,
+                    0,
+                    DefSite::phi(block_idx),
+                    MockType::I32,
+                );
+                let mut phi = PhiNode::new(result, VariableOrigin::Phi);
+                phi.add_operand(PhiOperand::new(chain, previous));
+                block.add_phi(phi);
+                *slot = result;
+            }
+            live.push(x);
+            block.add_instruction(SsaInstruction::synthetic(if block_idx < LAST {
+                SsaOp::Jump {
+                    target: block_idx.saturating_add(1),
+                }
+            } else {
+                SsaOp::returns(Some(x))
+            }));
+            ssa.add_block(block);
+        }
+        ssa.recompute_uses();
+
+        assert!(ssa.eliminate_dead_phis(), "the `y` chain is dead");
+        let kept: Vec<SsaVarId> = ssa
+            .iter_blocks()
+            .flat_map(|(_, block)| block.phi_nodes().iter().map(PhiNode::result))
+            .collect();
+        assert_eq!(kept, live, "every `x`, and no `y`");
+    }
+
     /// Removing a dead phi must not shift the variable rows below it out of
     /// index alignment.
     #[test]
@@ -3802,6 +3929,49 @@ mod tests {
         let (eliminated, copied, _, q, w) = run(MockType::U64);
         assert_eq!(eliminated, 0, "a wider join stays");
         assert_eq!(copied, Some(SsaOp::Copy { dest: w, src: q }));
+    }
+
+    /// **A truth value is not a sign of the integer it is stored as.** A
+    /// trivial phi typed as a truth value over a one-bit integer of the same
+    /// width differs from it in what it holds, not in a sign, so it keeps its
+    /// type and stays.
+    #[test]
+    fn a_trivial_truth_value_phi_keeps_its_type_over_an_integer_of_its_width() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 0);
+        let z = ssa.create_variable(
+            VariableOrigin::Local(0),
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I1,
+        );
+        let q = ssa.create_variable(VariableOrigin::Local(0), 1, DefSite::phi(1), MockType::Bool);
+        let w = ssa.create_variable(
+            VariableOrigin::Local(1),
+            0,
+            DefSite::instruction(1, 0),
+            MockType::Bool,
+        );
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: z,
+            value: ConstValue::I8(0),
+        }));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+        let mut b1 = SsaBlock::new(1);
+        let mut phi = PhiNode::new(q, VariableOrigin::Local(0));
+        phi.add_operand(PhiOperand::new(z, 0));
+        b1.add_phi(phi);
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::Copy { dest: w, src: q }));
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(w))));
+        ssa.add_block(b1);
+        ssa.recompute_uses();
+        let (eliminated, _) = ssa.eliminate_trivial_phis(&TrivialPhiOptions { reachable: None });
+        assert_eq!(eliminated, 0, "{ssa}");
+        assert_eq!(
+            ssa.variable(q).map(|variable| *variable.var_type()),
+            Some(MockType::Bool)
+        );
     }
 
     /// An operand on a live incoming edge must survive pruning even when its

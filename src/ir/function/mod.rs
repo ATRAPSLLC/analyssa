@@ -81,24 +81,28 @@ pub use builder::{
 pub use construct::{ConstructionReport, EntryRule, SsaConstructOptions};
 pub use editor::{
     CheckedReplaceResult, ReplacementSkipReason, SkippedReplacement, SsaEditOptions, SsaEditReport,
-    SsaEditScope, SsaEditor, SsaRollbackPolicy,
+    SsaEditScope, SsaEditor,
 };
 pub use groups::RenameGroups;
 pub use kind::FunctionKind;
 pub use machine::{MachinePoint, MachineStates, StatedRegister, Widening};
 pub use queries::{
-    AddressTakenSlots, ExceptionalWeb, MethodPurity, RecordedDefinition, ReturnInfo, StorageSlots,
+    AddressTakenSlots, ChainRoots, ExceptionalWeb, MethodPurity, MisplacedDefinition,
+    RecordedDefinition, ReturnInfo, Roots, StorageSlots,
 };
 pub use rebuild::RebuildReport;
 pub use refutations::{Again, Fingerprint, Refutation, Refutations, Unsettled};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-pub use transforms::{CopyPropagationResult, TrivialPhiOptions};
+pub use transforms::{CopyPropagationResult, Released, TrivialPhiOptions};
 pub use update::{Reconstruction, ValueUpdate};
 
+pub use crate::ir::stamps::{FunctionState, Kept, Stamp};
 use crate::{
-    Error, Result,
+    Result,
     analysis::{
+        address::AddressForms,
+        bits::KeptBits,
         pointsto::SolvedPointsTo,
         verifier::{SsaVerifier, VerifierError, VerifyLevel},
     },
@@ -110,6 +114,7 @@ use crate::{
         instruction::{InstrId, SsaInstruction},
         ops::{SsaOp, convert::ConversionIntent},
         phi::{PhiNode, PhiOperand},
+        stamps::Stamped,
         variable::{
             DefSite, FunctionVarAllocator, SsaVarId, SsaVariable, VariableOrigin, VariableRole,
         },
@@ -360,6 +365,39 @@ mod map_as_pairs {
     }
 }
 
+/// [`map_as_pairs`] for a map a function holds as one of its stamped parts.
+#[cfg(feature = "serde")]
+mod stamped_pairs {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::ir::stamps::Stamped;
+
+    /// Writes the map as a sequence of `(key, value)` pairs.
+    pub fn serialize<K, V, S>(
+        map: &Stamped<BTreeMap<K, V>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        K: Serialize,
+        V: Serialize,
+        S: Serializer,
+    {
+        super::map_as_pairs::serialize(map.part(), serializer)
+    }
+
+    /// Rebuilds the map from a sequence of `(key, value)` pairs.
+    pub fn deserialize<'de, K, V, D>(deserializer: D) -> Result<Stamped<BTreeMap<K, V>>, D::Error>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        super::map_as_pairs::deserialize(deserializer).map(Stamped::new)
+    }
+}
+
 /// A complete method in SSA (Static Single Assignment) form.
 ///
 /// The top-level container holding all SSA state for a single method:
@@ -404,31 +442,31 @@ mod map_as_pairs {
 pub struct SsaFunction<T: Target> {
     /// Basic blocks, indexed by block ID (0..block_count()-1).
     /// Maintained as a dense vector; blocks can be removed by `canonicalize`.
-    blocks: BlockList<T>,
+    blocks: Stamped<BlockList<T>>,
 
     /// All SSA variables, densely indexed by `SsaVarId` (0..len()).
     ///
     /// Invariant: `variables[i].id().index() == i` for all entries.
     /// Maintained by `create_variable()` (dense allocation) and
     /// `compact_variables()` / `reindex_variables()` (post-removal repair).
-    variables: Vec<SsaVariable<T>>,
+    variables: Stamped<Vec<SsaVariable<T>>>,
 
     /// Per-function allocator producing dense sequential variable IDs.
-    var_allocator: FunctionVarAllocator,
+    var_allocator: Stamped<FunctionVarAllocator>,
 
     /// Per-function allocator producing instruction identities.
     ///
     /// Counts up and never reissues, so an id names at most one instruction
     /// over the function's whole life. See [`InstrId`].
     #[cfg_attr(feature = "serde", serde(default))]
-    instr_allocator: FunctionInstrAllocator,
+    instr_allocator: Stamped<FunctionInstrAllocator>,
 
     /// What the host knows about this function as a whole.
     ///
     /// Cloned, rolled back and serialized with it, which is what distinguishes
     /// it from a table the host keeps beside the function.
     #[cfg_attr(feature = "serde", serde(default))]
-    facts: T::FunctionFacts,
+    facts: Stamped<T::FunctionFacts>,
 
     /// Where a duplicated instruction came from, keyed by the copy's identity.
     ///
@@ -438,22 +476,22 @@ pub struct SsaFunction<T: Target> {
     /// against an empty map here. Keyed by identity, so nothing in it goes
     /// stale when instructions move; entries for retired ids are dropped by
     /// [`Self::assign_instr_ids`].
-    #[cfg_attr(feature = "serde", serde(default, with = "map_as_pairs"))]
-    instr_provenance: BTreeMap<InstrId, InstrId>,
+    #[cfg_attr(feature = "serde", serde(default, with = "stamped_pairs"))]
+    instr_provenance: Stamped<BTreeMap<InstrId, InstrId>>,
 
     /// What the function's machine registers hold where execution crosses a
     /// boundary its SSA does not state ([`MachineStates`]): kept current
     /// through every edit, and keeping nothing alive.
     #[cfg_attr(feature = "serde", serde(default))]
-    machine: MachineStates,
+    machine: Stamped<MachineStates>,
 
     /// Maps each [`VariableOrigin`] to its SSA variable IDs, ordered by version.
     ///
     /// Enables O(1) lookup of all versions of a given origin (e.g., all
     /// SSA versions of `Local(3)`). Populated by `create_variable()` and
     /// rebuilt by `rebuild_origin_versions()` after compaction.
-    #[cfg_attr(feature = "serde", serde(with = "map_as_pairs"))]
-    origin_versions: BTreeMap<VariableOrigin, Vec<SsaVarId>>,
+    #[cfg_attr(feature = "serde", serde(with = "stamped_pairs"))]
+    origin_versions: Stamped<BTreeMap<VariableOrigin, Vec<SsaVarId>>>,
 
     /// Maps each variable origin to its canonical type.
     ///
@@ -461,34 +499,34 @@ pub struct SsaFunction<T: Target> {
     /// inference. Read through [`origin_type`](Self::origin_type), and by
     /// [`derive_variable_for_origin`](Self::derive_variable_for_origin), so new
     /// versions inherit the correct type. First registration wins.
-    #[cfg_attr(feature = "serde", serde(with = "map_as_pairs"))]
-    origin_types: BTreeMap<VariableOrigin, T::Type>,
+    #[cfg_attr(feature = "serde", serde(with = "stamped_pairs"))]
+    origin_types: Stamped<BTreeMap<VariableOrigin, T::Type>>,
 
     /// Number of method arguments (including `this` for instance methods).
-    num_args: usize,
+    num_args: Stamped<usize>,
 
     /// Number of local variables declared in the current SSA state.
     /// May be larger than `original_num_locals` if passes create temporaries.
-    num_locals: usize,
+    num_locals: Stamped<usize>,
 
     /// Number of local variables in the original method signature.
     /// Used as a floor for `shrink_num_locals()` since these locals
     /// have default-initialization semantics.
-    original_num_locals: usize,
+    original_num_locals: Stamped<usize>,
 
     /// Original local variable types from the method signature.
     ///
     /// Preserved during SSA construction so code generation can emit correct
     /// type information in the output assembly. Set via
     /// [`set_original_local_types`](Self::set_original_local_types).
-    original_local_types: Option<Vec<T::LocalSignature>>,
+    original_local_types: Stamped<Option<Vec<T::LocalSignature>>>,
 
     /// Exception handlers preserved from the original method body.
     ///
     /// Each handler stores both original IL offsets and SSA block index
     /// ranges. Remapped during canonicalization; used during code generation
     /// to emit correct exception handler metadata.
-    exception_handlers: Vec<SsaExceptionHandler<T>>,
+    exception_handlers: Stamped<Vec<SsaExceptionHandler<T>>>,
 
     /// Per-variable rename group IDs, indexed by `SsaVarId::index()`.
     ///
@@ -502,29 +540,22 @@ pub struct SsaFunction<T: Target> {
     /// - Stack temp at depth D → group `num_args + num_locals + D`
     /// - Orphan/pass-created → auto-incrementing from max group + 1
     /// - `u32::MAX` means no group assigned
-    rename_groups: RenameGroups,
+    rename_groups: Stamped<RenameGroups>,
 
     /// Function kind: normal, interrupt handler, etc.
     ///
     /// Defaults to [`FunctionKind::Normal`]. Set during SSA construction by
     /// frontends that need to mark functions as interrupt service routines.
-    kind: FunctionKind,
+    kind: Stamped<FunctionKind>,
 
     /// Whether a checked edit has mutated this function since the flag was last
     /// taken.
     ///
-    /// [`Self::edit`] sets this the moment an edit session reports a change,
-    /// *before* boundary repair can fail. A session running under
-    /// [`SsaRollbackPolicy::Never`]
-    /// leaves its edits applied when repair fails, so the caller's own
-    /// "did anything change" return cannot be trusted to say so - and a pass
-    /// group that believes nothing changed skips both verification and
-    /// rollback. Consumers read this instead of trusting that return; see
-    /// [`Self::take_edit_dirty`].
-    ///
-    /// A rollback replaces the whole function with its pre-edit clone, which
-    /// restores this to whatever it was before the edit, so a restored failure
-    /// correctly reports clean.
+    /// [`Self::edit`] sets this when a session it keeps changed the function,
+    /// so a pass that changed it and reports otherwise does not skip the
+    /// verification and repair a pass group gives a changed function: the
+    /// group reads this alongside the pass's report ([`Self::take_edit_dirty`]).
+    /// A session that is undone restores the function and this flag with it.
     edit_dirty: bool,
 
     /// Where every variable has moved since [`Self::reset_variable_remap`], or
@@ -541,22 +572,6 @@ pub struct SsaFunction<T: Target> {
     /// been through a round trip has no edits behind it.
     #[cfg_attr(feature = "serde", serde(skip))]
     variable_remap: VariableRemap,
-
-    /// Why the last edit session that failed without restoring the function
-    /// failed, until [`Self::take_edit_failure`] takes it.
-    ///
-    /// A session under [`SsaRollbackPolicy::Never`] that fails after mutating
-    /// leaves those edits in place: moved instructions, a phi still naming a
-    /// predecessor it no longer has, whatever the closure had done when the
-    /// step failed. Nothing about that is guaranteed to fail verification - a
-    /// phi reading a slot's entry value where the edit had a constant reach it
-    /// is well-formed - so a pass that reports the change "so it is verified"
-    /// can keep a miscompile. The code that runs a pass reads this and
-    /// fails the pass, and the transaction around it restores the function.
-    ///
-    /// Not serialized, for the same reason as `variable_remap`.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    edit_failure: Option<String>,
 
     /// The searches passes ran over this function to a refutation, so a later
     /// run answers them without searching again while what they read stands
@@ -575,11 +590,38 @@ pub struct SsaFunction<T: Target> {
     /// the same reason.
     #[cfg_attr(feature = "serde", serde(skip))]
     points_to: SolvedPointsTo,
+
+    /// The addresses the function's values were normalized to as of the
+    /// state they were read in ([`AddressForms`]), so a question asked again
+    /// is not walked again.
+    ///
+    /// A cache of answers like [`Self::refutations`], and not serialized for
+    /// the same reason.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    address_forms: AddressForms,
+
+    /// The bits known of the function's values from its own definitions, as
+    /// of the state they were read in ([`KeptBits`]).
+    ///
+    /// A cache of answers like [`Self::refutations`], and not serialized for
+    /// the same reason.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    kept_bits: KeptBits,
+
+    /// The roots of its values' chains of conversions, as of the state they
+    /// were read in ([`Roots`]).
+    ///
+    /// A cache of answers like [`Self::refutations`], and not serialized for
+    /// the same reason.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    roots: Roots,
 }
 
-/// The function as it reads: every field but its [`Refutations`] and its
-/// [`SolvedPointsTo`], which are caches of answers about it and differ with
-/// how often a pass asked, not with what the function is. A rendering is what a host compares to tell whether
+/// The function as it reads: every field but its [`Refutations`], its
+/// [`SolvedPointsTo`], its [`AddressForms`], its [`KeptBits`] and its
+/// [`Roots`], which are caches of answers
+/// about it and differ with how often a pass asked, not with what the
+/// function is. A rendering is what a host compares to tell whether
 /// a function changed.
 impl<T: Target + fmt::Debug> fmt::Debug for SsaFunction<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -602,9 +644,11 @@ impl<T: Target + fmt::Debug> fmt::Debug for SsaFunction<T> {
             kind,
             edit_dirty,
             variable_remap,
-            edit_failure,
             refutations: _,
             points_to: _,
+            address_forms: _,
+            kept_bits: _,
+            roots: _,
         } = self;
         f.debug_struct("SsaFunction")
             .field("blocks", blocks)
@@ -625,7 +669,6 @@ impl<T: Target + fmt::Debug> fmt::Debug for SsaFunction<T> {
             .field("kind", kind)
             .field("edit_dirty", edit_dirty)
             .field("variable_remap", variable_remap)
-            .field("edit_failure", edit_failure)
             .finish()
     }
 }
@@ -651,9 +694,11 @@ impl<T: Target> Clone for SsaFunction<T> {
             kind,
             edit_dirty,
             variable_remap,
-            edit_failure,
             refutations,
             points_to,
+            address_forms,
+            kept_bits,
+            roots,
         } = self;
         Self {
             blocks: blocks.clone(),
@@ -674,9 +719,11 @@ impl<T: Target> Clone for SsaFunction<T> {
             kind: *kind,
             edit_dirty: *edit_dirty,
             variable_remap: variable_remap.clone(),
-            edit_failure: edit_failure.clone(),
             refutations: refutations.clone(),
             points_to: points_to.clone(),
+            address_forms: address_forms.clone(),
+            kept_bits: kept_bits.clone(),
+            roots: roots.clone(),
         }
     }
 
@@ -686,7 +733,9 @@ impl<T: Target> Clone for SsaFunction<T> {
     /// (`*self = source.clone()`), which frees and reallocates every `Vec` and
     /// `BTreeMap` on every call. Callers that snapshot repeatedly into the same
     /// buffer - the optimization pipeline's per-pass-group rollback point being
-    /// the motivating one - reuse capacity instead.
+    /// the motivating one - reuse capacity instead. The bulk of a function, its
+    /// blocks' instructions and phis and its variables' uses, is shared with
+    /// the snapshot rather than copied until one of them writes it.
     ///
     /// The exhaustive destructure is deliberate: adding a field to
     /// [`SsaFunction`] makes this fail to compile rather than silently
@@ -712,9 +761,11 @@ impl<T: Target> Clone for SsaFunction<T> {
             kind,
             edit_dirty,
             variable_remap,
-            edit_failure,
             refutations,
             points_to,
+            address_forms,
+            kept_bits,
+            roots,
         } = source;
         self.blocks.clone_from(blocks);
         self.variables.clone_from(variables);
@@ -733,9 +784,11 @@ impl<T: Target> Clone for SsaFunction<T> {
         self.kind = *kind;
         self.edit_dirty = *edit_dirty;
         self.variable_remap.clone_from(variable_remap);
-        self.edit_failure.clone_from(edit_failure);
         self.refutations.clone_from(refutations);
         self.points_to.clone_from(points_to);
+        self.address_forms.clone_from(address_forms);
+        self.kept_bits.clone_from(kept_bits);
+        self.roots.clone_from(roots);
         self.machine.clone_from(machine);
     }
 }
@@ -754,27 +807,29 @@ impl<T: Target> SsaFunction<T> {
     #[must_use]
     pub fn new(num_args: usize, num_locals: usize) -> Self {
         Self {
-            blocks: BlockList::new(),
-            variables: Vec::new(),
-            var_allocator: FunctionVarAllocator::new(),
-            instr_allocator: FunctionInstrAllocator::new(),
-            instr_provenance: BTreeMap::new(),
-            machine: MachineStates::default(),
-            facts: T::FunctionFacts::default(),
-            origin_versions: BTreeMap::new(),
-            origin_types: BTreeMap::new(),
-            num_args,
-            num_locals,
-            original_num_locals: num_locals,
+            blocks: Stamped::new(BlockList::new()),
+            variables: Stamped::new(Vec::new()),
+            var_allocator: Stamped::new(FunctionVarAllocator::new()),
+            instr_allocator: Stamped::new(FunctionInstrAllocator::new()),
+            instr_provenance: Stamped::new(BTreeMap::new()),
+            machine: Stamped::new(MachineStates::default()),
+            facts: Stamped::new(T::FunctionFacts::default()),
+            origin_versions: Stamped::new(BTreeMap::new()),
+            origin_types: Stamped::new(BTreeMap::new()),
+            num_args: Stamped::new(num_args),
+            num_locals: Stamped::new(num_locals),
+            original_num_locals: Stamped::new(num_locals),
             variable_remap: VariableRemap::default(),
-            original_local_types: None,
-            exception_handlers: Vec::new(),
-            rename_groups: RenameGroups::default(),
-            kind: FunctionKind::Normal,
+            original_local_types: Stamped::new(None),
+            exception_handlers: Stamped::new(Vec::new()),
+            rename_groups: Stamped::new(RenameGroups::default()),
+            kind: Stamped::new(FunctionKind::Normal),
             edit_dirty: false,
-            edit_failure: None,
             refutations: Refutations::default(),
             points_to: SolvedPointsTo::default(),
+            address_forms: AddressForms::default(),
+            kept_bits: KeptBits::default(),
+            roots: Roots::default(),
         }
     }
 
@@ -798,27 +853,29 @@ impl<T: Target> SsaFunction<T> {
         var_capacity: usize,
     ) -> Self {
         Self {
-            blocks: BlockList::with_capacity(block_capacity),
-            variables: Vec::with_capacity(var_capacity),
-            var_allocator: FunctionVarAllocator::new(),
-            instr_allocator: FunctionInstrAllocator::new(),
-            instr_provenance: BTreeMap::new(),
-            machine: MachineStates::default(),
-            facts: T::FunctionFacts::default(),
-            origin_versions: BTreeMap::new(),
-            origin_types: BTreeMap::new(),
-            num_args,
-            num_locals,
-            original_num_locals: num_locals,
+            blocks: Stamped::new(BlockList::with_capacity(block_capacity)),
+            variables: Stamped::new(Vec::with_capacity(var_capacity)),
+            var_allocator: Stamped::new(FunctionVarAllocator::new()),
+            instr_allocator: Stamped::new(FunctionInstrAllocator::new()),
+            instr_provenance: Stamped::new(BTreeMap::new()),
+            machine: Stamped::new(MachineStates::default()),
+            facts: Stamped::new(T::FunctionFacts::default()),
+            origin_versions: Stamped::new(BTreeMap::new()),
+            origin_types: Stamped::new(BTreeMap::new()),
+            num_args: Stamped::new(num_args),
+            num_locals: Stamped::new(num_locals),
+            original_num_locals: Stamped::new(num_locals),
             variable_remap: VariableRemap::default(),
-            original_local_types: None,
-            exception_handlers: Vec::new(),
-            rename_groups: RenameGroups::with_capacity(var_capacity),
-            kind: FunctionKind::Normal,
+            original_local_types: Stamped::new(None),
+            exception_handlers: Stamped::new(Vec::new()),
+            rename_groups: Stamped::new(RenameGroups::with_capacity(var_capacity)),
+            kind: Stamped::new(FunctionKind::Normal),
             edit_dirty: false,
-            edit_failure: None,
             refutations: Refutations::default(),
             points_to: SolvedPointsTo::default(),
+            address_forms: AddressForms::default(),
+            kept_bits: KeptBits::default(),
+            roots: Roots::default(),
         }
     }
 
@@ -1011,7 +1068,7 @@ impl<T: Target> SsaFunction<T> {
     pub fn shrink_to_fit(&mut self) {
         self.blocks.shrink_to_fit();
         self.variables.shrink_to_fit();
-        for variable in &mut self.variables {
+        for variable in self.variables.iter_mut() {
             variable.shrink_to_fit();
         }
         self.rename_groups.shrink_to_fit();
@@ -1044,7 +1101,7 @@ impl<T: Target> SsaFunction<T> {
     /// The count of method arguments, including `this` for instance methods.
     #[must_use]
     pub const fn num_args(&self) -> usize {
-        self.num_args
+        self.num_args.held()
     }
 
     /// Returns the number of local variables.
@@ -1054,7 +1111,7 @@ impl<T: Target> SsaFunction<T> {
     /// The count of local variables declared in the method.
     #[must_use]
     pub const fn num_locals(&self) -> usize {
-        self.num_locals
+        self.num_locals.held()
     }
 
     /// Returns the number of locals from the original method signature.
@@ -1063,7 +1120,7 @@ impl<T: Target> SsaFunction<T> {
     /// since stack temporaries use `Phi` origin instead of inflated local indices.
     #[must_use]
     pub const fn original_num_locals(&self) -> usize {
-        self.original_num_locals
+        self.original_num_locals.held()
     }
 
     /// Sets both the current and original local variable counts.
@@ -1078,8 +1135,8 @@ impl<T: Target> SsaFunction<T> {
     /// * `num_locals` - The current total number of local variables.
     /// * `original_num_locals` - The count from the original method signature.
     pub fn set_num_locals(&mut self, num_locals: usize, original_num_locals: usize) {
-        self.num_locals = num_locals;
-        self.original_num_locals = original_num_locals;
+        *self.num_locals = num_locals;
+        *self.original_num_locals = original_num_locals;
     }
 
     /// Returns the number of blocks.
@@ -1156,7 +1213,7 @@ impl<T: Target> SsaFunction<T> {
                 *max_idx = (*max_idx).max(id.index().saturating_add(1));
             }
         };
-        for v in &self.variables {
+        for v in self.variables.iter() {
             widen(v.id(), &mut max_idx);
         }
         for b in self.blocks.iter() {
@@ -1449,14 +1506,53 @@ impl<T: Target> SsaFunction<T> {
         &self.origin_types
     }
 
+    /// The state the function is in: the stamps of its parts, which every
+    /// write to one of them renews. An analysis that records the state it was
+    /// computed on describes the function while its state is that one, and a
+    /// restore from a snapshot brings the snapshot's state back with its
+    /// contents.
+    #[must_use]
+    pub const fn state(&self) -> FunctionState {
+        FunctionState::of([
+            self.blocks.stamp(),
+            self.variables.stamp(),
+            self.var_allocator.stamp(),
+            self.instr_allocator.stamp(),
+            self.facts.stamp(),
+            self.instr_provenance.stamp(),
+            self.machine.stamp(),
+            self.origin_versions.stamp(),
+            self.origin_types.stamp(),
+            self.num_args.stamp(),
+            self.num_locals.stamp(),
+            self.original_num_locals.stamp(),
+            self.original_local_types.stamp(),
+            self.exception_handlers.stamp(),
+            self.rename_groups.stamp(),
+            self.kind.stamp(),
+        ])
+    }
+
     /// Returns what the host knows about this function.
     #[must_use]
     pub const fn facts(&self) -> &T::FunctionFacts {
-        &self.facts
+        self.facts.part()
+    }
+
+    /// Updates what the host knows about this function with `update`, which
+    /// says whether it changed anything: only a change renews the function's
+    /// state ([`Self::state`]), so recording what the facts already keep is no
+    /// change of the function.
+    ///
+    /// # Returns
+    ///
+    /// What `update` returned.
+    pub fn update_facts(&mut self, update: impl FnOnce(&mut T::FunctionFacts) -> bool) -> bool {
+        self.facts.modify(update)
     }
 
     /// Returns what the host knows about this function, for updating.
-    pub const fn facts_mut(&mut self) -> &mut T::FunctionFacts {
+    pub fn facts_mut(&mut self) -> &mut T::FunctionFacts {
         &mut self.facts
     }
 
@@ -1987,6 +2083,20 @@ impl<T: Target> SsaFunction<T> {
         &self.points_to
     }
 
+    /// The addresses the function's values were normalized to
+    /// ([`AddressForms`]).
+    #[must_use]
+    pub const fn address_forms(&self) -> &AddressForms {
+        &self.address_forms
+    }
+
+    /// The bits known of the function's values from its own definitions
+    /// ([`KeptBits`]).
+    #[must_use]
+    pub const fn kept_bits(&self) -> &KeptBits {
+        &self.kept_bits
+    }
+
     /// Folds one renumbering into the variable record.
     ///
     /// `bound` covers every id the function held before the renumbering;
@@ -2009,7 +2119,7 @@ impl<T: Target> SsaFunction<T> {
         for versions in self.origin_versions.values_mut() {
             versions.clear();
         }
-        for var in &self.variables {
+        for var in self.variables.iter() {
             self.origin_versions
                 .entry(var.origin())
                 .or_default()
@@ -2039,7 +2149,7 @@ impl<T: Target> SsaFunction<T> {
         let mut moved = 0usize;
         let old_groups = mem::take(&mut self.rename_groups);
         let count = self.variables.len();
-        self.var_allocator = FunctionVarAllocator::starting_from(count);
+        *self.var_allocator = FunctionVarAllocator::starting_from(count);
         let mut new_groups = RenameGroups::ungrouped(count);
         for (index, var) in self.variables.iter_mut().enumerate() {
             let old_id = var.id();
@@ -2052,7 +2162,7 @@ impl<T: Target> SsaFunction<T> {
                 var.set_id(new_id);
             }
         }
-        self.rename_groups = new_groups;
+        *self.rename_groups = new_groups;
         let renumbering = IdRenumbering { new_ids, moved };
         self.machine.renumbered(|old| renumbering.survivor(old));
         self.record_renumbering(bound, |current| renumbering.survivor(current));
@@ -2106,7 +2216,7 @@ impl<T: Target> SsaFunction<T> {
     ///
     /// * `types` - The original local variable types from the method signature.
     pub fn set_original_local_types(&mut self, types: Vec<T::LocalSignature>) {
-        self.original_local_types = Some(types);
+        *self.original_local_types = Some(types);
     }
 
     /// Returns the original local variable types if set.
@@ -2128,7 +2238,7 @@ impl<T: Target> SsaFunction<T> {
     ///
     /// * `handlers` - The exception handlers from the original method body.
     pub fn set_exception_handlers(&mut self, handlers: Vec<SsaExceptionHandler<T>>) {
-        self.exception_handlers = handlers;
+        *self.exception_handlers = handlers;
     }
 
     /// Returns the exception handlers for this function.
@@ -2195,6 +2305,27 @@ impl<T: Target> SsaFunction<T> {
         })
     }
 
+    /// Whether code moved from block `from` into block `into` runs under the
+    /// same exception clauses: the two lie in exactly the same parts
+    /// (protected range, handler, filter) of every clause.
+    ///
+    /// A row that may throw is caught where its block lies, so a rewrite that
+    /// has `into` do the work of rows `from` held (a merge of a copy into its
+    /// original) keeps their meaning only then.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The block whose rows would move.
+    /// * `into` - The block that would run them.
+    #[must_use]
+    pub fn shares_regions(&self, from: usize, into: usize) -> bool {
+        self.exception_handlers.iter().all(|handler| {
+            handler
+                .parts()
+                .all(|(_, range)| range.contains(from) == range.contains(into))
+        })
+    }
+
     /// Returns whether this function has any exception handlers.
     ///
     /// # Returns
@@ -2231,17 +2362,15 @@ impl<T: Target> SsaFunction<T> {
     /// The [`FunctionKind`] of this function (defaults to [`FunctionKind::Normal`]).
     #[must_use]
     pub fn kind(&self) -> FunctionKind {
-        self.kind
+        self.kind.held()
     }
 
     /// Returns whether a checked edit has mutated this function, clearing the
     /// flag.
     ///
     /// A pass group must treat a `true` result as "changed" regardless of what
-    /// the pass itself reported: under
-    /// [`SsaRollbackPolicy::Never`]
-    /// a failed boundary repair leaves the edits applied, and a pass that
-    /// returns "unchanged" would otherwise have its damaged IR kept without
+    /// the pass itself reported: a pass that changed the function and returns
+    /// "unchanged" would otherwise have its result kept without
     /// verification.
     pub fn take_edit_dirty(&mut self) -> bool {
         mem::replace(&mut self.edit_dirty, false)
@@ -2252,30 +2381,13 @@ impl<T: Target> SsaFunction<T> {
         self.edit_dirty = true;
     }
 
-    /// Returns why an edit session failed and left its edits applied, if one
-    /// did since the last call, clearing the record.
-    ///
-    /// Whoever runs a pass must fail it when this is `Some`: the function holds
-    /// a half-applied edit, and only a restore from before the pass is known to
-    /// be sound. See the field's documentation for why verification alone does
-    /// not catch it.
-    pub fn take_edit_failure(&mut self) -> Option<String> {
-        self.edit_failure.take()
-    }
-
-    /// Records that an edit session failed with `error` and left its edits
-    /// applied.
-    fn mark_edit_failed(&mut self, error: &Error) {
-        self.edit_failure = Some(error.to_string());
-    }
-
     /// Sets the function kind.
     ///
     /// # Arguments
     ///
     /// * `kind` - The [`FunctionKind`] to assign (e.g., [`FunctionKind::InterruptHandler`]).
     pub fn set_kind(&mut self, kind: FunctionKind) {
-        self.kind = kind;
+        *self.kind = kind;
     }
 
     /// Returns the rename group for a variable.
@@ -2354,7 +2466,7 @@ impl<T: Target> SsaFunction<T> {
     /// Returns `Err` with a description listing the first Unknown-typed
     /// variable that has meaningful uses.
     pub fn validate_types(&self) -> Result<(), String> {
-        for var in &self.variables {
+        for var in self.variables.iter() {
             if !T::is_unknown(var.var_type()) || var.uses().is_empty() {
                 continue;
             }
@@ -2523,7 +2635,9 @@ where
         writeln!(
             f,
             "SSA Function ({}, {} args, {} locals):",
-            self.kind, self.num_args, self.num_locals
+            self.kind.held(),
+            self.num_args.held(),
+            self.num_locals.held()
         )?;
         writeln!(f, "  Variables: {}", self.variables.len())?;
         writeln!(f, "  Blocks: {}", self.blocks.len())?;

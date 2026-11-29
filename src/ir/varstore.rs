@@ -687,6 +687,104 @@ impl<T: Clone> SharedVarMap<T> {
             })
             .chain(self.beyond.iter().map(|(var, entry)| (*var, entry)))
     }
+
+    /// Visits every entry mutably, in ascending id order, copying the page
+    /// table, each page holding an entry and the ordered part where another
+    /// map shares them.
+    pub fn for_each_mut(&mut self, mut visit: impl FnMut(&mut T)) {
+        if self.len == 0 {
+            return;
+        }
+        for page in Arc::make_mut(&mut self.pages).iter_mut().flatten() {
+            for entry in Arc::make_mut(page).iter_mut().flatten() {
+                visit(entry);
+            }
+        }
+        if !self.beyond.is_empty() {
+            for entry in Arc::make_mut(&mut self.beyond).values_mut() {
+                visit(entry);
+            }
+        }
+    }
+
+    /// Whether this map and `other` share every page and their ordered part:
+    /// one is an unwritten copy of the other, and they hold the same entries.
+    #[must_use]
+    pub fn shares(&self, other: &Self) -> bool {
+        self.dense == other.dense
+            && Arc::ptr_eq(&self.pages, &other.pages)
+            && Arc::ptr_eq(&self.beyond, &other.beyond)
+    }
+
+    /// Returns the map holding, for every id this map or `other` holds, the
+    /// entry `combine` gives it, or `None` as soon as `combine` gives none.
+    ///
+    /// `combine` must give an id both maps hold equal that same entry: a page
+    /// both maps still share, and an ordered part they share, is shared by
+    /// the result without being read, so joining a map with a copy of itself
+    /// passes over its page table and makes no page.
+    pub fn union_with(
+        &self,
+        other: &Self,
+        mut combine: impl FnMut(SsaVarId) -> Option<T>,
+    ) -> Option<Self> {
+        if self.shares(other) {
+            return Some(self.clone());
+        }
+        let mut joined = self.empty_union(other);
+        if self.dense != other.dense {
+            for (var, _) in self.iter().chain(other.iter()) {
+                if joined.get(var).is_none() {
+                    let entry = combine(var)?;
+                    joined.insert(var, entry);
+                }
+            }
+            return Some(joined);
+        }
+        let count = self.pages.len().max(other.pages.len());
+        let mut pages = Vec::with_capacity(count);
+        for number in 0..count {
+            let left = self.pages.get(number).and_then(Option::as_ref);
+            let right = other.pages.get(number).and_then(Option::as_ref);
+            let page = match (left, right) {
+                (Some(left), Some(right)) if Arc::ptr_eq(left, right) => Some(Arc::clone(left)),
+                (None, None) => None,
+                _ => {
+                    let first = number.wrapping_shl(SHARED_PAGE_BITS);
+                    let held = |side: Option<&Arc<SharedPage<T>>>, slot: usize| {
+                        side.and_then(|page| page.get(slot))
+                            .is_some_and(Option::is_some)
+                    };
+                    let mut page: SharedPage<T> = array::from_fn(|_| None);
+                    for (slot, entry) in page.iter_mut().enumerate() {
+                        if held(left, slot) || held(right, slot) {
+                            *entry = Some(combine(SsaVarId::from_index(first | slot))?);
+                        }
+                    }
+                    page.iter().any(Option::is_some).then(|| Arc::new(page))
+                }
+            };
+            if let Some(page) = &page {
+                joined.len = joined
+                    .len
+                    .saturating_add(page.iter().filter(|entry| entry.is_some()).count());
+            }
+            pages.push(page);
+        }
+        joined.pages = Arc::new(pages);
+        if Arc::ptr_eq(&self.beyond, &other.beyond) {
+            joined.len = joined.len.saturating_add(self.beyond.len());
+            joined.beyond = Arc::clone(&self.beyond);
+        } else {
+            for var in self.beyond.keys().chain(other.beyond.keys()) {
+                if joined.get(*var).is_none() {
+                    let entry = combine(*var)?;
+                    joined.insert(*var, entry);
+                }
+            }
+        }
+        Some(joined)
+    }
 }
 
 impl<T: Clone> Default for SharedVarMap<T> {
@@ -696,8 +794,32 @@ impl<T: Clone> Default for SharedVarMap<T> {
 }
 
 impl<T: Clone + PartialEq> PartialEq for SharedVarMap<T> {
+    /// Maps made for the same count hold each id in the same page or the
+    /// same ordered part, so they compare page by page, and a page or part
+    /// both still share is equal without reading it.
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().eq(other.iter())
+        if self.len != other.len {
+            return false;
+        }
+        if self.dense != other.dense {
+            return self.iter().eq(other.iter());
+        }
+        if !Arc::ptr_eq(&self.beyond, &other.beyond) && self.beyond != other.beyond {
+            return false;
+        }
+        if Arc::ptr_eq(&self.pages, &other.pages) {
+            return true;
+        }
+        let count = self.pages.len().max(other.pages.len());
+        (0..count).all(|number| {
+            let left = self.pages.get(number).and_then(Option::as_ref);
+            let right = other.pages.get(number).and_then(Option::as_ref);
+            match (left, right) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right) || left == right,
+                (Some(page), None) | (None, Some(page)) => page.iter().all(Option::is_none),
+                (None, None) => true,
+            }
+        })
     }
 }
 
@@ -1095,6 +1217,67 @@ mod tests {
         assert_eq!((map.len(), copy.len()), (4, 5));
     }
 
+    /// **A union reads only the pages its maps do not share.** The union of
+    /// a map with an altered copy shares every page the copy did not write,
+    /// and holds, for every id either map holds, what `combine` gives: the
+    /// sum where both hold one, as an entry-by-entry union computes. A
+    /// `combine` that gives nothing gives no union, and maps made for other
+    /// counts unite entry by entry. The control: the copy's written page is
+    /// read and made anew.
+    #[test]
+    fn a_union_reads_only_the_pages_its_maps_do_not_share() {
+        let mut map: SharedVarMap<u32> = SharedVarMap::new(1024);
+        for index in [0, 31, 32, 700] {
+            map.insert(SsaVarId::from_index(index), 1);
+        }
+        map.insert(SsaVarId::from_index(FAR), 4);
+        let mut copy = map.clone();
+        copy.insert(SsaVarId::from_index(33), 2);
+        copy.insert(SsaVarId::from_index(32), 5);
+        let mut reads = Vec::new();
+        let sum = |var: SsaVarId, reads: &mut Vec<usize>| {
+            reads.push(var.index());
+            Some(map.get(var).copied().unwrap_or(0) + copy.get(var).copied().unwrap_or(0))
+        };
+        let union = map
+            .union_with(&copy, |var| sum(var, &mut reads))
+            .unwrap_or_else(|| process::abort());
+        assert_eq!(reads, vec![32, 33], "only the written page is read");
+        let page = |of: &SharedVarMap<u32>, number: usize| {
+            of.pages
+                .get(number)
+                .and_then(Option::clone)
+                .unwrap_or_else(|| process::abort())
+        };
+        assert!(Arc::ptr_eq(&page(&map, 0), &page(&union, 0)));
+        assert!(Arc::ptr_eq(&page(&map, 21), &page(&union, 21)));
+        assert!(!Arc::ptr_eq(&page(&copy, 1), &page(&union, 1)));
+        assert!(Arc::ptr_eq(&map.beyond, &union.beyond));
+        let mut expected: SharedVarMap<u32> = SharedVarMap::new(1024);
+        for (var, _) in map.iter().chain(copy.iter()) {
+            let left = map.get(var).copied().unwrap_or(0);
+            let right = copy.get(var).copied().unwrap_or(0);
+            // A shared entry is given back as it is, not summed.
+            let entry = if left == right { left } else { left + right };
+            expected.insert(var, entry);
+        }
+        assert_eq!(union, expected);
+        assert_eq!(union.len(), 6);
+        assert!(map.union_with(&copy, |_| None).is_none());
+        assert!(
+            map.union_with(&map.clone(), |_| None).is_some(),
+            "nothing read"
+        );
+        let other: SharedVarMap<u32> = SharedVarMap::new(16);
+        let unequal = map
+            .union_with(&other, |var| map.get(var).copied())
+            .unwrap_or_else(|| process::abort());
+        assert_eq!(
+            unequal.iter().collect::<Vec<_>>(),
+            map.iter().collect::<Vec<_>>()
+        );
+    }
+
     /// A shared map keeps [`VarMap`]'s rules: the placeholder is never held,
     /// an id at or above the count is held beyond the pages without sizing
     /// them, iteration is in ascending id order, and maps holding the same
@@ -1130,5 +1313,32 @@ mod tests {
         assert_ne!(map, other);
         other.insert(SsaVarId::from_index(3), 4);
         assert_eq!(map, other);
+    }
+
+    /// Maps of one count compare page by page: a copy differs only by what
+    /// the pages it wrote hold, and maps of different counts compare by their
+    /// entries.
+    #[test]
+    fn shared_maps_compare_by_their_entries_page_by_page() {
+        let mut map: SharedVarMap<u32> = SharedVarMap::new(256);
+        for index in [1, 40, 200, FAR] {
+            map.insert(SsaVarId::from_index(index), 1);
+        }
+        let mut copy = map.clone();
+        assert_eq!(map, copy);
+        copy.insert(SsaVarId::from_index(40), 2);
+        assert_ne!(map, copy);
+        copy.insert(SsaVarId::from_index(40), 1);
+        assert_eq!(map, copy, "a page written back to what it held");
+        copy.insert(SsaVarId::from_index(FAR), 2);
+        assert_ne!(map, copy, "the ordered part differs");
+
+        let mut narrow: SharedVarMap<u32> = SharedVarMap::new(64);
+        for index in [FAR, 200, 40, 1] {
+            narrow.insert(SsaVarId::from_index(index), 1);
+        }
+        assert_eq!(map, narrow);
+        narrow.insert(SsaVarId::from_index(200), 3);
+        assert_ne!(map, narrow);
     }
 }
