@@ -1,4 +1,5 @@
-//! Measures the largest single allocation a piece of work makes on its thread.
+//! Measures what a piece of work allocates on its thread: the largest single
+//! allocation, and the bytes of every allocation together.
 //!
 //! A table sized by an id that malformed IR names is at least half a gigabyte
 //! for the ids that matter; [`LIMIT`] is a few thousand times smaller than that
@@ -16,6 +17,18 @@ pub const LIMIT: usize = 1 << 20;
 thread_local! {
     /// The largest allocation this thread has requested since the last reset.
     static LARGEST: Cell<usize> = const { Cell::new(0) };
+    /// The bytes this thread has requested since the last reset, every
+    /// allocation and growth counted at its size.
+    static TOTAL: Cell<usize> = const { Cell::new(0) };
+}
+
+/// What a measured piece of work allocated ([`measured`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Allocations {
+    /// The largest single allocation.
+    pub largest: usize,
+    /// The bytes of every allocation together.
+    pub total: usize,
 }
 
 /// The system allocator, recording the largest request each thread makes.
@@ -25,11 +38,13 @@ impl Measuring {
     /// Records one request of `size` bytes.
     fn note(size: usize) {
         LARGEST.with(|largest| largest.set(largest.get().max(size)));
+        TOTAL.with(|total| total.set(total.get().saturating_add(size)));
     }
 }
 
 // SAFETY: every method forwards to `System` with its arguments unchanged; the
 // recording only touches a thread-local counter.
+#[allow(unsafe_code)] // the measuring allocator, the one `unsafe` this crate holds
 unsafe impl GlobalAlloc for Measuring {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         Self::note(layout.size());
@@ -58,11 +73,18 @@ unsafe impl GlobalAlloc for Measuring {
 #[global_allocator]
 static ALLOCATOR: Measuring = Measuring;
 
-/// Runs `work` and returns its result with the largest allocation it made.
-pub fn measured<R>(work: impl FnOnce() -> R) -> (R, usize) {
+/// Runs `work` and returns its result with what it allocated.
+pub fn measured<R>(work: impl FnOnce() -> R) -> (R, Allocations) {
     LARGEST.with(|largest| largest.set(0));
+    TOTAL.with(|total| total.set(0));
     let result = work();
-    (result, LARGEST.with(Cell::get))
+    (
+        result,
+        Allocations {
+            largest: LARGEST.with(Cell::get),
+            total: TOTAL.with(Cell::get),
+        },
+    )
 }
 
 /// Asserts that `largest` is within [`LIMIT`].

@@ -3,15 +3,14 @@
 //! it is already on the stack runs as a fresh activation, as deep as the
 //! configured depth allows.
 
-use std::process;
-
 use analyssa::{
     Result,
     analysis::{
         budget::{Budget, Exhaustion, WorkBudget},
         context::AnalysisContext,
         execution::{
-            CallModel, Completion, ExecutionHost, LibraryModel, StaticExecution, StaticFacts,
+            CallModel, CallSite, Completion, ExecutionHost, LibraryModel, StaticExecution,
+            StaticFacts, StringUnit,
         },
         image::{ImageData, ImageRegion, Mutability},
     },
@@ -97,11 +96,6 @@ impl ImageData for Image {
     }
 }
 
-/// Ends the test: a fixture the builder rejects is a broken test.
-fn abort<E, R>(_: E) -> R {
-    process::abort()
-}
-
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
     SsaDefSpec::tmp(ty)
 }
@@ -140,8 +134,8 @@ fn calling(
             b.call(tmp(MockType::U64), Callee::Direct(MODELLED), arguments)?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    builder.finish().unwrap_or_else(abort)
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
 }
 
 /// `memcpy(COPY_AT, TEXT_AT, len)`.
@@ -208,7 +202,9 @@ fn a_model_charges_the_run_for_each_byte_it_copies() {
 /// terminator or stopped at the string limit.
 #[test]
 fn a_model_charges_the_run_for_each_byte_it_scans() {
-    let host = ModelHost(LibraryModel::Length);
+    let host = ModelHost(LibraryModel::Length {
+        unit: StringUnit::Byte,
+    });
     let empty = run(&length(EMPTY_AT), &host, WorkBudget::DEFAULT);
     let whole = run(&length(TEXT_AT), &host, WorkBudget::DEFAULT);
     assert_eq!(
@@ -251,8 +247,8 @@ fn start() -> SsaFunction<MockTarget> {
             b.call_void(Callee::Direct(COUNTDOWN), vec![])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    builder.finish().unwrap_or_else(abort)
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
 }
 
 /// `countdown`: while the counter is not zero, decrements it, calls `next`,
@@ -267,7 +263,7 @@ fn countdown(next: u32) -> SsaFunction<MockTarget> {
             b.branch_cmp(count, zero, CmpKind::Eq, false, 2, 1)?;
             Ok((counter, count))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let one = b.const_value(tmp(MockType::U8), ConstValue::U8(1))?;
@@ -286,15 +282,19 @@ fn countdown(next: u32) -> SsaFunction<MockTarget> {
             b.store_indirect(slot, count, MockType::U8)?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    builder.in_block(2, |b| b.ret(None)).unwrap_or_else(abort);
-    builder.finish().unwrap_or_else(abort)
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| b.ret(None))
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
 }
 
-/// The bodies of [`COUNTDOWN`] and [`PARTNER`].
+/// The bodies of [`COUNTDOWN`] and [`PARTNER`], and whether a call the run
+/// does not follow may go on.
 struct Bodies {
     countdown: SsaFunction<MockTarget>,
     partner: SsaFunction<MockTarget>,
+    unfollowed: bool,
 }
 
 impl ExecutionHost<MockTarget> for Bodies {
@@ -305,12 +305,18 @@ impl ExecutionHost<MockTarget> for Bodies {
             _ => None,
         }
     }
+
+    fn admit_unevaluated_call(&self, _: CallSite<'_, MockTarget>) -> bool {
+        self.unfollowed
+    }
 }
 
 /// A body that calls itself, or calls a partner that calls it back, runs each
 /// entry as its own activation: every one writes the count it read before
 /// the inner call to its own slot after it. A depth too small for the
-/// recursion ends the run exhausted at that depth, publishing nothing.
+/// recursion ends the run exhausted at that depth, publishing nothing, where
+/// a call the run does not follow may not go on; where it may, the call past
+/// the depth is one, and every activation above it writes its slot.
 #[test]
 fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
     // A run is one activation's writes, so each slot is a run of its own.
@@ -325,6 +331,7 @@ fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
             Bodies {
                 countdown: countdown(COUNTDOWN),
                 partner: countdown(COUNTDOWN),
+                unfollowed: false,
             },
         ),
         (
@@ -332,6 +339,7 @@ fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
             Bodies {
                 countdown: countdown(PARTNER),
                 partner: countdown(COUNTDOWN),
+                unfollowed: false,
             },
         ),
     ] {
@@ -361,5 +369,20 @@ fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
             "{name}"
         );
         assert!(shallow.image_writes().is_empty(), "{name}");
+
+        let host = Bodies {
+            unfollowed: true,
+            ..host
+        };
+        let cut = run(
+            &root,
+            &host,
+            WorkBudget::DEFAULT.with_limit(Budget::ExecutionDepth, depth.saturating_sub(1)),
+        );
+        assert!(cut.is_complete(), "{name}: {:?}", cut.completion());
+        let writes = cut.image_writes();
+        for slot in written.iter().skip(1) {
+            assert!(writes.contains(slot), "{name}: {slot:?} in {writes:?}");
+        }
     }
 }

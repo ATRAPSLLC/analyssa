@@ -6,8 +6,6 @@
 //! reads a slot's loads as reads of its current SSA value is therefore sound
 //! only for slots that never escape, and these tests pin that boundary.
 
-use std::process;
-
 use analyssa::{
     Endianness, PointerSize,
     analysis::{
@@ -30,13 +28,7 @@ use analyssa::{
     testing::{MACHINE, MockTarget, MockType},
 };
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn result_or_abort<T, E>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|_| process::abort())
-}
+use crate::common::{ok_or_fail, some_or_fail};
 
 /// Declares a value of `origin` defined at `def`.
 fn declare(
@@ -106,7 +98,7 @@ fn a_load_of_an_address_taken_local_is_not_resolved_to_its_value() {
     let (mut ssa, initial, loaded) = store_through_a_local_pointer();
     assert!(ssa.address_taken_slots().local(0));
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     // The load must survive as a read of memory. Collapsing it would make the
     // function return 1, the value the slot held before the store.
@@ -155,7 +147,7 @@ fn a_load_of_an_ordinary_local_is_still_resolved_to_its_value() {
     ssa.recompute_uses();
 
     assert!(!ssa.address_taken_slots().local(0));
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     let has_load = ssa.blocks().iter().any(|block| {
         block
@@ -192,7 +184,7 @@ fn an_address_taken_argument_is_recognized() {
     assert!(slots.group(0, ssa.num_args()));
 
     ssa.refresh_address_taken();
-    assert!(some_or_abort(ssa.variable(arg)).is_address_taken());
+    assert!(some_or_fail(ssa.variable(arg)).is_address_taken());
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Shared integration-test helpers for SSA pass tests.
 
+use std::fmt;
+
 pub use analyssa::testing::{
     assert_mock_has_op as assert_has_op, assert_mock_no_op as assert_no_op,
     assert_mock_valid_full as assert_valid_full, assert_mock_valid_quick as assert_valid_quick,
@@ -38,6 +40,31 @@ where
 /// Asserts that the log contains an event kind.
 pub fn assert_event(log: &EventLog<MockTarget>, kind: EventKind) {
     assert!(log.has(kind), "expected event kind {kind:?}");
+}
+
+/// Returns the value a test cannot go on without; a missing one fails the
+/// test at the caller's line, where aborting the binary named nothing and
+/// hid every later result.
+#[track_caller]
+pub fn some_or_fail<T>(value: Option<T>) -> T {
+    value.expect("the test fixture holds a value")
+}
+
+/// Returns the value of a step a test cannot go on without; an error fails
+/// the test at the caller's line, with the error.
+#[track_caller]
+pub fn ok_or_fail<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    result.expect("the test fixture's step succeeds")
+}
+
+/// Returns the error a test expects; a success fails the test at the
+/// caller's line.
+#[track_caller]
+pub fn err_or_fail<T: fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Ok(value) => panic!("the test expected an error, and got {value:?}"),
+        Err(error) => error,
+    }
 }
 
 #[cfg(test)]

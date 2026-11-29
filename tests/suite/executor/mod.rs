@@ -3,6 +3,7 @@
 
 mod branch_continuations;
 mod call_arguments;
+mod call_entry_views;
 mod call_resolution_inputs;
 mod call_results;
 mod call_targets;

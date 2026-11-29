@@ -7,7 +7,7 @@
 //! substitution - plus the two where a table would simply be wrong: a rollback
 //! and a round trip.
 
-use std::process;
+use std::collections::BTreeSet;
 
 use analyssa::{
     Endianness, PointerSize, Target,
@@ -33,7 +33,7 @@ use analyssa::{
         AlgebraicSimplificationPass, CopyPropagationPass, DeadCodeEliminationPass,
         EqualityPropagationPass, GlobalValueNumberingPass, MemoryOptimizationPass,
     },
-    scheduling::{FunctionPass, PassEnv, PassTransaction},
+    scheduling::{FunctionPass, GROUP_VERIFY_LEVEL, PassEnv, PassTransaction},
     testing::{
         FactfulTarget, MACHINE, MockOrigin, MockSource, MockTarget, MockType, diamond_phi_fixture,
     },
@@ -41,13 +41,7 @@ use analyssa::{
 #[cfg(feature = "serde")]
 use serde_json::{from_str, to_string};
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn result_or_abort<T, E>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|_| process::abort())
-}
+use crate::common::{ok_or_fail, some_or_fail};
 
 /// The origin recorded for `var`, or `None` when the function has no such
 /// variable.
@@ -182,7 +176,7 @@ fn a_renamed_value_keeps_what_the_host_knew_about_it() {
     assert_eq!(before, Some(MockOrigin(Some(4))));
 
     // Reconstruction versions the slot, minting a fresh id per definition.
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     let carrying = ssa
         .variables()
@@ -205,7 +199,7 @@ fn a_renamed_value_keeps_what_the_host_knew_about_it() {
 #[test]
 fn a_phi_placed_again_is_the_phi_it_replaces() {
     let (mut ssa, first) = two_definitions_of_one_slot();
-    let second = some_or_abort(
+    let second = some_or_fail(
         ssa.variables()
             .iter()
             .map(|var| var.id())
@@ -230,9 +224,9 @@ fn a_phi_placed_again_is_the_phi_it_replaces() {
     }
     ssa.recompute_uses();
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
-    let placed = some_or_abort(
+    let placed = some_or_fail(
         ssa.block(3)
             .and_then(|exit| exit.phi_nodes().first())
             .map(|phi| phi.result()),
@@ -252,7 +246,7 @@ fn a_declared_role_survives_reconstruction() {
     }
     assert!(ssa.entry_stack_pointer().is_some());
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     assert!(
         ssa.entry_stack_pointer().is_some(),
@@ -321,7 +315,7 @@ fn a_substitution_folds_the_replaced_value_into_the_survivor() {
     ssa.recompute_uses();
 
     // The survivor knows nothing; the value it replaces does.
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let _ = editor.replace_uses_checked_with(known, unknown, None, Substitution::Gvn);
         Ok(())
     }));
@@ -402,7 +396,7 @@ fn copy_propagation_carries_the_origin_of_a_copy_nothing_reads() {
 #[test]
 fn every_substitution_of_an_unread_value_carries_its_facts() {
     let (mut ssa, source, copy) = unread_copy();
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let _ = editor.replace_uses_checked_with(copy, source, None, Substitution::Gvn);
         Ok(())
     }));
@@ -419,6 +413,92 @@ fn every_substitution_of_an_unread_value_carries_its_facts() {
         Some(MockOrigin(Some(7))),
         "resolved"
     );
+}
+
+/// **A reader taking in a computation takes in all of it.** A hundred
+/// complements of a constant, each read only by the next, go with the
+/// last once the add reading it reads another constant instead: the add
+/// absorbs every one of their instructions, however long the computation.
+#[test]
+fn a_reader_takes_in_every_definition_of_the_computation_it_replaces() {
+    const LINKS: u16 = 100;
+    let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, usize::from(LINKS) + 4);
+    let mut block = SsaBlock::new(0);
+    let mut define = |ssa: &mut SsaFunction<FactfulTarget>,
+                      index: u16,
+                      op: &dyn Fn(SsaVarId) -> SsaOp<FactfulTarget>,
+                      at: u64| {
+        let dest = ssa.create_variable(
+            VariableOrigin::Local(index),
+            0,
+            DefSite::instruction(0, usize::from(index)),
+            MockType::I32,
+        );
+        let mut instruction = SsaInstruction::synthetic(op(dest));
+        instruction.set_facts(MockSource::at(at));
+        block.add_instruction(instruction);
+        dest
+    };
+    let mut last = define(
+        &mut ssa,
+        0,
+        &|dest| SsaOp::Const {
+            dest,
+            value: ConstValue::I32(5),
+        },
+        0x1000,
+    );
+    for link in 1..=LINKS {
+        let operand = last;
+        last = define(
+            &mut ssa,
+            link,
+            &|dest| SsaOp::Not {
+                dest,
+                operand,
+                flags: None,
+            },
+            0x1000 + u64::from(link),
+        );
+    }
+    let other = define(
+        &mut ssa,
+        LINKS + 1,
+        &|dest| SsaOp::Const {
+            dest,
+            value: ConstValue::I32(7),
+        },
+        0x2000,
+    );
+    let replaced = last;
+    let sum = define(
+        &mut ssa,
+        LINKS + 2,
+        &|dest| SsaOp::Add {
+            dest,
+            left: replaced,
+            right: other,
+            flags: None,
+        },
+        0x3000,
+    );
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(sum))));
+    ssa.add_block(block);
+    ssa.recompute_uses();
+
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
+        let _ = editor.replace_uses_checked_with(replaced, other, None, Substitution::Algebraic);
+        Ok(())
+    }));
+    let absorbed = some_or_fail(ssa.blocks().iter().find_map(|block| {
+        block
+            .instructions()
+            .iter()
+            .find(|instruction| instruction.facts().at == 0x3000)
+            .map(|instruction| instruction.facts().absorbed.clone())
+    }));
+    let expected: BTreeSet<u64> = (0..=LINKS).map(|link| 0x1000 + u64::from(link)).collect();
+    assert_eq!(absorbed, expected);
 }
 
 /// A substitution refused at every use is none: `v1 = v0 + 1` cannot read
@@ -455,7 +535,7 @@ fn a_rolled_back_edit_restores_the_facts_too() {
     let (mut ssa, source, _) = copy_chain();
     let mut transaction: PassTransaction<FactfulTarget> = PassTransaction::new();
 
-    let outcome = transaction.run_group(&mut ssa, |ssa| {
+    let outcome = transaction.run_group(&mut ssa, Some(GROUP_VERIFY_LEVEL), |ssa| {
         if let Some(var) = ssa.variable_mut(source) {
             var.set_facts(MockOrigin(Some(99)));
         }
@@ -489,14 +569,14 @@ fn an_instruction_fact_travels_with_a_move_and_not_with_a_copy() {
     // address.
     let copy_id = {
         let mut id = None;
-        result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+        ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
             id = Some(editor.duplicate_instruction((0, 0), (0, 1))?);
             Ok(())
         }));
-        some_or_abort(id)
+        some_or_fail(id)
     };
-    let copy_at = some_or_abort(ssa.locate_instruction(copy_id));
-    let copy_facts = some_or_abort(
+    let copy_at = some_or_fail(ssa.locate_instruction(copy_id));
+    let copy_facts = some_or_fail(
         ssa.block(copy_at.0)
             .and_then(|block| block.instructions().get(copy_at.1))
             .map(|instr| instr.facts().clone()),
@@ -508,13 +588,13 @@ fn an_instruction_fact_travels_with_a_move_and_not_with_a_copy() {
     );
 
     // A move is the same instruction elsewhere, so it keeps the address.
-    let source_at = some_or_abort(ssa.blocks().iter().enumerate().find_map(|(block, b)| {
+    let source_at = some_or_fail(ssa.blocks().iter().enumerate().find_map(|(block, b)| {
         b.instructions()
             .iter()
             .position(|instr| *instr.facts() == MockSource::at(0x401000))
             .map(|idx| (block, idx))
     }));
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let taken = editor.detach_instruction(source_at.0, source_at.1)?;
         editor.insert_instruction(0, 0, taken)?;
         Ok(())
@@ -578,7 +658,7 @@ fn a_function_fact_is_part_of_the_function() {
     let clone = ssa.clone();
     assert_eq!(clone.facts().name, "decrypt");
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     assert_eq!(
         ssa.facts().name,
         "decrypt",
@@ -665,8 +745,8 @@ fn a_loop_phi_takes_the_facts_of_what_enters_it() {
 fn facts_round_trip() {
     let (mut ssa, source, _) = copy_chain();
     ssa.facts_mut().name = "round".to_string();
-    let encoded = result_or_abort(to_string(&ssa));
-    let decoded: SsaFunction<FactfulTarget> = result_or_abort(from_str(&encoded));
+    let encoded = ok_or_fail(to_string(&ssa));
+    let decoded: SsaFunction<FactfulTarget> = ok_or_fail(from_str(&encoded));
 
     assert_eq!(decoded.facts().name, "round");
     assert_eq!(origin_of(&decoded, source), Some(MockOrigin(Some(7))));
@@ -1072,12 +1152,12 @@ fn each_sum_of_a_chain_kept_in_halves_is_kept_where_they_were() {
         summed(sum).is_some(),
         "the chain folds to a double-width sum\n{ssa}"
     );
-    let (partial, _) = some_or_abort(summed(sum));
+    let (partial, _) = some_or_fail(summed(sum));
     assert!(
         summed(partial).is_some(),
         "the first two operands are summed first\n{ssa}"
     );
-    let (first, second) = some_or_abort(summed(partial));
+    let (first, second) = some_or_fail(summed(partial));
     assert_eq!(origin_of(&ssa, partial), Some(MockOrigin(Some(5))), "{ssa}");
     assert_eq!(origin_of(&ssa, first), Some(MockOrigin(Some(7))), "{ssa}");
     assert_eq!(origin_of(&ssa, second), Some(MockOrigin(None)), "{ssa}");
@@ -1258,7 +1338,7 @@ fn absorbed_at(ssa: &SsaFunction<FactfulTarget>, at: u64) -> Vec<u64> {
         .flat_map(|block| block.instructions())
         .map(|instruction| instruction.facts())
         .find(|facts| facts.at == at);
-    some_or_abort(facts).absorbed.iter().copied().collect()
+    some_or_fail(facts).absorbed.iter().copied().collect()
 }
 
 /// **An instruction rewritten to stop reading an operand holds the
@@ -1278,7 +1358,7 @@ fn an_instruction_that_stops_reading_an_operand_absorbs_its_computation() {
     assert!(ssa.replace_instruction_op(0, 2, folded(v2)));
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "the function's rewrite");
     let (mut ssa, [_, _, v2, _, _]) = sourced_chain(false);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.replace_instruction_op(0, 2, folded(v2))
     }));
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "the editor's rewrite");
@@ -1319,13 +1399,13 @@ fn a_reader_an_edit_already_rewrote_away_is_no_reader() {
         value: ConstValue::I32(value),
     };
     let (mut ssa, [_, _, v2, _, v4]) = sourced_chain(true);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.replace_instruction_op(0, 4, constant(v4, 4))?;
         editor.replace_instruction_op(0, 2, constant(v2, 16))
     }));
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "v4 no longer reads v1");
     let (mut ssa, [_, _, v2, _, _]) = sourced_chain(true);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.replace_instruction_op(0, 2, constant(v2, 16))
     }));
     assert_eq!(
@@ -1353,7 +1433,7 @@ fn a_reader_of_a_replaced_value_absorbs_its_computation() {
     let _ = ssa.replace_uses_resolved(&[(v1, v0)]);
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "replace_uses_resolved");
     let (mut ssa, [v0, v1, _, _, _]) = sourced_chain(false);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let _ = editor.replace_uses_checked(v1, v0);
         Ok(())
     }));
@@ -1395,38 +1475,38 @@ fn a_narrowed_phi_keeps_what_the_host_knew_of_the_wide_one() {
     let wide_spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I64);
     let narrow_spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I32);
     let mut builder = SsaFunctionBuilder::<FactfulTarget>::new(3, 0);
-    result_or_abort(builder.in_block(0, |block| {
+    ok_or_fail(builder.in_block(0, |block| {
         let flag = block.load_arg(narrow_spec(), 1)?;
         block.branch(flag, 1, 2)
     }));
     let mut extension = None;
     let mut extended = None;
-    result_or_abort(builder.in_block(1, |block| {
+    ok_or_fail(builder.in_block(1, |block| {
         let x = block.load_arg(narrow_spec(), 0)?;
         extended = Some(x);
         extension = Some(block.conv(wide_spec(), x, MockType::I64, false, false)?);
         block.jump(3)
     }));
     let mut whole = None;
-    result_or_abort(builder.in_block(2, |block| {
+    ok_or_fail(builder.in_block(2, |block| {
         whole = Some(block.load_arg(wide_spec(), 2)?);
         block.jump(3)
     }));
     let mut joined = None;
-    result_or_abort(builder.in_block(3, |block| {
+    ok_or_fail(builder.in_block(3, |block| {
         let phi = block.phi(
             wide_spec(),
-            [(1, some_or_abort(extension)), (2, some_or_abort(whole))],
+            [(1, some_or_fail(extension)), (2, some_or_fail(whole))],
         )?;
         joined = Some(phi);
         let low = block.conv(narrow_spec(), phi, MockType::I32, false, true)?;
         block.ret(Some(low))
     }));
-    let mut ssa = result_or_abort(builder.finish());
-    if let Some(variable) = ssa.variable_mut(some_or_abort(joined)) {
+    let mut ssa = ok_or_fail(builder.finish());
+    if let Some(variable) = ssa.variable_mut(some_or_fail(joined)) {
         variable.set_facts(MockOrigin(Some(9)));
     }
-    if let Some(variable) = ssa.variable_mut(some_or_abort(extension)) {
+    if let Some(variable) = ssa.variable_mut(some_or_fail(extension)) {
         variable.set_facts(MockOrigin(Some(4)));
     }
     let _ = AlgebraicSimplificationPass.run(
@@ -1441,14 +1521,14 @@ fn a_narrowed_phi_keeps_what_the_host_knew_of_the_wide_one() {
         .map(PhiNode::result)
         .find(|phi| ssa.bit_width(*phi) == Some(32));
     assert!(narrowed.is_some(), "the phi narrows\n{ssa}");
-    let narrowed = some_or_abort(narrowed);
+    let narrowed = some_or_fail(narrowed);
     assert_eq!(
         origin_of(&ssa, narrowed),
         Some(MockOrigin(Some(9))),
         "{ssa}"
     );
     assert_eq!(
-        origin_of(&ssa, some_or_abort(extended)),
+        origin_of(&ssa, some_or_fail(extended)),
         Some(MockOrigin(Some(4))),
         "{ssa}"
     );
@@ -1469,13 +1549,13 @@ fn a_value_equal_past_an_edge_takes_nothing_of_the_other() {
     let spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I32);
     for read_past in [true, false] {
         let mut builder = SsaFunctionBuilder::<FactfulTarget>::new(3, 0);
-        let (kept, later) = result_or_abort(builder.in_block(0, |block| {
+        let (kept, later) = ok_or_fail(builder.in_block(0, |block| {
             let kept = block.load_arg(spec(), 0)?;
             let later = block.load_arg(spec(), 1)?;
             block.branch_cmp(kept, later, CmpKind::Eq, false, 1, 2)?;
             Ok((kept, later))
         }));
-        result_or_abort(builder.in_block(1, |block| {
+        ok_or_fail(builder.in_block(1, |block| {
             if read_past {
                 let doubled = block.add(spec(), later, later)?;
                 block.ret(Some(doubled))
@@ -1483,8 +1563,8 @@ fn a_value_equal_past_an_edge_takes_nothing_of_the_other() {
                 block.ret(None)
             }
         }));
-        result_or_abort(builder.in_block(2, |block| block.ret(Some(later))));
-        let mut ssa = result_or_abort(builder.finish());
+        ok_or_fail(builder.in_block(2, |block| block.ret(Some(later))));
+        let mut ssa = ok_or_fail(builder.finish());
         if let Some(variable) = ssa.variable_mut(later) {
             variable.set_facts(MockOrigin(Some(7)));
         }

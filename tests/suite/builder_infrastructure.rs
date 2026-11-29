@@ -1,9 +1,6 @@
 //! Builder-backed fixture infrastructure tests.
 
-use std::process;
-
 use analyssa::{
-    Result,
     analysis::{
         AnalysisContext, DefUseIndex, LoopAnalyzer, SsaCfg, SsaVerifier, VerifierError,
         VerifyLevel, WorkBudget, memory::MemorySsa,
@@ -28,17 +25,11 @@ use analyssa::{
     },
 };
 
+use crate::common::{ok_or_fail, some_or_fail};
+
 fn assert_valid(ssa: &SsaFunction<MockTarget>, level: VerifyLevel) {
     let errors = SsaVerifier::new(ssa).verify(level);
     assert!(errors.is_empty(), "verifier errors: {errors:?}");
-}
-
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn result_or_abort<T>(result: Result<T>) -> T {
-    result.unwrap_or_else(|_| process::abort())
 }
 
 #[test]
@@ -75,11 +66,11 @@ fn diamond_fixture_has_precise_cfg_and_phi_uses() {
     assert_eq!(cfg.block_successors(0), &[1, 2]);
     assert_eq!(cfg.block_predecessors(3), &[1, 2]);
 
-    let merge = some_or_abort(ssa.block(3));
-    let phi = some_or_abort(merge.phi_nodes().first());
+    let merge = some_or_fail(ssa.block(3));
+    let phi = some_or_fail(merge.phi_nodes().first());
     assert_eq!(phi.operand_count(), 2);
     for operand in phi.operands() {
-        let uses = some_or_abort(ssa.variable(operand.value())).uses();
+        let uses = some_or_fail(ssa.variable(operand.value())).uses();
         assert!(uses.iter().any(|use_site| use_site.is_phi_operand()));
     }
 }
@@ -178,7 +169,7 @@ fn vector_fixture_exercises_modern_simd_shapes() {
             SsaOp::VectorCompare { dest, .. } => {
                 saw_compare = true;
                 assert_eq!(
-                    some_or_abort(ssa.variable(*dest)).var_type(),
+                    some_or_fail(ssa.variable(*dest)).var_type(),
                     &MockType::Mask4
                 );
             }
@@ -187,7 +178,7 @@ fn vector_fixture_exercises_modern_simd_shapes() {
             } => {
                 saw_faulting_load = true;
                 assert_eq!(
-                    some_or_abort(ssa.variable(*fault)).var_type(),
+                    some_or_fail(ssa.variable(*fault)).var_type(),
                     &MockType::Mask4
                 );
             }
@@ -257,24 +248,24 @@ fn scalar_fixture_survives_rewrite_pass_stack() {
 fn cfg_fixtures_feed_threading_and_pass_verification() {
     let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 1);
     builder.ensure_block(3);
-    let condition = result_or_abort(builder.in_block(0, |block| {
+    let condition = ok_or_fail(builder.in_block(0, |block| {
         let condition = block.const_bool(SsaDefSpec::tmp(MockType::I32), true)?;
         block.jump(1)?;
         Ok(condition)
     }));
-    result_or_abort(builder.in_block(1, |block| {
+    ok_or_fail(builder.in_block(1, |block| {
         block.branch(condition, 2, 3)?;
         Ok(())
     }));
-    result_or_abort(builder.in_block(2, |block| {
+    ok_or_fail(builder.in_block(2, |block| {
         block.ret(None)?;
         Ok(())
     }));
-    result_or_abort(builder.in_block(3, |block| {
+    ok_or_fail(builder.in_block(3, |block| {
         block.ret(None)?;
         Ok(())
     }));
-    let mut ssa = result_or_abort(builder.finish());
+    let mut ssa = ok_or_fail(builder.finish());
     assert_valid(&ssa, VerifyLevel::Full);
 
     let method = 0u32;
@@ -292,8 +283,8 @@ fn cfg_fixtures_feed_threading_and_pass_verification() {
 #[test]
 fn verifier_reports_builder_fixture_corruption_clearly() {
     let mut ssa = diamond_phi_fixture();
-    let block = some_or_abort(ssa.block_mut(1));
-    let terminator = some_or_abort(block.instructions_mut().last_mut());
+    let block = some_or_fail(ssa.block_mut(1));
+    let terminator = some_or_fail(block.instructions_mut().last_mut());
     terminator.set_op(SsaOp::returns(Some(SsaVarId::PLACEHOLDER)));
 
     let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Quick);

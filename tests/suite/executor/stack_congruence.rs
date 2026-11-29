@@ -8,7 +8,7 @@ use analyssa::{
         context::AnalysisContext,
         execution::{
             Address, CallSite, CallStack, Completion, ExecutionHost, InstructionSources,
-            MemoryRefusal, MemoryWriteGuard, StackCongruence, StaticExecution, Value,
+            MemoryRefusal, MemoryWriteGuard, StackCongruence, StaticExecution, Value, WritePath,
         },
     },
     ir::{
@@ -118,6 +118,7 @@ impl MemoryWriteGuard for Host {
     }
     fn check_unresolved_write(
         &self,
+        _: &mut WritePath<'_>,
         _: Option<Address>,
         _: Option<usize>,
     ) -> Result<(), MemoryRefusal> {

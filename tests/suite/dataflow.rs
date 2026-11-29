@@ -2,8 +2,11 @@
 
 use analyssa::{
     analysis::{
+        budget::{Budget, Exhaustion, Unfinished, WorkBudget},
         cfg::SsaCfg,
+        context::AnalysisContext,
         dataflow::{
+            DataFlowAnalysis, Direction, MeetSemiLattice,
             liveness::{LiveVariables, LivenessResult},
             reaching::ReachingDefinitions,
             sccp::{ConstantPropagation, ScalarValue, SccpResult},
@@ -20,7 +23,7 @@ use analyssa::{
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
-    testing::{self, MACHINE, MockTarget, MockType},
+    testing::{self, MACHINE, MockTarget, MockType, TripsAt},
 };
 
 fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instr: usize) -> SsaVarId {
@@ -320,8 +323,12 @@ fn sccp_converges_in_loop_to_fixpoint() {
     );
 }
 
+/// **Liveness of a diamond.** `c`, defined in `b1` and returned in `b2`, is
+/// live into `b2` and out of `b1`, and `b1` is entered with nothing live;
+/// `a` is read only by the branch that ends its own block, and `b` is read
+/// nowhere, so neither is live into or out of any block.
 #[test]
-fn live_variables_analysis_runs_without_panicking() {
+fn live_variables_of_a_diamond() -> Result<(), Unfinished> {
     let mut ssa = SsaFunction::new(0, 3);
     let a = local(&mut ssa, 0, 0, 0);
     let b = local(&mut ssa, 1, 0, 1);
@@ -358,9 +365,34 @@ fn live_variables_analysis_runs_without_panicking() {
     ssa.recompute_uses();
 
     let cfg = SsaCfg::from_ssa(&ssa);
-    let analysis = LiveVariables::new(&ssa);
-    let solver = DataFlowSolver::new(analysis);
-    let _result = solver.solve(&ssa, &cfg);
+    let live = DataFlowSolver::new(LiveVariables::new(&ssa)).solve(
+        &ssa,
+        &cfg,
+        &AnalysisContext::new(MACHINE),
+    )?;
+    let entering = |block: usize| -> Vec<SsaVarId> {
+        live.in_state(block)
+            .map(|state| state.variables().collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(entering(2), vec![c]);
+    assert_eq!(entering(1), Vec::<SsaVarId>::new());
+    assert!(live.out_state(1).is_some_and(|state| state.is_live(c)));
+    for block in 0..3 {
+        for value in [a, b] {
+            assert!(
+                !live
+                    .in_state(block)
+                    .is_some_and(|state| state.is_live(value))
+            );
+            assert!(
+                !live
+                    .out_state(block)
+                    .is_some_and(|state| state.is_live(value))
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -372,8 +404,10 @@ fn liveness_result_empty_and_live_queries() {
     assert!(!state.is_live(SsaVarId::from_index(0)));
 }
 
+/// **A definition reaches the end of its block**, and nothing reaches its
+/// entry.
 #[test]
-fn reaching_definitions_runs_without_panicking() {
+fn a_definition_reaches_the_end_of_its_block() -> Result<(), Unfinished> {
     let mut ssa = SsaFunction::new(0, 0);
     let a = local(&mut ssa, 0, 0, 0);
 
@@ -387,18 +421,30 @@ fn reaching_definitions_runs_without_panicking() {
     ssa.recompute_uses();
 
     let cfg = SsaCfg::from_ssa(&ssa);
-    let analysis = ReachingDefinitions::new(&ssa);
-    let solver = DataFlowSolver::new(analysis);
-    let _result = solver.solve(&ssa, &cfg);
+    let reaching = DataFlowSolver::new(ReachingDefinitions::new(&ssa)).solve(
+        &ssa,
+        &cfg,
+        &AnalysisContext::new(MACHINE),
+    )?;
+    assert!(reaching.out_state(0).is_some_and(|state| state.reaches(a)));
+    assert!(!reaching.in_state(0).is_some_and(|state| state.reaches(a)));
+    Ok(())
 }
 
+/// **A function with no blocks has no states**, rather than states of a block
+/// it does not have.
 #[test]
-fn reaching_definitions_empty_function_handled() {
+fn reaching_definitions_of_no_blocks_are_none() -> Result<(), Unfinished> {
     let ssa = SsaFunction::<MockTarget>::new(0, 0);
     let cfg = SsaCfg::from_ssa(&ssa);
-    let analysis = ReachingDefinitions::new(&ssa);
-    let solver = DataFlowSolver::new(analysis);
-    let _result = solver.solve(&ssa, &cfg);
+    let reaching = DataFlowSolver::new(ReachingDefinitions::new(&ssa)).solve(
+        &ssa,
+        &cfg,
+        &AnalysisContext::new(MACHINE),
+    )?;
+    assert!(reaching.in_state(0).is_none());
+    assert!(reaching.out_state(0).is_none());
+    Ok(())
 }
 
 /// A definition reaches the entry block along a back edge into it.
@@ -408,7 +454,7 @@ fn reaching_definitions_empty_function_handled() {
 /// and replacing that edge's contribution with the boundary would report the
 /// loop's own definitions as not reaching its header.
 #[test]
-fn reaching_definitions_cross_a_back_edge_into_the_entry() {
+fn reaching_definitions_cross_a_back_edge_into_the_entry() -> Result<(), Unfinished> {
     let mut ssa = SsaFunction::new(0, 2);
     let cond = local(&mut ssa, 0, 1, 0);
     // Version 1: the boundary already holds every version-0 local, so only the
@@ -444,13 +490,18 @@ fn reaching_definitions_cross_a_back_edge_into_the_entry() {
     ssa.recompute_uses();
 
     let cfg = SsaCfg::from_ssa(&ssa);
-    let results = DataFlowSolver::new(ReachingDefinitions::new(&ssa)).solve(&ssa, &cfg);
+    let results = DataFlowSolver::new(ReachingDefinitions::new(&ssa)).solve(
+        &ssa,
+        &cfg,
+        &AnalysisContext::new(MACHINE),
+    )?;
     let entry_in = results.in_state(0).map(|state| state.reaches(x));
     assert_eq!(
         entry_in,
         Some(true),
         "x is defined in B1 and B1 jumps back to B0"
     );
+    Ok(())
 }
 
 /// Builds `B0: c = value; <terminator(c)>` followed by `arms` returning blocks,
@@ -574,7 +625,7 @@ fn sccp_marks_the_handler_of_a_jumping_protected_block_executable() {
 /// B3: return v                (handler)
 /// ```
 #[test]
-fn a_value_the_handler_reads_is_live_through_the_protected_region() {
+fn a_value_the_handler_reads_is_live_through_the_protected_region() -> Result<(), Unfinished> {
     let mut ssa = SsaFunction::new(0, 1);
     let v = local(&mut ssa, 0, 0, 0);
 
@@ -609,7 +660,11 @@ fn a_value_the_handler_reads_is_live_through_the_protected_region() {
     ssa.recompute_uses();
 
     let cfg = SsaCfg::from_ssa(&ssa);
-    let results = DataFlowSolver::new(LiveVariables::new(&ssa)).solve(&ssa, &cfg);
+    let results = DataFlowSolver::new(LiveVariables::new(&ssa)).solve(
+        &ssa,
+        &cfg,
+        &AnalysisContext::new(MACHINE),
+    )?;
     for block in [1, 2] {
         assert!(
             results.out_state(block).is_some_and(|out| out.is_live(v)),
@@ -621,4 +676,97 @@ fn a_value_the_handler_reads_is_live_through_the_protected_region() {
         );
     }
     assert!(results.out_state(3).is_some_and(|out| !out.is_live(v)));
+    Ok(())
+}
+
+/// A count that every visit raises and no meet lowers: a lattice of unbounded
+/// height that does not widen, so its fixpoint is never reached.
+#[derive(Debug, Clone, PartialEq)]
+struct Count(u64);
+
+impl MeetSemiLattice for Count {
+    fn meet(&self, other: &Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+
+    fn is_bottom(&self) -> bool {
+        false
+    }
+}
+
+/// Raises the count a block is entered with by one.
+struct Counting;
+
+impl DataFlowAnalysis<MockTarget> for Counting {
+    type Lattice = Count;
+
+    const DIRECTION: Direction = Direction::Forward;
+
+    fn boundary(&self, _ssa: &SsaFunction<MockTarget>) -> Count {
+        Count(0)
+    }
+
+    fn initial(&self, _ssa: &SsaFunction<MockTarget>) -> Count {
+        Count(0)
+    }
+
+    fn transfer(
+        &self,
+        _block_id: usize,
+        _block: &SsaBlock<MockTarget>,
+        input: &Count,
+        _ssa: &SsaFunction<MockTarget>,
+    ) -> Count {
+        Count(input.0.saturating_add(1))
+    }
+}
+
+/// One block jumping to itself, round which [`Counting`] counts for ever.
+fn a_loop_of_one_block() -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
+    let mut block = SsaBlock::new(0);
+    block.add_instruction(instr(SsaOp::Jump { target: 0 }));
+    ssa.add_block(block);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A fixpoint that is never reached stops at its budget, and gives no
+/// answer.** A count raised round a loop for ever stops after the visits
+/// `Budget::DataflowVisits` allows the one block and one block's worth more,
+/// and the solve fails with that exhaustion instead of returning states that
+/// are no fixpoint.
+#[test]
+fn a_fixpoint_never_reached_stops_at_its_budget() {
+    let ssa = a_loop_of_one_block();
+    let cfg = SsaCfg::from_ssa(&ssa);
+    let context = AnalysisContext::new(MACHINE)
+        .with_budget(WorkBudget::DEFAULT.with_limit(Budget::DataflowVisits, 5));
+    let solver = DataFlowSolver::new(Counting);
+    assert_eq!(
+        solver.solve(&ssa, &cfg, &context).err(),
+        Some(Unfinished::Exhausted(Exhaustion {
+            budget: Budget::DataflowVisits,
+            limit: 5,
+            demand: 6,
+        }))
+    );
+}
+
+/// **The interrupt stops a fixpoint between its visits.** Asked every
+/// `Probe::STEPS` visits, an interrupt tripping on its second ask stops the
+/// count there, well inside the default budget, and is asked no more.
+#[test]
+fn the_interrupt_stops_a_fixpoint_between_visits() {
+    let ssa = a_loop_of_one_block();
+    let cfg = SsaCfg::from_ssa(&ssa);
+    let tripping = TripsAt::new(2);
+    let context = AnalysisContext::new(MACHINE).with_interrupt(&tripping);
+    assert_eq!(
+        DataFlowSolver::new(Counting)
+            .solve(&ssa, &cfg, &context)
+            .err(),
+        Some(Unfinished::Interrupted)
+    );
+    assert_eq!(tripping.asks(), 2);
 }

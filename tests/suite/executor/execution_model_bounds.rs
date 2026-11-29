@@ -7,8 +7,8 @@ use analyssa::{
     analysis::{
         context::AnalysisContext,
         execution::{
-            ByteBound, CallModel, ExecutionHost, LibraryModel, StaticExecution, StaticFacts,
-            UseBound, Value,
+            ByteBound, CallModel, Completion, ExecutionHost, LibraryModel, MemoryRefusal,
+            StaticExecution, StaticFacts, UseBound, Value,
         },
         image::{ImageData, ImageRegion, Mutability},
     },
@@ -58,6 +58,14 @@ impl ImageData for Image {
                 mutability,
             })
         })
+    }
+
+    /// Answers from its one read-only region, as an indexed host does: a
+    /// write forgetting the whole address space asks about every byte.
+    fn read_only_overlap(&self, at: u64, len: u64) -> bool {
+        let end = u128::from(at).saturating_add(u128::from(len));
+        let source_end = SOURCE.saturating_add(BYTES.len() as u64);
+        len != 0 && u128::from(SOURCE) < end && at < source_end
     }
 
     fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
@@ -146,6 +154,13 @@ impl Default for Case {
 
 /// Builds and runs a real model call, preserving the source instruction position.
 fn execute(case: Case, host: &Host) -> Result<(StaticFacts<MockTarget>, usize), Box<dyn Error>> {
+    let (facts, site) = run_case(case, host)?;
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    Ok((facts, site))
+}
+
+/// Runs the case's program, however it ends.
+fn run_case(case: Case, host: &Host) -> Result<(StaticFacts<MockTarget>, usize), Box<dyn Error>> {
     let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
     let site = if case.seed_destination { 6 } else { 4 };
     builder.in_block(0, |block| {
@@ -199,9 +214,10 @@ fn execute(case: Case, host: &Host) -> Result<(StaticFacts<MockTarget>, usize), 
     let mut machine = MACHINE;
     machine.ptr_size = case.pointer_size;
     let context = AnalysisContext::new(machine).with_image(&Image);
-    let facts = StaticExecution::new(&body, &context).with_host(host).run();
-    assert!(facts.is_complete(), "{:?}", facts.completion());
-    Ok((facts, site))
+    Ok((
+        StaticExecution::new(&body, &context).with_host(host).run(),
+        site,
+    ))
 }
 
 /// Reads one argument's recorded bytes without confusing an omitted observation with empty data.
@@ -255,7 +271,6 @@ fn selected_copy_bounds_binary_source_and_resolves_once() -> Result<(), Box<dyn 
 fn selected_copy_unknown_large_and_malformed_counts() -> Result<(), Box<dyn Error>> {
     for (count, missing_count, expected) in [
         (None, false, Some(BYTES)),
-        (Some(ConstValue::U64(u64::MAX)), false, Some(BYTES)),
         (Some(ConstValue::Float(3.0_f64.into())), false, Some(BYTES)),
         (Some(ConstValue::U64(3)), true, Some(BYTES)),
     ] {
@@ -270,6 +285,23 @@ fn selected_copy_unknown_large_and_malformed_counts() -> Result<(), Box<dyn Erro
         )?;
         assert_eq!(bytes(&facts, site, 1), expected);
     }
+    // A known count of every address writes the read-only source too: the
+    // copy faults there, however far past the buffer limit it runs.
+    let host = Host::new(LibraryModel::Copy);
+    let (facts, _) = run_case(
+        Case {
+            count: Some(ConstValue::U64(u64::MAX)),
+            ..Case::default()
+        },
+        &host,
+    )?;
+    assert_eq!(
+        facts.completion(),
+        Completion::Memory {
+            block: 0,
+            reason: MemoryRefusal::ReadOnlyImage
+        }
+    );
     Ok(())
 }
 
@@ -329,7 +361,10 @@ fn selected_copy_intersects_instruction_use_union() -> Result<(), Box<dyn Error>
         let mut effects = CallEffects::pure().with_access(
             CallLocation::Pointee {
                 arg: 0,
-                extent: PointeeExtent::InArgument(2),
+                extent: PointeeExtent::InArgument {
+                    index: 2,
+                    element_bytes: 1,
+                },
             },
             AccessMode::Write,
         );

@@ -1,7 +1,5 @@
 //! Artificial SSA pass pipeline tests.
 
-use std::process;
-
 use analyssa::{
     PointerSize,
     analysis::{
@@ -36,12 +34,8 @@ use analyssa::{
 
 use crate::common::{
     assert_event, assert_has_op, assert_valid_full, op_at, run_pass_boundary,
-    run_pass_repaired_boundary, terminator_at,
+    run_pass_repaired_boundary, some_or_fail, terminator_at,
 };
-
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
 
 fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, instr: usize) -> SsaVarId {
     ssa.create_variable(
@@ -188,6 +182,69 @@ fn build_rewrite_fixture() -> SsaFunction<MockTarget> {
     ssa
 }
 
+/// **A pass whose verified edit is refused records it declined and changes
+/// nothing.** The rewrite fixture's redundant sums and copy, in a function
+/// whose arm `1` also reads a value its sibling arm `2` defines, which the
+/// verifier rejects and neither pass touches: each pass's edit is undone, so
+/// it reports no change, records the refusal, and records none of the
+/// rewrites the undone edit made.
+#[test]
+fn a_refused_edit_is_declined_and_records_no_rewrite() {
+    let passes: [(&dyn FunctionPass<MockTarget>, EventKind); 2] = [
+        (&GlobalValueNumberingPass, EventKind::ConstantFolded),
+        (&CopyPropagationPass, EventKind::CopyPropagated),
+    ];
+    for (pass, rewrite) in passes {
+        let mut ssa = build_rewrite_fixture();
+        let late = local_at(&mut ssa, 20, 2, 0);
+        let early = local_at(&mut ssa, 21, 1, 0);
+        if let Some(arm) = ssa.block_mut(2) {
+            arm.instructions_mut().insert(
+                0,
+                instr(SsaOp::Const {
+                    dest: late,
+                    value: ConstValue::I32(3),
+                }),
+            );
+        }
+        if let Some(arm) = ssa.block_mut(1) {
+            arm.instructions_mut().insert(
+                0,
+                instr(SsaOp::Add {
+                    dest: early,
+                    left: late,
+                    right: late,
+                    flags: None,
+                }),
+            );
+        }
+        ssa.recompute_uses();
+        let before = format!("{ssa:?}");
+        let log: EventLog<MockTarget> = EventLog::new();
+        let changed = pass.run(
+            &mut ssa,
+            &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
+        );
+        assert!(matches!(changed, Ok(false)), "{}: {changed:?}", pass.name());
+        assert!(
+            log.has(EventKind::EditDeclined),
+            "{}: the refusal is recorded",
+            pass.name()
+        );
+        assert!(
+            !log.has(rewrite),
+            "{}: no undone rewrite is recorded",
+            pass.name()
+        );
+        assert_eq!(
+            format!("{ssa:?}"),
+            before,
+            "{}: the function is as it was",
+            pass.name()
+        );
+    }
+}
+
 fn build_trampoline_phi_fixture() -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 3);
     let v0 = local_at(&mut ssa, 0, 0, 0);
@@ -238,7 +295,7 @@ fn build_trampoline_phi_fixture() -> SsaFunction<MockTarget> {
 fn build_threading_phi_fixture() -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 3);
     let true_cond = local(&mut ssa, 0, 0);
-    let false_cond = local(&mut ssa, 1, 0);
+    let false_cond = local_at(&mut ssa, 1, 1, 0);
     let merged_cond = phi_local(&mut ssa, 2, 2);
 
     let mut true_pred = SsaBlock::new(0);
@@ -721,7 +778,7 @@ fn gvn_canonicalizes_commutative_duplicate_into_original_value() {
     // (`a + b`): its uses are rewired to `first`, and the now-dead duplicate is
     // eliminated (boundary repair strips the resulting Nop, compacting the
     // block). So exactly one `Add` survives and the `Copy` reads `first`.
-    let ops: Vec<_> = some_or_abort(ssa.block(0))
+    let ops: Vec<_> = some_or_fail(ssa.block(0))
         .instructions()
         .iter()
         .map(SsaInstruction::op)
@@ -861,7 +918,7 @@ fn licm_hoists_loop_invariant_expression_to_preheader() {
         ) == Ok(true)
     );
 
-    let preheader_ops: Vec<_> = some_or_abort(ssa.block(0))
+    let preheader_ops: Vec<_> = some_or_fail(ssa.block(0))
         .instructions()
         .iter()
         .map(SsaInstruction::op)
@@ -872,7 +929,7 @@ fn licm_hoists_loop_invariant_expression_to_preheader() {
             .is_some_and(|op| matches!(op, SsaOp::Add { dest, .. } if *dest == invariant))
     );
     assert!(
-        some_or_abort(ssa.block(2))
+        some_or_fail(ssa.block(2))
             .instructions()
             .iter()
             .all(|instr| !matches!(instr.op(), SsaOp::Add { dest, .. } if *dest == invariant))
@@ -1106,9 +1163,9 @@ fn canonicalization_given_one_round_too_few_reports_the_round_it_needed() {
 fn taint_out_of_rounds_records_its_exhaustion() {
     let ssa = build_rewrite_fixture();
     let propagate = |budget: WorkBudget| {
-        let mut taint = TaintAnalysis::new(TaintConfig::forward_only(), &budget);
+        let mut taint = TaintAnalysis::new(TaintConfig::forward_only());
         taint.add_tainted_var(SsaVarId::from_index(0));
-        taint.propagate(&ssa);
+        taint.propagate(&ssa, &AnalysisContext::new(MACHINE).with_budget(budget));
         taint.stats().exhausted
     };
     assert_eq!(
@@ -1947,8 +2004,10 @@ fn gvn_eliminates_duplicate_multi_level_expression() {
     let b = local_at(&mut ssa, 1, 0, 1);
     let c = local_at(&mut ssa, 2, 0, 2);
     let expr1 = local_at(&mut ssa, 3, 0, 3);
-    let expr2 = local_at(&mut ssa, 4, 0, 4);
-    let result1 = local_at(&mut ssa, 5, 0, 5);
+    // Each value is defined where its operation stands: `result1` before
+    // `expr2`.
+    let expr2 = local_at(&mut ssa, 4, 0, 5);
+    let result1 = local_at(&mut ssa, 5, 0, 4);
     let result2 = local_at(&mut ssa, 6, 0, 6);
 
     let mut block = SsaBlock::new(0);

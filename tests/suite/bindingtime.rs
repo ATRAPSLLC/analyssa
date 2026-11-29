@@ -4,8 +4,6 @@
 //! it must not - because the failure that matters is one direction only: a
 //! dynamic value called static folds a wrong constant into the output.
 
-use std::process;
-
 use analyssa::{
     analysis::{
         bindingtime::{BindingOracle, BindingTime, BindingTimes, CallBinding},
@@ -54,12 +52,6 @@ impl ImageData for TestImage {
     }
 }
 
-/// Ends the test: a fixture the builder rejects is a broken test, not a
-/// finding.
-fn abort<E, T>(_: E) -> T {
-    process::abort()
-}
-
 /// A 32-bit temporary.
 fn tmp() -> SsaDefSpec<MockTarget> {
     SsaDefSpec::tmp(MockType::I32)
@@ -82,7 +74,7 @@ fn parameter(builder: &mut SsaFunctionBuilder<MockTarget>) -> SsaVarId {
 
 /// Finishes `builder`, panicking on a malformed fixture.
 fn finish(builder: SsaFunctionBuilder<MockTarget>) -> SsaFunction<MockTarget> {
-    builder.finish().unwrap_or_else(abort)
+    builder.finish().expect("the test fixture holds")
 }
 
 /// Binding times with the test image, default budgets, and no host knowledge.
@@ -104,7 +96,7 @@ fn a_parameter_is_dynamic_and_so_is_everything_it_reaches() {
             b.ret(Some(mixed))?;
             Ok((five, ten, mixed))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let times = times(&ssa);
     assert!(times.is_static(five));
@@ -125,7 +117,7 @@ fn a_call_result_is_dynamic() {
             b.ret(Some(result))?;
             Ok((argument, result))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let times = times(&finish(builder));
     assert!(times.is_static(argument));
     assert!(!times.is_static(result));
@@ -144,7 +136,7 @@ fn only_read_only_image_data_loads_static() {
                 b.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         (finish(builder), loaded)
     };
     let (ssa, loaded) = load(0x1000);
@@ -183,7 +175,7 @@ fn a_load_reads_the_binding_time_of_what_was_stored() {
                 b.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         times(&finish(builder)).is_static(loaded)
     };
     assert!(store_then_load(false, false));
@@ -209,7 +201,7 @@ fn binding_time_tracks_long_interleaved_memory_observations() {
             }
             block.ret(None)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let binding = times(&finish(builder));
     for (known, unknown) in observed {
         assert!(
@@ -239,28 +231,28 @@ fn a_merge_is_as_dynamic_as_the_branch_deciding_it() {
                 };
                 b.branch(condition, 1, 2)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let one = builder
             .in_block(1, |b| {
                 let one = b.const_i32(tmp(), 1)?;
                 b.jump(3)?;
                 Ok(one)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let two = builder
             .in_block(2, |b| {
                 let two = b.const_i32(tmp(), 2)?;
                 b.jump(3)?;
                 Ok(two)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let merged = builder
             .in_block(3, |b| {
                 let merged = b.phi(tmp(), [(1, one), (2, two)])?;
                 b.ret(Some(merged))?;
                 Ok(merged)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let times = times(&finish(builder));
         assert!(times.is_static(one) && times.is_static(two));
         times.is_static(merged)
@@ -289,7 +281,7 @@ fn a_loop_counter_with_a_static_bound_is_static() {
                 b.jump(1)?;
                 Ok((start, step, bound))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let (i, next) = builder
             .in_block(1, |b| {
                 let i = b.empty_phi(tmp())?;
@@ -298,14 +290,16 @@ fn a_loop_counter_with_a_static_bound_is_static() {
                 b.branch(more, 1, 2)?;
                 Ok((i, next))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         builder
             .add_phi_operand(1, i, 0, start)
-            .unwrap_or_else(abort);
-        builder.add_phi_operand(1, i, 1, next).unwrap_or_else(abort);
+            .expect("the test fixture holds");
+        builder
+            .add_phi_operand(1, i, 1, next)
+            .expect("the test fixture holds");
         builder
             .in_block(2, |b| b.ret(Some(next)))
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let times = times(&finish(builder));
         (times.is_static(i), times.is_static(next))
     };
@@ -333,7 +327,7 @@ fn a_memory_merge_is_as_dynamic_as_the_branch_deciding_it() {
                 b.branch(condition, 1, 2)?;
                 Ok(at)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         for (block, value) in [(1, 1), (2, 2)] {
             builder
                 .in_block(block, |b| {
@@ -341,7 +335,7 @@ fn a_memory_merge_is_as_dynamic_as_the_branch_deciding_it() {
                     b.store_indirect(at, value, MockType::I32)?;
                     b.jump(3)
                 })
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
         }
         let loaded = builder
             .in_block(3, |b| {
@@ -349,7 +343,7 @@ fn a_memory_merge_is_as_dynamic_as_the_branch_deciding_it() {
                 b.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         times(&finish(builder)).is_static(loaded)
     };
     assert!(diamond(false));
@@ -368,7 +362,7 @@ fn an_exhausted_memory_budget_makes_every_load_dynamic_and_says_so() {
             b.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let image = TestImage;
     let context = AnalysisContext::new(MACHINE)
@@ -427,7 +421,7 @@ fn a_call_of_its_arguments_is_as_static_as_they_are() {
                 b.ret(Some(result))?;
                 Ok(result)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         times_with_host(&finish(builder)).is_static(result)
     };
     assert!(call(7, false));
@@ -466,7 +460,7 @@ fn a_filled_object_holds_what_the_filling_arguments_fix() {
                 b.jump(1)?;
                 Ok((buffer, other))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let loaded = builder
             .in_block(1, |b| {
                 let at = match read {
@@ -485,7 +479,7 @@ fn a_filled_object_holds_what_the_filling_arguments_fix() {
                 b.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let ssa = finish(builder);
         let with_host = times_with_host(&ssa).is_static(loaded);
         assert!(!times(&ssa).is_static(loaded), "a host that says nothing");
@@ -520,7 +514,7 @@ fn a_location_the_host_knows_is_static_on_entry_loads_static() {
                 b.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         times_with_host(&finish(builder)).is_static(loaded)
     };
     assert!(load(0x200c));
@@ -557,14 +551,14 @@ fn implicit_inputs_contribute_to_return_and_filled_content_binding_times() {
                 b.jump(1)?;
                 Ok((returned, buffer))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let loaded = builder
             .in_block(1, |b| {
                 let loaded = b.load_indirect(tmp(), buffer, MockType::I32)?;
                 b.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let times = times_with_host(&finish(builder));
         assert_eq!(
             times.is_static(returned),

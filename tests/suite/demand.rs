@@ -1,6 +1,6 @@
 //! Observation requests retain relevant unknown identities and ordered effects.
 
-use std::{cell::Cell, collections::BTreeSet, process, rc::Rc};
+use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 
 use analyssa::{
     PointerSize,
@@ -25,11 +25,6 @@ use analyssa::{
     testing::{MACHINE, MockTarget, MockType},
 };
 
-/// Terminates a malformed fixture without relaxing integration-test lint rules.
-fn abort<E, T>(_: E) -> T {
-    process::abort()
-}
-
 /// Creates an ordinary scalar definition.
 fn tmp() -> SsaDefSpec<MockTarget> {
     SsaDefSpec::tmp(MockType::I32)
@@ -44,7 +39,7 @@ fn parameter(builder: &mut SsaFunctionBuilder<MockTarget>, index: u16, ty: MockT
 
 /// Completes an independently constructed fixture.
 fn finish(builder: SsaFunctionBuilder<MockTarget>) -> SsaFunction<MockTarget> {
-    builder.finish().unwrap_or_else(abort)
+    builder.finish().expect("the test fixture holds")
 }
 
 /// Projects incoming requirements without allowing analysis-local borrows to escape.
@@ -56,7 +51,7 @@ fn inputs(
     {
         analysis
             .request(Observation::Value(value, role))
-            .unwrap_or_else(abort)
+            .expect("the test fixture holds")
             .dependencies()
             .cloned()
             .filter_map(|dependency| match dependency {
@@ -80,7 +75,7 @@ fn demand_retains_relevant_parameters_and_roles() {
             block.ret(Some(result))?;
             Ok(result)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -109,7 +104,7 @@ fn demand_distinguishes_addresses_from_pointee_contents() {
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -120,7 +115,7 @@ fn demand_distinguishes_addresses_from_pointee_contents() {
     let memory = {
         analysis
             .request(Observation::Value(result, DependencyRole::Value))
-            .unwrap_or_else(abort)
+            .expect("the test fixture holds")
             .dependencies()
             .filter(|dependency| {
                 matches!(
@@ -149,14 +144,14 @@ fn demand_observes_ordered_memory_without_changing_scalar_binding_time() {
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     assert!(BindingTimes::analyze(&ssa, &context, &()).is_static(loaded));
     let memory = MemorySsa::build(&ssa, &context);
     let location = match memory.operation_at(0, 2) {
         Some(MemoryOp::Load { location, .. }) => location,
-        _ => abort(()),
+        other => panic!("the fixture loads at 0:2, not {other:?}"),
     };
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
     assert_eq!(
@@ -187,7 +182,7 @@ fn demand_observes_ordered_memory_without_changing_scalar_binding_time() {
                     block: 0,
                     instruction,
                 })
-                .unwrap_or_else(abort)
+                .expect("the test fixture holds")
                 .dependencies()
                 .cloned()
                 .filter_map(|dependency| match dependency {
@@ -209,30 +204,30 @@ fn demand_keeps_other_requirements_after_an_unknown_phi_arm() {
     builder.ensure_block(3);
     builder
         .in_block(0, |block| block.branch(condition, 1, 2))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let unknown = builder
         .in_block(1, |block| {
             let result = block.call(tmp(), Callee::Direct(7), vec![])?;
             block.jump(3)?;
             Ok(result)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(2, |block| block.jump(3))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let result = builder
         .in_block(3, |block| {
             let result = block.empty_phi(tmp())?;
             block.ret(Some(result))?;
             Ok(result)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(3, result, 1, unknown)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(3, result, 2, key)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -242,7 +237,7 @@ fn demand_keeps_other_requirements_after_an_unknown_phi_arm() {
     let effects = {
         analysis
             .request(Observation::Value(result, DependencyRole::Value))
-            .unwrap_or_else(abort)
+            .expect("the test fixture holds")
             .dependencies()
             .cloned()
             .filter_map(|dependency| match dependency {
@@ -274,7 +269,7 @@ fn demand_keeps_call_contract_assumptions() {
             block.ret(Some(result))?;
             Ok(result)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &Arguments);
@@ -285,7 +280,7 @@ fn demand_keeps_call_contract_assumptions() {
     let contracts = {
         analysis
             .request(Observation::Value(result, DependencyRole::Value))
-            .unwrap_or_else(abort)
+            .expect("the test fixture holds")
             .dependencies()
             .filter(|dependency| {
                 matches!(
@@ -308,7 +303,7 @@ fn demand_refuses_invalid_observations() {
     let key = parameter(&mut builder, 0, MockType::I32);
     builder
         .in_block(0, |block| block.ret(Some(key)))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -337,26 +332,26 @@ fn demand_keeps_every_memory_phi_arm_and_its_control() {
     builder.ensure_block(3);
     builder
         .in_block(0, |block| block.branch(condition, 1, 2))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |block| {
             block.call_void(Callee::Direct(7), vec![pointer])?;
             block.jump(3)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(2, |block| {
             block.store_indirect(pointer, key, MockType::I32)?;
             block.jump(3)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let loaded = builder
         .in_block(3, |block| {
             let loaded = block.load_indirect(tmp(), pointer, MockType::I32)?;
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -367,7 +362,7 @@ fn demand_keeps_every_memory_phi_arm_and_its_control() {
     let (effects, origins) = {
         let signature = analysis
             .request(Observation::Value(loaded, DependencyRole::Value))
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let mut effects = Vec::new();
         let mut origins = Vec::new();
         for dependency in signature.dependencies().cloned() {
@@ -407,7 +402,7 @@ fn demand_retains_alias_clobbers_and_their_actual_inputs() {
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -419,7 +414,7 @@ fn demand_retains_alias_clobbers_and_their_actual_inputs() {
     let effects = {
         analysis
             .request(Observation::Value(loaded, DependencyRole::Value))
-            .unwrap_or_else(abort)
+            .expect("the test fixture holds")
             .dependencies()
             .cloned()
             .filter_map(|dependency| match dependency {
@@ -444,7 +439,7 @@ fn demand_walks_loop_cycles_and_caches_roles_independently() {
             block.jump(1)?;
             Ok(start)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let (counter, next) = builder
         .in_block(1, |block| {
             let counter = block.empty_phi(tmp())?;
@@ -453,16 +448,16 @@ fn demand_walks_loop_cycles_and_caches_roles_independently() {
             block.branch(more, 1, 2)?;
             Ok((counter, next))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, counter, 0, start)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, counter, 1, next)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(2, |block| block.ret(Some(next)))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -490,7 +485,7 @@ fn demand_retains_alias_store_indices_as_address_requirements() {
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -526,7 +521,7 @@ fn demand_keeps_previous_contents_across_possible_overwrites() {
                 block.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let ssa = finish(builder);
         let context = AnalysisContext::new(MACHINE);
         let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -569,7 +564,7 @@ fn demand_keeps_atomic_read_contents_and_effect_identity() {
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -581,7 +576,7 @@ fn demand_keeps_atomic_read_contents_and_effect_identity() {
     let effects = {
         analysis
             .request(Observation::Value(loaded, DependencyRole::Value))
-            .unwrap_or_else(abort)
+            .expect("the test fixture holds")
             .dependencies()
             .cloned()
             .filter_map(|dependency| match dependency {
@@ -603,20 +598,20 @@ fn demand_keeps_enclosing_control_across_single_predecessors() {
     builder.ensure_block(3);
     builder
         .in_block(0, |block| block.branch(condition, 1, 3))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |block| block.jump(2))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let observed = builder
         .in_block(2, |block| {
             let observed = block.const_i32(tmp(), 42)?;
             block.ret(Some(observed))?;
             Ok(observed)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(3, |block| block.ret(None))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -634,20 +629,20 @@ fn demand_drops_reconverged_control_from_independent_observations() {
     builder.ensure_block(3);
     builder
         .in_block(0, |block| block.branch(condition, 1, 2))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |block| block.jump(3))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(2, |block| block.jump(3))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let observed = builder
         .in_block(3, |block| {
             let observed = block.const_i32(tmp(), 42)?;
             block.ret(Some(observed))?;
             Ok(observed)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -669,7 +664,7 @@ fn demand_keeps_unwritten_bytes_of_an_overlapping_store() {
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -705,7 +700,7 @@ fn demand_source_derivation_preserves_long_memory_history() {
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let oracle = EntryVisits(Cell::new(0));
@@ -758,7 +753,7 @@ fn demand_retains_host_content_contracts_and_hidden_call_inputs() {
             block.ret(Some(called))?;
             Ok((loaded, called))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &StaticContents);
@@ -769,7 +764,7 @@ fn demand_retains_host_content_contracts_and_hidden_call_inputs() {
     let origins = {
         analysis
             .request(Observation::Value(loaded, DependencyRole::Value))
-            .unwrap_or_else(abort)
+            .expect("the test fixture holds")
             .dependencies()
             .cloned()
             .filter_map(|dependency| match dependency {
@@ -798,14 +793,14 @@ fn demand_keeps_exception_contents_instead_of_a_preempted_store() {
             block.store_indirect(pointer, key, MockType::I32)?;
             block.ret(None)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let loaded = builder
         .in_block(1, |block| {
             let loaded = block.load_indirect(tmp(), pointer, MockType::I32)?;
             block.ret(Some(loaded))?;
             Ok(loaded)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let mut ssa = finish(builder);
     ssa.set_exception_handlers(vec![SsaExceptionHandler {
         flags: 0,
@@ -828,7 +823,7 @@ fn demand_keeps_exception_contents_instead_of_a_preempted_store() {
     let (origins, exceptions) = {
         let signature = analysis
             .request(Observation::Value(loaded, DependencyRole::Value))
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let mut origins = Vec::new();
         let mut exceptions = Vec::new();
         for dependency in signature.dependencies().cloned() {
@@ -860,14 +855,14 @@ fn demand_keeps_exceptional_scalar_reach_without_tainting_a_rejoined_value() {
                     block.jump(2)
                 }
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         builder
             .in_block(1, |block| block.jump(observed_block))
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         if !inside_handler {
             builder
                 .in_block(2, |block| block.jump(3))
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
         }
         let observed = builder
             .in_block(observed_block, |block| {
@@ -875,7 +870,7 @@ fn demand_keeps_exceptional_scalar_reach_without_tainting_a_rejoined_value() {
                 block.ret(Some(observed))?;
                 Ok(observed)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let mut ssa = finish(builder);
         ssa.set_exception_handlers(vec![SsaExceptionHandler {
             flags: 0,
@@ -895,7 +890,7 @@ fn demand_keeps_exceptional_scalar_reach_without_tainting_a_rejoined_value() {
         let exceptions = {
             analysis
                 .request(Observation::Value(observed, DependencyRole::Value))
-                .unwrap_or_else(abort)
+                .expect("the test fixture holds")
                 .dependencies()
                 .cloned()
                 .filter_map(|dependency| match dependency {
@@ -931,10 +926,10 @@ fn demand_keeps_inputs_and_unknowns_when_only_a_stale_definition_site_remains() 
                 block.const_i32(tmp(), 42)?;
                 block.ret(Some(missing))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let mut ssa = finish(builder);
         ssa.variable_mut(missing)
-            .unwrap_or_else(|| abort(()))
+            .expect("the test fixture holds")
             .set_def_site(DefSite::instruction(0, 0));
         assert_eq!(
             DefUseIndex::build(&ssa).def_site(missing),
@@ -945,7 +940,7 @@ fn demand_keeps_inputs_and_unknowns_when_only_a_stale_definition_site_remains() 
         let (inputs, unknowns) = {
             let signature = analysis
                 .request(Observation::Value(missing, DependencyRole::Value))
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
             let mut inputs = Vec::new();
             let mut unknowns = Vec::new();
             for dependency in signature.dependencies().cloned() {
@@ -982,9 +977,9 @@ fn demand_group_requests_keep_roles_and_share_traversal() {
             block.ret(Some(value))?;
             Ok(value)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
-    ssa.validate().unwrap_or_else(abort);
+    ssa.validate().expect("the test fixture holds");
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
     let signature = analysis
@@ -994,7 +989,7 @@ fn demand_group_requests_keep_roles_and_share_traversal() {
             Observation::Value(key, DependencyRole::Bound),
             Observation::Value(pointer, DependencyRole::Address),
         ])
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let inputs: BTreeSet<_> = signature
         .dependencies()
         .filter_map(|dependency| match dependency {
@@ -1021,9 +1016,9 @@ fn demand_group_refusal_does_not_publish_a_partial_signature() {
     let key = parameter(&mut builder, 0, MockType::I32);
     builder
         .in_block(0, |block| block.ret(Some(key)))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
-    ssa.validate().unwrap_or_else(abort);
+    ssa.validate().expect("the test fixture holds");
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
     assert_eq!(
@@ -1037,10 +1032,10 @@ fn demand_group_refusal_does_not_publish_a_partial_signature() {
     );
     let valid = analysis
         .request_all(&[Observation::Value(key, DependencyRole::Value)])
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     assert_eq!(valid.len(), 1);
     drop(valid);
-    let empty = analysis.request_all(&[]).unwrap_or_else(abort);
+    let empty = analysis.request_all(&[]).expect("the test fixture holds");
     assert!(empty.is_empty());
 }
 
@@ -1055,9 +1050,9 @@ fn demand_owned_signature_outlives_its_analysis() {
             block.ret(Some(value))?;
             Ok(value)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let ssa = finish(builder);
-    ssa.validate().unwrap_or_else(abort);
+    ssa.validate().expect("the test fixture holds");
     let context = AnalysisContext::new(MACHINE);
     let (signature, before): (DependencySignature<MockTarget>, String) = {
         let mut analysis = Dependencies::analyze(&ssa, &context, &());
@@ -1066,7 +1061,7 @@ fn demand_owned_signature_outlives_its_analysis() {
                 Observation::Value(value, DependencyRole::Value),
                 Observation::Control(0),
             ])
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let before = format!("{signature:?}");
         (signature, before)
     };

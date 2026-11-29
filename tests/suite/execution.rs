@@ -2,7 +2,7 @@
 //! decoded from read-only data, and what it must not establish when the
 //! program's input decides the result.
 
-use std::{ops::Range, process, sync::mpsc, thread, time::Duration};
+use std::{ops::Range, sync::mpsc, thread, time::Duration};
 
 use analyssa::{
     PointerSize,
@@ -13,7 +13,7 @@ use analyssa::{
         execution::{
             Address, ArgumentBytes, ByteBound, CallModel, Completion, ExecutionHost, FindingKind,
             InstructionSources, LibraryModel, MemoryRefusal, MemoryWriteGuard, ObjectKind, Root,
-            StaticExecution, StaticFacts, UnwrittenUseKind,
+            StaticExecution, StaticFacts, StringUnit, UnwrittenUseKind, Value, WritePath,
         },
         image::{ImageData, ImageRegion, Mutability},
     },
@@ -85,11 +85,6 @@ impl ImageData for Image {
     }
 }
 
-/// Ends the test: a fixture the builder rejects is a broken test.
-fn abort<E, R>(_: E) -> R {
-    process::abort()
-}
-
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
     SsaDefSpec::tmp(ty)
 }
@@ -150,7 +145,7 @@ fn decoder(keyed_by_caller: bool, bounded_by_caller: bool) -> Decoder {
             b.jump(1)?;
             Ok((buffer, source, zero, one, count, fixed_key))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let key = if keyed_by_caller {
         parameter
     } else {
@@ -159,7 +154,7 @@ fn decoder(keyed_by_caller: bool, bounded_by_caller: bool) -> Decoder {
     let bound = if bounded_by_caller { parameter } else { count };
     let index = builder
         .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let next = builder
         .in_block(1, |b| {
             let from = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
@@ -185,21 +180,21 @@ fn decoder(keyed_by_caller: bool, bounded_by_caller: bool) -> Decoder {
             b.branch_cmp(next, bound, CmpKind::Lt, false, 1, 2)?;
             Ok(next)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, index, 0, zero)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, index, 1, next)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(2, |b| {
             b.call_void(Callee::Direct(7), vec![buffer, count])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     Decoder {
-        ssa: builder.finish().unwrap_or_else(abort),
+        ssa: builder.finish().expect("the test fixture holds"),
         call: (2, 0),
     }
 }
@@ -228,7 +223,7 @@ fn a_fixed_key_decodes() {
         0,
         "an exact path must not retain growing per-iteration snapshots"
     );
-    let effect = facts.loop_effect(1).unwrap_or_else(|| abort(()));
+    let effect = facts.loop_effect(1).expect("the test fixture holds");
     assert_eq!(effect.writes, vec![(stack(-32), PLAIN.to_vec())]);
     assert_eq!(effect.exit, (1, 2));
     let arguments = facts.call_arguments(decoder.call.0, decoder.call.1);
@@ -286,12 +281,12 @@ fn fences_prevent_loop_replacement() {
                 )?;
                 Ok(())
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let facts = run(&decoder.ssa);
         assert!(facts.is_complete());
         assert!(facts.loop_effect(1).is_none(), "{kind:?}");
         assert_eq!(
-            residualize_loops(&mut decoder.ssa, &facts).unwrap_or_else(abort),
+            residualize_loops(&mut decoder.ssa, &facts).expect("the test fixture holds"),
             0
         );
     }
@@ -325,16 +320,16 @@ fn intermediate_effects_decide_loop_replacement() {
         (Intermediate::VolatileStore, DivisionRules::CHECKED, false),
     ] {
         let mut decoder = decoder(false, false);
-        let body = decoder.ssa.block(1).unwrap_or_else(|| abort(()));
+        let body = decoder.ssa.block(1).expect("the test fixture holds");
         let index = body
             .phi_nodes()
             .first()
-            .unwrap_or_else(|| abort(()))
+            .expect("the test fixture holds")
             .result();
         let def = |at: usize| {
             body.instruction(at)
                 .and_then(|instruction| instruction.op().dest())
-                .unwrap_or_else(|| abort(()))
+                .expect("the test fixture holds")
         };
         let (from, encoded, to) = (def(0), def(1), def(3));
         decoder
@@ -402,7 +397,7 @@ fn intermediate_effects_decide_loop_replacement() {
                 editor.insert_before_terminator(1, SsaInstruction::synthetic(op))?;
                 Ok(())
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let image = Image;
         let context = AnalysisContext::new(MACHINE.with_division_rules(rules)).with_image(&image);
         let facts = StaticExecution::new(&decoder.ssa, &context)
@@ -410,7 +405,7 @@ fn intermediate_effects_decide_loop_replacement() {
             .run();
         assert_eq!(facts.loop_effect(1).is_some(), replaced, "{case:?}");
         assert_eq!(
-            residualize_loops(&mut decoder.ssa, &facts).unwrap_or_else(abort),
+            residualize_loops(&mut decoder.ssa, &facts).expect("the test fixture holds"),
             usize::from(replaced),
             "{case:?}"
         );
@@ -431,13 +426,13 @@ fn conditional_loop_entry_writes_its_residual_on_its_own_arm() {
         .iter()
         .find(|v| matches!(v.origin(), VariableOrigin::Argument(0)))
         .map(|v| v.id())
-        .unwrap_or_else(|| abort(()));
+        .expect("the test fixture holds");
     let buffer = decoder
         .ssa
         .block(0)
         .and_then(|block| block.instruction(0))
         .and_then(|i| i.op().dest())
-        .unwrap_or_else(|| abort(()));
+        .expect("the test fixture holds");
     decoder
         .ssa
         .edit(SsaEditOptions::new(), |editor| {
@@ -490,7 +485,7 @@ fn conditional_loop_entry_writes_its_residual_on_its_own_arm() {
             editor.declare_repaired();
             Ok(())
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let facts = run(&decoder.ssa);
     assert!(facts.is_complete());
     assert!(
@@ -507,20 +502,20 @@ fn conditional_loop_entry_writes_its_residual_on_its_own_arm() {
         .loop_effect(1)
         .and_then(|effect| effect.writes.first())
         .map(|(_, bytes)| bytes.iter().map(|byte| u64::from(*byte)).collect())
-        .unwrap_or_else(|| abort(()));
+        .expect("the test fixture holds");
     assert_eq!(
-        residualize_loops(&mut decoder.ssa, &facts).unwrap_or_else(abort),
+        residualize_loops(&mut decoder.ssa, &facts).expect("the test fixture holds"),
         1
     );
-    decoder.ssa.validate().unwrap_or_else(abort);
-    let entry = decoder.ssa.block(0).unwrap_or_else(|| abort(()));
+    decoder.ssa.validate().expect("the test fixture holds");
+    let entry = decoder.ssa.block(0).expect("the test fixture holds");
     let Some(SsaOp::Branch {
         condition: tested,
         true_target,
         false_target,
     }) = entry.control_terminator()
     else {
-        return abort(());
+        panic!("the entry ends in a branch");
     };
     assert_eq!((*tested, *false_target), (condition, 2));
     // Nothing the residual writes is hoisted onto the entry.
@@ -530,7 +525,10 @@ fn conditional_loop_entry_writes_its_residual_on_its_own_arm() {
             .iter()
             .any(|instruction| matches!(instruction.op(), SsaOp::StoreIndirect { .. }))
     );
-    let residual = decoder.ssa.block(*true_target).unwrap_or_else(|| abort(()));
+    let residual = decoder
+        .ssa
+        .block(*true_target)
+        .expect("the test fixture holds");
     assert_eq!(residual.successors(), vec![2]);
     let stored: Vec<u64> = residual
         .instructions()
@@ -573,12 +571,12 @@ fn an_unknown_read_prevents_loop_replacement() {
             )?;
             Ok(())
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let facts = run(&decoder.ssa);
     assert!(facts.is_complete());
     assert!(facts.loop_effect(1).is_none());
     assert_eq!(
-        residualize_loops(&mut decoder.ssa, &facts).unwrap_or_else(abort),
+        residualize_loops(&mut decoder.ssa, &facts).expect("the test fixture holds"),
         0
     );
 }
@@ -632,8 +630,8 @@ fn fills_follow_target_byte_order() {
                 b.call_void(Callee::Direct(7), vec![target, size])?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
-        let ssa = builder.finish().unwrap_or_else(abort);
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let context = AnalysisContext::new(Machine {
             byte_order: Some(order),
             ..MACHINE
@@ -660,7 +658,10 @@ fn completion_with_timeout(build: fn() -> SsaFunction<MockTarget>) -> Completion
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
-        assert!(facts.constants().is_empty());
+        // A run its budget stopped publishes nothing.
+        if matches!(facts.completion(), Completion::Exhausted(_)) {
+            assert!(facts.constants().is_empty());
+        }
         let _ = sender.send(facts.completion());
     });
     let completion = receiver.recv_timeout(Duration::from_secs(10));
@@ -668,25 +669,27 @@ fn completion_with_timeout(build: fn() -> SsaFunction<MockTarget>) -> Completion
         completion.is_ok(),
         "static execution did not finish within ten seconds"
     );
-    completion.unwrap_or_else(abort)
+    completion.expect("the test fixture holds")
 }
 
-/// Every control-only iteration consumes work, so finite budgets always stop it.
+/// A loop that comes back round with the state it held before does so without
+/// end: its path ends there, and the run completes within its budget.
 #[test]
-fn a_control_only_loop_exhausts_its_budget() {
+fn a_control_only_loop_ends_where_its_state_recurs() {
     let completion = completion_with_timeout(|| {
         let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
-        builder.in_block(0, |b| b.jump(0)).unwrap_or_else(abort);
-        builder.finish().unwrap_or_else(abort)
+        builder
+            .in_block(0, |b| b.jump(0))
+            .expect("the test fixture holds");
+        builder.finish().expect("the test fixture holds")
     });
-    assert!(
-        matches!(completion, Completion::Exhausted(exhaustion) if exhaustion.budget == Budget::ExecutionSteps && exhaustion.limit == 16)
-    );
+    assert!(matches!(completion, Completion::Complete), "{completion:?}");
 }
 
-/// Calls without intervening arithmetic consume work even when opaque.
+/// An opaque call leaves the loop's state as it was on each round, so the
+/// loop's path ends where that state recurs.
 #[test]
-fn a_call_only_loop_exhausts_its_budget() {
+fn a_call_only_loop_ends_where_its_state_recurs() {
     let completion = completion_with_timeout(|| {
         let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
         builder
@@ -694,11 +697,282 @@ fn a_call_only_loop_exhausts_its_budget() {
                 b.call_void(Callee::Direct(7), vec![])?;
                 b.jump(0)
             })
-            .unwrap_or_else(abort);
-        builder.finish().unwrap_or_else(abort)
+            .expect("the test fixture holds");
+        builder.finish().expect("the test fixture holds")
+    });
+    assert!(matches!(completion, Completion::Complete), "{completion:?}");
+}
+
+/// **A loop that defines an unknown value on every round still comes back
+/// round.** The opaque call's result is a value nobody knows, named afresh
+/// each round; its state at the next round is the one before up to that
+/// name, so the loop's path ends there.
+#[test]
+fn a_loop_defining_an_unknown_ends_where_its_state_recurs() {
+    let completion = completion_with_timeout(|| {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        builder
+            .in_block(0, |b| {
+                b.call(tmp(MockType::I64), Callee::Direct(7), vec![])?;
+                b.jump(0)
+            })
+            .expect("the test fixture holds");
+        builder.finish().expect("the test fixture holds")
+    });
+    assert!(matches!(completion, Completion::Complete), "{completion:?}");
+}
+
+/// **A loop that stores an unknown value on every round still comes back
+/// round.** The value the call returns, named afresh each round, is stored
+/// in the frame: memory holds the new name where it held the old one.
+#[test]
+fn a_loop_storing_an_unknown_ends_where_its_state_recurs() {
+    let completion = completion_with_timeout(|| {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        let stack = entry_stack(&mut builder);
+        builder
+            .in_block(0, |b| {
+                let slot = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                    dest,
+                    base: stack,
+                    index: None,
+                    stride: 1,
+                    offset: -8,
+                    result_type: MockType::Ptr,
+                })?;
+                let held = b.call(tmp(MockType::I64), Callee::Direct(7), vec![])?;
+                b.store_indirect(slot, held, MockType::I64)?;
+                b.jump(0)
+            })
+            .expect("the test fixture holds");
+        builder.finish().expect("the test fixture holds")
+    });
+    assert!(matches!(completion, Completion::Complete), "{completion:?}");
+}
+
+/// **A loop that carries an unknown value into the next round still comes
+/// back round.** `y = x; x = unknown();`: a round later the state holds as
+/// `y` the very value the earlier one held as `x`, so the two are not one
+/// up to new numbers; two rounds later every number is new, and the path
+/// ends there.
+#[test]
+fn a_loop_carrying_an_unknown_ends_where_its_state_recurs() {
+    let completion = completion_with_timeout(|| {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        let first = builder
+            .in_block(0, |b| {
+                let first = b.call(tmp(MockType::I64), Callee::Direct(7), vec![])?;
+                b.jump(1)?;
+                Ok(first)
+            })
+            .expect("the test fixture holds");
+        let carried = builder
+            .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
+            .expect("the test fixture holds");
+        let made = builder
+            .in_block(1, |b| {
+                let made = b.call(tmp(MockType::I64), Callee::Direct(7), vec![])?;
+                b.call_void(Callee::Direct(8), vec![carried])?;
+                b.jump(1)?;
+                Ok(made)
+            })
+            .expect("the test fixture holds");
+        for (predecessor, operand) in [(0, first), (1, made)] {
+            builder
+                .add_phi_operand(1, carried, predecessor, operand)
+                .expect("the test fixture holds");
+        }
+        builder.finish().expect("the test fixture holds")
+    });
+    assert!(matches!(completion, Completion::Complete), "{completion:?}");
+}
+
+/// Serves the body of method 5: it returns what an opaque call returns.
+struct SourceHost {
+    source: SsaFunction<MockTarget>,
+}
+
+impl ExecutionHost<MockTarget> for SourceHost {
+    fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
+        (*method == 5).then_some(&self.source)
+    }
+}
+
+/// **A loop that calls a body on every round still comes back round.**
+/// `for (;;) sink(source());`: each round enters the callee as a fresh
+/// activation, which names the opaque call's result under that activation
+/// and a fresh run, and returns it. The state at the loop head differs from
+/// the round before only in those numbers, so the path ends there.
+#[test]
+fn a_loop_calling_a_body_ends_where_its_state_recurs() {
+    let mut source = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    source
+        .in_block(0, |b| {
+            let made = b.call(tmp(MockType::I64), Callee::Direct(7), vec![])?;
+            b.ret(Some(made))
+        })
+        .expect("the test fixture holds");
+    let source = source.finish().expect("the test fixture holds");
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    builder
+        .in_block(0, |b| {
+            let made = b.call(tmp(MockType::I64), Callee::Direct(5), vec![])?;
+            b.call_void(Callee::Direct(8), vec![made])?;
+            b.jump(0)
+        })
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(MACHINE)
+        .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ExecutionSteps, 64));
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&SourceHost { source })
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+}
+
+/// A loop over `x = phi(start, step(x))`, which runs on without end.
+fn stepping_loop(
+    step: fn(
+        &mut SsaBlockBuilder<'_, MockTarget>,
+        SsaVarId,
+        SsaVarId,
+    ) -> analyssa::Result<SsaVarId>,
+) -> SsaFunction<MockTarget> {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    let (zero, one) = builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
+            b.jump(1)?;
+            Ok((zero, one))
+        })
+        .expect("the test fixture holds");
+    let held = builder
+        .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    let next = builder
+        .in_block(1, |b| {
+            let next = step(b, held, one)?;
+            b.jump(1)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(1, held, 0, zero)
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(1, held, 1, next)
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
+}
+
+/// A value that alternates between two states comes back round with the
+/// state of two rounds before: a cycle longer than one round ends too.
+#[test]
+fn a_loop_alternating_between_two_states_ends_where_they_recur() {
+    let completion = completion_with_timeout(|| {
+        stepping_loop(|b, held, one| b.xor(tmp(MockType::I64), held, one))
+    });
+    assert!(matches!(completion, Completion::Complete), "{completion:?}");
+}
+
+/// A count that grows on every round never comes back to a state it held, so
+/// only the budget stops it.
+#[test]
+fn a_counting_loop_exhausts_its_budget() {
+    let completion = completion_with_timeout(|| {
+        stepping_loop(|b, held, one| b.add(tmp(MockType::I64), held, one))
     });
     assert!(
-        matches!(completion, Completion::Exhausted(exhaustion) if exhaustion.budget == Budget::ExecutionSteps)
+        matches!(completion, Completion::Exhausted(exhaustion) if exhaustion.budget == Budget::ExecutionSteps && exhaustion.limit == 16),
+        "{completion:?}"
+    );
+}
+
+/// A function's entry stack pointer.
+fn entry_stack(builder: &mut SsaFunctionBuilder<MockTarget>) -> SsaVarId {
+    let ssa = builder.function_mut();
+    let stack = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    ssa.variable_mut(stack)
+        .expect("the test fixture holds")
+        .set_role(VariableRole::EntryStackPointer);
+    stack
+}
+
+/// A loop that stores the same byte on every round holds the same memory
+/// from its second round on, and ends there.
+#[test]
+fn a_loop_storing_the_same_byte_ends_where_its_state_recurs() {
+    let completion = completion_with_timeout(|| {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        let stack = entry_stack(&mut builder);
+        builder
+            .in_block(0, |b| {
+                let slot = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                    dest,
+                    base: stack,
+                    index: None,
+                    stride: 1,
+                    offset: -8,
+                    result_type: MockType::Ptr,
+                })?;
+                let byte = b.const_value(tmp(MockType::U8), ConstValue::U8(0x2a))?;
+                b.store_indirect(slot, byte, MockType::U8)?;
+                b.jump(0)
+            })
+            .expect("the test fixture holds");
+        builder.finish().expect("the test fixture holds")
+    });
+    assert!(matches!(completion, Completion::Complete), "{completion:?}");
+}
+
+/// What a program does before it spins for ever holds on every run: the
+/// spin ends its path, and the facts before it are published.
+#[test]
+fn facts_before_a_spin_are_published() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    let stack = entry_stack(&mut builder);
+    builder
+        .in_block(0, |b| {
+            let buffer = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: stack,
+                index: None,
+                stride: 1,
+                offset: -16,
+                result_type: MockType::Ptr,
+            })?;
+            let text = b.const_value(tmp(MockType::U32), ConstValue::U32(0x0021_6968))?;
+            b.store_indirect(buffer, text, MockType::U32)?;
+            let size = b.const_value(tmp(MockType::U64), ConstValue::U64(4))?;
+            b.call_void(Callee::Direct(7), vec![buffer, size])?;
+            b.jump(1)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| b.jump(1))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(Machine {
+        byte_order: Some(Endianness::Little),
+        ..MACHINE
+    })
+    .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ExecutionSteps, 64));
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&FrameHost)
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert_eq!(
+        facts
+            .call_arguments(0, 4)
+            .first()
+            .map(|a| a.bytes.as_slice()),
+        Some(&b"hi!\0"[..])
     );
 }
 
@@ -716,7 +990,7 @@ fn unknown_stack_offsets_do_not_preserve_stale_plaintext() {
                 MockType::Ptr,
             );
             ssa.variable_mut(stack)
-                .unwrap_or_else(|| abort(()))
+                .expect("the test fixture holds")
                 .set_role(VariableRole::EntryStackPointer);
             let input = ssa.create_variable(
                 VariableOrigin::Argument(0),
@@ -757,12 +1031,12 @@ fn unknown_stack_offsets_do_not_preserve_stale_plaintext() {
                 b.call_void(analyssa::ir::Callee::Direct(99), vec![buffer])?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
-        let ssa = builder.finish().unwrap_or_else(abort);
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let facts = run(&ssa);
         assert!(facts.is_complete(), "{:?}", facts.completion());
         let calls = facts.calls();
-        let (_, arguments) = calls.first().unwrap_or_else(|| abort(()));
+        let (_, arguments) = calls.first().expect("the test fixture holds");
         if unknown {
             assert!(arguments.is_empty());
         } else {
@@ -791,28 +1065,30 @@ fn unknown_bounds_keep_arrival_history_after_an_exit_path_returns() {
             b.jump(1)?;
             Ok((zero, one))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let index = builder
         .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| b.branch_cmp(index, bound, CmpKind::Lt, false, 2, 3))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let next = builder
         .in_block(2, |b| {
             let next = b.add(tmp(MockType::I64), index, one)?;
             b.jump(1)?;
             Ok(next)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, index, 0, zero)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, index, 2, next)
-        .unwrap_or_else(abort);
-    builder.in_block(3, |b| b.ret(None)).unwrap_or_else(abort);
-    let ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    builder
+        .in_block(3, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     let context = AnalysisContext::new(MACHINE)
         .with_budget(WorkBudget::default().with_limit(Budget::ExecutionSteps, 1000));
     let facts = StaticExecution::new(&ssa, &context)
@@ -836,7 +1112,7 @@ fn partially_overwritten_stack_pointers_invalidate_their_pointees() {
         builder
             .function_mut()
             .variable_mut(stack)
-            .unwrap_or_else(|| abort(()))
+            .expect("the test fixture holds")
             .set_role(VariableRole::EntryStackPointer);
         builder
             .in_block(0, |b| {
@@ -869,12 +1145,12 @@ fn partially_overwritten_stack_pointers_invalidate_their_pointees() {
                 b.call_void(analyssa::ir::Callee::Direct(99), vec![buffer])?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
-        let ssa = builder.finish().unwrap_or_else(abort);
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let facts = run(&ssa);
         assert!(facts.is_complete(), "{:?}", facts.completion());
         let calls = facts.calls();
-        let (_, arguments) = calls.first().unwrap_or_else(|| abort(()));
+        let (_, arguments) = calls.first().expect("the test fixture holds");
         if partial {
             assert!(arguments.is_empty());
         } else {
@@ -900,7 +1176,7 @@ fn aligned_stack_locals_retain_identity_and_conservative_aliasing() {
         builder
             .function_mut()
             .variable_mut(stack)
-            .unwrap_or_else(|| abort(()))
+            .expect("the test fixture holds")
             .set_role(VariableRole::EntryStackPointer);
         builder
             .in_block(0, |b| {
@@ -931,12 +1207,12 @@ fn aligned_stack_locals_retain_identity_and_conservative_aliasing() {
                 b.call_void(analyssa::ir::Callee::Direct(99), vec![buffer])?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
-        let ssa = builder.finish().unwrap_or_else(abort);
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let facts = run(&ssa);
         assert!(facts.is_complete(), "{:?}", facts.completion());
         let calls = facts.calls();
-        let (_, arguments) = calls.first().unwrap_or_else(|| abort(()));
+        let (_, arguments) = calls.first().expect("the test fixture holds");
         if alias {
             assert!(arguments.is_empty());
         } else {
@@ -1005,8 +1281,8 @@ fn checked_overflow_stops_before_unreachable_observations() {
                         b.call_void(analyssa::ir::Callee::Direct(99), vec![])?;
                         b.ret(None)
                     })
-                    .unwrap_or_else(abort);
-                let ssa = builder.finish().unwrap_or_else(abort);
+                    .expect("the test fixture holds");
+                let ssa = builder.finish().expect("the test fixture holds");
                 let facts = run(&ssa);
                 assert!(facts.is_complete(), "{:?}", facts.completion());
                 let trapped = overflow && !unknown;
@@ -1014,6 +1290,61 @@ fn checked_overflow_stops_before_unreachable_observations() {
                 assert_eq!(facts.usage().traps, usize::from(trapped));
             }
         }
+    }
+}
+
+/// **A branch reads its condition back through every copy and negation.**
+/// The condition is `x == 5` passed through a chain of copies and negations,
+/// short or long: the side the test sends `x == 5` to holds `x` as 5, so it
+/// returns 5 as the other side does, and the run returns 5.
+#[test]
+fn a_branch_reads_its_condition_through_any_chain_of_copies() {
+    for links in [3usize, 40] {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        let input = builder.function_mut().create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::U8,
+        );
+        let mut negations = 0usize;
+        builder
+            .in_block(0, |b| {
+                let five = b.const_value(tmp(MockType::U8), ConstValue::U8(5))?;
+                let mut condition = b.ceq(tmp(MockType::Bool), input, five)?;
+                for link in 0..links {
+                    condition = if link.is_multiple_of(3) {
+                        negations += 1;
+                        b.bool_not(tmp(MockType::Bool), condition)?
+                    } else {
+                        b.copy(tmp(MockType::Bool), condition)?
+                    };
+                }
+                // The side `x == 5` takes returns `x`.
+                if negations.is_multiple_of(2) {
+                    b.branch(condition, 1, 2)
+                } else {
+                    b.branch(condition, 2, 1)
+                }
+            })
+            .expect("the test fixture holds");
+        builder
+            .in_block(1, |b| b.ret(Some(input)))
+            .expect("the test fixture holds");
+        builder
+            .in_block(2, |b| {
+                let five = b.const_value(tmp(MockType::U8), ConstValue::U8(5))?;
+                b.ret(Some(five))
+            })
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
+        let facts = run(&ssa);
+        assert!(facts.is_complete(), "{links}: {:?}", facts.completion());
+        assert_eq!(
+            facts.returned(),
+            Some(&Value::Const(ConstValue::U8(5))),
+            "{links} links"
+        );
     }
 }
 
@@ -1029,7 +1360,7 @@ fn checked_overflow_keeps_other_branch_observations() {
     );
     builder
         .in_block(0, |b| b.branch(input, 1, 2))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let max = b.const_value(tmp(MockType::U8), ConstValue::U8(255))?;
@@ -1044,14 +1375,14 @@ fn checked_overflow_keeps_other_branch_observations() {
             b.call_void(analyssa::ir::Callee::Direct(91), vec![])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(2, |b| {
             b.call_void(analyssa::ir::Callee::Direct(92), vec![])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    let ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     let facts = run(&ssa);
     assert!(facts.is_complete());
     assert_eq!(facts.calls().len(), 1);
@@ -1087,8 +1418,8 @@ fn call_observations_stop_before_image_address_wrap() {
                 b.call_void(analyssa::ir::Callee::Direct(99), vec![last])?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
-        let ssa = builder.finish().unwrap_or_else(abort);
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let context = AnalysisContext::new(Machine {
             ptr_size: width,
             ..MACHINE
@@ -1098,7 +1429,7 @@ fn call_observations_stop_before_image_address_wrap() {
             .run();
         assert!(facts.is_complete(), "{:?}", facts.completion());
         let calls = facts.calls();
-        let (_, arguments) = calls.first().unwrap_or_else(|| abort(()));
+        let (_, arguments) = calls.first().expect("the test fixture holds");
         assert_eq!(
             arguments.first().map(|argument| argument.bytes.as_slice()),
             Some(b"x".as_slice())
@@ -1169,8 +1500,8 @@ fn bytes_a_run_wrote_are_observed_at_each_use_of_a_pointer_to_them() {
             b.load_indirect(tmp(MockType::U8), image, MockType::U8)?;
             b.ret(Some(buffer))
         })
-        .unwrap_or_else(abort);
-    let ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     let facts = run(&ssa);
     assert!(facts.is_complete(), "{:?}", facts.completion());
     let shown = |bytes: &ArgumentBytes| (bytes.argument, bytes.address, bytes.bytes.clone());
@@ -1240,15 +1571,15 @@ fn the_frame_a_pointer_lies_in_ends_its_run() {
                 })?;
                 let value = b.const_value(
                     tmp(MockType::U8),
-                    ConstValue::U8(u8::try_from(offset).unwrap_or_else(abort)),
+                    ConstValue::U8(u8::try_from(offset).expect("the test fixture holds")),
                 )?;
                 b.store_indirect(at, value, MockType::U8)?;
             }
             b.load_indirect(tmp(MockType::U8), buffer, MockType::U8)?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    let ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     let facts = run(&ssa);
     assert!(facts.is_complete(), "{:?}", facts.completion());
     let uses = facts.uses();
@@ -1256,9 +1587,9 @@ fn the_frame_a_pointer_lies_in_ends_its_run() {
     let seen = uses
         .first()
         .map(|(_, seen)| seen)
-        .unwrap_or_else(|| abort(()));
+        .expect("the test fixture holds");
     assert_eq!(seen.len(), 1, "one operand: {seen:?}");
-    let bytes = seen.first().unwrap_or_else(|| abort(()));
+    let bytes = seen.first().expect("the test fixture holds");
     assert_eq!(bytes.address, stack(-4));
     assert_eq!(bytes.bytes, [0, 1, 2, 3]);
     assert_eq!(
@@ -1344,8 +1675,8 @@ fn a_block_compare_shows_the_written_side() {
             b.ret(None)?;
             Ok(11)
         })
-        .unwrap_or_else(abort);
-    let ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     let facts = run(&ssa);
     assert!(facts.is_complete(), "{:?}", facts.completion());
     let uses: Vec<_> = facts
@@ -1408,10 +1739,10 @@ fn a_use_walking_a_buffer_shows_it_from_where_the_walk_began() {
             b.jump(1)?;
             Ok((buffer, zero, one, count))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let index = builder
         .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let next = builder
         .in_block(1, |b| {
             let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
@@ -1427,15 +1758,17 @@ fn a_use_walking_a_buffer_shows_it_from_where_the_walk_began() {
             b.branch_cmp(next, count, CmpKind::Lt, false, 1, 2)?;
             Ok(next)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, index, 0, zero)
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, index, 1, next)
-        .unwrap_or_else(abort);
-    builder.in_block(2, |b| b.ret(None)).unwrap_or_else(abort);
-    let ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     let facts = run(&ssa);
     assert!(facts.is_complete(), "{:?}", facts.completion());
     let uses: Vec<_> = facts
@@ -1493,7 +1826,9 @@ struct StringHost;
 impl ExecutionHost<MockTarget> for StringHost {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match *method {
-            LENGTH => Some(&LibraryModel::Length),
+            LENGTH => Some(&LibraryModel::Length {
+                unit: StringUnit::Byte,
+            }),
             COPY => Some(&LibraryModel::Copy),
             _ => None,
         }
@@ -1593,11 +1928,13 @@ fn unwritten_uses(tail: Tail) -> Vec<UnwrittenUseKind> {
                 }
             }
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     if matches!(tail, Tail::Branch | Tail::MaskedZero | Tail::MaskedByte) {
-        builder.in_block(1, |b| b.ret(None)).unwrap_or_else(abort);
+        builder
+            .in_block(1, |b| b.ret(None))
+            .expect("the test fixture holds");
     }
-    let ssa = builder.finish().unwrap_or_else(abort);
+    let ssa = builder.finish().expect("the test fixture holds");
     let context = AnalysisContext::new(Machine {
         byte_order: Some(Endianness::Little),
         ..MACHINE
@@ -1648,6 +1985,7 @@ struct ResolvedWritesOnly;
 impl MemoryWriteGuard for ResolvedWritesOnly {
     fn check_unresolved_write(
         &self,
+        _: &mut WritePath<'_>,
         _pointer: Option<Address>,
         _len: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
@@ -1751,8 +2089,8 @@ fn a_bounded_indexed_store_writes_some_element_of_its_object() {
                 b.ret(Some(kept))?;
                 Ok((kept, forgotten))
             })
-            .unwrap_or_else(abort);
-        let ssa = builder.finish().unwrap_or_else(abort);
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let context = AnalysisContext::new(Machine {
             byte_order: Some(Endianness::Little),
             ..MACHINE
@@ -2009,8 +2347,8 @@ fn every_store_shape_at_a_bounded_offset_writes_some_element() {
                     b.ret(Some(kept))?;
                     Ok((kept, reached))
                 })
-                .unwrap_or_else(abort);
-            let ssa = builder.finish().unwrap_or_else(abort);
+                .expect("the test fixture holds");
+            let ssa = builder.finish().expect("the test fixture holds");
             let context = AnalysisContext::new(Machine {
                 byte_order: Some(Endianness::Little),
                 ..MACHINE
@@ -2091,7 +2429,7 @@ fn a_conditional_trap_writes_nothing() {
                         b.ret(Some(kept))?;
                         Ok(kept)
                     })
-                    .unwrap_or_else(abort),
+                    .expect("the test fixture holds"),
             );
         });
         let context = AnalysisContext::new(Machine {
@@ -2102,7 +2440,7 @@ fn a_conditional_trap_writes_nothing() {
             .with_host(&IndexedStoreHost)
             .run();
         assert!(facts.is_complete(), "{fires}: {:?}", facts.completion());
-        let kept = kept.unwrap_or_else(|| abort(()));
+        let kept = kept.expect("the test fixture holds");
         if fires {
             assert_eq!(facts.returned(), None);
         } else {
@@ -2136,7 +2474,7 @@ fn of_argument(
         (stack, argument)
     };
     build(&mut builder, stack, argument);
-    builder.finish().unwrap_or_else(abort)
+    builder.finish().expect("the test fixture holds")
 }
 
 /// **A store indexed by a value its branch bounded writes some element of
@@ -2174,7 +2512,7 @@ fn a_store_indexed_by_a_branch_bounded_value_writes_some_element() {
                     b.branch_cmp(index, limit, CmpKind::Lt, true, 1, 2)?;
                     Ok(far)
                 })
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
             builder
                 .in_block(1, |b| {
                     let element = at(b, Some(index), -16)?;
@@ -2182,7 +2520,7 @@ fn a_store_indexed_by_a_branch_bounded_value_writes_some_element() {
                     b.store_indirect(element, byte, MockType::U8)?;
                     b.jump(2)
                 })
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
             kept = Some(
                 builder
                     .in_block(2, |b| {
@@ -2190,7 +2528,7 @@ fn a_store_indexed_by_a_branch_bounded_value_writes_some_element() {
                         b.ret(Some(kept))?;
                         Ok(kept)
                     })
-                    .unwrap_or_else(abort),
+                    .expect("the test fixture holds"),
             );
         });
         let context = AnalysisContext::new(Machine {
@@ -2202,7 +2540,7 @@ fn a_store_indexed_by_a_branch_bounded_value_writes_some_element() {
             .run();
         if bound == 8 {
             assert!(facts.is_complete(), "{bound}: {:?}", facts.completion());
-            let kept = kept.unwrap_or_else(|| abort(()));
+            let kept = kept.expect("the test fixture holds");
             assert_eq!(facts.constant(kept), Some(&ConstValue::U8(0x11)));
         } else {
             assert!(
@@ -2234,7 +2572,7 @@ fn a_branch_on_a_value_its_path_fixed_is_decided() {
                 let five = b.const_value(tmp(MockType::U64), ConstValue::U64(5))?;
                 b.branch_cmp(argument, five, CmpKind::Eq, false, 1, 3)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         builder
             .in_block(1, |b| {
                 let one = b.const_value(tmp(MockType::U64), ConstValue::U64(1))?;
@@ -2242,14 +2580,14 @@ fn a_branch_on_a_value_its_path_fixed_is_decided() {
                 let six = b.const_value(tmp(MockType::U64), ConstValue::U64(6))?;
                 b.branch_cmp(next, six, CmpKind::Eq, false, 2, 3)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         for (block, value) in [(2usize, 1u64), (3, 0)] {
             builder
                 .in_block(block, |b| {
                     let returned = b.const_value(tmp(MockType::U64), ConstValue::U64(value))?;
                     b.ret(Some(returned))
                 })
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
         }
     });
     let context = AnalysisContext::new(MACHINE);
@@ -2278,14 +2616,14 @@ fn a_branch_on_a_value_its_path_fixed_is_decided() {
                     b.branch_cmp(difference, zero, CmpKind::Eq, false, 2, 3)
                 })
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         for (block, value) in [(2usize, 1u64), (3, 0)] {
             builder
                 .in_block(block, |b| {
                     let returned = b.const_value(tmp(MockType::U64), ConstValue::U64(value))?;
                     b.ret(Some(returned))
                 })
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
         }
     });
     let facts = StaticExecution::new(&ssa, &context).run();
@@ -2307,22 +2645,22 @@ fn a_flag_branched_on_twice_across_a_merge_forks_once() {
     let ssa = of_argument(|builder, _, flag| {
         builder
             .in_block(0, |b| b.branch(flag, 1, 2))
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         for (block, next) in [(1usize, 3usize), (2, 3), (3, 4)] {
             builder
                 .in_block(block, |b| b.jump(next))
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
         }
         builder
             .in_block(4, |b| b.branch(flag, 5, 6))
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         for (block, value) in [(5usize, 1u64), (6, 0)] {
             builder
                 .in_block(block, |b| {
                     let returned = b.const_value(tmp(MockType::U64), ConstValue::U64(value))?;
                     b.ret(Some(returned))
                 })
-                .unwrap_or_else(abort);
+                .expect("the test fixture holds");
         }
     });
     let context = AnalysisContext::new(MACHINE);

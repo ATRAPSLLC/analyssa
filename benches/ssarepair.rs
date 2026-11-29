@@ -53,7 +53,7 @@ use analyssa::{
         AlgebraicSimplificationPass, CopyPropagationPass, DeadCodeEliminationPass,
         GlobalValueNumberingPass, LicmPass,
     },
-    scheduling::{FunctionPass, PassEnv, PassTransaction},
+    scheduling::{FunctionPass, GROUP_VERIFY_LEVEL, PassEnv, PassTransaction},
     target::Target,
     testing::{self, FactfulTarget, MACHINE, MockTarget},
 };
@@ -432,7 +432,11 @@ fn bench_pass_transaction(c: &mut Criterion) {
                 b.iter_batched_ref(
                     || ssa.clone(),
                     |working| {
-                        black_box(transaction.run_group(working, rewrite_group));
+                        black_box(transaction.run_group(
+                            working,
+                            Some(GROUP_VERIFY_LEVEL),
+                            rewrite_group,
+                        ));
                     },
                     BatchSize::SmallInput,
                 );
@@ -446,7 +450,9 @@ fn bench_pass_transaction(c: &mut Criterion) {
                 b.iter_batched_ref(
                     || ssa.clone(),
                     |working| {
-                        black_box(transaction.run_group(working, |_| false));
+                        black_box(
+                            transaction.run_group(working, Some(GROUP_VERIFY_LEVEL), |_| false),
+                        );
                     },
                     BatchSize::SmallInput,
                 );

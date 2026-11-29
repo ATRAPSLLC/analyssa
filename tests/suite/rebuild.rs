@@ -6,8 +6,6 @@
 //! catches SSA that is well-formed and computes something else - the failure
 //! the verifier cannot see.
 
-use std::process;
-
 use analyssa::{
     analysis::{SsaEvaluator, SsaVerifier, VerifyLevel},
     ir::{
@@ -23,12 +21,10 @@ use analyssa::{
     testing::{self, MACHINE, MockTarget, MockType},
 };
 
+use crate::common::ok_or_fail;
+
 fn instr(op: SsaOp<MockTarget>) -> SsaInstruction<MockTarget> {
     SsaInstruction::synthetic(op)
-}
-
-fn ok_or_abort<T, E>(value: Result<T, E>) -> T {
-    value.unwrap_or_else(|_| process::abort())
 }
 
 /// Runs the function from its entry and returns the value it returns.
@@ -65,7 +61,7 @@ fn a_rebuild_keeps_a_loop_and_the_value_it_returns() {
     assert_eq!(expected, Some(ConstValue::I32(3)), "the fixture itself");
 
     for round in 1..=3 {
-        ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+        ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
         assert_verifies(&ssa);
         assert_eq!(returned(&ssa), expected, "after rebuild {round}:\n{ssa}");
     }
@@ -149,7 +145,7 @@ fn a_phi_missing_an_edge_is_not_collapsed_onto_its_other_operand() {
     ssa.add_block(b3);
     ssa.recompute_uses();
 
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     assert_verifies(&ssa);
 
     let header = ssa.block(1).map(SsaBlock::phi_nodes).unwrap_or_default();
@@ -218,7 +214,7 @@ fn a_use_keeps_its_own_definition_when_a_newer_group_member_is_live() {
 
     let expected = returned(&ssa);
     assert_eq!(expected, Some(ConstValue::I32(35)));
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     assert_verifies(&ssa);
     assert_eq!(returned(&ssa), expected, "{ssa}");
 }
@@ -256,7 +252,8 @@ fn ungrouped_read_before_its_definition() -> SsaFunction<MockTarget> {
 }
 
 /// A read above its own definition, of a value in no rename group, is left
-/// for the verifier to report rather than given a value from nowhere.
+/// for the verifier to report rather than given a value from nowhere, and a
+/// construction that meets it fails whole.
 ///
 /// With no group there is no other version of the value to read, so the only
 /// "repair" is a fresh entry live-in - a value the caller never supplies. The
@@ -279,12 +276,20 @@ fn repair_does_not_invent_a_value_for_an_ungrouped_read() {
         "the read above its definition is still reported\n{ssa}"
     );
 
+    // And the construction that cannot repair it says so, and leaves the
+    // function as it was given rather than part-way rebuilt.
     let mut rebuilt = ungrouped_read_before_its_definition();
+    let given = format!("{rebuilt:?}");
     assert!(
         rebuilt
             .construct_ssa(&SsaConstructOptions::renaming_only())
             .is_err(),
         "the rebuild reports what it cannot repair\n{rebuilt}"
+    );
+    assert_eq!(
+        format!("{rebuilt:?}"),
+        given,
+        "a failed construction is undone"
     );
 }
 
@@ -419,7 +424,7 @@ fn a_stack_group_lends_no_type_to_an_untyped_member() {
     ssa.add_block(b0);
     ssa.recompute_uses();
 
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::unverified()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::unverified()));
     let returned_type = ssa
         .block(0)
         .and_then(SsaBlock::control_terminator)
@@ -477,7 +482,7 @@ fn the_last_write_in_a_block_is_what_it_leaves() {
     ssa.add_block(b2);
     ssa.recompute_uses();
 
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     assert_verifies(&ssa);
     assert_eq!(returned(&ssa), Some(ConstValue::I32(9)), "{ssa}");
 }
@@ -506,7 +511,7 @@ fn construction_refuses_a_block_table_that_is_not_dense() {
     let before = format!("{ssa:?}");
 
     let error = match ssa.construct_ssa(&SsaConstructOptions::renaming_only()) {
-        Ok(_) => process::abort(),
+        Ok(_) => panic!("construction refuses the function"),
         Err(error) => error.to_string(),
     };
 

@@ -309,7 +309,15 @@ fn exercise_everything(ssa: &SsaFunction<MockTarget>) {
         .with_budget(starved),
     );
     let copy = ssa.clone();
-    let _ = passes::ranges::analyze(&copy, &starved, &BTreeMap::new());
+    let _ = passes::ranges::analyze(
+        &copy,
+        &AnalysisContext::new(Machine {
+            ptr_size: ptr,
+            ..MACHINE
+        })
+        .with_budget(starved),
+        &BTreeMap::new(),
+    );
 
     let mut copy = ssa.clone();
     copy.repair_ssa();

@@ -1,7 +1,7 @@
 //! What a finding carries: the bytes it reached, the object it was judged
 //! against, and the decisions of the path that found it.
 
-use std::{collections::BTreeSet, process};
+use std::collections::BTreeSet;
 
 use analyssa::{
     analysis::{
@@ -21,11 +21,6 @@ use analyssa::{
     },
     testing::{MACHINE, MockTarget, MockType},
 };
-
-/// Ends the test: a fixture the builder rejects is a broken test.
-fn abort<E, R>(_: E) -> R {
-    process::abort()
-}
 
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
     SsaDefSpec::tmp(ty)
@@ -59,6 +54,7 @@ const ALLOCATE: LibraryModel = LibraryModel::Allocate(Allocation {
 const RELEASE: LibraryModel = LibraryModel::Free(Deallocation {
     family: FAMILY,
     pointer: Operand::Argument(0),
+    header: 0,
     size: None,
     result: FreeResult::Nothing,
     requires: Conditions::NONE,
@@ -140,19 +136,19 @@ fn freed_then(
             let argument = b.load_arg(SsaDefSpec::argument(0, MockType::I64), 0)?;
             Ok((four, argument))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     malloc.1 = next(&builder, 0);
     let pointer = builder
         .in_block(0, |b| {
             b.call(tmp(MockType::Ptr), Callee::Direct(MALLOC), vec![block])
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     free.1 = next(&builder, 0);
     builder
         .in_block(0, |b| b.call_void(Callee::Direct(FREE), vec![pointer]))
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let read = rest(&mut builder, pointer, argument);
-    let ssa = builder.finish().unwrap_or_else(abort);
+    let ssa = builder.finish().expect("the test fixture holds");
     (ssa, Sites { malloc, free, read })
 }
 
@@ -167,7 +163,7 @@ fn found(ssa: &SsaFunction<MockTarget>, kind: FindingKind) -> Finding {
     let first = matching.next().cloned();
     assert!(matching.next().is_none(), "{:?}", facts.findings());
     assert!(first.is_some(), "no {kind:?} in {:?}", facts.findings());
-    first.unwrap_or_else(|| process::abort())
+    first.expect("the test fixture holds")
 }
 
 /// The block an allocation made, as a finding names it.
@@ -198,15 +194,17 @@ fn a_read_of_a_freed_block_carries_the_block_and_its_path() {
                         let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
                         b.branch_cmp(argument, zero, CmpKind::Eq, false, 1, 2)
                     })
-                    .unwrap_or_else(abort);
+                    .expect("the test fixture holds");
                 let read = (1, next(builder, 1));
                 builder
                     .in_block(1, |b| {
                         b.load_indirect(tmp(MockType::U8), pointer, MockType::U8)?;
                         b.ret(None)
                     })
-                    .unwrap_or_else(abort);
-                builder.in_block(2, |b| b.ret(None)).unwrap_or_else(abort);
+                    .expect("the test fixture holds");
+                builder
+                    .in_block(2, |b| b.ret(None))
+                    .expect("the test fixture holds");
                 read
             } else {
                 let read = (0, next(builder, 0));
@@ -215,13 +213,13 @@ fn a_read_of_a_freed_block_carries_the_block_and_its_path() {
                         b.load_indirect(tmp(MockType::U8), pointer, MockType::U8)?;
                         b.ret(None)
                     })
-                    .unwrap_or_else(abort);
+                    .expect("the test fixture holds");
                 read
             }
         });
         let finding = found(&ssa, FindingKind::Ended(Ending::Every));
         assert_eq!((finding.block, finding.instruction), sites.read);
-        let (at, len) = finding.access.unwrap_or_else(|| process::abort());
+        let (at, len) = finding.access.expect("the test fixture holds");
         assert_eq!((at.offset(), len), (0, 1));
         assert_eq!(finding.object, Some(block(&sites, at.root())));
         let mut decisions = vec![Decision::Alternative {
@@ -253,21 +251,21 @@ fn a_finding_in_a_handler_carries_the_raise() {
             .in_block(0, |b| {
                 b.const_value(tmp(MockType::I64), ConstValue::I64(100))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         division = (0, next(builder, 0));
         builder
             .in_block(0, |b| {
                 b.div(tmp(MockType::I64), hundred, argument, false)?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let read = (1, next(builder, 1));
         builder
             .in_block(1, |b| {
                 b.load_indirect(tmp(MockType::U8), pointer, MockType::U8)?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         read
     });
     ssa.set_exception_handlers(vec![SsaExceptionHandler {
@@ -315,15 +313,17 @@ fn a_repeated_release_carries_the_block_and_its_path() {
                 b.call_void(Callee::Direct(FREE), vec![pointer])?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         again
     });
     let finding = found(
         &ssa,
-        FindingKind::Release(analyssa::analysis::execution::ReleaseFault::Repeated),
+        FindingKind::Release(analyssa::analysis::execution::ReleaseFault::Repeated(
+            Ending::Every,
+        )),
     );
     assert_eq!((finding.block, finding.instruction), sites.read);
-    let (at, len) = finding.access.unwrap_or_else(|| process::abort());
+    let (at, len) = finding.access.expect("the test fixture holds");
     assert_eq!((at.offset(), len), (0, 0));
     assert_eq!(finding.object, Some(block(&sites, at.root())));
     assert_eq!(
@@ -345,7 +345,7 @@ fn a_finding_inside_a_model_carries_its_alternative() {
     let (ssa, sites) = freed_then(|builder, pointer, _| {
         let four = builder
             .in_block(0, |b| b.const_value(tmp(MockType::U64), ConstValue::U64(4)))
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         let call = (0, next(builder, 0));
         builder
             .in_block(0, |b| {
@@ -356,7 +356,7 @@ fn a_finding_inside_a_model_carries_its_alternative() {
                 )?;
                 b.ret(None)
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
         call
     });
     let finding = found(&ssa, FindingKind::Ended(Ending::Every));

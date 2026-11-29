@@ -1,6 +1,6 @@
 //! Whole-function execution of typed scalar and vector SSA operations.
 
-use std::{error::Error, io, process};
+use std::{error::Error, io};
 
 use analyssa::{
     PointerSize,
@@ -33,10 +33,7 @@ use analyssa::{
 
 /// Returns a required fixture input; a missing input makes the fixture malformed.
 fn operand(inputs: &[SsaVarId], index: usize) -> SsaVarId {
-    inputs
-        .get(index)
-        .copied()
-        .unwrap_or_else(|| process::abort())
+    inputs.get(index).copied().expect("the test fixture holds")
 }
 
 /// Builds a fixed, independently stated lane fixture.
@@ -207,7 +204,7 @@ fn vector_permutation_executes_tables_and_rejects_out_of_domain_indices()
                 inputs.split_last().map_or(&[][..], |(_, tables)| tables),
                 inputs.last(),
             ) else {
-                process::abort()
+                panic!("a table lookup reads its tables and an index")
             };
             SsaOp::VectorShuffle {
                 dest,
@@ -1571,7 +1568,7 @@ fn native_mixed_promotions_use_target_width_before_extension() {
                     IntegerOp::And => left.bitwise_and(&right, ptr),
                     IntegerOp::Or => left.bitwise_or(&right, ptr),
                     IntegerOp::Xor => left.bitwise_xor(&right, ptr),
-                    _ => process::abort(),
+                    other => panic!("the test folds no {other:?}"),
                 };
                 assert_eq!(
                     actual.and_then(|value| value.to_bytes(Endianness::Little, ptr)),
@@ -3093,7 +3090,7 @@ fn finite_checks_read_exact_declared_formats() {
     assert_eq!(
         evaluate(FloatFormat::BFloat16),
         Some(Evaluation::Value(
-            ConstValue::float(FloatFormat::BFloat16, 0x7c00).unwrap_or_else(|| process::abort())
+            ConstValue::float(FloatFormat::BFloat16, 0x7c00).expect("the test fixture holds")
         ))
     );
     assert_eq!(

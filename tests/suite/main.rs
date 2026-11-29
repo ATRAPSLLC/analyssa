@@ -4,6 +4,11 @@
 //! One binary links once; one per file linked every file's copy of the
 //! library and its dependencies, which is the build a run waits on.
 
+// A test that cannot go on fails at its own line with what it was missing,
+// and the binary's other tests run on. The library's lints keep `expect`,
+// `unwrap` and `panic` out of the library, where they would end a host.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
 mod address_taken;
 mod arms;
 mod bindingtime;
@@ -15,6 +20,7 @@ mod control;
 mod dataflow;
 mod demand;
 mod diamond;
+mod differential;
 mod evaluator;
 mod execution;
 mod execution_calls;
@@ -46,5 +52,6 @@ mod rejoin;
 mod scheduling;
 mod serialization;
 mod symbolic;
+mod taint;
 mod unthread;
 mod verifier;

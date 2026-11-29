@@ -1,6 +1,6 @@
 //! Shared floating-exception evaluation with independent status-bit oracles.
 
-use std::{cell::Cell, process};
+use std::cell::Cell;
 
 use analyssa::{
     analysis::{
@@ -146,7 +146,7 @@ fn float_raise_compare_nan_status_by_format() {
             0x7fff0000000000000000000000000001,
         ),
     ] {
-        let cv = |bits| Cv::Float(FloatBits::new(format, bits).unwrap_or_else(|| process::abort()));
+        let cv = |bits| Cv::Float(FloatBits::new(format, bits).expect("the test fixture holds"));
         for (kind, input, expected) in [
             (3, quiet, 0),
             (3, signaling, 16),
@@ -238,8 +238,8 @@ fn float_raise_shared_consumers() {
                 block.ret(Some(result))?;
                 Ok(result)
             })
-            .unwrap_or_else(|_| process::abort());
-        let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         assert!(
             SsaVerifier::new(&ssa)
                 .verify(VerifyLevel::Standard)
@@ -307,7 +307,7 @@ fn vector_raise(
         FloatExceptionLayout::IEEE,
     );
     let vector =
-        |lanes| Cv::Vector(VectorConst::from_lanes(64, lanes).unwrap_or_else(|| process::abort()));
+        |lanes| Cv::Vector(VectorConst::from_lanes(64, lanes).expect("the test fixture holds"));
     (
         op,
         [
@@ -475,7 +475,7 @@ fn float_raise_vector_comparison_signaling() {
 fn float_raise_environment_dependent_status_stays_unknown() {
     let layout = FloatExceptionLayout::new([Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)])
         .rounded_up_at(6);
-    let subnormal = Cv::float(FloatFormat::Double, 1).unwrap_or_else(|| process::abort());
+    let subnormal = Cv::float(FloatFormat::Double, 1).expect("the test fixture holds");
     let op = raised(0, FloatExceptions::INPUT_DENORMAL, layout);
     assert_eq!(fold(&op, subnormal, float(1.0), FloatFormat::Double), None);
     let op = raised(0, FloatExceptions::ROUNDED_UP, layout);
@@ -501,7 +501,7 @@ fn float_raise_vector_shared_consumers() {
     let result = builder
         .in_block(0, |block| {
             let vector = |values| {
-                Cv::Vector(VectorConst::from_lanes(64, values).unwrap_or_else(|| process::abort()))
+                Cv::Vector(VectorConst::from_lanes(64, values).expect("the test fixture holds"))
             };
             let left = block.const_value(SsaDefSpec::tmp(MockType::V2F64), vector([0, 0]))?;
             let right = block.const_value(
@@ -531,8 +531,8 @@ fn float_raise_vector_shared_consumers() {
             block.ret(Some(result))?;
             Ok(result)
         })
-        .unwrap_or_else(|_| process::abort());
-    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&ssa)
             .verify(VerifyLevel::Standard)
@@ -656,7 +656,7 @@ fn float_raise_packed_formats_and_binary_kinds() {
 #[test]
 fn float_raise_integer_mask_carrier_keeps_declared_interpretation() {
     let (op, mut values) = vector_raise(true, false, None, Some(2));
-    values[3] = Cv::Vector(VectorConst::from_lanes(64, [2]).unwrap_or_else(|| process::abort()));
+    values[3] = Cv::Vector(VectorConst::from_lanes(64, [2]).expect("the test fixture holds"));
     let result = MACHINE.evaluate_with_operand_layouts(
         &op,
         Some(64),
@@ -740,8 +740,8 @@ fn float_raise_byte_status_shared_consumers() {
             block.ret(Some(result))?;
             Ok(result)
         })
-        .unwrap_or_else(|_| process::abort());
-    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&ssa)
             .verify(VerifyLevel::Standard)
@@ -886,11 +886,11 @@ fn float_raise_select_masks_and_scalar_lanes() {
                         let values = [
                             Cv::Vector(
                                 VectorConst::from_lanes(format.bits(), [one, quiet])
-                                    .unwrap_or_else(|| process::abort()),
+                                    .expect("the test fixture holds"),
                             ),
                             Cv::Vector(
                                 VectorConst::from_lanes(format.bits(), [one, one])
-                                    .unwrap_or_else(|| process::abort()),
+                                    .expect("the test fixture holds"),
                             ),
                             Cv::U64(outer),
                             Cv::U64(inner),
@@ -947,7 +947,7 @@ fn float_raise_select_shared_consumers() {
                 .in_block(0, |block| {
                     let vector = |lanes| {
                         Cv::Vector(
-                            VectorConst::from_lanes(64, lanes).unwrap_or_else(|| process::abort()),
+                            VectorConst::from_lanes(64, lanes).expect("the test fixture holds"),
                         )
                     };
                     let left = block.const_value(
@@ -978,8 +978,8 @@ fn float_raise_select_shared_consumers() {
                     block.ret(Some(result))?;
                     Ok(result)
                 })
-                .unwrap_or_else(|_| process::abort());
-            let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+                .expect("the test fixture holds");
+            let ssa = builder.finish().expect("the test fixture holds");
             assert!(
                 SsaVerifier::new(&ssa)
                     .verify(VerifyLevel::Standard)

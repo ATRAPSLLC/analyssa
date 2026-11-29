@@ -14,8 +14,8 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
     },
-    events::NullListener,
-    interrupt::{Interrupt, NeverInterrupted},
+    events::{EventKind, EventLog, NullListener},
+    interrupt::NeverInterrupted,
     ir::{
         CallData, Callee, SsaBlockBuilder, SsaDefSpec, SsaFunctionBuilder,
         block::SsaBlock,
@@ -24,11 +24,11 @@ use analyssa::{
         ops::{AccessQualifiers, SsaOp, kinds::CmpKind},
         phi::{PhiNode, PhiOperand},
         value::ConstValue,
-        variable::{DefSite, SsaVarId, VariableOrigin},
+        variable::{DefSite, SsaVarId, VariableOrigin, VariableRole},
     },
     passes::MootTestPass,
     scheduling::{FunctionPass, PassEnv},
-    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType},
+    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType, TripsAt},
 };
 
 /// Declares a variable defined at `(block, instr)`.
@@ -49,6 +49,21 @@ fn phi_var(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize) -> SsaVarI
         DefSite::phi(block),
         MockType::I32,
     )
+}
+
+/// The stack pointer the function is entered with, as the host declares it:
+/// a read of the word there is a read of the frame, which cannot fault.
+fn entry_stack_pointer(ssa: &mut SsaFunction<MockTarget>) -> SsaVarId {
+    let sp = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    if let Some(variable) = ssa.variable_mut(sp) {
+        variable.set_role(VariableRole::EntryStackPointer);
+    }
+    sp
 }
 
 fn instr(op: SsaOp<MockTarget>) -> SsaInstruction<MockTarget> {
@@ -295,15 +310,6 @@ fn a_test_between_loops_that_do_the_same_is_no_test() {
     }
 }
 
-/// An interrupt that is always tripped.
-struct AlwaysInterrupted;
-
-impl Interrupt for AlwaysInterrupted {
-    fn interrupted(&self) -> bool {
-        true
-    }
-}
-
 /// **A stopped search drops nothing**: the test between two loops that do
 /// the same goes when the search runs, and stays when its interrupt has
 /// tripped, which proves nothing rather than deciding on part of a search.
@@ -316,7 +322,7 @@ fn a_stopped_search_drops_nothing() {
                 &mut ssa,
                 &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
                     .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MootSteps, 10_000))
-                    .with_interrupt(&AlwaysInterrupted)
+                    .with_interrupt(&TripsAt::new(1))
             ),
             Ok(false)
         ),
@@ -416,20 +422,25 @@ fn a_store_only_one_loop_makes_keeps_the_test() {
     }
 }
 
-/// **The search stops where its budget does**: with none left, nothing is
-/// proven and the test stays.
+/// **The search stops where its budget does, and says so**: with none
+/// left, nothing is proven, the test stays, and the spent budget is
+/// reported, so the tests it left unsearched do not read as none of them
+/// moot. With room to search, the test goes and nothing ran out.
 #[test]
-fn a_spent_budget_proves_nothing() {
-    let (mut ssa, _) = loops(Second::Alike, false);
-    assert!(matches!(
-        MootTestPass.run(
+fn a_spent_budget_proves_nothing_and_is_reported() {
+    let run = |limit: usize| {
+        let (mut ssa, _) = loops(Second::Alike, false);
+        let log: EventLog<MockTarget> = EventLog::new();
+        let changed = MootTestPass.run(
             &mut ssa,
-            &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
-                .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MootSteps, 0))
-                .with_interrupt(&NeverInterrupted)
-        ),
-        Ok(false)
-    ));
+            &PassEnv::new(&0, &log, AnalysisContext::new(MACHINE))
+                .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MootSteps, limit))
+                .with_interrupt(&NeverInterrupted),
+        );
+        (changed, log.count_kind(EventKind::BudgetExhausted))
+    };
+    assert_eq!(run(0), (Ok(false), 1));
+    assert_eq!(run(10_000), (Ok(true), 0));
 }
 
 /// A loop whose header tests `g` each trip, going on in its own body or
@@ -846,132 +857,28 @@ fn a_test_after_values_shared_many_ways_is_decided_at_once() {
     ));
 }
 
-/// **A loop whose trips do nothing keeps its way out.** libopencm3's
-/// `dwc_poll` drains a FIFO it never reads the words of, `for (i = 0; i <
-/// rxbcnt; i += 4) (void)fifo;`, so a trip does nothing the way out does
-/// not, and the loop's test is moot:
+/// **A loop whose trips do nothing keeps its way out.** A loop reads a word
+/// of its frame a trip and never uses it, so a trip does nothing the way out
+/// does not, and the loop's test is moot:
 ///
 /// ```text
 /// 0: zero = 0; one = 1; if (n == zero) goto 3 else goto 1
 /// 1: goto 2
-/// 2: i = phi(1: zero, 2: i1); four = 4; i1 = i + four; word = *fifo;
+/// 2: i = phi(1: zero, 2: i1); four = 4; i1 = i + four; word = *read;
 ///    if (i1 < n) goto 2 else goto 3
 /// 3: stored = phi(0: one, 2: zero); *field = stored; return n
 /// ```
 ///
 /// The entry's test is no moot one: its ways store 1 and 0. Dropped, the
 /// loop's test jumps to the way out: kept on the trip, which comes back only
-/// through the test, the loop would go round for ever.
+/// through the test, the loop would go round for ever. The control:
+/// libopencm3's `dwc_poll` drains a FIFO it never reads the words of, `for (i
+/// = 0; i < rxbcnt; i += 4) (void)*fifo;`, a read through a pointer that may
+/// fault, and drains the device: each trip makes an effect, and nothing is
+/// dropped.
 #[test]
 fn a_moot_loop_test_keeps_the_way_out() {
-    let mut ssa = SsaFunction::new(2, 4);
-    let argument = |ssa: &mut SsaFunction<MockTarget>, index| {
-        ssa.create_variable(
-            VariableOrigin::Argument(index),
-            0,
-            DefSite::entry(),
-            MockType::I32,
-        )
-    };
-    let fifo = argument(&mut ssa, 0);
-    let n = argument(&mut ssa, 1);
-    let zero = var(&mut ssa, 0, 0, 0);
-    let one = var(&mut ssa, 1, 0, 1);
-    let i = phi_var(&mut ssa, 2, 2);
-    let four = var(&mut ssa, 3, 2, 0);
-    let i1 = var(&mut ssa, 4, 2, 1);
-    let word = var(&mut ssa, 5, 2, 2);
-    let stored = phi_var(&mut ssa, 6, 3);
-    let mut entry = SsaBlock::new(0);
-    entry.add_instruction(instr(SsaOp::Const {
-        dest: zero,
-        value: ConstValue::I32(0),
-    }));
-    entry.add_instruction(instr(SsaOp::Const {
-        dest: one,
-        value: ConstValue::I32(1),
-    }));
-    entry.add_instruction(branch(n, CmpKind::Eq, zero, 3, 1));
-    let mut preheader = SsaBlock::new(1);
-    preheader.add_instruction(instr(SsaOp::Jump { target: 2 }));
-    let mut trip = SsaBlock::new(2);
-    trip.add_phi(phi(i, 2, &[(zero, 1), (i1, 2)]));
-    trip.add_instruction(instr(SsaOp::Const {
-        dest: four,
-        value: ConstValue::I32(4),
-    }));
-    trip.add_instruction(add(i1, i, four));
-    trip.add_instruction(instr(SsaOp::LoadIndirect {
-        dest: word,
-        addr: fifo,
-        value_type: MockType::I32,
-        access: AccessQualifiers::FLAT,
-    }));
-    trip.add_instruction(branch(i1, CmpKind::Lt, n, 2, 3));
-    let mut out = SsaBlock::new(3);
-    out.add_phi(phi(stored, 6, &[(one, 0), (zero, 2)]));
-    out.add_instruction(instr(SsaOp::StoreStaticField {
-        field: 1,
-        value: stored,
-        access: AccessQualifiers::FLAT,
-    }));
-    out.add_instruction(instr(SsaOp::returns(Some(n))));
-    for block in [entry, preheader, trip, out] {
-        ssa.add_block(block);
-    }
-    ssa.recompute_uses();
-    assert!(
-        matches!(
-            MootTestPass.run(
-                &mut ssa,
-                &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
-                    .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MootSteps, 10_000))
-                    .with_interrupt(&NeverInterrupted)
-            ),
-            Ok(true)
-        ),
-        "the loop's test is moot"
-    );
-    assert!(
-        matches!(
-            ssa.block(2).and_then(SsaBlock::control_terminator),
-            Some(SsaOp::Jump { target: 3 })
-        ),
-        "the loop leaves: {:?}",
-        ssa.block(2).and_then(SsaBlock::control_terminator)
-    );
-    assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
-    assert!(
-        matches!(
-            ssa.block(0).and_then(SsaBlock::control_terminator),
-            Some(SsaOp::BranchCmp { .. })
-        ),
-        "the entry still tests"
-    );
-}
-
-/// **A moot test in a loop that never ends keeps the way on to the rest of
-/// it.** A firmware's main loop drains a FIFO it never reads the words of,
-/// then records the pass and goes round again, never returning:
-///
-/// ```text
-/// 0: zero = 0; one = 1; goto 1
-/// 1: if (n == zero) goto 3 else goto 4
-/// 4: goto 2
-/// 2: i = phi(4: zero, 2: i1); four = 4; i1 = i + four; word = *fifo;
-///    if (i1 < n) goto 2 else goto 3
-/// 3: stored = phi(1: one, 2: zero); *field = stored; goto 1
-/// ```
-///
-/// Neither of the drain's ways leaves the function. Kept on the trip, which
-/// comes back only through the test, the drain would go round for ever and
-/// the pass would never be recorded again; the way on is kept. The same with
-/// the trip's back edge a block of its own (`if (i1 < n) goto 5`, `5: goto
-/// 2`), where everything the way on reaches, the trip included, is ahead of
-/// it only through the test.
-#[test]
-fn a_moot_test_in_an_endless_loop_keeps_the_way_on() {
-    for own_back_edge in [false, true] {
+    for frame in [true, false] {
         let mut ssa = SsaFunction::new(2, 4);
         let argument = |ssa: &mut SsaFunction<MockTarget>, index| {
             ssa.create_variable(
@@ -981,7 +888,124 @@ fn a_moot_test_in_an_endless_loop_keeps_the_way_on() {
                 MockType::I32,
             )
         };
-        let fifo = argument(&mut ssa, 0);
+        let read = if frame {
+            entry_stack_pointer(&mut ssa)
+        } else {
+            argument(&mut ssa, 0)
+        };
+        let n = argument(&mut ssa, 1);
+        let zero = var(&mut ssa, 0, 0, 0);
+        let one = var(&mut ssa, 1, 0, 1);
+        let i = phi_var(&mut ssa, 2, 2);
+        let four = var(&mut ssa, 3, 2, 0);
+        let i1 = var(&mut ssa, 4, 2, 1);
+        let word = var(&mut ssa, 5, 2, 2);
+        let stored = phi_var(&mut ssa, 6, 3);
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(instr(SsaOp::Const {
+            dest: zero,
+            value: ConstValue::I32(0),
+        }));
+        entry.add_instruction(instr(SsaOp::Const {
+            dest: one,
+            value: ConstValue::I32(1),
+        }));
+        entry.add_instruction(branch(n, CmpKind::Eq, zero, 3, 1));
+        let mut preheader = SsaBlock::new(1);
+        preheader.add_instruction(instr(SsaOp::Jump { target: 2 }));
+        let mut trip = SsaBlock::new(2);
+        trip.add_phi(phi(i, 2, &[(zero, 1), (i1, 2)]));
+        trip.add_instruction(instr(SsaOp::Const {
+            dest: four,
+            value: ConstValue::I32(4),
+        }));
+        trip.add_instruction(add(i1, i, four));
+        trip.add_instruction(instr(SsaOp::LoadIndirect {
+            dest: word,
+            addr: read,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        }));
+        trip.add_instruction(branch(i1, CmpKind::Lt, n, 2, 3));
+        let mut out = SsaBlock::new(3);
+        out.add_phi(phi(stored, 6, &[(one, 0), (zero, 2)]));
+        out.add_instruction(instr(SsaOp::StoreStaticField {
+            field: 1,
+            value: stored,
+            access: AccessQualifiers::FLAT,
+        }));
+        out.add_instruction(instr(SsaOp::returns(Some(n))));
+        for block in [entry, preheader, trip, out] {
+            ssa.add_block(block);
+        }
+        ssa.recompute_uses();
+        let dropped = MootTestPass.run(
+            &mut ssa,
+            &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
+                .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MootSteps, 10_000))
+                .with_interrupt(&NeverInterrupted),
+        );
+        assert!(
+            matches!(dropped, Ok(dropped) if dropped == frame),
+            "frame {frame}: the loop's test is moot only of a read that cannot fault"
+        );
+        assert_eq!(
+            matches!(
+                ssa.block(2).and_then(SsaBlock::control_terminator),
+                Some(SsaOp::Jump { target: 3 })
+            ),
+            frame,
+            "frame {frame}: the loop leaves: {:?}",
+            ssa.block(2).and_then(SsaBlock::control_terminator)
+        );
+        assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
+        assert!(
+            matches!(
+                ssa.block(0).and_then(SsaBlock::control_terminator),
+                Some(SsaOp::BranchCmp { .. })
+            ),
+            "frame {frame}: the entry still tests"
+        );
+    }
+}
+
+/// **A moot test in a loop that never ends keeps the way on to the rest of
+/// it.** A firmware's main loop reads a word of its frame it never uses a
+/// trip, then records the pass and goes round again, never returning:
+///
+/// ```text
+/// 0: zero = 0; one = 1; goto 1
+/// 1: if (n == zero) goto 3 else goto 4
+/// 4: goto 2
+/// 2: i = phi(4: zero, 2: i1); four = 4; i1 = i + four; word = *read;
+///    if (i1 < n) goto 2 else goto 3
+/// 3: stored = phi(1: one, 2: zero); *field = stored; goto 1
+/// ```
+///
+/// Neither of the drain's ways leaves the function. Kept on the trip, which
+/// comes back only through the test, the drain would go round for ever and
+/// the pass would never be recorded again; the way on is kept. The same with
+/// the trip's back edge a block of its own (`if (i1 < n) goto 5`, `5: goto
+/// 2`), where everything the way on reaches, the trip included, is ahead of
+/// it only through the test. The control: a drain of a FIFO, `*fifo` through
+/// an argument, may fault, and its test is no moot one.
+#[test]
+fn a_moot_test_in_an_endless_loop_keeps_the_way_on() {
+    for (own_back_edge, frame) in [(false, true), (true, true), (false, false)] {
+        let mut ssa = SsaFunction::new(2, 4);
+        let argument = |ssa: &mut SsaFunction<MockTarget>, index| {
+            ssa.create_variable(
+                VariableOrigin::Argument(index),
+                0,
+                DefSite::entry(),
+                MockType::I32,
+            )
+        };
+        let read = if frame {
+            entry_stack_pointer(&mut ssa)
+        } else {
+            argument(&mut ssa, 0)
+        };
         let n = argument(&mut ssa, 1);
         let zero = var(&mut ssa, 0, 0, 0);
         let one = var(&mut ssa, 1, 0, 1);
@@ -1012,7 +1036,7 @@ fn a_moot_test_in_an_endless_loop_keeps_the_way_on() {
         drain.add_instruction(add(i1, i, four));
         drain.add_instruction(instr(SsaOp::LoadIndirect {
             dest: word,
-            addr: fifo,
+            addr: read,
             value_type: MockType::I32,
             access: AccessQualifiers::FLAT,
         }));
@@ -1036,24 +1060,23 @@ fn a_moot_test_in_an_endless_loop_keeps_the_way_on() {
             ssa.add_block(latch);
         }
         ssa.recompute_uses();
-        assert!(
-            matches!(
-                MootTestPass.run(
-                    &mut ssa,
-                    &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
-                        .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MootSteps, 10_000))
-                        .with_interrupt(&NeverInterrupted)
-                ),
-                Ok(true)
-            ),
-            "{own_back_edge}: the drain's test is moot"
+        let dropped = MootTestPass.run(
+            &mut ssa,
+            &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
+                .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MootSteps, 10_000))
+                .with_interrupt(&NeverInterrupted),
         );
         assert!(
+            matches!(dropped, Ok(dropped) if dropped == frame),
+            "{own_back_edge} {frame}: the drain's test is moot only of a read that cannot fault"
+        );
+        assert_eq!(
             matches!(
                 ssa.block(2).and_then(SsaBlock::control_terminator),
                 Some(SsaOp::Jump { target: 3 })
             ),
-            "{own_back_edge}: the drain goes on: {:?}",
+            frame,
+            "{own_back_edge} {frame}: the drain goes on: {:?}",
             ssa.block(2).and_then(SsaBlock::control_terminator)
         );
         assert!(

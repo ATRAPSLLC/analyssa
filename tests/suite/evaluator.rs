@@ -17,6 +17,7 @@ use analyssa::{
     ir::{
         FloatBits, FloatFormat, FloatRules, NanPropagation,
         block::SsaBlock,
+        evaluation::NumericOp,
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
         instruction::SsaInstruction,
         ops::{
@@ -620,7 +621,7 @@ fn evaluate_with_trace_resolves_complex_path() {
     let mut eval = SsaEvaluator::new(&ssa, MACHINE);
     eval.evaluate_block(0);
 
-    let trace = eval.evaluate_with_trace(d, 10);
+    let trace = eval.evaluate_with_trace(d);
     assert_eq!(trace, Some(40));
 }
 
@@ -1592,4 +1593,85 @@ fn dominating_literal_does_not_replace_current_bindings() -> Result<(), Box<dyn 
     assert!(evaluator.get_concrete(result).is_none());
     assert!(evaluator.get(literal).is_none());
     Ok(())
+}
+
+/// **Every comparison entry point orders floats as IEEE 754 does.** `NaN`
+/// against `1.0`, `1.0` against `NaN`, and `1.0` against `2.0`, for all six
+/// relations, ordered and unordered: one table, read through
+/// `ConstValue::relation`, `Machine::compare_values`,
+/// `SsaEvaluator::evaluate_comparison` and `NumericOp::evaluate_binary`.
+/// `<=` is not the negation of `>` for a NaN.
+#[test]
+fn every_comparison_entry_point_orders_floats_as_ieee() {
+    let nan = ConstValue::<MockTarget>::from(f64::NAN);
+    let one = ConstValue::<MockTarget>::from(1.0f64);
+    let two = ConstValue::<MockTarget>::from(2.0f64);
+    let kinds = [
+        CmpKind::Eq,
+        CmpKind::Ne,
+        CmpKind::Lt,
+        CmpKind::Le,
+        CmpKind::Gt,
+        CmpKind::Ge,
+    ];
+    let expected = |left: f64, right: f64, cmp: CmpKind, unsigned: bool| {
+        let unordered = left.is_nan() || right.is_nan();
+        match cmp {
+            CmpKind::Eq => left == right,
+            CmpKind::Ne => left != right,
+            _ if unordered => unsigned,
+            CmpKind::Lt => left < right,
+            CmpKind::Le => left <= right,
+            CmpKind::Gt => left > right,
+            CmpKind::Ge => left >= right,
+        }
+    };
+    let numeric = |cmp: CmpKind, unsigned: bool| match (cmp, unsigned) {
+        (CmpKind::Eq, _) => NumericOp::Eq,
+        (CmpKind::Ne, _) => NumericOp::Ne,
+        (CmpKind::Lt, false) => NumericOp::LtS,
+        (CmpKind::Lt, true) => NumericOp::LtU,
+        (CmpKind::Le, false) => NumericOp::LeS,
+        (CmpKind::Le, true) => NumericOp::LeU,
+        (CmpKind::Gt, false) => NumericOp::GtS,
+        (CmpKind::Gt, true) => NumericOp::GtU,
+        (CmpKind::Ge, false) => NumericOp::GeS,
+        (CmpKind::Ge, true) => NumericOp::GeU,
+    };
+    for (left, right, l, r) in [
+        (&nan, &one, f64::NAN, 1.0),
+        (&one, &nan, 1.0, f64::NAN),
+        (&one, &two, 1.0, 2.0),
+    ] {
+        for cmp in kinds {
+            for unsigned in [false, true] {
+                let want = Some(expected(l, r, cmp, unsigned));
+                let width = MACHINE.ptr_size;
+                assert_eq!(
+                    left.relation(right, cmp, unsigned, width),
+                    want,
+                    "relation {l} {cmp:?} {r} unsigned={unsigned}"
+                );
+                assert_eq!(
+                    MACHINE.compare_values(left, right, cmp, unsigned),
+                    want,
+                    "compare_values {l} {cmp:?} {r} unsigned={unsigned}"
+                );
+                assert_eq!(
+                    SsaEvaluator::<MockTarget>::evaluate_comparison(
+                        left, right, cmp, unsigned, width
+                    ),
+                    want,
+                    "evaluate_comparison {l} {cmp:?} {r} unsigned={unsigned}"
+                );
+                assert_eq!(
+                    numeric(cmp, unsigned)
+                        .evaluate_binary(left, right, width)
+                        .and_then(|value| value.as_bool()),
+                    want,
+                    "NumericOp {l} {cmp:?} {r} unsigned={unsigned}"
+                );
+            }
+        }
+    }
 }

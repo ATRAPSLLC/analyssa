@@ -11,7 +11,7 @@ use analyssa::{
         execution::{
             Address, CallModel, CallSite, Completion, ExecutionHost, InstructionSourceId,
             InstructionSources, LibraryModel, MemoryRefusal, MemoryWriteGuard, ModelCall,
-            ModelControl, Root, StaticExecution, StaticFacts, Value,
+            ModelControl, Root, StaticExecution, StaticFacts, StringUnit, Value,
         },
     },
     ir::{
@@ -125,7 +125,9 @@ impl ExecutionHost<MockTarget> for Host {
             6 => Some(&Writer(true)),
             10 => Some(&LibraryModel::Copy),
             11 => Some(&LibraryModel::Fill),
-            12 => Some(&LibraryModel::CopyString),
+            12 => Some(&LibraryModel::CopyString {
+                unit: StringUnit::Byte,
+            }),
             13 => Some(&Terminate(ModelControl::NoReturn)),
             14 => Some(&Terminate(ModelControl::Trap)),
             _ => None,
@@ -565,20 +567,20 @@ fn builtin_models_preserve_known_write_obligations_and_limits() -> Result<(), Bo
                     .with_host(&host)
                     .with_method(1000)
                     .run();
-                if budget == Budget::ExecutionBufferBytes {
-                    assert!(
-                        matches!(facts.completion(), Completion::Exhausted(exhaustion) if exhaustion.budget == budget)
-                    );
-                } else {
-                    // A library copy is bounded by its model buffer allowance, not an ISA block limit.
-                    assert!(matches!(
+                // A library write is bounded by no ISA block limit, and one
+                // past the model's buffer allowance makes its bytes unknown:
+                // either way the write into code is judged as any other.
+                assert!(
+                    matches!(
                         facts.completion(),
                         Completion::Memory {
                             reason: MemoryRefusal::InstructionSource,
                             ..
                         }
-                    ));
-                }
+                    ),
+                    "{budget:?}: {:?}",
+                    facts.completion()
+                );
                 assert!(facts.constants().is_empty());
             }
             assert_eq!(

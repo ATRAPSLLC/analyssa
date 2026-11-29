@@ -2,8 +2,6 @@
 //! bytes, as an ordinary load reads them, and a load whose every read is
 //! proven is replaced by its constants with the read it made.
 
-use std::process;
-
 use analyssa::{
     Error, Result,
     analysis::{
@@ -61,11 +59,6 @@ impl ImageData for Encoded {
     }
 }
 
-/// Ends the test: a fixture the builder rejects is a broken test.
-fn abort<E, R>(_: E) -> R {
-    process::abort()
-}
-
 /// The little-endian element of `bytes` bytes at offset `at` of [`ENCODED`].
 fn element(at: usize, bytes: usize) -> u128 {
     ENCODED
@@ -80,7 +73,7 @@ fn element(at: usize, bytes: usize) -> u128 {
 fn lanes(bits: u32, values: &[u128]) -> ConstValue<FactfulTarget> {
     VectorConst::from_lanes(bits, values.iter().copied())
         .map(ConstValue::Vector)
-        .unwrap_or_else(|| abort(()))
+        .expect("the test fixture holds")
 }
 
 /// A load built by `load` from the address `from`, run over [`Encoded`].
@@ -128,7 +121,7 @@ impl Loaded {
     /// Replaces what the run proves, returning how many operations went,
     /// whether every result is now its constant, and the image reads kept.
     fn folded(mut self) -> (usize, bool, Vec<(u64, u64)>) {
-        let folded = fold_constants(&mut self.ssa, &self.facts).unwrap_or_else(abort);
+        let folded = fold_constants(&mut self.ssa, &self.facts).expect("the test fixture holds");
         let constant = self
             .results
             .iter()
@@ -173,9 +166,13 @@ fn a_masked_load_reads_its_active_lanes() -> Result<()> {
             "{mode:?}"
         );
         assert_eq!(
-            loaded
-                .facts
-                .replacement_proof(loaded.results.first().copied().unwrap_or_else(|| abort(()))),
+            loaded.facts.replacement_proof(
+                loaded
+                    .results
+                    .first()
+                    .copied()
+                    .expect("the test fixture holds")
+            ),
             Some(ReplacementProof::ReadOnlyImage {
                 address: AT,
                 len: 12
@@ -230,7 +227,7 @@ fn a_first_faulting_load_names_the_lanes_it_read() -> Result<()> {
                 SsaDefSpec::tmp(MockType::U8),
             ];
             let defs = b.emit_many_defs(&[dest, fault], |ids| SsaOp::VectorFaultingLoad {
-                dest: ids.first().copied().unwrap_or_else(|| abort(())),
+                dest: ids.first().copied().expect("the test fixture holds"),
                 fault: ids.get(1).copied(),
                 addr,
                 mask: None,

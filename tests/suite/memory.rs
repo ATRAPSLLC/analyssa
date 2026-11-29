@@ -424,12 +424,32 @@ fn indirect_distinct_bases_may_alias() {
     assert_eq!(analyze_alias(&from_one, &from_two), AliasResult::MayAlias);
 }
 
-/// An unknown access width overlaps anything at that base and never proves a
-/// single cell - not even against an identical location.
+/// An unknown access width overlaps anything at or above its offset off that
+/// base and never proves a single cell - not even against an identical
+/// location. What it touches begins at its address, so a cell wholly below it
+/// is apart: a callee reaching a buffer from where it points on reaches no
+/// local below the buffer (dash's `sub_8044` keeps its format below the
+/// buffer `sub_d780` writes).
 #[test]
 fn indirect_unknown_width_never_must_aliases() {
     let unsized_cell = indirect(1, 0, None);
     let sized_far_away = indirect(1, 4096, Some(32));
+    let below = indirect(1, -64, Some(32));
+    assert_eq!(
+        analyze_alias(&unsized_cell, &below),
+        AliasResult::NoAlias,
+        "a cell below what an unknown extent begins at"
+    );
+    assert_eq!(
+        analyze_alias(&below, &unsized_cell),
+        AliasResult::NoAlias,
+        "either way round"
+    );
+    assert_eq!(
+        analyze_alias(&indirect(1, -16, Some(32)), &unsized_cell),
+        AliasResult::MayAlias,
+        "a cell straddling its start"
+    );
 
     assert_eq!(
         analyze_alias(&unsized_cell, &unsized_cell.clone()),
@@ -1404,6 +1424,7 @@ fn store_through_a_returned_pointer(
         termination: CallTermination::Returns,
         returns_twice,
         may_throw: false,
+        reaches: Vec::new(),
     };
     block.add_instruction(instr(SsaOp::from(
         CallData::new(

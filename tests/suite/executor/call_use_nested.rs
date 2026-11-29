@@ -7,7 +7,7 @@ use analyssa::{
         context::AnalysisContext,
         execution::{
             ArgumentBindings, CallModel, CallSite, ExecutionHost, LibraryModel, ModelCall,
-            ParameterBindings, StaticExecution, Value,
+            ParameterBindings, StaticExecution, StringUnit, Value,
         },
         image::{ImageData, ImageRegion, Mutability},
     },
@@ -75,7 +75,9 @@ impl ExecutionHost<MockTarget> for Host {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match (*method, self.kind) {
             (2, Kind::Copy) => Some(&LibraryModel::Copy),
-            (2, Kind::String) => Some(&LibraryModel::Length),
+            (2, Kind::String) => Some(&LibraryModel::Length {
+                unit: StringUnit::Byte,
+            }),
             (2, Kind::NoWrites) => Some(&LibraryModel::NoWrites),
             (2, Kind::Read | Kind::Unknown | Kind::Partial) | (3, _) => Some(self),
             _ => None,

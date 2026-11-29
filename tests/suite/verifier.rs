@@ -1,11 +1,9 @@
 //! Focused SSA verifier failure cases.
 
-use std::process;
-
 use analyssa::{
-    Result,
     analysis::{SsaVerifier, VerifierError, VerifyLevel},
     ir::{
+        CallData, Callee,
         block::SsaBlock,
         exception::{BlockRange, ClausePart, ExceptionTableError, SsaExceptionHandler},
         float::{FloatBits, FloatExceptionLayout, FloatExceptions, FloatRounding},
@@ -26,20 +24,7 @@ use analyssa::{
     testing::{MockTarget, MockType, diamond_chain_fixture, diamond_phi_fixture},
 };
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn result_or_abort<T>(result: Result<T>) -> T {
-    result.unwrap_or_else(|_| process::abort())
-}
-
-fn err_or_abort<T>(result: Result<T, Vec<VerifierError>>) -> Vec<VerifierError> {
-    match result {
-        Ok(_) => process::abort(),
-        Err(errors) => errors,
-    }
-}
+use crate::common::{err_or_fail, ok_or_fail, some_or_fail};
 
 fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instr: usize) -> SsaVarId {
     ssa.create_variable(
@@ -295,6 +280,118 @@ fn verifier_rejects_dominance_violation_across_branches() {
     )));
 }
 
+/// **A reachable use of a value defined only where no path goes is
+/// rejected.** `B0: jump B2` / `B1: v = 42; jump B2` / `B2: p = phi(B1: v);
+/// return v`, `B1` unreached: the return reads `v` on every path that runs
+/// and none defines it, as a pass that folds a branch away can leave it. The
+/// phi's operand comes from `B1`, which no path takes, and is no use.
+#[test]
+fn verifier_rejects_a_reachable_use_of_an_unreachable_definition() {
+    let mut ssa = SsaFunction::new(0, 2);
+    let value = local(&mut ssa, 0, 1, 0);
+    let mut entry = SsaBlock::new(0);
+    entry.add_instruction(instr(SsaOp::Jump { target: 2 }));
+    ssa.add_block(entry);
+    let mut dead = SsaBlock::new(1);
+    dead.add_instruction(instr(SsaOp::Const {
+        dest: value,
+        value: ConstValue::I32(42),
+    }));
+    dead.add_instruction(instr(SsaOp::Jump { target: 2 }));
+    ssa.add_block(dead);
+    let mut join = SsaBlock::new(2);
+    join.add_instruction(instr(SsaOp::returns(Some(value))));
+    ssa.add_block(join);
+    ssa.recompute_uses();
+    let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Full);
+    assert!(
+        errors.iter().any(|err| matches!(
+            err,
+            VerifierError::DominanceViolation {
+                var,
+                def_block: 1,
+                use_block: 2,
+            } if *var == value
+        )),
+        "{errors:?}"
+    );
+}
+
+/// **A phi takes operands of its own width.** `B0: a = 1i32; goto B2` /
+/// `B1: b = 2i64; goto B2` / `B2: p = phi(a, b): i64`: the 32-bit operand is
+/// reported, the 64-bit one is not.
+#[test]
+fn verifier_rejects_a_phi_operand_of_another_width() {
+    let mut ssa = SsaFunction::new(0, 3);
+    let narrow = typed_local(&mut ssa, 0, 0, 0, MockType::I32);
+    let wide = typed_local(&mut ssa, 1, 1, 0, MockType::I64);
+    let condition = typed_local(&mut ssa, 3, 0, 1, MockType::I32);
+    let merged = ssa.create_variable(VariableOrigin::Local(2), 0, DefSite::phi(2), MockType::I64);
+    let mut entry = SsaBlock::new(0);
+    entry.add_instruction(instr(SsaOp::Const {
+        dest: narrow,
+        value: ConstValue::I32(1),
+    }));
+    entry.add_instruction(instr(SsaOp::Const {
+        dest: condition,
+        value: ConstValue::I32(0),
+    }));
+    entry.add_instruction(instr(SsaOp::Branch {
+        condition,
+        true_target: 1,
+        false_target: 2,
+    }));
+    ssa.add_block(entry);
+    let mut left = SsaBlock::new(1);
+    left.add_instruction(instr(SsaOp::Const {
+        dest: wide,
+        value: ConstValue::I64(2),
+    }));
+    left.add_instruction(instr(SsaOp::Jump { target: 2 }));
+    ssa.add_block(left);
+    let mut join = SsaBlock::new(2);
+    let mut phi = PhiNode::new(merged, VariableOrigin::Local(2));
+    phi.add_operand(PhiOperand::new(narrow, 0));
+    phi.add_operand(PhiOperand::new(wide, 1));
+    join.add_phi(phi);
+    join.add_instruction(instr(SsaOp::returns(Some(merged))));
+    ssa.add_block(join);
+    ssa.recompute_uses();
+    let widths: Vec<SsaVarId> = SsaVerifier::new(&ssa)
+        .verify(VerifyLevel::Standard)
+        .into_iter()
+        .filter_map(|err| match err {
+            VerifierError::PhiWidthMismatch { operand, .. } => Some(operand),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(widths, vec![narrow]);
+}
+
+/// **An empty block control enters is a block control falls off.** `B0:
+/// goto B1` with `B1` empty: control arrives and goes nowhere. An empty block
+/// nothing enters, the placeholder a pass leaves, is not reported.
+#[test]
+fn verifier_rejects_an_empty_block_control_enters() {
+    for entered in [true, false] {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 0);
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(instr(if entered {
+            SsaOp::Jump { target: 1 }
+        } else {
+            SsaOp::returns(None)
+        }));
+        ssa.add_block(entry);
+        ssa.add_block(SsaBlock::new(1));
+        ssa.recompute_uses();
+        let missing = SsaVerifier::new(&ssa)
+            .verify(VerifyLevel::Quick)
+            .iter()
+            .any(|err| matches!(err, VerifierError::MissingTerminator { block: 1 }));
+        assert_eq!(missing, entered, "entered {entered}");
+    }
+}
+
 #[test]
 fn verifier_rejects_undefined_use_in_instruction() {
     let mut ssa = SsaFunction::new(0, 1);
@@ -352,7 +449,7 @@ fn validate_returns_structured_verifier_errors() {
     ssa.add_block(block);
     ssa.recompute_uses();
 
-    let errors = err_or_abort(ssa.validate());
+    let errors = err_or_fail(ssa.validate());
     assert!(errors.iter().any(|err| matches!(
         err,
         VerifierError::OrphanVariable { var } if *var == orphan
@@ -1062,7 +1159,7 @@ fn rebuild_remaps_secondary_flag_definitions_and_uses() {
     ssa.add_block(block);
     ssa.recompute_uses();
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
     assert!(errors.is_empty(), "verifier errors: {errors:?}");
@@ -1081,11 +1178,11 @@ fn verifier_accepts_matching_vector_binary_shapes() {
     let mut block = SsaBlock::new(0);
     block.add_instruction(instr(SsaOp::Const {
         dest: left,
-        value: ConstValue::Vector(some_or_abort(VectorConst::from_lanes(32, [1, 2, 3, 4]))),
+        value: ConstValue::Vector(some_or_fail(VectorConst::from_lanes(32, [1, 2, 3, 4]))),
     }));
     block.add_instruction(instr(SsaOp::Const {
         dest: right,
-        value: ConstValue::Vector(some_or_abort(VectorConst::from_lanes(32, [5, 6, 7, 8]))),
+        value: ConstValue::Vector(some_or_fail(VectorConst::from_lanes(32, [5, 6, 7, 8]))),
     }));
     block.add_instruction(instr(SsaOp::VectorBinary {
         dest,
@@ -1172,11 +1269,11 @@ fn verifier_rejects_mismatched_vector_binary_shapes() {
     let mut block = SsaBlock::new(0);
     block.add_instruction(instr(SsaOp::Const {
         dest: left,
-        value: ConstValue::Vector(some_or_abort(VectorConst::splat(32, 4, 1))),
+        value: ConstValue::Vector(some_or_fail(VectorConst::splat(32, 4, 1))),
     }));
     block.add_instruction(instr(SsaOp::Const {
         dest: right,
-        value: ConstValue::Vector(some_or_abort(VectorConst::splat(
+        value: ConstValue::Vector(some_or_fail(VectorConst::splat(
             64,
             2,
             u128::from(1.0f64.to_bits()),
@@ -1215,7 +1312,7 @@ fn verifier_rejects_a_conversion_that_changes_the_lane_count() {
         let mut block = SsaBlock::new(0);
         block.add_instruction(instr(SsaOp::Const {
             dest: source,
-            value: ConstValue::Vector(some_or_abort(VectorConst::splat(32, 4, 1))),
+            value: ConstValue::Vector(some_or_fail(VectorConst::splat(32, 4, 1))),
         }));
         block.add_instruction(instr(op(dest, source)));
         ssa.add_block(block);
@@ -1296,7 +1393,7 @@ fn verifier_rejects_invalid_vector_shuffle_lane() {
     let mut block = SsaBlock::new(0);
     block.add_instruction(instr(SsaOp::Const {
         dest: source,
-        value: ConstValue::Vector(some_or_abort(VectorConst::splat(32, 4, 1))),
+        value: ConstValue::Vector(some_or_fail(VectorConst::splat(32, 4, 1))),
     }));
     block.add_instruction(instr(SsaOp::VectorShuffle {
         dest,
@@ -1372,14 +1469,14 @@ fn verifier_holds_an_index_shuffle_to_its_index_and_tables() {
 
 #[test]
 fn mock_target_exposes_vector_descriptors() {
-    let shape = some_or_abort(MockTarget::vector_shape(&MockType::V4I32));
+    let shape = some_or_fail(MockTarget::vector_shape(&MockType::V4I32));
     assert_eq!(shape.lane_count, 4);
     assert_eq!(shape.lane_kind, VectorLaneKind::Integer);
     assert_eq!(shape.lane_bits, 32);
     assert_eq!(MockTarget::vector_type(shape), Some(MockType::V4I32));
     assert_eq!(MockTarget::vector_lane_type(shape), Some(MockType::I32));
 
-    let scalable = some_or_abort(MockTarget::scalable_vector_shape(&MockType::NxV4I32));
+    let scalable = some_or_fail(MockTarget::scalable_vector_shape(&MockType::NxV4I32));
     assert_eq!(scalable.min_lane_count, 4);
     assert_eq!(scalable.lane_kind, VectorLaneKind::Integer);
     assert_eq!(scalable.lane_bits, 32);
@@ -1466,7 +1563,7 @@ fn verifier_rejects_fixed_and_scalable_vector_mix() {
     }));
     block.add_instruction(instr(SsaOp::Const {
         dest: fixed,
-        value: ConstValue::Vector(some_or_abort(VectorConst::splat(32, 4, 1))),
+        value: ConstValue::Vector(some_or_fail(VectorConst::splat(32, 4, 1))),
     }));
     block.add_instruction(instr(SsaOp::VectorSplat {
         dest: scalable,
@@ -1576,7 +1673,7 @@ fn verifier_rejects_masked_vector_memory_with_wrong_mask_shape() {
     }));
     block.add_instruction(instr(SsaOp::Const {
         dest: passthrough,
-        value: ConstValue::Vector(some_or_abort(VectorConst::splat(32, 4, 0))),
+        value: ConstValue::Vector(some_or_fail(VectorConst::splat(32, 4, 0))),
     }));
     block.add_instruction(instr(SsaOp::VectorMaskedLoad {
         dest: vector,
@@ -2032,6 +2129,55 @@ fn verifier_rejects_wide_divide_width_mismatch() {
     );
 }
 
+/// **A handler does not read a value its protected block defines after
+/// something that may throw.** `B0 (protected): f(); v = 1; return` with the
+/// handler `B1: return v`: the call's throw reaches the handler before `v` is
+/// defined. Defined before the call, `v = 1; f()`, it holds wherever the
+/// handler runs.
+#[test]
+fn a_handler_reads_only_what_its_block_defined_before_a_throw() {
+    for defined_first in [false, true] {
+        let mut ssa = SsaFunction::new(0, 1);
+        let value = local(&mut ssa, 0, 0, usize::from(!defined_first));
+        let call = instr(CallData::new(None, Callee::Direct(7), Vec::new()).into());
+        let define = instr(SsaOp::Const {
+            dest: value,
+            value: ConstValue::I32(1),
+        });
+        let mut try_block = SsaBlock::new(0);
+        if defined_first {
+            try_block.add_instruction(define);
+            try_block.add_instruction(call);
+        } else {
+            try_block.add_instruction(call);
+            try_block.add_instruction(define);
+        }
+        try_block.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(try_block);
+        let mut handler = SsaBlock::new(1);
+        handler.add_instruction(instr(SsaOp::returns(Some(value))));
+        ssa.add_block(handler);
+        ssa.set_exception_handlers(vec![SsaExceptionHandler {
+            flags: 0,
+            try_offset: 0,
+            try_length: 1,
+            handler_offset: 1,
+            handler_length: 1,
+            class_token_or_filter: 0,
+            protected_range: BlockRange::new(0, 1),
+            handler_range: BlockRange::new(1, 2),
+            filter_range: None,
+            selector: None,
+        }]);
+        ssa.recompute_uses();
+        let violated = SsaVerifier::new(&ssa)
+            .verify(VerifyLevel::Full)
+            .iter()
+            .any(|err| matches!(err, VerifierError::DominanceViolation { var, use_block: 1, .. } if *var == value));
+        assert_eq!(violated, !defined_first, "defined first {defined_first}");
+    }
+}
+
 /// The legacy shape - a handler's leading `Pop` of a variable nothing defines -
 /// is reported, and `adopt_handler_entry_values` is what repairs it.
 ///
@@ -2435,7 +2581,7 @@ fn an_entry_phi_gains_an_operand_for_the_new_entry_edge() {
     assert!(ssa.ensure_entry_has_no_predecessors());
     let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Full);
     assert!(errors.is_empty(), "{errors:?}\n{ssa}");
-    let header_phi_preds: Vec<Vec<usize>> = some_or_abort(ssa.block(1))
+    let header_phi_preds: Vec<Vec<usize>> = some_or_fail(ssa.block(1))
         .phi_nodes()
         .iter()
         .map(|phi| {
@@ -2449,15 +2595,15 @@ fn an_entry_phi_gains_an_operand_for_the_new_entry_edge() {
     // No value of the counter is defined at entry, so it reads a new entry
     // live-in there: whatever the slot held, which nothing computed.
     let entered = entry_operand(&ssa);
-    let entered = some_or_abort(ssa.variable(entered));
+    let entered = some_or_fail(ssa.variable(entered));
     assert_eq!(entered.origin(), VariableOrigin::EntryLiveIn);
     assert_eq!(entered.def_site(), DefSite::entry());
 }
 
 /// The value the old entry phi reads on the new entry edge.
 fn entry_operand(ssa: &SsaFunction<MockTarget>) -> SsaVarId {
-    let phi = some_or_abort(some_or_abort(ssa.block(1)).phi_nodes().first());
-    some_or_abort(
+    let phi = some_or_fail(some_or_fail(ssa.block(1)).phi_nodes().first());
+    some_or_fail(
         phi.operands()
             .iter()
             .find(|operand| operand.predecessor() == 0)
@@ -2497,7 +2643,7 @@ fn splitting_the_entry_shifts_exception_ranges() {
         selector: None,
     }]);
     assert!(ssa.ensure_entry_has_no_predecessors());
-    let handler = some_or_abort(ssa.exception_handlers().first());
+    let handler = some_or_fail(ssa.exception_handlers().first());
     assert_eq!(handler.protected_range, BlockRange::new(1, 3));
     assert_eq!(handler.handler_range, BlockRange::new(3, 4));
 }
@@ -2522,7 +2668,7 @@ fn a_use_list_with_shifted_sites_is_stale() {
     ssa.add_block(block);
     ssa.recompute_uses();
 
-    some_or_abort(ssa.block_mut(0)).instructions_mut().insert(
+    some_or_fail(ssa.block_mut(0)).instructions_mut().insert(
         0,
         instr(SsaOp::Const {
             dest: padding,
@@ -2574,6 +2720,46 @@ fn verifier_rejects_a_bitcast_that_changes_the_width() {
             .any(|e| matches!(e, VerifierError::InvalidConversion { .. }))
     );
     assert!(build(MockType::I64).is_empty());
+}
+
+/// A copy of a target whose copies keep a value's bits holds them as they
+/// are: a 128-bit vector of four lanes copied into one of two lanes, and a
+/// 64-bit integer copied into a 32-bit one, convert what no copy states. The
+/// controls: a signed integer copied into an unsigned one of its width, and a
+/// value not typed yet, keep the bits.
+#[test]
+fn verifier_rejects_a_copy_that_changes_the_bits_it_holds() {
+    let build = |source: MockType, copied: MockType| {
+        let mut ssa = SsaFunction::new(0, 1);
+        let value = ssa.create_variable(VariableOrigin::EntryLiveIn, 0, DefSite::entry(), source);
+        let copy = typed_local(&mut ssa, 0, 0, 0, copied);
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(instr(SsaOp::Copy {
+            dest: copy,
+            src: value,
+        }));
+        block.add_instruction(instr(SsaOp::returns(Some(copy))));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        SsaVerifier::new(&ssa)
+            .verify(VerifyLevel::Standard)
+            .iter()
+            .any(|e| matches!(e, VerifierError::InvalidConversion { .. }))
+    };
+    assert!(
+        build(MockType::V4I32, MockType::V2F64),
+        "another arrangement of lanes"
+    );
+    assert!(build(MockType::I64, MockType::I32), "another width");
+    assert!(
+        !build(MockType::I32, MockType::U32),
+        "a relabel of the sign"
+    );
+    assert!(
+        !build(MockType::Unknown, MockType::I32),
+        "a value not typed yet"
+    );
+    assert!(!build(MockType::I32, MockType::I32));
 }
 
 /// A float-to-integer conversion whose flag contradicts its integer target's
@@ -2712,8 +2898,8 @@ fn chain() -> (SsaFunction<MockTarget>, Vec<SsaVarId>) {
 
 /// Replaces the last instruction of block `block`.
 fn replace_terminator(ssa: &mut SsaFunction<MockTarget>, block: usize, op: SsaOp<MockTarget>) {
-    *some_or_abort(
-        some_or_abort(ssa.block_mut(block))
+    *some_or_fail(
+        some_or_fail(ssa.block_mut(block))
             .instructions_mut()
             .last_mut(),
     ) = instr(op);
@@ -2721,7 +2907,7 @@ fn replace_terminator(ssa: &mut SsaFunction<MockTarget>, block: usize, op: SsaOp
 
 /// Inserts `op` at the front of block `block`.
 fn plant(ssa: &mut SsaFunction<MockTarget>, block: usize, op: SsaOp<MockTarget>) {
-    some_or_abort(ssa.block_mut(block))
+    some_or_fail(ssa.block_mut(block))
         .instructions_mut()
         .insert(0, instr(op));
 }
@@ -2761,7 +2947,7 @@ fn defects() -> Vec<Defect> {
                     ssa,
                     block,
                     SsaOp::Const {
-                        dest: *some_or_abort(values.first()),
+                        dest: *some_or_fail(values.first()),
                         value: ConstValue::I32(99),
                     },
                 );
@@ -2770,7 +2956,7 @@ fn defects() -> Vec<Defect> {
                 matches!(
                     error,
                     VerifierError::DuplicateDefinition { var, def2, .. }
-                        if *var == *some_or_abort(values.first()) && def2.block == block
+                        if *var == *some_or_fail(values.first()) && def2.block == block
                 )
             },
         },
@@ -2785,7 +2971,7 @@ fn defects() -> Vec<Defect> {
                     block,
                     SsaOp::Copy {
                         dest: sink,
-                        src: *some_or_abort(values.get(block)),
+                        src: *some_or_fail(values.get(block)),
                     },
                 );
             },
@@ -2793,7 +2979,7 @@ fn defects() -> Vec<Defect> {
                 matches!(
                     error,
                     VerifierError::IntraBlockCycle { block: b, var, .. }
-                        if *b == block && *var == *some_or_abort(values.get(block))
+                        if *b == block && *var == *some_or_fail(values.get(block))
                 )
             },
         },
@@ -2802,9 +2988,9 @@ fn defects() -> Vec<Defect> {
             level: VerifyLevel::Quick,
             sites: &SITES,
             plant: |ssa, values, block| {
-                let own = *some_or_abort(values.get(block));
-                *some_or_abort(
-                    some_or_abort(ssa.block_mut(block))
+                let own = *some_or_fail(values.get(block));
+                *some_or_fail(
+                    some_or_fail(ssa.block_mut(block))
                         .instructions_mut()
                         .first_mut(),
                 ) = instr(SsaOp::Copy {
@@ -2816,7 +3002,7 @@ fn defects() -> Vec<Defect> {
                 matches!(
                     error,
                     VerifierError::SelfReferentialInstruction { block: b, var, .. }
-                        if *b == block && *var == *some_or_abort(values.get(block))
+                        if *b == block && *var == *some_or_fail(values.get(block))
                 )
             },
         },
@@ -2901,8 +3087,8 @@ fn defects() -> Vec<Defect> {
                 // Block 0 holds the original; planting there duplicates within
                 // the block, anywhere else duplicates across blocks.
                 let donor =
-                    some_or_abort(ssa.block(0).and_then(|b| b.instructions().first())).clone();
-                some_or_abort(ssa.block_mut(block))
+                    some_or_fail(ssa.block(0).and_then(|b| b.instructions().first())).clone();
+                some_or_fail(ssa.block_mut(block))
                     .instructions_mut()
                     .insert(1, donor);
             },
@@ -2935,10 +3121,10 @@ fn defects() -> Vec<Defect> {
             level: VerifyLevel::Standard,
             sites: &SITES,
             plant: |ssa, values, block| {
-                some_or_abort(ssa.variable_mut(*some_or_abort(values.get(block))))
+                some_or_fail(ssa.variable_mut(*some_or_fail(values.get(block))))
                     .add_use(UseSite::instruction(block, 1));
             },
-            reported: |error, values, block| matches!(error, VerifierError::StaleUseList { var, .. } if *var == *some_or_abort(values.get(block))),
+            reported: |error, values, block| matches!(error, VerifierError::StaleUseList { var, .. } if *var == *some_or_fail(values.get(block))),
         },
         Defect {
             name: "a float-to-integer flag contradicting its target",
@@ -2951,7 +3137,7 @@ fn defects() -> Vec<Defect> {
                     block,
                     SsaOp::FloatToInt {
                         dest: sink,
-                        operand: *some_or_abort(values.first()),
+                        operand: *some_or_fail(values.first()),
                         target: MockType::U32,
                         overflow_check: false,
                         unsigned: false,
@@ -2972,7 +3158,7 @@ fn defects() -> Vec<Defect> {
                     block,
                     SsaOp::IntConv {
                         dest: sink,
-                        operand: *some_or_abort(values.first()),
+                        operand: *some_or_fail(values.first()),
                         target: MockType::F64,
                         unsigned: true,
                         overflow_check: false,
@@ -2992,7 +3178,7 @@ fn defects() -> Vec<Defect> {
                     block,
                     SsaOp::ReadFlags {
                         dest: sink,
-                        flags: *some_or_abort(values.first()),
+                        flags: *some_or_fail(values.first()),
                         mask: FlagsMask::from_bits(FlagsMask::CARRY.bits() | (1 << 15)),
                     },
                 );
@@ -3010,7 +3196,7 @@ fn defects() -> Vec<Defect> {
                     block,
                     SsaOp::Copy {
                         dest: sink,
-                        src: *some_or_abort(values.get(LAST)),
+                        src: *some_or_fail(values.get(LAST)),
                     },
                 );
             },
@@ -3018,7 +3204,7 @@ fn defects() -> Vec<Defect> {
                 matches!(
                     error,
                     VerifierError::DominanceViolation { var, use_block, .. }
-                        if *var == *some_or_abort(values.get(LAST)) && *use_block == block
+                        if *var == *some_or_fail(values.get(LAST)) && *use_block == block
                 )
             },
         },
@@ -3134,9 +3320,9 @@ fn findings_are_reported_check_by_check() {
 #[test]
 fn repeated_phi_operands_are_reported_in_operand_order() {
     let mut ssa = diamond_phi_fixture();
-    let phi = some_or_abort(some_or_abort(ssa.block_mut(3)).phi_mut(0));
-    let left = *some_or_abort(phi.operands().first());
-    let right = *some_or_abort(phi.operands().get(1));
+    let phi = some_or_fail(some_or_fail(ssa.block_mut(3)).phi_mut(0));
+    let left = *some_or_fail(phi.operands().first());
+    let right = *some_or_fail(phi.operands().get(1));
     // Predecessors 2, 1, 2, 1: the second 2 stands before the second 1.
     *phi.operands_mut() = vec![right, left, right, left];
     ssa.recompute_uses();
@@ -3179,7 +3365,7 @@ fn phi_operands_are_checked_at_the_last_join() {
     );
 
     let mut missing = build();
-    let removed = some_or_abort(some_or_abort(missing.block_mut(join)).phi_mut(0))
+    let removed = some_or_fail(some_or_fail(missing.block_mut(join)).phi_mut(0))
         .operands_mut()
         .pop();
     assert!(removed.is_some());
@@ -3192,13 +3378,13 @@ fn phi_operands_are_checked_at_the_last_join() {
     );
 
     let mut extra = build();
-    let any_value = some_or_abort(
-        some_or_abort(some_or_abort(extra.block(join)).phi(0))
+    let any_value = some_or_fail(
+        some_or_fail(some_or_fail(extra.block(join)).phi(0))
             .operands()
             .first(),
     )
     .value();
-    some_or_abort(some_or_abort(extra.block_mut(join)).phi_mut(0))
+    some_or_fail(some_or_fail(extra.block_mut(join)).phi_mut(0))
         .operands_mut()
         .push(PhiOperand::new(any_value, 0));
     extra.recompute_uses();
@@ -3231,14 +3417,14 @@ fn a_value_read_twice_by_one_instruction_is_two_uses() {
     block.add_instruction(instr(SsaOp::returns(Some(sum))));
     ssa.add_block(block);
     ssa.recompute_uses();
-    assert_eq!(some_or_abort(ssa.variable(value)).uses().len(), 2);
+    assert_eq!(some_or_fail(ssa.variable(value)).uses().len(), 2);
     assert!(
         SsaVerifier::new(&ssa)
             .verify(VerifyLevel::Standard)
             .is_empty()
     );
 
-    some_or_abort(ssa.variable_mut(value)).retain_uses({
+    some_or_fail(ssa.variable_mut(value)).retain_uses({
         let mut kept = false;
         move |_| !std::mem::replace(&mut kept, true)
     });

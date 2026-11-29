@@ -1,7 +1,5 @@
 //! Explicit Boolean memory representations and independent byte-codec oracles.
 
-use std::process;
-
 use analyssa::{
     PointerSize, Target,
     analysis::{
@@ -135,7 +133,7 @@ impl Target for StorageTarget {
 
 /// Requires a fixture value whose absence indicates an invalid test construction.
 fn required<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
+    value.expect("the test fixture holds")
 }
 
 /// Logical width remains one bit across every valid or refused storage declaration.
@@ -214,7 +212,7 @@ fn noncanonical_boolean_bytes_and_wrong_extents_are_refused() {
         for order in [Endianness::Little, Endianness::Big] {
             let bits = u32::from(width)
                 .checked_mul(8)
-                .unwrap_or_else(|| process::abort());
+                .expect("the test fixture holds");
             let high = required(1u128.checked_shl(required(bits.checked_sub(1))));
             let all_ones = required(u128::MAX.checked_shr(required(128u32.checked_sub(bits))));
             for raw in (0..=255u128).chain([high, all_ones]) {
@@ -375,8 +373,8 @@ fn boolean_memory_uses_each_attested_extent_and_preserves_guards() {
                             ));
                             block.ret(Some(loaded))
                         })
-                        .unwrap_or_else(|_| process::abort());
-                    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+                        .expect("the test fixture holds");
+                    let ssa = builder.finish().expect("the test fixture holds");
                     assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
                     let machine = Machine::new(ptr_size, Some(order), Default::default());
                     let facts = StaticExecution::new(&ssa, &AnalysisContext::new(machine)).run();
@@ -487,8 +485,8 @@ fn check_boolean_block_fill(reverse: bool) {
                             }
                             block.ret(None)
                         })
-                        .unwrap_or_else(|_| process::abort());
-                    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+                        .expect("the test fixture holds");
+                    let ssa = builder.finish().expect("the test fixture holds");
                     assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
                     let machine = Machine::new(ptr_size, Some(order), Default::default());
                     let context = AnalysisContext::new(machine);
@@ -573,8 +571,8 @@ fn boolean_block_fill_unattested_storage_never_invents_bytes() {
                 }
                 block.ret(None)
             })
-            .unwrap_or_else(|_| process::abort());
-        let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let context = AnalysisContext::new(Machine::new(
             PointerSize::Bit64,
             Some(Endianness::Little),
@@ -630,8 +628,8 @@ fn boolean_block_fill_zero_length_preserves_memory_for_opaque_inputs() {
                     )?;
                     block.ret(Some(observed))
                 })
-                .unwrap_or_else(|_| process::abort());
-            let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+                .expect("the test fixture holds");
+            let ssa = builder.finish().expect("the test fixture holds");
             assert!(
                 ssa.iter_instructions()
                     .any(|(_, _, instruction)| matches!(instruction.op(), SsaOp::InitBlk { .. }))

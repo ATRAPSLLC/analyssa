@@ -1,6 +1,6 @@
 //! Symbolic expression evaluation tests.
 
-use std::{process, sync::Arc};
+use std::sync::Arc;
 
 use analyssa::{
     PointerSize,
@@ -20,9 +20,7 @@ use analyssa::{
     testing::{MACHINE, MockTarget, MockType},
 };
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
+use crate::common::some_or_fail;
 
 fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instr: usize) -> SsaVarId {
     ssa.create_variable(
@@ -146,12 +144,12 @@ fn symbolic_evaluator_tracks_expressions() {
 
     let c_expr = sym_eval.get_expression(const_val);
     assert!(c_expr.is_some());
-    assert!(some_or_abort(c_expr).is_constant());
+    assert!(some_or_fail(c_expr).is_constant());
 
     let s_expr = sym_eval.get_expression(sum);
     assert!(s_expr.is_some());
     assert!(matches!(
-        some_or_abort(s_expr),
+        some_or_fail(s_expr),
         SymbolicExpr::TypedBinary { .. }
     ));
 
@@ -188,7 +186,7 @@ fn symbolic_expr_tracks_through_copy() {
 
     let expr = sym_eval.get_expression(b);
     assert!(expr.is_some());
-    assert!(some_or_abort(expr).is_constant());
+    assert!(some_or_fail(expr).is_constant());
 }
 
 #[test]
@@ -265,7 +263,7 @@ fn evaluate_with_trace_resolves_complex_path() {
     let mut eval = SsaEvaluator::new(&ssa, MACHINE);
     eval.evaluate_block(0);
 
-    let trace = eval.evaluate_with_trace(d, 10);
+    let trace = eval.evaluate_with_trace(d);
     assert_eq!(trace, Some(40));
 }
 
@@ -302,7 +300,7 @@ fn symbolic_concrete_integer_helpers_cover_wrapping_shifts_and_rotates() {
             (NumericOp::BRev, (raw as u8).reverse_bits()),
             (NumericOp::BSwap, raw as u8),
         ] {
-            let result = some_or_abort(op.evaluate_unary(&value, PointerSize::Bit64));
+            let result = some_or_fail(op.evaluate_unary(&value, PointerSize::Bit64));
             assert_eq!(
                 result
                     .scalar_integer_pattern(PointerSize::Bit64)
@@ -334,7 +332,7 @@ fn symbolic_unknown_conversions_retain_their_target() {
         unsigned: false,
         overflow_check: false,
     });
-    let expression = some_or_abort(evaluator.get_expression(dest));
+    let expression = some_or_fail(evaluator.get_expression(dest));
     assert_eq!(
         expression
             .substitute_named("input", &SymbolicExpr::constant_i32(511))
@@ -470,7 +468,7 @@ fn symbolic_integer_adapters_preserve_all_128_bits() {
         u128::MAX,
         0x123456789abcdef0123456789abcdef0,
     ] {
-        let value = some_or_abort(ConstValue::<MockTarget>::of_lane(128, raw));
+        let value = some_or_fail(ConstValue::<MockTarget>::of_lane(128, raw));
         for count in [0u32, 1, 63, 64, 127, 128, 129, 255] {
             let amount = ConstValue::U32(count);
             for (op, expected) in [
@@ -490,7 +488,7 @@ fn symbolic_integer_adapters_preserve_all_128_bits() {
                 assert_eq!(actual, expected, "{op:?} {raw} {count}");
             }
         }
-        let one = some_or_abort(ConstValue::of_lane(128, 1));
+        let one = some_or_fail(ConstValue::of_lane(128, 1));
         for (op, expected) in [
             (NumericOp::Add, raw.wrapping_add(1)),
             (NumericOp::Sub, raw.wrapping_sub(1)),

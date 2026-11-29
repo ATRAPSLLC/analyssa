@@ -2,7 +2,6 @@
 
 use std::{
     cell::Cell,
-    process,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -25,11 +24,6 @@ use analyssa::{
     target::{Endianness, TypeLayout},
     testing::{MACHINE, MockTarget, MockType},
 };
-
-/// Stops when a constructed fixture cannot be built.
-fn abort<E, R>(_: E) -> R {
-    process::abort()
-}
 
 /// Counts whether execution actually reaches the consumer.
 struct Consumer(Cell<usize>);
@@ -58,9 +52,9 @@ fn graph_chain(nodes: usize, consumer_at_entry: bool) -> SsaFunction<MockTarget>
                     b.ret(None)
                 }
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
     }
-    builder.finish().unwrap_or_else(abort)
+    builder.finish().expect("the test fixture holds")
 }
 
 /// Resolves an optional large callee and one observable consumer.
@@ -87,8 +81,8 @@ fn executor_step_limit_precedes_later_root_and_callee_consumers() {
             b.call_void(analyssa::ir::Callee::Direct(1), vec![])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    let caller = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let caller = builder.finish().expect("the test fixture holds");
     for callee in [false, true] {
         for limited in [false, true] {
             let consumer = Consumer(Cell::new(0));
@@ -131,7 +125,7 @@ fn executor_step_usage_never_charges_a_refused_control_or_phi_batch() {
             b.jump(1)?;
             Ok(incoming)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let mut result = incoming;
@@ -141,8 +135,8 @@ fn executor_step_usage_never_charges_a_refused_control_or_phi_batch() {
             b.call_void(Callee::Direct(3), vec![])?;
             b.ret(Some(result))
         })
-        .unwrap_or_else(abort);
-    let phis = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let phis = builder.finish().expect("the test fixture holds");
     assert!(SsaVerifier::new(&phis).verify(VerifyLevel::Full).is_empty());
     for ssa in [&graph_chain(4, false), &phis] {
         let consumer = Consumer(Cell::new(0));
@@ -232,8 +226,8 @@ fn literal_payload_respects_configured_buffer_limit() {
             b.call_void(analyssa::ir::Callee::Direct(3), vec![])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    let ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     for limit in [0, 4095, 4096, 4097] {
         let limited = limit < 4096;
         let consumer = Consumer(Cell::new(0));
@@ -327,8 +321,8 @@ fn scalar_store_extent_limit_precedes_image_queries() {
                     b.call_void(Callee::Direct(3), vec![])?;
                     b.ret(None)
                 })
-                .unwrap_or_else(abort);
-            let ssa = builder.finish().unwrap_or_else(abort);
+                .expect("the test fixture holds");
+            let ssa = builder.finish().expect("the test fixture holds");
             assert!(
                 SsaVerifier::new(&ssa)
                     .verify(VerifyLevel::Standard)
@@ -364,7 +358,7 @@ fn scalar_store_extent_limit_precedes_image_queries() {
                     );
                     assert!(
                         facts
-                            .value(prefix.unwrap_or_else(|| process::abort()))
+                            .value(prefix.expect("the test fixture holds"))
                             .is_none()
                     );
                     assert!(facts.calls().is_empty());
@@ -372,7 +366,7 @@ fn scalar_store_extent_limit_precedes_image_queries() {
                     assert!(facts.is_complete());
                     assert_eq!(
                         facts
-                            .value(prefix.unwrap_or_else(|| process::abort()))
+                            .value(prefix.expect("the test fixture holds"))
                             .and_then(|value| value.constant()),
                         Some(&ConstValue::U8(7))
                     );
@@ -431,7 +425,7 @@ fn staged_store_extent_limit_is_latched_before_callee_entry() {
     caller
         .function_mut()
         .variable_mut(stack)
-        .unwrap_or_else(|| process::abort())
+        .expect("the test fixture holds")
         .set_role(VariableRole::EntryStackPointer);
     let mut prefix = None;
     caller
@@ -441,8 +435,8 @@ fn staged_store_extent_limit_is_latched_before_callee_entry() {
             b.call_void(Callee::Direct(1), vec![value])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    let caller = caller.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let caller = caller.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&caller)
             .verify(VerifyLevel::Standard)
@@ -454,8 +448,8 @@ fn staged_store_extent_limit_is_latched_before_callee_entry() {
             b.call_void(Callee::Direct(3), vec![])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    let callee = callee.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let callee = callee.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&callee)
             .verify(VerifyLevel::Standard)
@@ -490,7 +484,7 @@ fn staged_store_extent_limit_is_latched_before_callee_entry() {
             );
             assert!(
                 facts
-                    .value(prefix.unwrap_or_else(|| process::abort()))
+                    .value(prefix.expect("the test fixture holds"))
                     .is_none()
             );
             assert!(facts.calls().is_empty());

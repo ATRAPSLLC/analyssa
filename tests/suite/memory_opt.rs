@@ -8,13 +8,13 @@
 use std::{error::Error, num::NonZeroU16};
 
 use analyssa::{
-    analysis::{AnalysisContext, SsaVerifier, VerifyLevel},
+    analysis::{AnalysisContext, Budget, Exhaustion, SsaVerifier, VerifyLevel, WorkBudget},
     events::NullListener,
     ir::{
         CallData, CallInput, CallInputKey, Callee, ReturnTransfer,
         block::SsaBlock,
         exception::{BlockRange, SsaExceptionHandler},
-        function::SsaFunction,
+        function::{Released, SsaFunction},
         instruction::{InstructionRole, SsaInstruction},
         ops::{
             AccessMode, AccessPermission, AccessQualifiers, AtomicAccessWidth, AtomicOrdering,
@@ -72,11 +72,10 @@ fn store(addr: SsaVarId, value: SsaVarId) -> SsaInstruction<MockTarget> {
     })
 }
 
-/// A store the host declares a save of the caller's state
-/// ([`InstructionRole::CallerStateSave`]).
+/// A store the host declares a save ([`InstructionRole::Save`]).
 fn save(addr: SsaVarId, value: SsaVarId) -> SsaInstruction<MockTarget> {
     let mut save = store(addr, value);
-    save.set_role(InstructionRole::CallerStateSave);
+    save.set_role(InstructionRole::Save);
     save
 }
 
@@ -1443,15 +1442,10 @@ fn an_unread_load_of_the_entry_word_is_removed() {
     assert_eq!(run(8), 1, "the control: the caller's memory above it stays");
 }
 
-/// **Release removes everything only the released operands kept, across the
-/// renumbering each removal's repair makes.** The return hands its caller
-/// `first`, `second` and `handed`, and `handed` copies a reload of a frame
-/// slot. The first round removes those three; the reload is unread only then,
-/// so a second round removes it and the slot's address, after the repair
-/// moved the reload to an id the walk never reached. `kept`, which the return
-/// returns, and `stray`, dead code the released operands never reached, stay.
-#[test]
-fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Error>> {
+/// A function whose return hands its caller `first`, `second` and `handed`,
+/// `handed` a copy of a reload of a frame slot, and returns `kept`; `stray`
+/// is dead code no released operand reaches.
+fn handing_back_a_reload() -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 8);
     let sp = entry_stack_pointer(&mut ssa, true);
     // Values of no local, which a repair renumbers once their neighbours go.
@@ -1498,6 +1492,19 @@ fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Er
     ssa.add_block(b0);
     // Every instruction of a repaired function has an identity.
     ssa.repair_ssa();
+    ssa
+}
+
+/// **Release removes everything only the released operands kept, across the
+/// renumbering each removal's repair makes.** The return hands its caller
+/// `first`, `second` and `handed`, and `handed` copies a reload of a frame
+/// slot. The first round removes those three; the reload is unread only then,
+/// so a second round removes it and the slot's address, after the repair
+/// moved the reload to an id the walk never reached. `kept`, which the return
+/// returns, and `stray`, dead code the released operands never reached, stay.
+#[test]
+fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Error>> {
+    let mut ssa = handing_back_a_reload();
 
     let removed = ssa.release_execution_operands(&AnalysisContext::new(MACHINE), |_| false)?;
 
@@ -1508,7 +1515,14 @@ fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Er
         .flat_map(|block| block.instructions())
         .map(|instruction| instruction.op().clone())
         .collect();
-    assert_eq!(removed, Some(5), "{ops:?}");
+    assert_eq!(
+        removed,
+        Some(Released {
+            removed: 5,
+            exhausted: vec![],
+        }),
+        "{ops:?}"
+    );
     assert!(
         matches!(
             ops.as_slice(),
@@ -1523,6 +1537,43 @@ fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Er
             ]
         ),
         "{ops:?}"
+    );
+    Ok(())
+}
+
+/// **Release keeps what an analysis that ran out cannot judge, and says
+/// so.** With no Memory SSA cell to spare, the reload of the frame slot is
+/// no load nothing reads that cannot fault, as far as the release can tell:
+/// the copies of the released operands go, the reload and its address stay,
+/// and the budget is reported.
+#[test]
+fn release_keeps_what_an_exhausted_memory_cannot_judge() -> Result<(), Box<dyn Error>> {
+    let mut ssa = handing_back_a_reload();
+    let context = AnalysisContext::new(MACHINE)
+        .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MemorySsaCells, 0));
+    let released = ssa
+        .release_execution_operands(&context, |_| false)?
+        .ok_or("operands are released")?;
+    assert_eq!(ssa.validate(), Ok(()));
+    assert_eq!(released.removed, 3, "first, second and handed");
+    assert!(
+        matches!(
+            released.exhausted.as_slice(),
+            [Exhaustion {
+                budget: Budget::MemorySsaCells,
+                limit: 0,
+                ..
+            }]
+        ),
+        "{:?}",
+        released.exhausted
+    );
+    assert!(
+        ssa.blocks()
+            .iter()
+            .flat_map(|block| block.instructions())
+            .any(|instruction| matches!(instruction.op(), SsaOp::LoadIndirect { .. })),
+        "the reload stays"
     );
     Ok(())
 }
@@ -2333,7 +2384,7 @@ fn escaped_frame_call(owned: CallLocation<MockTarget>) -> SsaFunction<MockTarget
 /// `*(sp - 8) = saved`, a call, then `*(sp - 8)` read back into nothing, then
 /// return: a register save, the call the function makes, and the restore. With
 /// `caller_state`, the store is declared a save of the caller's state
-/// ([`InstructionRole::CallerStateSave`]).
+/// ([`InstructionRole::Save`]).
 fn save_around_a_call(caller_state: bool) -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 8);
     let sp = entry_stack_pointer(&mut ssa, true);
@@ -2423,7 +2474,7 @@ fn escaped_memory_does_not_hold_a_register_save() {
 }
 
 /// What the read in [`save_in_an_escaped_frame`] goes through.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveReader {
     /// A pointer the caller handed in.
     Incoming,
@@ -2432,6 +2483,10 @@ enum SaveReader {
     Element,
     /// The save's own address, a fixed offset from the entry stack pointer.
     Save,
+    /// A pointer the caller handed in, past a call that keeps nothing of the
+    /// local's address and reaches through it from where it points up
+    /// without bound.
+    Lent,
 }
 
 /// A register save at `sp - 8`, a local at `sp - 16` whose address a call is
@@ -2473,7 +2528,28 @@ fn save_in_an_escaped_frame(reader: SaveReader, stated: bool) -> SsaFunction<Moc
     }));
     b0.add_instruction(ptr_add(local, sp, -16));
     b0.add_instruction(store(local, value));
-    b0.add_instruction(if stated {
+    b0.add_instruction(if reader == SaveReader::Lent {
+        let effects = CallEffects {
+            memory: CallMemory::Only(vec![
+                CallAccess {
+                    location: CallLocation::Escaped,
+                    access: AccessMode::Update,
+                },
+                CallAccess {
+                    location: CallLocation::Pointee {
+                        arg: 0,
+                        extent: PointeeExtent::Unbounded,
+                    },
+                    access: AccessMode::Update,
+                },
+            ]),
+            captures: Capture::Nothing,
+            ..CallEffects::unknown()
+        };
+        instr(SsaOp::from(
+            CallData::new(None, Callee::Direct(7u32), vec![local]).with_effects(effects),
+        ))
+    } else if stated {
         let arguments = CallLocation::Frame {
             origin: FrameOrigin::Entry,
             offset: -24,
@@ -2498,7 +2574,7 @@ fn save_in_an_escaped_frame(reader: SaveReader, stated: bool) -> SsaFunction<Moc
     b0.add_instruction(load(
         loaded,
         match reader {
-            SaveReader::Incoming => incoming,
+            SaveReader::Incoming | SaveReader::Lent => incoming,
             SaveReader::Element => element,
             SaveReader::Save => save_slot,
         },
@@ -2514,10 +2590,13 @@ fn save_in_an_escaped_frame(reader: SaveReader, stated: bool) -> SsaFunction<Moc
 /// read, but not its register save. A pointer the function was handed reaches
 /// the frame only through the escaped address, which is the local's, and an
 /// element of the local is the local's; a save is no object, and a pointer to
-/// one reaches none. The control reads the save's own cell, which keeps it.
+/// one reaches none. So is a call lent the local's address that reaches
+/// through it from where it points up without bound: what it reaches is the
+/// local, an object, and no save above it. The control reads the save's own
+/// cell, which keeps it.
 #[test]
 fn an_escaped_local_does_not_keep_a_register_save() {
-    for reader in [SaveReader::Incoming, SaveReader::Element] {
+    for reader in [SaveReader::Incoming, SaveReader::Element, SaveReader::Lent] {
         let mut ssa = save_in_an_escaped_frame(reader, false);
         assert!(
             MemoryOptimizationPass
@@ -3646,7 +3725,10 @@ fn a_count_a_call_states_its_reach_by_is_its_constant_argument() {
             CallAccess {
                 location: CallLocation::Pointee {
                     arg: 0,
-                    extent: PointeeExtent::InArgument(1),
+                    extent: PointeeExtent::InArgument {
+                        index: 1,
+                        element_bytes: 1,
+                    },
                 },
                 access: AccessMode::Read,
             },
@@ -4457,8 +4539,14 @@ enum Spill {
     AcrossBlocks,
     /// At `sp - 8`, whose address the call is handed and may keep.
     Escaping,
+    /// At `sp - 8`, whose address the call is handed, which states that it
+    /// may write a static field alone: the runtime's error cell.
+    PastAFieldWrite,
     /// At `sp + 8`, the caller's memory.
     CallerCell,
+    /// At `sp - 8`, across a call that also updates what a pointer it was
+    /// handed points at, which no address of the frame derives.
+    ThroughAPointer,
     /// At `(sp & -16) - 8`, in a realigned frame.
     Realigned,
 }
@@ -4497,17 +4585,43 @@ fn spill_across_an_escaped_call(spill: Spill) -> SsaFunction<MockTarget> {
     let offset = if spill == Spill::CallerCell { 8 } else { -8 };
     b0.add_instruction(ptr_add(slot, base, offset));
     b0.add_instruction(store(slot, incoming));
+    let pointee = CallAccess {
+        location: CallLocation::Pointee {
+            arg: 0,
+            extent: PointeeExtent::Unbounded,
+        },
+        access: AccessMode::Update,
+    };
     let effects = CallEffects {
-        memory: CallMemory::Only(vec![CallAccess {
-            location: CallLocation::Escaped,
-            access: AccessMode::Update,
-        }]),
+        memory: CallMemory::Only(if spill == Spill::PastAFieldWrite {
+            vec![CallAccess {
+                location: CallLocation::Field(7),
+                access: AccessMode::MayWrite,
+            }]
+        } else {
+            let escaped = CallAccess {
+                location: CallLocation::Escaped,
+                access: AccessMode::Update,
+            };
+            if spill == Spill::ThroughAPointer {
+                vec![escaped, pointee]
+            } else {
+                vec![escaped]
+            }
+        }),
+        // A routine a model states runs no program code.
+        calls_back: spill != Spill::PastAFieldWrite,
         ..CallEffects::unknown()
     };
-    let args = if spill == Spill::Escaping {
-        vec![slot]
-    } else {
-        Vec::new()
+    let args = match spill {
+        Spill::Escaping | Spill::PastAFieldWrite => vec![slot],
+        Spill::ThroughAPointer => vec![ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        )],
+        _ => Vec::new(),
     };
     b0.add_instruction(instr(SsaOp::from(
         CallData::new(None, Callee::Direct(7u32), args).with_effects(effects),
@@ -4541,7 +4655,14 @@ fn spill_across_an_escaped_call(spill: Spill) -> SsaFunction<MockTarget> {
 /// bl raise; pop {r1, pc}` gives the caller's `r1` back. Within a block, from
 /// a dominating block, and in a realigned frame alike. The controls keep the
 /// load: a frame whose address the call may keep, and a cell of the caller's
-/// memory above the entry stack pointer.
+/// memory above the entry stack pointer. A call that also writes through a
+/// pointer it was handed, which no address of the frame derives, leaves the
+/// frame's cells alone too: the pointer was formed before the frame was
+/// (dash's `sub_8044` keeps a format in a cell across `sub_d8b0`'s update of
+/// its stream's buffer). A call that writes only a static
+/// field, the runtime's `errno`, leaves every frame cell alone, escaped or not:
+/// no static field is a cell of the frame (dash's `argstr` reloads a frame cell
+/// whose address escaped past every `read`).
 #[test]
 fn a_call_reaching_escaped_memory_leaves_a_private_frame_alone() {
     let loads = |spill: Spill| {
@@ -4566,10 +4687,150 @@ fn a_call_reaching_escaped_memory_leaves_a_private_frame_alone() {
     assert_eq!(loads(Spill::Realigned), 0, "forwarded in a realigned frame");
     assert_eq!(loads(Spill::Escaping), 1, "the call may write the frame");
     assert_eq!(
+        loads(Spill::PastAFieldWrite),
+        0,
+        "a static field is no cell of the frame"
+    );
+    assert_eq!(
         loads(Spill::CallerCell),
         1,
         "the caller's memory may escape"
     );
+    assert_eq!(
+        loads(Spill::ThroughAPointer),
+        0,
+        "a pointer no frame address derives"
+    );
+}
+
+/// What [`spill_past_a_store`] stores through between its spill and the
+/// reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredThrough {
+    /// A pointer the function was handed, in the spill's block.
+    Handed,
+    /// A pointer the function was handed, in the block the reload is in,
+    /// which the spill's block dominates.
+    HandedAcrossBlocks,
+    /// An address of the frame stepped by an index nothing bounds.
+    Frame,
+}
+
+/// `*(sp - 8) = incoming`, a store of 9 through what `through` names, then
+/// `*(sp - 8)` read back and returned.
+fn spill_past_a_store(through: StoredThrough) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let incoming = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::I32,
+    );
+    let handed = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let index = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::I64,
+    );
+    let across = through == StoredThrough::HandedAcrossBlocks;
+    let mut b0 = SsaBlock::new(0);
+    let slot = var(&mut ssa, 1, 0, 0, MockType::Ptr);
+    b0.add_instruction(ptr_add(slot, sp, -8));
+    b0.add_instruction(store(slot, incoming));
+    let mut b1 = SsaBlock::new(1);
+    let (block, at) = if across {
+        b0.add_instruction(instr(SsaOp::Jump { target: 1 }));
+        (1, 0)
+    } else {
+        (0, b0.instructions().len())
+    };
+    let nine = var(&mut ssa, 2, block, at, MockType::I32);
+    let target = if through == StoredThrough::Frame {
+        let stepped = var(&mut ssa, 3, block, at.saturating_add(1), MockType::Ptr);
+        Some(stepped)
+    } else {
+        None
+    };
+    let reloaded_at = at.saturating_add(if target.is_some() { 3 } else { 2 });
+    let restored = var(&mut ssa, 4, block, reloaded_at, MockType::I32);
+    let crossing = {
+        let mut rows = vec![instr(SsaOp::Const {
+            dest: nine,
+            value: ConstValue::I32(9),
+        })];
+        let address = match target {
+            Some(stepped) => {
+                rows.push(instr(SsaOp::PtrAdd {
+                    dest: stepped,
+                    base: sp,
+                    index: Some(index),
+                    stride: 1,
+                    offset: -64,
+                    result_type: MockType::Ptr,
+                }));
+                stepped
+            }
+            None => handed,
+        };
+        rows.push(store(address, nine));
+        rows.push(load(restored, slot));
+        rows.push(instr(SsaOp::returns(Some(restored))));
+        rows
+    };
+    let tail = if across { &mut b1 } else { &mut b0 };
+    for row in crossing {
+        tail.add_instruction(row);
+    }
+    ssa.add_block(b0);
+    if across {
+        ssa.add_block(b1);
+    }
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A store through a pointer the function was handed leaves a private
+/// frame's cells alone, for forwarding as for the memory SSA.** The pointer
+/// was formed before the frame was, and no address of the frame leaves, so a
+/// value spilled before the store is still there after it, within a block and
+/// from a dominating one alike (`nsis`'s `sub_60f7` stores a byte through the
+/// string it was handed between its length's spill and the reload). Memory
+/// SSA versions the cell by that answer; the forwarding walk asks the same.
+/// The control stores through an address of the frame an unbounded index
+/// steps, which may be the cell, and the reload stays.
+#[test]
+fn a_store_through_a_handed_pointer_leaves_a_private_frame_alone() {
+    let loads = |through: StoredThrough| {
+        let mut ssa = spill_past_a_store(through);
+        assert!(
+            MemoryOptimizationPass
+                .run(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                )
+                .is_ok()
+        );
+        assert_eq!(ssa.validate(), Ok(()), "{through:?}");
+        access_counts(&ssa).0
+    };
+    assert_eq!(
+        loads(StoredThrough::Handed),
+        0,
+        "forwarded within the block"
+    );
+    assert_eq!(
+        loads(StoredThrough::HandedAcrossBlocks),
+        0,
+        "forwarded from the dominator"
+    );
+    assert_eq!(loads(StoredThrough::Frame), 1, "the store may be the cell");
 }
 
 /// **A joined value stored in one block is read back in the block it

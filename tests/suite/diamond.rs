@@ -1,7 +1,5 @@
 //! Diamond and loop-shaped SSA fixtures for infrastructure coverage.
 
-use std::process;
-
 use analyssa::{
     analysis::{
         DefUseIndex, LoopForest, LoopType, SsaCfg, SsaEvaluator, SsaVerifier, VerifyLevel,
@@ -20,9 +18,7 @@ use analyssa::{
     testing::{MACHINE, MockTarget, MockType},
 };
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
+use crate::common::some_or_fail;
 
 fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instr: usize) -> SsaVarId {
     ssa.create_variable(
@@ -184,11 +180,11 @@ fn diamond_loop_analysis_finds_header_latch_exit_and_noncanonical_preheader() {
     assert!(forest.is_in_loop(NodeId::new(4)));
     assert!(!forest.is_in_loop(NodeId::new(5)));
 
-    let loop_info = some_or_abort(forest.loop_for_header(NodeId::new(3)));
+    let loop_info = some_or_fail(forest.loop_for_header(NodeId::new(3)));
     assert_eq!(loop_info.header.index(), 3);
     assert_eq!(loop_info.size(), 2);
     assert_eq!(loop_info.loop_type, LoopType::PreTested);
-    assert_eq!(some_or_abort(loop_info.single_latch()).index(), 4);
+    assert_eq!(some_or_fail(loop_info.single_latch()).index(), 4);
     assert_eq!(loop_info.preheader, None);
     assert_eq!(loop_info.exits.len(), 1);
     assert_eq!(
@@ -239,15 +235,15 @@ fn replace_uses_reports_self_reference_skips_without_touching_phis() {
     assert!(result.replaced > 0);
     assert!(!result.is_complete());
 
-    let header_block = some_or_abort(ssa.block(3));
-    let header_phi = some_or_abort(header_block.phi_nodes().first());
+    let header_block = some_or_fail(ssa.block(3));
+    let header_phi = some_or_fail(header_block.phi_nodes().first());
     assert_eq!(header_phi.operands().first().map(|o| o.value()), Some(left));
     assert_eq!(
         header_phi.operands().get(2).map(|o| o.value()),
         Some(SsaVarId::from_index(8))
     );
 
-    let latch_add = some_or_abort(some_or_abort(ssa.block(4)).instruction(0));
+    let latch_add = some_or_fail(some_or_fail(ssa.block(4)).instruction(0));
     assert!(matches!(
         latch_add.op(),
         SsaOp::Add {
@@ -384,7 +380,7 @@ fn nested_loops_are_detected_with_correct_depth_and_sizes() {
     // Outer loop header = B1
     let outer = forest.loop_for_header(NodeId::new(1));
     assert!(outer.is_some(), "outer loop not found");
-    let outer = some_or_abort(outer);
+    let outer = some_or_fail(outer);
     assert_eq!(outer.loop_type, LoopType::PreTested);
     // Outer contains B1, B2, B3, B4
     assert!(outer.size() >= 3);
@@ -394,7 +390,7 @@ fn nested_loops_are_detected_with_correct_depth_and_sizes() {
     // Inner loop header = B2
     let inner = forest.loop_for_header(NodeId::new(2));
     assert!(inner.is_some(), "inner loop not found");
-    let inner = some_or_abort(inner);
+    let inner = some_or_fail(inner);
     assert_eq!(inner.loop_type, LoopType::PreTested);
 
     // B5 is not in any loop
@@ -673,7 +669,7 @@ fn double_back_edge_loop_detected_and_has_two_latches() {
     let forest: LoopForest = ssa.analyze_loops();
 
     assert_eq!(forest.len(), 1);
-    let loop_info = some_or_abort(forest.loop_for_header(NodeId::new(1)));
+    let loop_info = some_or_fail(forest.loop_for_header(NodeId::new(1)));
     assert!(!loop_info.has_single_latch(), "expected multiple latches");
     assert_eq!(loop_info.latches.len(), 2);
     // Header is canonical only with single latch
@@ -772,7 +768,7 @@ fn pre_tested_loop_identified_vs_post_tested() {
     let ssa = build_nested_loops();
     let forest: LoopForest = ssa.analyze_loops();
 
-    let outer = some_or_abort(forest.loop_for_header(NodeId::new(1)));
+    let outer = some_or_fail(forest.loop_for_header(NodeId::new(1)));
     // Outer loop condition is tested at the top of the loop (PreTested)
     assert_eq!(outer.loop_type, LoopType::PreTested);
 }

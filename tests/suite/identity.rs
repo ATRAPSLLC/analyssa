@@ -8,8 +8,6 @@
 //! the instruction when a pass relocates it, a copy is a different instruction
 //! with its own id, and a retired id is never handed out again.
 
-use std::process;
-
 use analyssa::{
     analysis::{SsaVerifier, VerifierError, VerifyLevel, WorkBudget, context::AnalysisContext},
     events::{EventLog, NullListener},
@@ -31,13 +29,7 @@ use analyssa::{
 #[cfg(feature = "serde")]
 use serde_json::{from_str, to_string};
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn result_or_abort<T, E>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|_| process::abort())
-}
+use crate::common::{ok_or_fail, some_or_fail};
 
 /// Every identity the function currently holds, in block order.
 fn identities(ssa: &SsaFunction<MockTarget>) -> Vec<InstrId> {
@@ -137,9 +129,9 @@ fn definition_of(ssa: &SsaFunction<MockTarget>, var: SsaVarId) -> Option<(usize,
 #[test]
 fn a_hoisted_instruction_is_the_same_instruction_in_another_block() {
     let (mut ssa, sum) = loop_with_invariant();
-    let (body_block, before) = some_or_abort(definition_of(&ssa, sum));
+    let (body_block, before) = some_or_fail(definition_of(&ssa, sum));
     assert_eq!(body_block, 2, "the addition starts in the loop body");
-    let before = some_or_abort(before);
+    let before = some_or_fail(before);
 
     let log: EventLog<MockTarget> = EventLog::new();
     let method = 0u32;
@@ -152,7 +144,7 @@ fn a_hoisted_instruction_is_the_same_instruction_in_another_block() {
     );
     ssa.repair_ssa();
 
-    let (hoisted_block, after) = some_or_abort(definition_of(&ssa, sum));
+    let (hoisted_block, after) = some_or_fail(definition_of(&ssa, sum));
     assert_ne!(hoisted_block, 2, "the addition left the loop body");
     assert_eq!(
         after,
@@ -193,11 +185,11 @@ fn a_move_keeps_the_instructions_identity() {
 
     let moved = {
         let mut moved = None;
-        result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+        ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
             moved = Some(editor.move_instruction((0, 0), (1, 0))?);
             Ok(())
         }));
-        some_or_abort(moved)
+        some_or_fail(moved)
     };
     assert_eq!(
         ssa.locate_instruction(moved),
@@ -221,7 +213,7 @@ fn a_move_keeps_the_instructions_identity() {
 #[test]
 fn a_copy_is_a_new_instruction_that_names_its_source() {
     let mut ssa = testing::const_i32_return(11);
-    let source_id = some_or_abort(some_or_abort(
+    let source_id = some_or_fail(some_or_fail(
         ssa.block(0)
             .and_then(|block| block.instructions().first())
             .map(SsaInstruction::id),
@@ -229,11 +221,11 @@ fn a_copy_is_a_new_instruction_that_names_its_source() {
 
     let copy_id = {
         let mut copied = None;
-        result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+        ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
             copied = Some(editor.duplicate_instruction((0, 0), (0, 1))?);
             Ok(())
         }));
-        some_or_abort(copied)
+        some_or_fail(copied)
     };
 
     assert_ne!(copy_id, source_id, "a copy is a different instruction");
@@ -252,9 +244,9 @@ fn a_copy_is_a_new_instruction_that_names_its_source() {
 #[test]
 fn an_identity_is_never_reissued_after_its_instruction_goes() {
     let (mut ssa, sum) = loop_with_invariant();
-    let retired = some_or_abort(some_or_abort(definition_of(&ssa, sum)).1);
+    let retired = some_or_fail(some_or_fail(definition_of(&ssa, sum)).1);
 
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.nop_instruction(2, 0)?;
         Ok(())
     }));
@@ -283,7 +275,7 @@ fn assigning_identities_is_idempotent() {
 
     // An instruction added through the raw surface is unidentified until a
     // boundary stamps it; stamping twice changes nothing further.
-    some_or_abort(ssa.block_mut(0))
+    some_or_fail(ssa.block_mut(0))
         .instructions_mut()
         .insert(0, SsaInstruction::synthetic(SsaOp::Nop));
     assert_eq!(ssa.assign_instr_ids(), 1);
@@ -350,7 +342,7 @@ fn identities_stay_unique_across_the_passes_that_move_instructions() {
 #[test]
 fn a_function_built_by_hand_reports_what_it_has_not_finished() {
     let mut ssa = testing::const_i32_return(1);
-    some_or_abort(ssa.block_mut(0))
+    some_or_fail(ssa.block_mut(0))
         .instructions_mut()
         .insert(0, SsaInstruction::synthetic(SsaOp::Nop));
     ssa.recompute_uses();
@@ -380,11 +372,11 @@ fn adopting_a_foreign_body_restamps_it() {
     let host_ids = identities(&host);
 
     let mut imported: Vec<SsaInstruction<MockTarget>> =
-        some_or_abort(donor.block(0)).instructions().to_vec();
+        some_or_fail(donor.block(0)).instructions().to_vec();
     host.adopt_instructions(&mut imported);
 
     for instr in &imported {
-        let id = some_or_abort(instr.id());
+        let id = some_or_fail(instr.id());
         assert!(
             !host_ids.contains(&id),
             "an adopted instruction does not reuse an identity the host already issued"
@@ -397,8 +389,8 @@ fn adopting_a_foreign_body_restamps_it() {
 fn identities_survive_a_round_trip() {
     let ssa = testing::loop_counter_fixture();
     let before = identities(&ssa);
-    let encoded = result_or_abort(to_string(&ssa));
-    let decoded: SsaFunction<MockTarget> = result_or_abort(from_str(&encoded));
+    let encoded = ok_or_fail(to_string(&ssa));
+    let decoded: SsaFunction<MockTarget> = ok_or_fail(from_str(&encoded));
     assert_eq!(identities(&decoded), before);
 
     // The allocator round-trips too, so a decoded function does not reissue an

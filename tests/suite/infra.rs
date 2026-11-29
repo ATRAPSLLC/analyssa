@@ -1,8 +1,6 @@
 //! Infrastructure tests: BitSet, Event system, Graph algorithms, utility
 //! functions, and pointer size.
 
-use std::process;
-
 use analyssa::{
     PointerSize,
     analysis::{ConstEvaluator, DefUseIndex, SsaCfg, ValueResolver},
@@ -10,10 +8,12 @@ use analyssa::{
     events::{EventKind, EventLog},
     graph::{DirectedGraph, EdgeId, NodeId, algorithms},
     ir::{
+        CallData, Callee,
         block::SsaBlock,
         function::SsaFunction,
         instruction::SsaInstruction,
         ops::SsaOp,
+        phi::{PhiNode, PhiOperand},
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
@@ -21,9 +21,7 @@ use analyssa::{
     testing::{MACHINE, MockTarget, MockType},
 };
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
+use crate::common::some_or_fail;
 
 fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instr: usize) -> SsaVarId {
     ssa.create_variable(
@@ -370,9 +368,100 @@ fn value_resolver_resolve_all_for_multiple_vars() {
     let mut resolver = ValueResolver::new(&ssa, MACHINE);
     let all = resolver.resolve_all(&[a, b]);
     assert!(all.is_some());
-    let values = some_or_abort(all);
+    let values = some_or_fail(all);
     assert_eq!(values.first().and_then(|v| v.as_i64()), Some(10));
     assert_eq!(values.get(1).and_then(|v| v.as_i64()), Some(20));
+}
+
+/// **Each tier of the resolver answers what it alone can, at any depth.**
+/// `x = call f(); z = x ^ x; v1 = z + 1; ...; v200 = v199 + 1`: constant
+/// folding knows nothing of the call's result, the path-aware tier reads
+/// `x ^ x` as 0 whatever `x` is, and each of the 200 steps after it; a chain
+/// that deep resolves whole. Without that tier the chain is unknown.
+#[test]
+fn value_resolver_resolves_a_deep_chain_through_each_tier() {
+    let mut ssa = SsaFunction::new(0, 202);
+    let x = local(&mut ssa, 0, 0, 0);
+    let z = local(&mut ssa, 1, 0, 1);
+    let one = local(&mut ssa, 2, 0, 2);
+    let mut block = SsaBlock::new(0);
+    block.add_instruction(instr(
+        CallData::new(Some(x), Callee::Direct(7), Vec::new()).into(),
+    ));
+    block.add_instruction(instr(SsaOp::Xor {
+        dest: z,
+        left: x,
+        right: x,
+        flags: None,
+    }));
+    block.add_instruction(instr(SsaOp::Const {
+        dest: one,
+        value: ConstValue::I32(1),
+    }));
+    let mut last = z;
+    for step in 0..200u16 {
+        let next = local(&mut ssa, 3 + step, 0, 3 + usize::from(step));
+        block.add_instruction(instr(SsaOp::Add {
+            dest: next,
+            left: last,
+            right: one,
+            flags: None,
+        }));
+        last = next;
+    }
+    block.add_instruction(instr(SsaOp::returns(Some(last))));
+    ssa.add_block(block);
+    ssa.recompute_uses();
+
+    assert_eq!(ValueResolver::new(&ssa, MACHINE).resolve(last), None);
+    let mut resolver = ValueResolver::new(&ssa, MACHINE).with_path_aware_fallback();
+    assert_eq!(resolver.resolve(last).and_then(|cv| cv.as_i64()), Some(200));
+}
+
+/// **A phi resolves where every way in brings one constant.** `p = phi(5, 5)`
+/// is 5; `q = phi(5, 6)` is no constant.
+#[test]
+fn value_resolver_resolves_a_uniform_phi() {
+    let mut ssa = SsaFunction::new(0, 4);
+    let (five, six) = (local(&mut ssa, 0, 1, 0), local(&mut ssa, 1, 2, 0));
+    let other_five = local(&mut ssa, 2, 2, 1);
+    let p = ssa.create_variable(VariableOrigin::Local(3), 0, DefSite::phi(3), MockType::I32);
+    let q = ssa.create_variable(VariableOrigin::Local(4), 0, DefSite::phi(3), MockType::I32);
+    let mut entry = SsaBlock::new(0);
+    entry.add_instruction(instr(SsaOp::Jump { target: 1 }));
+    let mut left = SsaBlock::new(1);
+    left.add_instruction(instr(SsaOp::Const {
+        dest: five,
+        value: ConstValue::I32(5),
+    }));
+    left.add_instruction(instr(SsaOp::Jump { target: 3 }));
+    let mut right = SsaBlock::new(2);
+    right.add_instruction(instr(SsaOp::Const {
+        dest: six,
+        value: ConstValue::I32(6),
+    }));
+    right.add_instruction(instr(SsaOp::Const {
+        dest: other_five,
+        value: ConstValue::I32(5),
+    }));
+    right.add_instruction(instr(SsaOp::Jump { target: 3 }));
+    let mut join = SsaBlock::new(3);
+    let mut uniform = PhiNode::new(p, VariableOrigin::Local(3));
+    uniform.add_operand(PhiOperand::new(five, 1));
+    uniform.add_operand(PhiOperand::new(other_five, 2));
+    join.add_phi(uniform);
+    let mut mixed = PhiNode::new(q, VariableOrigin::Local(4));
+    mixed.add_operand(PhiOperand::new(five, 1));
+    mixed.add_operand(PhiOperand::new(six, 2));
+    join.add_phi(mixed);
+    join.add_instruction(instr(SsaOp::returns(Some(p))));
+    for block in [entry, left, right, join] {
+        ssa.add_block(block);
+    }
+    ssa.recompute_uses();
+    let mut resolver = ValueResolver::new(&ssa, MACHINE).with_path_aware_fallback();
+    assert_eq!(resolver.resolve(p).and_then(|cv| cv.as_i64()), Some(5));
+    assert_eq!(resolver.resolve(q), None);
 }
 
 // DefUseIndex

@@ -1,10 +1,10 @@
 //! Independent field-mask precision checks shared by integer analysis consumers.
 
-use std::{collections::BTreeMap, num::NonZeroU16, process};
+use std::{collections::BTreeMap, num::NonZeroU16};
 
 use analyssa::{
     analysis::{
-        ConstEvaluator, SsaEvaluator, SsaVerifier, VerifyLevel,
+        Allowance, ConstEvaluator, SsaEvaluator, SsaVerifier, VerifyLevel, WorkBudget,
         bits::Reader,
         context::AnalysisContext,
         evaluator::EvaluatorConfig,
@@ -44,7 +44,7 @@ fn field_fixture_with_mask(width: u32, query_mask: u128) -> (SsaFunction<MockTar
     let mask = u128::MAX
         .checked_shr(128u32.saturating_sub(width))
         .unwrap_or(0);
-    let constant = |bits| ConstValue::of_lane(width, bits).unwrap_or_else(|| process::abort());
+    let constant = |bits| ConstValue::of_lane(width, bits).expect("the test fixture holds");
     let result = builder
         .in_block(0, |block| {
             let upper_mask = block.const_value(SsaDefSpec::tmp(ty), constant(mask & !15))?;
@@ -71,8 +71,8 @@ fn field_fixture_with_mask(width: u32, query_mask: u128) -> (SsaFunction<MockTar
             block.ret(Some(field))?;
             Ok(field)
         })
-        .unwrap_or_else(|_| process::abort());
-    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&ssa)
             .verify(VerifyLevel::Standard)
@@ -94,7 +94,7 @@ fn partial_bits_analysis_tracks_the_field() {
             })
             .collect::<BTreeMap<_, _>>();
         assert_eq!(
-            Reader::new(&ssa, &constants)
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
                 .known_bits(result)
                 .and_then(|bits| bits.value()),
             Some(9),
@@ -181,12 +181,10 @@ fn partial_bits_consumers_keep_unfixed_bits_unknown() {
 #[test]
 fn partial_bits_symbolic_state_rolls_back_and_invalidates() {
     let (ssa, result) = field_fixture(64);
-    let op = ssa
-        .get_definition(result)
-        .unwrap_or_else(|| process::abort());
+    let op = ssa.get_definition(result).expect("the test fixture holds");
     let combined = match op {
         SsaOp::And { left, .. } => *left,
-        _ => process::abort(),
+        other => panic!("the fixture's result is an And, not {other:?}"),
     };
     let mut evaluator = SsaEvaluator::new(&ssa, MACHINE);
     evaluator.evaluate_block(0);
@@ -237,7 +235,7 @@ fn transfer_fixture(width: u32, kind: u8) -> (SsaFunction<MockTarget>, SsaVarId,
     let mask = u128::MAX
         .checked_shr(128u32.saturating_sub(width))
         .unwrap_or(0);
-    let constant = |bits| ConstValue::of_lane(width, bits).unwrap_or_else(|| process::abort());
+    let constant = |bits| ConstValue::of_lane(width, bits).expect("the test fixture holds");
     let output_ty = if kind == 6 {
         MockType::U8
     } else if kind == 7 {
@@ -333,7 +331,7 @@ fn transfer_fixture(width: u32, kind: u8) -> (SsaFunction<MockTarget>, SsaVarId,
             let field_mask = block.const_value(
                 SsaDefSpec::tmp(output_ty),
                 ConstValue::of_lane(if matches!(kind, 6 | 7) { 8 } else { width }, field_mask)
-                    .unwrap_or_else(|| process::abort()),
+                    .expect("the test fixture holds"),
             )?;
             let result = block.emit_def(SsaDefSpec::tmp(output_ty), |dest| SsaOp::And {
                 dest,
@@ -344,8 +342,8 @@ fn transfer_fixture(width: u32, kind: u8) -> (SsaFunction<MockTarget>, SsaVarId,
             block.ret(Some(result))?;
             Ok(result)
         })
-        .unwrap_or_else(|_| process::abort());
-    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&ssa)
             .verify(VerifyLevel::Standard)
@@ -443,7 +441,7 @@ fn constant_evaluator_updates_injected_context() {
         let mut evaluator = ConstEvaluator::new(&ssa, MACHINE);
         evaluator.set_known(
             input,
-            ConstValue::of_lane(width, 16).unwrap_or_else(|| process::abort()),
+            ConstValue::of_lane(width, 16).expect("the test fixture holds"),
         );
         assert_eq!(
             evaluator
@@ -454,7 +452,7 @@ fn constant_evaluator_updates_injected_context() {
         );
         evaluator.set_known(
             input,
-            ConstValue::of_lane(width, 0).unwrap_or_else(|| process::abort()),
+            ConstValue::of_lane(width, 0).expect("the test fixture holds"),
         );
         assert_eq!(
             evaluator
@@ -476,7 +474,7 @@ fn constant_evaluator_injected_context_revisits_unknowns() {
         assert!(evaluator.evaluate_var(result).is_none());
         evaluator.set_known(
             SsaVarId::from_index(0),
-            ConstValue::of_lane(width, 0).unwrap_or_else(|| process::abort()),
+            ConstValue::of_lane(width, 0).expect("the test fixture holds"),
         );
         assert_eq!(
             evaluator
@@ -515,8 +513,8 @@ fn binding_fixture() -> (SsaFunction<MockTarget>, SsaVarId, SsaVarId, SsaVarId) 
             block.ret(Some(result))?;
             Ok(result)
         })
-        .unwrap_or_else(|_| process::abort());
-    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&ssa)
             .verify(VerifyLevel::Standard)
@@ -623,7 +621,7 @@ fn partial_transport_fixture(
     let mask = u128::MAX
         .checked_shr(128u32.saturating_sub(width))
         .unwrap_or(0);
-    let constant = |value| ConstValue::of_lane(width, value).unwrap_or_else(|| process::abort());
+    let constant = |value| ConstValue::of_lane(width, value).expect("the test fixture holds");
     let (partial, assigned, loaded, initial_result, field_mask) = builder
         .in_block(0, |block| {
             let upper_mask = block.const_value(SsaDefSpec::tmp(ty), constant(mask & !15))?;
@@ -662,7 +660,7 @@ fn partial_transport_fixture(
             block.ret(Some(result))?;
             Ok((partial, assigned, loaded, result, field_mask))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     let (assigned, loaded, result) = if route == PartialTransport::Phi {
         builder
             .in_block(1, |block| {
@@ -671,11 +669,11 @@ fn partial_transport_fixture(
                 block.ret(Some(result))?;
                 Ok((joined, joined, result))
             })
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
     } else {
         (assigned, loaded, initial_result)
     };
-    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+    let ssa = builder.finish().expect("the test fixture holds");
     let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
     assert!(
         errors.is_empty(),
@@ -792,19 +790,19 @@ fn partial_bits_mirrors_snapshot_clear_and_rollback() {
                 let load = fixture
                     .ssa
                     .get_definition(fixture.loaded)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 let query = fixture
                     .ssa
                     .get_definition(fixture.result)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 let mask_var = match query {
                     SsaOp::And { right, .. } => *right,
-                    _ => process::abort(),
+                    other => panic!("the fixture's query is an And, not {other:?}"),
                 };
                 let mask = fixture
                     .ssa
                     .get_definition(mask_var)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 let field = |evaluator: &SsaEvaluator<'_, MockTarget>| {
                     evaluator
                         .get_concrete(fixture.result)
@@ -862,25 +860,25 @@ fn partial_bits_mirrors_follow_partial_and_concrete_overwrites() {
                 let partial = fixture
                     .ssa
                     .get_definition(fixture.partial)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 let assignment = fixture
                     .ssa
                     .get_definition(fixture.assigned)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 let load = fixture
                     .ssa
                     .get_definition(fixture.loaded)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 let query = fixture
                     .ssa
                     .get_definition(fixture.result)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 let lower = match partial {
                     SsaOp::Or { right, .. } => *right,
-                    _ => process::abort(),
+                    other => panic!("the fixture's partial is an Or, not {other:?}"),
                 };
                 let constant =
-                    |value| ConstValue::of_lane(width, value).unwrap_or_else(|| process::abort());
+                    |value| ConstValue::of_lane(width, value).expect("the test fixture holds");
                 let field = |evaluator: &SsaEvaluator<'_, MockTarget>| {
                     evaluator
                         .get_concrete(fixture.result)
@@ -948,7 +946,7 @@ fn partial_bits_phis_swap_partial_values_simultaneously() {
             DefSite::entry(),
             ty,
         );
-        let constant = |bits| ConstValue::of_lane(width, bits).unwrap_or_else(|| process::abort());
+        let constant = |bits| ConstValue::of_lane(width, bits).expect("the test fixture holds");
         let mask = u128::MAX
             .checked_shr(128u32.saturating_sub(width))
             .unwrap_or(0);
@@ -964,7 +962,7 @@ fn partial_bits_phis_swap_partial_values_simultaneously() {
                 block.jump(1)?;
                 Ok((nine, six, mask))
             })
-            .unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
         let (left, right, left_field, right_field) = builder
             .in_block(1, |block| {
                 let left = block.phi(SsaDefSpec::tmp(ty), [(0, nine)])?;
@@ -974,14 +972,14 @@ fn partial_bits_phis_swap_partial_values_simultaneously() {
                 block.jump(1)?;
                 Ok((left, right, left_field, right_field))
             })
-            .unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
         builder
             .add_phi_operand(1, left, 1, right)
-            .unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
         builder
             .add_phi_operand(1, right, 1, left)
-            .unwrap_or_else(|_| process::abort());
-        let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
         assert!(errors.is_empty(), "width={width}: {errors:?}");
         let fields = |evaluator: &SsaEvaluator<'_, MockTarget>| {
@@ -1021,7 +1019,7 @@ fn evaluator_loads_update_destination_slot_mirrors() {
             64 => MockType::U64,
             _ => MockType::U128,
         };
-        let constant = |bits| ConstValue::of_lane(width, bits).unwrap_or_else(|| process::abort());
+        let constant = |bits| ConstValue::of_lane(width, bits).expect("the test fixture holds");
         for source in 0..4 {
             for argument in [false, true] {
                 let mut builder = SsaFunctionBuilder::<MockTarget>::new(3, 2);
@@ -1066,20 +1064,16 @@ fn evaluator_loads_update_destination_slot_mirrors() {
                         block.ret(Some(result))?;
                         Ok((seed, loaded, result))
                     })
-                    .unwrap_or_else(|_| process::abort());
-                let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+                    .expect("the test fixture holds");
+                let ssa = builder.finish().expect("the test fixture holds");
                 let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
                 assert!(
                     errors.is_empty(),
                     "width={width}, source={source}: {errors:?}"
                 );
-                let seed = ssa.get_definition(seed).unwrap_or_else(|| process::abort());
-                let load = ssa
-                    .get_definition(loaded)
-                    .unwrap_or_else(|| process::abort());
-                let query = ssa
-                    .get_definition(result)
-                    .unwrap_or_else(|| process::abort());
+                let seed = ssa.get_definition(seed).expect("the test fixture holds");
+                let load = ssa.get_definition(loaded).expect("the test fixture holds");
+                let query = ssa.get_definition(result).expect("the test fixture holds");
                 let field = |evaluator: &SsaEvaluator<'_, MockTarget>| {
                     evaluator
                         .get_concrete(result)
@@ -1144,7 +1138,7 @@ fn field_loop_fixture(
     let unknown = entry(&mut builder, 0, ty);
     let object = entry(&mut builder, 1, MockType::Ref);
     let other = entry(&mut builder, 2, MockType::Ref);
-    let constant = |bits| ConstValue::of_lane(width, bits).unwrap_or_else(|| process::abort());
+    let constant = |bits| ConstValue::of_lane(width, bits).expect("the test fixture holds");
     let (nine, six, mask) = builder
         .in_block(0, |block| {
             let nine = block.const_value(SsaDefSpec::tmp(ty), constant(9))?;
@@ -1166,7 +1160,7 @@ fn field_loop_fixture(
             block.jump(1)?;
             Ok((nine, six, mask))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     let (source, current_object, result) = builder
         .in_block(1, |block| {
             let source = block.phi(SsaDefSpec::tmp(ty), [(0, nine)])?;
@@ -1189,16 +1183,16 @@ fn field_loop_fixture(
             block.jump(1)?;
             Ok((source, current_object, result))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     builder
         .add_phi_operand(1, source, 1, six)
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     if changing_object {
         builder
             .add_phi_operand(1, current_object, 1, other)
-            .unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
     }
-    let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+    let ssa = builder.finish().expect("the test fixture holds");
     let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
     assert!(errors.is_empty(), "width={width}: {errors:?}");
     (ssa, result)
@@ -1307,16 +1301,14 @@ struct FieldAccess<'a> {
 
 /// Finds accesses in the independently verified field-loop fixture.
 fn field_access(ssa: &SsaFunction<MockTarget>, result: SsaVarId) -> FieldAccess<'_> {
-    let query = ssa
-        .get_definition(result)
-        .unwrap_or_else(|| process::abort());
+    let query = ssa.get_definition(result).expect("the test fixture holds");
     let (loaded, mask) = match query {
         SsaOp::And { left, right, .. } => (*left, *right),
-        _ => process::abort(),
+        other => panic!("the fixture's query is an And, not {other:?}"),
     };
     let store = ssa
         .block(1)
-        .unwrap_or_else(|| process::abort())
+        .expect("the test fixture holds")
         .instructions()
         .iter()
         .map(|instruction| instruction.op())
@@ -1326,19 +1318,17 @@ fn field_access(ssa: &SsaFunction<MockTarget>, result: SsaVarId) -> FieldAccess<
                 SsaOp::StoreField { .. } | SsaOp::StoreStaticField { .. }
             )
         })
-        .unwrap_or_else(|| process::abort());
+        .expect("the test fixture holds");
     let (source, object) = match store {
         SsaOp::StoreField { value, object, .. } => (*value, Some(*object)),
         SsaOp::StoreStaticField { value, .. } => (*value, None),
-        _ => process::abort(),
+        other => panic!("the fixture's store is a field store, not {other:?}"),
     };
     FieldAccess {
-        load: ssa
-            .get_definition(loaded)
-            .unwrap_or_else(|| process::abort()),
+        load: ssa.get_definition(loaded).expect("the test fixture holds"),
         store,
         query,
-        mask: ssa.get_definition(mask).unwrap_or_else(|| process::abort()),
+        mask: ssa.get_definition(mask).expect("the test fixture holds"),
         source,
         object,
         result,
@@ -1379,13 +1369,13 @@ fn field_snapshots_preserve_reset_and_rollback_contracts() {
                 assert!(read_stored_field(&mut evaluator, &access).is_none());
                 evaluator.set_concrete(
                     access.source,
-                    ConstValue::of_lane(width, 6).unwrap_or_else(|| process::abort()),
+                    ConstValue::of_lane(width, 6).expect("the test fixture holds"),
                 );
                 assert!(
                     read_stored_field(&mut evaluator, &access).is_none(),
                     "an unknown store learned a later source"
                 );
-                let later = ConstValue::of_lane(width, 6).unwrap_or_else(|| process::abort());
+                let later = ConstValue::of_lane(width, 6).expect("the test fixture holds");
                 let bindings = FxHashMap::from_iter([(access.source, later)]);
                 let inferred = evaluator
                     .get(access.result)
@@ -1415,7 +1405,7 @@ fn field_snapshot_object_dependencies_roll_back() {
         for partial in [false, true] {
             let (ssa, result) = field_loop_fixture(width, false, partial, false);
             let access = field_access(&ssa, result);
-            let object = access.object.unwrap_or_else(|| process::abort());
+            let object = access.object.expect("the test fixture holds");
             let mut evaluator =
                 SsaEvaluator::new(&ssa, MACHINE).with_config(EvaluatorConfig::with_memory());
             evaluator.evaluate_block(0);
@@ -1551,8 +1541,8 @@ fn field_snapshots_preserve_stored_symbolic_identity() {
                 block.ret(Some(loaded))?;
                 Ok(loaded)
             })
-            .unwrap_or_else(|_| process::abort());
-        let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
         assert!(errors.is_empty(), "{errors:?}");
         let mut evaluator =
@@ -1608,7 +1598,7 @@ fn field_values_loaded_before_a_redefinition_keep_their_instance() {
                     block.jump(1)?;
                     Ok(())
                 })
-                .unwrap_or_else(|_| process::abort());
+                .expect("the test fixture holds");
             let difference = builder
                 .in_block(1, |block| {
                     let previous = if static_field {
@@ -1645,8 +1635,8 @@ fn field_values_loaded_before_a_redefinition_keep_their_instance() {
                     block.jump(1)?;
                     Ok(difference)
                 })
-                .unwrap_or_else(|_| process::abort());
-            let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+                .expect("the test fixture holds");
+            let ssa = builder.finish().expect("the test fixture holds");
             let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
             assert!(errors.is_empty(), "width={width}: {errors:?}");
             let mut evaluator =
@@ -1707,7 +1697,7 @@ fn opaque_instances_preserve_copies_phis_and_slots() {
                 block.jump(1)?;
                 Ok(loaded)
             })
-            .unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
         let result = builder
             .in_block(1, |block| {
                 let joined = block.phi(SsaDefSpec::tmp(MockType::I32), [(0, loaded)])?;
@@ -1719,8 +1709,8 @@ fn opaque_instances_preserve_copies_phis_and_slots() {
                 block.ret(Some(result))?;
                 Ok(result)
             })
-            .unwrap_or_else(|_| process::abort());
-        let ssa = builder.finish().unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
         let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
         assert!(errors.is_empty(), "{errors:?}");
         let mut evaluator =

@@ -1,7 +1,5 @@
 //! Control-flow and block utility SSA patterns.
 
-use std::process;
-
 use analyssa::{
     BitSet, Error,
     analysis::{
@@ -16,10 +14,7 @@ use analyssa::{
         exception::{
             BlockRange, ClausePart, ExceptionTableError, HandlerKind, SsaExceptionHandler,
         },
-        function::{
-            FunctionKind, SsaConstructOptions, SsaEditOptions, SsaEditor, SsaFunction,
-            SsaRollbackPolicy, ValueUpdate,
-        },
+        function::{FunctionKind, SsaConstructOptions, SsaEditOptions, SsaFunction, ValueUpdate},
         instruction::SsaInstruction,
         ops::{CmpKind, SsaOp},
         phi::{PhiNode, PhiOperand},
@@ -36,6 +31,8 @@ use analyssa::{
     testing::{self, MACHINE, MockTarget, MockType},
 };
 
+use crate::common::{ok_or_fail, some_or_fail};
+
 fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instr: usize) -> SsaVarId {
     ssa.create_variable(
         VariableOrigin::Local(idx),
@@ -47,14 +44,6 @@ fn local(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instr: usize
 
 fn instr(op: SsaOp<MockTarget>) -> SsaInstruction<MockTarget> {
     SsaInstruction::synthetic(op)
-}
-
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn ok_or_abort<T, E>(value: Result<T, E>) -> T {
-    value.unwrap_or_else(|_| process::abort())
 }
 
 #[test]
@@ -203,15 +192,15 @@ fn block_utilities_detect_trampolines_and_reorder_local_dependencies() {
 
     assert!(block.sort_instructions_topologically());
     assert!(
-        matches!(some_or_abort(block.instruction(0)).op(), SsaOp::Const { dest, .. } if *dest == v0)
+        matches!(some_or_fail(block.instruction(0)).op(), SsaOp::Const { dest, .. } if *dest == v0)
     );
     assert!(
-        matches!(some_or_abort(block.instruction(1)).op(), SsaOp::Const { dest, .. } if *dest == v1)
+        matches!(some_or_fail(block.instruction(1)).op(), SsaOp::Const { dest, .. } if *dest == v1)
     );
     assert!(
-        matches!(some_or_abort(block.instruction(2)).op(), SsaOp::Add { dest, .. } if *dest == v2)
+        matches!(some_or_fail(block.instruction(2)).op(), SsaOp::Add { dest, .. } if *dest == v2)
     );
-    assert!(some_or_abort(block.instruction(3)).is_terminator());
+    assert!(some_or_fail(block.instruction(3)).is_terminator());
 }
 
 #[test]
@@ -244,7 +233,7 @@ fn interrupt_handler_with_interrupt_return_terminator() {
     assert_eq!(ssa.kind(), FunctionKind::InterruptHandler);
     assert!(ssa.has_interrupt_return());
     assert!(
-        some_or_abort(ssa.block(0))
+        some_or_fail(ssa.block(0))
             .control_terminator()
             .is_some_and(|op| { matches!(op, SsaOp::InterruptReturn) })
     );
@@ -604,8 +593,8 @@ fn constant_loop_phi_under_a_handler() -> SsaFunction<MockTarget> {
 #[test]
 fn a_constant_phi_a_handler_observes_folds_once() {
     let mut ssa = constant_loop_phi_under_a_handler();
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
-    let header_phis = some_or_abort(ssa.block(1)).phi_nodes().len();
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    let header_phis = some_or_fail(ssa.block(1)).phi_nodes().len();
     assert!(header_phis > 0, "the header merges the local:\n{ssa}");
 
     let instructions = |ssa: &SsaFunction<MockTarget>| -> usize {
@@ -630,7 +619,7 @@ fn a_constant_phi_a_handler_observes_folds_once() {
     }
 
     // And the fold did its job: the header's reader reads the constant.
-    let read_source = some_or_abort(ssa.block(1).and_then(|block| {
+    let read_source = some_or_fail(ssa.block(1).and_then(|block| {
         block
             .instructions()
             .iter()
@@ -673,7 +662,7 @@ fn handler_return_value(ssa: &SsaFunction<MockTarget>) -> Option<SsaVarId> {
 #[test]
 fn a_local_defined_before_a_protected_region_survives_into_the_handler() {
     let mut ssa = try_catch_reading_a_local(false);
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     // Both sides read *after* the rebuild: it renumbers every variable, so an
     // id saved beforehand would compare against a different value.
@@ -700,7 +689,7 @@ fn a_local_defined_before_a_protected_region_survives_into_the_handler() {
 #[test]
 fn a_local_redefined_inside_a_protected_region_reads_a_merge_of_the_region() {
     let mut ssa = try_catch_reading_a_local(true);
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     let before_region = ssa
         .block(0)
@@ -717,7 +706,7 @@ fn a_local_redefined_inside_a_protected_region_reads_a_merge_of_the_region() {
             _ => None,
         });
 
-    let read = some_or_abort(handler_return_value(&ssa));
+    let read = some_or_fail(handler_return_value(&ssa));
     assert_ne!(
         Some(read),
         before_region,
@@ -728,10 +717,7 @@ fn a_local_redefined_inside_a_protected_region_reads_a_merge_of_the_region() {
     // What the handler reads is a phi at its entry whose operands are the
     // values a throw could have left behind: the one the region started with,
     // and the one it assigned.
-    let phi = some_or_abort(
-        ssa.block(3)
-            .and_then(|block| block.phi_nodes().iter().find(|phi| phi.result() == read)),
-    );
+    let phi = some_or_fail(ssa.block(3).and_then(|block| block.find_phi_defining(read)));
     let mut carried: Vec<SsaVarId> = phi.exceptional_operands().map(PhiOperand::value).collect();
     carried.sort_unstable();
     let mut expected: Vec<SsaVarId> = [before_region, inside_region]
@@ -757,7 +743,7 @@ fn a_local_redefined_inside_a_protected_region_reads_a_merge_of_the_region() {
 #[test]
 fn no_phi_is_placed_where_the_region_writes_nothing() {
     let mut ssa = try_catch_reading_a_local(false);
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     assert!(
         ssa.block(3)
@@ -800,7 +786,7 @@ fn a_handler_phi_that_accounts_for_no_throw_is_reported() {
 
     // Reconstruction fills it in rather than removing the phi: the merge is
     // real, it was merely unstated.
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     let after = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
     assert!(
         !after.iter().any(|error| matches!(
@@ -1023,12 +1009,12 @@ fn a_reconstructed_handler_phi_carries_an_exceptional_operand() {
     }]);
     ssa.recompute_uses();
 
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     // Control can only enter a handler by a throw, so every operand of a phi
     // there names one. A normal operand would name a terminator edge that does
     // not exist.
-    let handler_phis = some_or_abort(ssa.block(4)).phi_nodes().to_vec();
+    let handler_phis = some_or_fail(ssa.block(4)).phi_nodes().to_vec();
     assert!(
         !handler_phis.is_empty(),
         "the handler reads a value the region redefines: {ssa}"
@@ -1291,11 +1277,11 @@ type PassUnderTest = (&'static str, fn(&mut SsaFunction<MockTarget>) -> bool, bo
 #[test]
 fn a_throw_sees_the_phi_a_block_starts_with_not_what_reached_it() {
     let mut ssa = try_catch_with_work_in_the_region();
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     // B1 is the loop header: it carries the group's phi, and the entry value
     // the phi merges comes from B0.
-    let header_phi = some_or_abort(
+    let header_phi = some_or_fail(
         ssa.block(1)
             .and_then(|block| block.phi_nodes().first().cloned()),
     );
@@ -1305,7 +1291,7 @@ fn a_throw_sees_the_phi_a_block_starts_with_not_what_reached_it() {
         .map(PhiOperand::value)
         .collect();
 
-    let handler_phi = some_or_abort(
+    let handler_phi = some_or_fail(
         ssa.block(5)
             .and_then(|block| block.phi_nodes().first().cloned()),
     );
@@ -1353,7 +1339,7 @@ fn a_throw_from_the_handler_itself_carries_the_handlers_merge() {
 
     let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
     assert!(errors.is_empty(), "{errors:?}: {ssa}");
-    let handler_phi = some_or_abort(
+    let handler_phi = some_or_fail(
         ssa.block(5)
             .and_then(|block| block.phi_nodes().first().cloned()),
     );
@@ -1461,7 +1447,7 @@ fn no_pass_invalidates_a_handler_merge() {
 
     for (name, run, must_fire) in passes {
         let mut ssa = try_catch_with_work_in_the_region();
-        ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+        ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
         let before = format!("{ssa}");
         let baseline = SsaVerifier::new(&ssa).verify(VerifyLevel::Full);
         assert!(
@@ -1520,13 +1506,13 @@ fn no_pass_invalidates_a_handler_merge() {
 #[test]
 fn an_exceptional_operand_from_another_storage_is_reported() {
     let mut ssa = try_catch_with_work_in_the_region();
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     let clean = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
     assert!(clean.is_empty(), "{clean:?}\n{ssa}");
 
     // The condition is local 1, a different storage from the local the handler
     // merges.
-    let other_group = some_or_abort(ssa.block(0).and_then(|block| {
+    let other_group = some_or_fail(ssa.block(0).and_then(|block| {
         block
             .instructions()
             .iter()
@@ -1539,7 +1525,7 @@ fn an_exceptional_operand_from_another_storage_is_reported() {
             })
     }));
 
-    let handler_group = some_or_abort(
+    let handler_group = some_or_fail(
         ssa.block(5)
             .and_then(|block| block.phi_nodes().first())
             .map(|phi| ssa.rename_group(phi.result())),
@@ -1583,14 +1569,14 @@ fn an_exceptional_operand_from_another_storage_is_reported() {
 #[test]
 fn a_handler_phi_reports_the_values_that_must_share_one_slot() {
     let mut ssa = try_catch_with_work_in_the_region();
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     let webs = ssa.exceptional_webs();
     assert_eq!(webs.len(), 1, "one handler phi merges the region: {ssa}");
-    let web = some_or_abort(webs.first());
+    let web = some_or_fail(webs.first());
     assert_eq!(web.block, 5);
 
-    let phi = some_or_abort(ssa.block(5).and_then(|block| block.phi_nodes().first()));
+    let phi = some_or_fail(ssa.block(5).and_then(|block| block.phi_nodes().first()));
     assert_eq!(
         web.values.first().copied(),
         Some(phi.result()),
@@ -1606,7 +1592,7 @@ fn a_handler_phi_reports_the_values_that_must_share_one_slot() {
 
     // A function with no handler phi owes nothing.
     let mut plain = testing::diamond_phi_fixture();
-    ok_or_abort(plain.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(plain.construct_ssa(&SsaConstructOptions::renaming_only()));
     assert!(plain.exceptional_webs().is_empty());
 }
 
@@ -1723,9 +1709,9 @@ fn a_leave_runs_the_finally_before_its_target() {
 #[test]
 fn a_value_the_finally_assigns_reaches_the_code_after_it() {
     let mut ssa = try_finally_writing_a_local();
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
-    let assigned = some_or_abort(ssa.block(2).and_then(|block| {
+    let assigned = some_or_fail(ssa.block(2).and_then(|block| {
         block
             .instructions()
             .iter()
@@ -1738,7 +1724,7 @@ fn a_value_the_finally_assigns_reaches_the_code_after_it() {
             })
     }));
 
-    let returned = some_or_abort(ssa.block(3).and_then(|block| {
+    let returned = some_or_fail(ssa.block(3).and_then(|block| {
         block
             .instructions()
             .iter()
@@ -1752,9 +1738,7 @@ fn a_value_the_finally_assigns_reaches_the_code_after_it() {
         .block(3)
         .and_then(|block| {
             block
-                .phi_nodes()
-                .iter()
-                .find(|phi| phi.result() == returned)
+                .find_phi_defining(returned)
                 .map(|phi| phi.operands().iter().map(PhiOperand::value).collect())
         })
         .unwrap_or_else(|| vec![returned]);
@@ -1848,9 +1832,9 @@ fn nested_finallys_run_innermost_first() {
 #[test]
 fn a_definition_only_a_throw_carries_survives_dead_code_elimination() {
     let mut ssa = try_catch_reading_a_local(true);
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
-    let in_region = some_or_abort(ssa.block(1).and_then(|block| {
+    let in_region = some_or_fail(ssa.block(1).and_then(|block| {
         block
             .instructions()
             .iter()
@@ -1942,7 +1926,7 @@ fn try_catch_behind_an_empty_block() -> SsaFunction<MockTarget> {
 #[test]
 fn canonicalization_keeps_a_handler_phi_exceptional() {
     let mut ssa = try_catch_behind_an_empty_block();
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     let before = SsaVerifier::new(&ssa).verify(VerifyLevel::Full);
     assert!(
         before.is_empty(),
@@ -1952,7 +1936,7 @@ fn canonicalization_keeps_a_handler_phi_exceptional() {
     ssa.canonicalize();
 
     assert_eq!(ssa.block_count(), 4, "the empty block is gone:\n{ssa}");
-    let phi = some_or_abort(ssa.block(3).and_then(|block| block.phi_nodes().first()));
+    let phi = some_or_fail(ssa.block(3).and_then(|block| block.phi_nodes().first()));
     assert!(
         phi.normal_operands().next().is_none(),
         "no terminator transfers to the handler:\n{ssa}"
@@ -1974,6 +1958,69 @@ fn canonicalization_keeps_a_handler_phi_exceptional() {
     );
 }
 
+/// **A redirect a later phi refuses leaves every phi as it was.** `B1`'s edge
+/// into `B3` is redirected to arrive from `B0`, which already brings `B3` its
+/// own values: the first phi takes the same value on both edges, so it alone
+/// could follow; the second takes another, which refuses the redirect. Every
+/// phi is judged before any is rewritten, so the refusal leaves the first phi
+/// as it was too, and a caller that answers the refusal by going on keeps a
+/// block whose phis agree with its edges.
+#[test]
+fn a_refused_redirect_rewrites_no_phi() {
+    let mut ssa = SsaFunction::<MockTarget>::new(0, 4);
+    let shared = local(&mut ssa, 0, 0, 0);
+    let first = local(&mut ssa, 1, 0, 1);
+    let second = local(&mut ssa, 2, 1, 0);
+    let condition = local(&mut ssa, 3, 0, 2);
+    let mut b0 = SsaBlock::new(0);
+    for (dest, value) in [(shared, 1), (first, 2), (condition, 1)] {
+        b0.add_instruction(instr(SsaOp::Const {
+            dest,
+            value: ConstValue::I32(value),
+        }));
+    }
+    b0.add_instruction(instr(SsaOp::Branch {
+        condition,
+        true_target: 1,
+        false_target: 3,
+    }));
+    ssa.add_block(b0);
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(instr(SsaOp::Const {
+        dest: second,
+        value: ConstValue::I32(3),
+    }));
+    b1.add_instruction(instr(SsaOp::Jump { target: 3 }));
+    ssa.add_block(b1);
+    let mut b3 = SsaBlock::new(3);
+    for (idx, from_b0, from_b1) in [(10, shared, shared), (11, first, second)] {
+        let result = ssa.create_variable(
+            VariableOrigin::Local(idx),
+            0,
+            DefSite::phi(3),
+            MockType::I32,
+        );
+        let mut phi = PhiNode::new(result, VariableOrigin::Local(idx));
+        phi.add_operand(PhiOperand::new(from_b0, 0));
+        phi.add_operand(PhiOperand::new(from_b1, 1));
+        b3.add_phi(phi);
+    }
+    b3.add_instruction(instr(SsaOp::returns(None)));
+    ssa.add_block(SsaBlock::new(2));
+    ssa.add_block(b3);
+    ssa.recompute_uses();
+    let before = format!("{:?}", ssa.block(3));
+
+    let mut after = String::new();
+    let outcome = ssa.edit(SsaEditOptions::new(), |editor| {
+        assert!(editor.expand_phi_predecessor(3, 1, &[0]).is_err());
+        after = format!("{:?}", editor.function().block(3));
+        Ok(())
+    });
+    assert!(outcome.is_ok());
+    assert_eq!(after, before, "no phi was rewritten");
+}
+
 /// Redirecting a terminator edge leaves the operands for throws alone.
 ///
 /// The protected block both jumps somewhere and can throw into the handler.
@@ -1983,9 +2030,9 @@ fn canonicalization_keeps_a_handler_phi_exceptional() {
 #[test]
 fn expanding_a_predecessor_keeps_the_operands_for_throws() {
     let mut ssa = try_catch_reading_a_local(true);
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     let exceptional_before: Vec<PhiOperand> =
-        some_or_abort(ssa.block(3).and_then(|block| block.phi_nodes().first()))
+        some_or_fail(ssa.block(3).and_then(|block| block.phi_nodes().first()))
             .exceptional_operands()
             .copied()
             .collect();
@@ -1995,7 +2042,7 @@ fn expanding_a_predecessor_keeps_the_operands_for_throws() {
     // phi as this one left it, before any repair at the boundary.
     let mut exceptional_after: Vec<PhiOperand> = Vec::new();
     let mut normal_after = 0usize;
-    ok_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.expand_phi_predecessor(3, 1, &[0])?;
         if let Some(phi) = editor
             .function()
@@ -2123,10 +2170,10 @@ fn inlining_the_entry_trampoline_keeps_the_phi_operand_defined() {
             &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
         ) == Ok(true)
     );
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
-    let phi = some_or_abort(ssa.block(2).and_then(|block| block.phi_nodes().first()));
-    let from_entry = some_or_abort(phi.operand_from(0)).value();
+    let phi = some_or_fail(ssa.block(2).and_then(|block| block.phi_nodes().first()));
+    let from_entry = some_or_fail(phi.operand_from(0)).value();
     assert!(
         matches!(
             ssa.get_definition(from_entry),
@@ -2141,48 +2188,29 @@ fn inlining_the_entry_trampoline_keeps_the_phi_operand_defined() {
     assert!(errors.is_empty(), "{errors:?}\n{ssa}");
 }
 
-/// An edit session that fails without a snapshot says so, and one with a
-/// snapshot restores the function and does not.
-///
-/// Under the default policy a failed session leaves its edits applied, and
-/// nothing guarantees the result fails verification. The record is what lets
-/// the code running a pass fail it, so the transaction restores the function.
+/// **An edit session that fails half way is undone.** The tail it removed
+/// is back: no session leaves its edits applied, so nothing downstream has to
+/// ask whether one did.
 #[test]
-fn an_edit_that_fails_without_a_snapshot_is_recorded() {
-    let build = || {
-        let mut ssa = SsaFunction::<MockTarget>::new(0, 1);
-        let value = local(&mut ssa, 0, 0, 0);
-        let mut b0 = SsaBlock::new(0);
-        b0.add_instruction(instr(SsaOp::Const {
-            dest: value,
-            value: ConstValue::I32(1),
-        }));
-        b0.add_instruction(instr(SsaOp::returns(Some(value))));
-        ssa.add_block(b0);
-        ssa.recompute_uses();
-        ssa
-    };
-    let failing = |editor: &mut SsaEditor<'_, MockTarget>| {
+fn an_edit_that_fails_half_way_is_undone() {
+    let mut ssa = SsaFunction::<MockTarget>::new(0, 1);
+    let value = local(&mut ssa, 0, 0, 0);
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: value,
+        value: ConstValue::I32(1),
+    }));
+    b0.add_instruction(instr(SsaOp::returns(Some(value))));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    let before = format!("{ssa:?}");
+
+    let outcome = ssa.edit(SsaEditOptions::new(), |editor| {
         editor.remove_instruction_tail(0, 0)?;
         Err(Error::new("the edit gave up half way"))
-    };
-
-    let mut unguarded = build();
-    assert!(unguarded.edit(SsaEditOptions::new(), failing).is_err());
-    assert!(
-        unguarded.take_edit_failure().is_some(),
-        "a half-applied edit is recorded"
-    );
-    assert!(unguarded.take_edit_failure().is_none(), "and taken once");
-
-    let mut guarded = build();
-    let options = SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure);
-    assert!(guarded.edit(options, failing).is_err());
-    assert!(
-        guarded.take_edit_failure().is_none(),
-        "a restored function has nothing to report"
-    );
-    assert_eq!(some_or_abort(guarded.block(0)).instructions().len(), 2);
+    });
+    assert!(outcome.is_err());
+    assert_eq!(format!("{ssa:?}"), before);
 }
 
 /// Pruning keeps a handler's operands for throws.
@@ -2256,7 +2284,7 @@ fn pruning_keeps_a_handlers_operands_for_throws() {
 
     let everything = BitSet::full(6);
     let pruned = ssa.prune_phi_operands(&everything);
-    let phi = some_or_abort(ssa.block(3).and_then(|block| block.phi_nodes().first()));
+    let phi = some_or_fail(ssa.block(3).and_then(|block| block.phi_nodes().first()));
     assert_eq!(pruned, 0, "every operand names a way in: {phi}");
     assert_eq!(phi.exceptional_operands().count(), 3, "{phi}");
 }
@@ -2293,13 +2321,13 @@ fn clearing_an_unreached_block_keeps_a_constant_still_read() {
         set.insert(2);
         set
     };
-    ok_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         cleared = editor.clear_unreached_blocks(&reachable);
         Ok(())
     }));
     assert_eq!(cleared, vec![1]);
-    assert!(some_or_abort(ssa.block(1)).is_empty());
-    let returned = some_or_abort(ssa.block(2).and_then(|block| {
+    assert!(some_or_fail(ssa.block(1)).is_empty());
+    let returned = some_or_fail(ssa.block(2).and_then(|block| {
         block
             .instructions()
             .iter()
@@ -2392,16 +2420,16 @@ fn the_block_a_handler_leaves_to_merges_the_handler_phi() {
     }]);
     ssa.recompute_uses();
 
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::unverified()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::unverified()));
 
-    let handler_phi = some_or_abort(
-        some_or_abort(ssa.block(1))
+    let handler_phi = some_or_fail(
+        some_or_fail(ssa.block(1))
             .phi_nodes()
             .first()
             .map(PhiNode::result),
     );
-    let join_block = some_or_abort(ssa.block(2));
-    let join_phi = some_or_abort(join_block.phi_nodes().first());
+    let join_block = some_or_fail(ssa.block(2));
+    let join_phi = some_or_fail(join_block.phi_nodes().first());
     assert_eq!(
         join_phi.operand_from(1).map(PhiOperand::value),
         Some(handler_phi),
@@ -2509,15 +2537,15 @@ fn a_loop_that_reenters_a_try_merges_the_variable_at_its_head() {
     }]);
     ssa.recompute_uses();
 
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::unverified()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::unverified()));
 
-    let head_phi = some_or_abort(
-        some_or_abort(ssa.block(1))
+    let head_phi = some_or_fail(
+        some_or_fail(ssa.block(1))
             .phi_nodes()
             .first()
             .map(PhiNode::result),
     );
-    let handler_phi = some_or_abort(some_or_abort(ssa.block(3)).phi_nodes().first());
+    let handler_phi = some_or_fail(some_or_fail(ssa.block(3)).phi_nodes().first());
     let carried: Vec<SsaVarId> = handler_phi
         .exceptional_operands()
         .map(PhiOperand::value)
@@ -2599,10 +2627,10 @@ fn a_stack_merge_is_typed_by_its_operands() {
     ssa.add_block(b3);
     ssa.recompute_uses();
 
-    ok_or_abort(ssa.construct_ssa(&SsaConstructOptions::unverified()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::unverified()));
 
-    let phi = some_or_abort(
-        some_or_abort(ssa.block(3))
+    let phi = some_or_fail(
+        some_or_fail(ssa.block(3))
             .phi_nodes()
             .first()
             .map(PhiNode::result),
