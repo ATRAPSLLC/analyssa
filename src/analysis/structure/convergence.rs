@@ -78,7 +78,7 @@ impl Convergence {
         let mut reaches = BitSet::new(slots.len());
         let mut walk: Vec<usize> = goals.filter_map(slot_of).collect();
         while let Some(slot) = walk.pop() {
-            if reaches.insert_checked(slot) {
+            if reaches.insert(slot) {
                 walk.extend(predecessors.get(slot).into_iter().flatten());
             }
         }
@@ -90,7 +90,7 @@ impl Convergence {
         let mut position = vec![0usize; slots.len()];
         let mut members = Vec::new();
         for (slot, node) in slots.iter().enumerate() {
-            if reaches.contains_checked(slot) {
+            if reaches.contains(slot) {
                 if let Some(entry) = position.get_mut(slot) {
                     *entry = members.len();
                 }
@@ -100,10 +100,10 @@ impl Convergence {
         let converging: Vec<Vec<NodeId>> = edges
             .iter()
             .enumerate()
-            .filter(|(slot, _)| reaches.contains_checked(*slot))
+            .filter(|(slot, _)| reaches.contains(*slot))
             .map(|(_, row)| {
                 row.iter()
-                    .filter(|to| reaches.contains_checked(**to))
+                    .filter(|to| reaches.contains(**to))
                     .filter_map(|to| position.get(*to).copied().map(NodeId::new))
                     .collect()
             })
@@ -132,8 +132,7 @@ impl Convergence {
                 if successor == header {
                     Some(repeat)
                 } else {
-                    body.contains_checked(successor.index())
-                        .then_some(successor)
+                    body.contains(successor.index()).then_some(successor)
                 }
             },
             [repeat].into_iter(),

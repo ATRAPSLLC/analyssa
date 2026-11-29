@@ -17,6 +17,7 @@
 //! measures that and keeps or declines each [`Split`].
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
 };
@@ -25,7 +26,7 @@ use crate::{
     analysis::structure::BlockSet,
     graph::{
         GraphBase, NodeId, Predecessors, Successors,
-        algorithms::{compute_dominators, strongly_connected_components},
+        algorithms::{DominatorTree, compute_dominators, strongly_connected_components},
     },
 };
 
@@ -49,6 +50,23 @@ pub struct SplitGraph {
     /// The blocks routed to another block's test they end with
     /// ([`Self::repeat`]), by that test, as nodes of the original graph.
     repeats: BTreeMap<NodeId, NodeId>,
+}
+
+/// What splitting the joins of one graph reads of it, built once for every
+/// join tried there ([`SplitGraph::joins`]).
+pub struct Joins<'g> {
+    /// The graph the joins are split in.
+    graph: &'g SplitGraph,
+
+    /// The function's entry.
+    entry: NodeId,
+
+    /// Dominance from [`Self::entry`].
+    dominators: DominatorTree,
+
+    /// The blocks from which no cycle is reachable
+    /// ([`SplitGraph::ending`]), built the first time a split carries them.
+    ending: OnceCell<BTreeSet<NodeId>>,
 }
 
 /// The split of one loop, for the caller to keep or decline.
@@ -148,131 +166,15 @@ impl SplitGraph {
         })
     }
 
-    /// Returns the graph with the join at `target` split, or `None` where it
-    /// cannot be: each of `target`'s predecessors but the lowest reaches a
-    /// copy of the blocks `target` dominates, and, where `ending`, of the
-    /// code they run into that ends the function, which rejoins the graph
-    /// where it leaves that region; a predecessor the entry does not reach
-    /// takes no part.
-    ///
-    /// A path reaches a dominated block only through `target`, so each copy
-    /// runs what the original runs on its paths and nothing else. Code from
-    /// which no cycle is reachable ends the function on every path, as a
-    /// tail does, and runs the same whichever way it was entered: a copy
-    /// taking it along rejoins nothing, where stopping at it would leave the
-    /// copies to join there again (`outstr(p, out)` running into `outc`'s
-    /// buffer test, which every arm's copy then enters). A region
-    /// holding a cycle, the function's `entry` or a block of a protected
-    /// region or handler (`guarded`) is not split: a cycle is a loop's
-    /// business, and a copy outside its region would run unprotected. Nor is
-    /// one whose copies would grow the graph past twice the original's size.
-    pub fn split_join(
-        &self,
-        target: NodeId,
-        entry: NodeId,
-        guarded: &BlockSet,
-        ending: bool,
-    ) -> Option<Self> {
-        if target == entry {
-            return None;
+    /// Returns what splitting the joins of the graph entered at `entry`
+    /// reads of it ([`Joins::split`]).
+    pub fn joins(&self, entry: NodeId) -> Joins<'_> {
+        Joins {
+            graph: self,
+            entry,
+            dominators: compute_dominators(self, entry),
+            ending: OnceCell::new(),
         }
-        let dominators = compute_dominators(self, entry);
-        // Only paths from the entry: a block nothing reaches keeps nothing.
-        let mut sources: Vec<NodeId> = self
-            .predecessors
-            .get(target.index())?
-            .iter()
-            .copied()
-            .filter(|source| dominators.dominates(entry, *source))
-            .collect();
-        sources.sort_unstable();
-        sources.dedup();
-        let [_, others @ ..] = sources.as_slice() else {
-            return None;
-        };
-        if others.is_empty() {
-            return None;
-        }
-        // A block that loops to itself is a cycle the components of two or
-        // more blocks leave out.
-        let loops_to_itself = |node: &NodeId| {
-            self.successors
-                .get(node.index())
-                .is_some_and(|targets| targets.contains(node))
-        };
-        let ends = if ending {
-            self.ending(&loops_to_itself)
-        } else {
-            BTreeSet::new()
-        };
-        let mut region = BTreeSet::new();
-        let mut walk = vec![target];
-        while let Some(node) = walk.pop() {
-            if (dominators.dominates(target, node) || ends.contains(&node)) && region.insert(node) {
-                walk.extend(self.successors.get(node.index()).into_iter().flatten());
-            }
-        }
-        // Carrying the ending code is another split only where it carries some.
-        if ending
-            && region
-                .iter()
-                .all(|node| dominators.dominates(target, *node))
-        {
-            return None;
-        }
-        let original_of = |node: &NodeId| self.original.get(node.index()).copied().unwrap_or(*node);
-        if region.contains(&entry)
-            || region
-                .iter()
-                .any(|node| guarded.contains(original_of(node)))
-            || region.iter().any(loops_to_itself)
-            || !Induced::of(&self.successors, region.iter().copied())
-                .cycles()
-                .is_empty()
-        {
-            return None;
-        }
-        let grown = self
-            .successors
-            .len()
-            .saturating_add(region.len().saturating_mul(others.len()));
-        if grown > self.originals.saturating_mul(2) {
-            return None;
-        }
-        let mut successors = self.successors.clone();
-        let mut original = self.original.clone();
-        for source in others {
-            let mut copy_of: BTreeMap<NodeId, NodeId> = BTreeMap::new();
-            for node in &region {
-                copy_of.insert(*node, NodeId::new(successors.len()));
-                successors.push(Vec::new());
-                original.push(original_of(node));
-            }
-            for (node, copy) in &copy_of {
-                let targets: Vec<NodeId> = self
-                    .successors
-                    .get(node.index())
-                    .into_iter()
-                    .flatten()
-                    .map(|next| copy_of.get(next).copied().unwrap_or(*next))
-                    .collect();
-                if let Some(row) = successors.get_mut(copy.index()) {
-                    *row = targets;
-                }
-            }
-            let entered = copy_of.get(&target).copied()?;
-            if let Some(row) = successors.get_mut(source.index()) {
-                for next in row.iter_mut().filter(|next| **next == target) {
-                    *next = entered;
-                }
-            }
-        }
-        Some(Self::from_parts(
-            successors,
-            original,
-            self.originals,
-            self.repeats.clone(),
-        ))
     }
 
     /// The blocks from which no cycle is reachable: every path from one ends
@@ -385,6 +287,132 @@ impl SplitGraph {
         if let Some(row) = self.predecessors.get_mut(to.index()) {
             row.push(from);
         }
+    }
+}
+
+impl Joins<'_> {
+    /// Returns the graph with the join at `target` split, or `None` where it
+    /// cannot be: each of `target`'s predecessors but the lowest reaches a
+    /// copy of the blocks `target` dominates, and, where `ending`, of the
+    /// code they run into that ends the function, which rejoins the graph
+    /// where it leaves that region; a predecessor the entry does not reach
+    /// takes no part.
+    ///
+    /// A path reaches a dominated block only through `target`, so each copy
+    /// runs what the original runs on its paths and nothing else. Code from
+    /// which no cycle is reachable ends the function on every path, as a
+    /// tail does, and runs the same whichever way it was entered: a copy
+    /// taking it along rejoins nothing, where stopping at it would leave the
+    /// copies to join there again (`outstr(p, out)` running into `outc`'s
+    /// buffer test, which every arm's copy then enters). A region
+    /// holding a cycle, the function's entry or a block of a protected
+    /// region or handler (`guarded`) is not split: a cycle is a loop's
+    /// business, and a copy outside its region would run unprotected. Nor is
+    /// one whose copies would grow the graph past twice the original's size.
+    pub fn split(&self, target: NodeId, guarded: &BlockSet, ending: bool) -> Option<SplitGraph> {
+        let (graph, entry, dominators) = (self.graph, self.entry, &self.dominators);
+        if target == entry {
+            return None;
+        }
+        // Only paths from the entry: a block nothing reaches keeps nothing.
+        let mut sources: Vec<NodeId> = graph
+            .predecessors
+            .get(target.index())?
+            .iter()
+            .copied()
+            .filter(|source| dominators.dominates(entry, *source))
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        let [_, others @ ..] = sources.as_slice() else {
+            return None;
+        };
+        if others.is_empty() {
+            return None;
+        }
+        // A block that loops to itself is a cycle the components of two or
+        // more blocks leave out.
+        let loops_to_itself = |node: &NodeId| {
+            graph
+                .successors
+                .get(node.index())
+                .is_some_and(|targets| targets.contains(node))
+        };
+        let unended = BTreeSet::new();
+        let ends = if ending {
+            self.ending.get_or_init(|| graph.ending(&loops_to_itself))
+        } else {
+            &unended
+        };
+        let mut region = BTreeSet::new();
+        let mut walk = vec![target];
+        while let Some(node) = walk.pop() {
+            if (dominators.dominates(target, node) || ends.contains(&node)) && region.insert(node) {
+                walk.extend(graph.successors.get(node.index()).into_iter().flatten());
+            }
+        }
+        // Carrying the ending code is another split only where it carries some.
+        if ending
+            && region
+                .iter()
+                .all(|node| dominators.dominates(target, *node))
+        {
+            return None;
+        }
+        let original_of =
+            |node: &NodeId| graph.original.get(node.index()).copied().unwrap_or(*node);
+        if region.contains(&entry)
+            || region
+                .iter()
+                .any(|node| guarded.contains(original_of(node)))
+            || region.iter().any(loops_to_itself)
+            || !Induced::of(&graph.successors, region.iter().copied())
+                .cycles()
+                .is_empty()
+        {
+            return None;
+        }
+        let grown = graph
+            .successors
+            .len()
+            .saturating_add(region.len().saturating_mul(others.len()));
+        if grown > graph.originals.saturating_mul(2) {
+            return None;
+        }
+        let mut successors = graph.successors.clone();
+        let mut original = graph.original.clone();
+        for source in others {
+            let mut copy_of: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+            for node in &region {
+                copy_of.insert(*node, NodeId::new(successors.len()));
+                successors.push(Vec::new());
+                original.push(original_of(node));
+            }
+            for (node, copy) in &copy_of {
+                let targets: Vec<NodeId> = graph
+                    .successors
+                    .get(node.index())
+                    .into_iter()
+                    .flatten()
+                    .map(|next| copy_of.get(next).copied().unwrap_or(*next))
+                    .collect();
+                if let Some(row) = successors.get_mut(copy.index()) {
+                    *row = targets;
+                }
+            }
+            let entered = copy_of.get(&target).copied()?;
+            if let Some(row) = successors.get_mut(source.index()) {
+                for next in row.iter_mut().filter(|next| **next == target) {
+                    *next = entered;
+                }
+            }
+        }
+        Some(SplitGraph::from_parts(
+            successors,
+            original,
+            graph.originals,
+            graph.repeats.clone(),
+        ))
     }
 }
 
@@ -869,5 +897,35 @@ mod tests {
             cheapest(&successors, &members, &entries, outside),
             Some((NodeId::new(0), m * (m - 1)))
         );
+    }
+
+    /// **A declined loop's copy is passed by the same name.** A loop entered
+    /// at blocks 1 and 2 and a copy of it entered at the copies of both name
+    /// the same original entries: once the first loop is declined, the search
+    /// passes both and ends, each searched inside with a header of its own.
+    #[test]
+    fn a_declined_loops_copy_is_passed_by_the_same_name() {
+        let ids = |nodes: &[usize]| nodes.iter().copied().map(NodeId::new).collect::<Vec<_>>();
+        let graph = SplitGraph::from_parts(
+            vec![
+                ids(&[1, 2, 3, 4]),
+                ids(&[2]),
+                ids(&[1]),
+                ids(&[4]),
+                ids(&[3]),
+            ],
+            ids(&[0, 1, 2, 1, 2]),
+            3,
+            BTreeMap::new(),
+        );
+        let entry = NodeId::new(0);
+        let guarded = BlockSet::new(graph.node_count());
+        let mut declined = BTreeSet::new();
+        let first = graph
+            .next(entry, &guarded, &declined)
+            .expect("the loop entered at two blocks is found");
+        assert_eq!(first.key, ids(&[1, 2]));
+        declined.insert(first.key);
+        assert!(graph.next(entry, &guarded, &declined).is_none());
     }
 }

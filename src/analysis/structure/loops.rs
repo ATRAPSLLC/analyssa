@@ -4,7 +4,9 @@
 use std::mem;
 
 use crate::{
-    analysis::structure::{IfRegion, Predicate, Region, StructuredLoop, facts::Facts},
+    analysis::structure::{
+        IfRegion, Predicate, Region, StructuredLoop, SwitchRegion, facts::Facts,
+    },
     bitset::BitSet,
     graph::{GraphBase, NodeId, Predecessors, Successors},
 };
@@ -75,59 +77,117 @@ impl LoopEnd {
 
     /// Whether `region` ends by continuing the loop.
     fn ends_with_continue(&self, region: &Region) -> bool {
-        match region {
-            Region::Continue(target) => *target == self.header,
-            Region::Seq(parts) => parts
-                .last()
-                .is_some_and(|last| self.ends_with_continue(last)),
-            _ => false,
+        let mut end = region;
+        loop {
+            match end {
+                Region::Continue(target) => return *target == self.header,
+                Region::Seq(parts) => match parts.last() {
+                    Some(last) => end = last,
+                    None => return false,
+                },
+                _ => return false,
+            }
         }
     }
 
     /// `region` with every `continue` of the loop in tail position removed,
     /// each counted in [`Self::removed`].
     pub fn trimmed(&mut self, region: Region) -> Region {
-        match region {
-            Region::Continue(target) if target == self.header => {
-                self.removed = self.removed.saturating_add(1);
-                Region::Empty
-            }
-            Region::Seq(mut regions) => match regions.pop() {
-                Some(last) => {
-                    regions.push(self.trimmed(last));
-                    Region::sequence(regions)
-                }
-                None => Region::Empty,
+        /// What is left to do, last first: a region whose tail to trim, or a
+        /// region to put back together from what its tail parts became.
+        enum Step {
+            Visit(Region),
+            Sequence(Vec<Region>),
+            If {
+                inner: Box<IfRegion>,
+                otherwise: bool,
             },
-            Region::If(mut inner) => {
-                inner.then_branch = self.trimmed(inner.then_branch);
-                inner.else_branch = inner
-                    .else_branch
-                    .map(|arm| self.trimmed(arm))
-                    .filter(|arm| *arm != Region::Empty);
-                if inner.then_branch == Region::Empty && inner.else_branch.is_none() {
-                    // The whole conditional was one redundant `continue`, so
-                    // the branch itself says nothing about control flow - but
-                    // the blocks its condition spans are placed by this `If`
-                    // and nowhere else, so they stay.
-                    return inner.predicate.statements();
-                }
-                Region::If(inner)
-            }
-            // An arm that falls through runs on into the next, so only the end
-            // of one that leaves the switch is in tail position.
-            Region::Switch(mut inner) => {
-                for case in inner.cases.iter_mut().filter(|case| !case.falls_through) {
-                    let body = mem::replace(&mut case.body, Region::Empty);
-                    case.body = self.trimmed(body);
-                }
-                Region::Switch(inner)
-            }
-            // A `continue` at the end of a protected body still runs the
-            // region's `finally` on the way out, so it is not implicit.
-            Region::Try(inner) => Region::Try(inner),
-            other => other,
+            Switch {
+                inner: Box<SwitchRegion>,
+                arms: Vec<usize>,
+            },
         }
+        let mut steps = vec![Step::Visit(region)];
+        let mut trimmed: Vec<Region> = Vec::new();
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Visit(Region::Continue(target)) if target == self.header => {
+                    self.removed = self.removed.saturating_add(1);
+                    trimmed.push(Region::Empty);
+                }
+                Step::Visit(Region::Seq(mut regions)) => match regions.pop() {
+                    Some(last) => {
+                        steps.push(Step::Sequence(regions));
+                        steps.push(Step::Visit(last));
+                    }
+                    None => trimmed.push(Region::Empty),
+                },
+                Step::Visit(Region::If(mut inner)) => {
+                    let then_branch = mem::replace(&mut inner.then_branch, Region::Empty);
+                    let otherwise = inner.else_branch.take();
+                    steps.push(Step::If {
+                        inner,
+                        otherwise: otherwise.is_some(),
+                    });
+                    steps.extend(otherwise.map(Step::Visit));
+                    steps.push(Step::Visit(then_branch));
+                }
+                // An arm that falls through runs on into the next, so only the
+                // end of one that leaves the switch is in tail position.
+                Step::Visit(Region::Switch(mut inner)) => {
+                    let arms: Vec<usize> = (0..inner.cases.len())
+                        .filter(|arm| {
+                            inner
+                                .cases
+                                .get(*arm)
+                                .is_some_and(|case| !case.falls_through)
+                        })
+                        .collect();
+                    let mut bodies: Vec<Region> = Vec::with_capacity(arms.len());
+                    for arm in &arms {
+                        if let Some(case) = inner.cases.get_mut(*arm) {
+                            bodies.push(mem::replace(&mut case.body, Region::Empty));
+                        }
+                    }
+                    steps.push(Step::Switch { inner, arms });
+                    steps.extend(bodies.into_iter().rev().map(Step::Visit));
+                }
+                // A `continue` at the end of a protected body still runs the
+                // region's `finally` on the way out, so it is not implicit.
+                Step::Visit(other) => trimmed.push(other),
+                Step::Sequence(mut regions) => {
+                    regions.extend(trimmed.pop());
+                    trimmed.push(Region::sequence(regions));
+                }
+                Step::If {
+                    mut inner,
+                    otherwise,
+                } => {
+                    inner.else_branch = if otherwise { trimmed.pop() } else { None }
+                        .filter(|arm| *arm != Region::Empty);
+                    inner.then_branch = trimmed.pop().unwrap_or(Region::Empty);
+                    if inner.then_branch == Region::Empty && inner.else_branch.is_none() {
+                        // The whole conditional was one redundant `continue`,
+                        // so the branch itself says nothing about control
+                        // flow - but the blocks its condition spans are placed
+                        // by this `If` and nowhere else, so they stay.
+                        trimmed.push(inner.predicate.statements());
+                    } else {
+                        trimmed.push(Region::If(inner));
+                    }
+                }
+                Step::Switch { mut inner, arms } => {
+                    let bodies = trimmed.split_off(trimmed.len().saturating_sub(arms.len()));
+                    for (arm, body) in arms.into_iter().zip(bodies) {
+                        if let Some(case) = inner.cases.get_mut(arm) {
+                            case.body = body;
+                        }
+                    }
+                    trimmed.push(Region::Switch(inner));
+                }
+            }
+        }
+        trimmed.pop().unwrap_or(Region::Empty)
     }
 }
 
@@ -209,16 +269,16 @@ impl LoopShape {
         if !facts.condition_only.contains(header) && !facts.condition_expressible.contains(header) {
             return None;
         }
-        let arms = facts.arms(header);
-        if arms.len() != 2 {
+        if !facts.tests_two_ways(header) {
             return None;
         }
+        let arms = facts.arms(header);
         let (entry, selectors) = arms
             .iter()
-            .find(|(target, _)| body.contains_checked(target.index()))?;
+            .find(|(target, _)| body.contains(target.index()))?;
         let (exit, _) = arms
             .iter()
-            .find(|(target, _)| !body.contains_checked(target.index()))?;
+            .find(|(target, _)| !body.contains(target.index()))?;
 
         // A header that re-enters itself is both the test and the work, and a
         // `while` has nowhere to put the work but inside its own condition.
@@ -267,14 +327,14 @@ impl LoopShape {
         follow: Option<NodeId>,
     ) -> Option<Self> {
         let [latch] = latches else { return None };
-        let arms = facts.arms(*latch);
-        if arms.len() != 2 {
+        if !facts.tests_two_ways(*latch) {
             return None;
         }
+        let arms = facts.arms(*latch);
         let (_, selectors) = arms.iter().find(|(target, _)| *target == header)?;
         let (exit, _) = arms
             .iter()
-            .find(|(target, _)| !body.contains_checked(target.index()))?;
+            .find(|(target, _)| !body.contains(target.index()))?;
 
         (Some(*exit) == follow).then(|| LoopShape {
             kind: StructuredLoop::DoWhile,

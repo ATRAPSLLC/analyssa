@@ -1,19 +1,18 @@
 //! The walk that places each block of the graph in the region tree.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell, RefCell},
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
-    mem,
 };
 
 use crate::{
     analysis::{
         loops::{LoopForest, detect_loops},
         structure::{
-            BlockSet, HandlerRegion, IfRegion, LoopRegion, Predicate, ProtectedHandlerKind,
-            ProtectedRegion, Region, StructureMetrics, Structured, StructuredLoop, SwitchCase,
-            SwitchRegion, TryRegion,
+            BlockSet, HandlerRegion, IfRegion, LoopRegion, Predicate, ProtectedHandler,
+            ProtectedHandlerKind, ProtectedRegion, Region, StructureMetrics, Structured,
+            StructuredLoop, SwitchCase, SwitchRegion, TryRegion,
             cases::CaseTree,
             conditions::MergedCondition,
             convergence::Convergence,
@@ -22,7 +21,7 @@ use crate::{
             follow::Exits,
             inputs::{Inputs, STATEMENTS_PER_GOTO},
             loops::{LoopEnd, LoopShape},
-            regions::Attempt,
+            regions::{Attempt, Untried},
         },
     },
     bitset::BitSet,
@@ -104,9 +103,11 @@ where
             preferred_joins: inputs.preferred_joins.clone(),
             max_depth: inputs.max_depth,
             statements: inputs.statements.clone(),
+            reaching: RefCell::default(),
         },
         protected,
         declined_fold: Cell::new(false),
+        fall_out_applies: Cell::new(false),
         visited: BlockSet::new(node_count),
         labels: BTreeSet::new(),
         rejoining_tails: BTreeSet::new(),
@@ -126,7 +127,10 @@ where
     Attempt {
         structured: Structured::new(root, metrics),
         rejoining_tails: structurer.rejoining_tails,
-        declined_fold: structurer.declined_fold.get(),
+        untried: Untried {
+            fold: structurer.declined_fold.get(),
+            fall_out: structurer.fall_out_applies.get(),
+        },
     }
 }
 
@@ -146,8 +150,10 @@ pub struct LoopFrame<'a> {
     /// edges must therefore not be walked as ordinary control flow.
     pub tail: Option<NodeId>,
 
-    /// Post-dominance over the paths that come round the loop again.
-    pub continuation: Convergence,
+    /// Post-dominance over the paths that come round the loop again, built
+    /// the first time a branch inside the loop asks for it
+    /// ([`Self::continuation`]).
+    continuation: OnceCell<Convergence>,
 }
 
 /// An arm of a switch before it is placed: where it starts, and what selects
@@ -183,12 +189,20 @@ impl OpenSwitch {
 }
 
 impl LoopFrame<'_> {
+    /// Post-dominance over the paths of `graph`, of `node_count` blocks, that
+    /// come round the loop again: what the loop's branches whose arms meet
+    /// only once they have left it meet at.
+    fn continuation<G: Successors>(&self, graph: &G, node_count: usize) -> &Convergence {
+        self.continuation
+            .get_or_init(|| Convergence::of_loop(graph, node_count, self.header, self.body))
+    }
+
     /// Returns whether `node` belongs to the loop.
     ///
     /// Total over every [`NodeId`]: a loop body is sized to the graph's node
     /// count, so an index past it is simply not a member.
     pub fn holds(&self, node: NodeId) -> bool {
-        self.body.contains_checked(node.index())
+        self.body.contains(node.index())
     }
 
     /// Whether a path from inside the loop that reaches `node` goes on as
@@ -248,6 +262,141 @@ struct Scope<'a> {
     barrier: Barrier,
 }
 
+/// What a walk does with the region an emit placed ([`Next::Emit`]).
+type Then<'a, G> = Box<dyn FnOnce(&mut Structurer<'a, G>, Region) -> Next<'a, G> + 'a>;
+
+/// A step of the walk the driver takes next ([`Next::Resume`]).
+type Resume<'a, G> = Box<dyn FnOnce(&mut Structurer<'a, G>) -> Next<'a, G> + 'a>;
+
+/// What a sequence goes on with once a region it holds is placed: the
+/// region, and the block the sequence resumes at.
+type Placed<'a, G> =
+    Box<dyn FnOnce(&mut Structurer<'a, G>, (Region, Option<NodeId>)) -> Next<'a, G> + 'a>;
+
+/// What a switch goes on with once its arms are placed.
+type PlacedArms<'a, G> =
+    Box<dyn FnOnce(&mut Structurer<'a, G>, Vec<SwitchCase>) -> Next<'a, G> + 'a>;
+
+/// The next step of the walk, which [`Structurer::drive`] takes.
+///
+/// A region nests in another as deep as the graph decides, up to
+/// [`StructureOptions::max_depth`](crate::analysis::structure::StructureOptions::max_depth);
+/// what a nested walk goes on with once it is done waits on the driver's
+/// stack, on the heap, so the walk runs on any thread's stack whatever the
+/// nesting.
+enum Next<'a, G> {
+    /// Emit the region from `start` to before `follow`, one level deeper, in
+    /// `scope`, and hand it to `then`.
+    Emit {
+        /// The block the region begins at.
+        start: NodeId,
+        /// The block it ends before.
+        follow: Option<NodeId>,
+        /// Whether the first block's own `break` or `continue` test is
+        /// skipped ([`Sequence`]).
+        skip_transfer: bool,
+        /// The scope the region is walked in, entered for it alone.
+        scope: Option<Scope<'a>>,
+        /// What the walk goes on with.
+        then: Then<'a, G>,
+    },
+    /// Go on with this step: the driver takes it, so a sequence of regions
+    /// that place nothing nested never deepens the stack.
+    Resume(Resume<'a, G>),
+    /// The innermost region being emitted is done.
+    Done(Region),
+}
+
+impl<'a, G> Next<'a, G> {
+    /// Goes on with `placed` of `result`, as the driver's next step.
+    fn placed(placed: Placed<'a, G>, result: (Region, Option<NodeId>)) -> Self {
+        Next::Resume(Box::new(move |walk| placed(walk, result)))
+    }
+}
+
+/// A region waiting on the driver's stack for the one nested in it: what it
+/// goes on with, and the scope entered for the nested one.
+struct Waiting<'a, G> {
+    /// What the walk goes on with once the nested region is placed.
+    then: Then<'a, G>,
+    /// The scope entered for the nested region, left once it is placed.
+    entered: Option<Entered<'a>>,
+}
+
+/// A scope the walk entered ([`Structurer::enter`]), with what leaving it
+/// restores.
+struct Entered<'a> {
+    /// The scope.
+    scope: Scope<'a>,
+    /// The loop-frame barrier before it was entered.
+    barrier: usize,
+}
+
+/// A sequence being emitted: the regions placed so far and the block it goes
+/// on at, from `start` to before `follow`.
+///
+/// `skip_transfer` suppresses the `break`/`continue` test for the first block
+/// only, which is how a loop body may begin at its own header without
+/// immediately reading as `continue`.
+struct Sequence {
+    /// The regions placed so far.
+    sequence: Vec<Region>,
+    /// The block the sequence goes on at.
+    cursor: NodeId,
+    /// Whether the cursor is still the first block.
+    first: bool,
+    /// The block the sequence ends before.
+    follow: Option<NodeId>,
+    /// Whether the first block's `break` or `continue` test is skipped.
+    skip_transfer: bool,
+}
+
+/// The arms of a switch left to place, in the order they print
+/// ([`Structurer::emit_arms`]).
+struct ArmsLeft {
+    /// The arms, as they came.
+    arms: Vec<PendingArm>,
+    /// For each arm, the arm it runs on into.
+    into: Vec<Option<usize>>,
+    /// The arms in the order they print.
+    order: Vec<usize>,
+    /// How many of `order` are placed.
+    position: usize,
+    /// The arms placed so far.
+    cases: Vec<SwitchCase>,
+    /// Where the switch resumes.
+    join: Option<NodeId>,
+}
+
+/// A protected region whose handlers are left to place
+/// ([`Structurer::emit_try`]).
+struct TryLeft<'a> {
+    /// The region recovered.
+    region: &'a ProtectedRegion,
+    /// The protected body, placed.
+    body: Region,
+    /// The handlers placed so far.
+    handlers: Vec<HandlerRegion>,
+    /// Where the region resumes.
+    try_follow: Option<NodeId>,
+    /// The scope the region is walked in.
+    outer: Entered<'a>,
+}
+
+/// A loop whose body is being placed ([`Structurer::emit_loop`]).
+struct OpenLoop<'a> {
+    /// Its header.
+    header: NodeId,
+    /// Its form.
+    kind: StructuredLoop,
+    /// The condition it goes round under, if it has one.
+    predicate: Option<Predicate>,
+    /// Where it resumes.
+    follow: Option<NodeId>,
+    /// The scope its body is walked in.
+    entered: Entered<'a>,
+}
+
 /// Walk state for one function.
 pub struct Structurer<'a, G> {
     /// What the walk reads of the function and never changes.
@@ -267,9 +416,13 @@ pub struct Structurer<'a, G> {
     /// the walk never reached.
     pub protected: BTreeMap<NodeId, Vec<usize>>,
 
-    /// See [`Attempt::declined_fold`](crate::analysis::structure::regions::Attempt::declined_fold). Set where a condition is grown,
-    /// which reads the walk without changing it.
+    /// See [`Untried::fold`]. Set where a condition is grown, which reads
+    /// the walk without changing it.
     pub declined_fold: Cell<bool>,
+
+    /// See [`Untried::fall_out`]. Set where a branch's join is chosen, which
+    /// reads the walk without changing it.
+    fall_out_applies: Cell<bool>,
 
     /// Blocks already placed in the tree.
     pub visited: BlockSet,
@@ -312,17 +465,155 @@ pub struct Structurer<'a, G> {
     metrics: StructureMetrics,
 }
 
+impl Sequence {
+    /// Emits the sequence on from its cursor until it ends or a region it
+    /// holds nests another ([`Next::Emit`]), which the sequence then goes on
+    /// after ([`Self::placed`]).
+    fn run<'a, G>(mut self, walk: &mut Structurer<'a, G>) -> Next<'a, G>
+    where
+        G: GraphBase + Successors + Predecessors,
+    {
+        loop {
+            if Some(self.cursor) == self.follow {
+                return self.done();
+            }
+
+            if !(self.first && self.skip_transfer) {
+                if let Some(transfer) = walk.transfer(self.cursor) {
+                    self.sequence.push(transfer);
+                    return self.done();
+                }
+                // A `do`/`while` tests at its latch, so a path that reaches
+                // the latch runs the test again, which is what `continue`
+                // writes. Only inside a region of the body: the body's own
+                // walk, which is bounded by nothing, is what places the latch
+                // and so the test.
+                if self.follow.is_some()
+                    && let Some(region) = walk.latch_continue(self.cursor)
+                {
+                    self.sequence.push(region);
+                    return self.done();
+                }
+                if walk.enclosing.contains(&self.cursor) {
+                    self.sequence.push(walk.revisit(self.cursor, self.follow));
+                    return self.done();
+                }
+            }
+            self.first = false;
+
+            if walk
+                .confined
+                .last()
+                .is_some_and(|owned| !owned.contains(self.cursor))
+            {
+                self.sequence.push(walk.goto(self.cursor));
+                return self.done();
+            }
+
+            if walk.visited.contains(self.cursor) {
+                self.sequence.push(walk.revisit(self.cursor, self.follow));
+                return self.done();
+            }
+
+            if let Some(index) = walk.take_protected(self.cursor) {
+                let follow = self.follow;
+                return walk.emit_try(index, follow, self.placed());
+            }
+
+            // A header already on the frame stack is the loop we are inside,
+            // reached as the self.first block of its own body. Re-entering it here
+            // would not terminate.
+            let entering_loop = walk.facts.headers.contains_key(&self.cursor)
+                && !walk.frames.iter().any(|frame| frame.header == self.cursor);
+            if entering_loop {
+                let (cursor, follow) = (self.cursor, self.follow);
+                return walk.emit_loop(cursor, follow, self.placed());
+            }
+
+            let arms = walk.facts.arms(self.cursor);
+            // A latch consumed as a loop condition keeps its statements as a
+            // block; its branch is the loop's test, not a conditional.
+            let is_tail = walk
+                .enclosing_frame()
+                .is_some_and(|frame| frame.tail == Some(self.cursor));
+            // A conditional or a dispatch owns the block it branches from, so
+            // that a condition spanning several blocks has one home in the
+            // tree. Its statements still print before the test.
+            let owns_head = !is_tail && arms.len() >= 2;
+
+            walk.visited.insert(self.cursor);
+            walk.metrics.blocks = walk.metrics.blocks.saturating_add(1);
+            if !owns_head {
+                self.sequence.push(Region::Block(self.cursor));
+            }
+
+            if is_tail {
+                return self.done();
+            }
+
+            match arms.len() {
+                0 => return self.done(),
+                1 => match arms.first() {
+                    Some((target, _)) => {
+                        self.cursor = *target;
+                        continue;
+                    }
+                    None => return self.done(),
+                },
+                // A dispatch reaching two blocks by more than two edges is a
+                // `switch`: no `if` states its test.
+                2 if walk.facts.tests_two_ways(self.cursor) => {
+                    let (cursor, follow) = (self.cursor, self.follow);
+                    return match CaseTree::of(walk, cursor, follow) {
+                        Some(tree) => walk.emit_case_switch(cursor, tree, follow, self.placed()),
+                        None => walk.emit_if(cursor, &arms, follow, self.placed()),
+                    };
+                }
+                _ => {
+                    let (cursor, follow) = (self.cursor, self.follow);
+                    return walk.emit_switch(cursor, &arms, follow, self.placed());
+                }
+            }
+        }
+    }
+
+    /// The sequence, ended: its regions as one.
+    fn done<'a, G>(self) -> Next<'a, G> {
+        Next::Done(Region::sequence(self.sequence))
+    }
+
+    /// What the sequence goes on with once the region at its cursor is
+    /// placed: it holds the region and goes on at the block the region
+    /// resumes at, or ends where none.
+    fn placed<'a, G>(self) -> Placed<'a, G>
+    where
+        G: GraphBase + Successors + Predecessors + 'a,
+    {
+        Box::new(move |walk, (region, resume)| {
+            let mut sequence = self;
+            sequence.sequence.push(region);
+            match resume {
+                Some(next) => {
+                    sequence.cursor = next;
+                    sequence.run(walk)
+                }
+                None => sequence.done(),
+            }
+        })
+    }
+}
+
 impl<'a, G> Structurer<'a, G>
 where
     G: GraphBase + Successors + Predecessors,
 {
-    /// Runs `walk` inside `scope`, releasing everything it entered.
+    /// Enters `scope`: what [`Self::leave`] releases.
     ///
     /// The one place a region is entered, so confinement, enclosing follow and
     /// loop-frame barrier are pushed together and popped together whatever the
     /// walk does.
-    fn in_scope<R>(&mut self, scope: Scope<'a>, walk: impl FnOnce(&mut Self) -> R) -> R {
-        let saved_barrier = self.frame_barrier;
+    fn enter(&mut self, scope: Scope<'a>) -> Entered<'a> {
+        let barrier = self.frame_barrier;
         if scope.barrier == Barrier::Raise {
             self.frame_barrier = self.frames.len();
         }
@@ -332,17 +623,18 @@ where
         if let Some(node) = scope.follow {
             self.enclosing.push(node);
         }
+        Entered { scope, barrier }
+    }
 
-        let result = walk(self);
-
-        if scope.follow.is_some() {
+    /// Leaves the scope `entered`, releasing everything entering it pushed.
+    fn leave(&mut self, entered: Entered<'a>) {
+        if entered.scope.follow.is_some() {
             self.enclosing.pop();
         }
-        if scope.confinement.is_some() {
+        if entered.scope.confinement.is_some() {
             self.confined.pop();
         }
-        self.frame_barrier = saved_barrier;
-        result
+        self.frame_barrier = entered.barrier;
     }
 
     /// Returns the innermost loop frame the current walk is inside.
@@ -372,14 +664,31 @@ where
     /// reachable from the entry, and every block a region owns, appears in the
     /// tree.
     fn emit_function(&mut self, entry: NodeId) -> Region {
-        let mut parts = vec![self.emit(entry, None, false)];
+        self.drive(Next::Emit {
+            start: entry,
+            follow: None,
+            skip_transfer: false,
+            scope: None,
+            then: Box::new(move |walk, region| walk.drain_protected(entry, vec![region])),
+        })
+    }
 
-        while let Some(start) = self.protected.keys().next().copied() {
-            let Some(index) = self.take_protected(start) else {
-                break;
-            };
-            let (region, _) = self.emit_try(index, None);
-            parts.push(region);
+    /// Goes on from the walk from `entry`, the regions placed so far `parts`:
+    /// each protected region still to place, then each block left behind
+    /// ([`Self::emit_function`]).
+    fn drain_protected(&mut self, entry: NodeId, parts: Vec<Region>) -> Next<'a, G> {
+        if let Some(start) = self.protected.keys().next().copied()
+            && let Some(index) = self.take_protected(start)
+        {
+            return self.emit_try(
+                index,
+                None,
+                Box::new(move |walk, (region, _)| {
+                    let mut parts = parts;
+                    parts.push(region);
+                    walk.drain_protected(entry, parts)
+                }),
+            );
         }
 
         let mut reachable = self.facts.reachable_from(entry);
@@ -405,14 +714,34 @@ where
         // One ascending pass rather than a rescan per orphan: emitting one
         // orphan can place later ones, and the `visited` test skips those.
         let orphans: Vec<NodeId> = reachable.iter().collect();
-        for orphan in orphans {
+        self.place_orphans(parts, orphans, 0)
+    }
+
+    /// Places each of `orphans` from `at` on that no walk placed, after
+    /// `parts`, and ends the function's walk.
+    fn place_orphans(
+        &mut self,
+        mut parts: Vec<Region>,
+        orphans: Vec<NodeId>,
+        mut at: usize,
+    ) -> Next<'a, G> {
+        while let Some(orphan) = orphans.get(at).copied() {
+            at = at.saturating_add(1);
             if self.visited.contains(orphan) {
                 continue;
             }
-            parts.push(self.emit(orphan, None, false));
+            return Next::Emit {
+                start: orphan,
+                follow: None,
+                skip_transfer: false,
+                scope: None,
+                then: Box::new(move |walk, region| {
+                    parts.push(region);
+                    walk.place_orphans(parts, orphans, at)
+                }),
+            };
         }
-
-        Region::sequence(parts)
+        Next::Done(Region::sequence(parts))
     }
 
     /// Takes the region that must open next at `entry`, if one is left.
@@ -425,21 +754,59 @@ where
         index
     }
 
-    /// Emits the region beginning at `start` and ending before `follow`, one
-    /// nesting level deeper.
+    /// Walks from `first` to the end: each region emitted one nesting level
+    /// deeper than the one it is placed in ([`Next::Emit`]), with what the
+    /// one around it goes on with waiting on a stack of the driver's own.
     ///
     /// Every descent goes through here, so this is the single place nesting is
     /// counted. At the bound the walk is abandoned rather than deepened; see
     /// [`StructureOptions::max_depth`](crate::analysis::structure::StructureOptions::max_depth).
-    fn emit(&mut self, start: NodeId, follow: Option<NodeId>, skip_transfer: bool) -> Region {
-        let depth = self.depth.saturating_add(1);
-        if depth > self.facts.max_depth {
-            return self.abandon(start);
+    fn drive(&mut self, first: Next<'a, G>) -> Region {
+        let mut waiting: Vec<Waiting<'a, G>> = Vec::new();
+        let mut next = first;
+        loop {
+            next = match next {
+                Next::Resume(resume) => resume(self),
+                Next::Emit {
+                    start,
+                    follow,
+                    skip_transfer,
+                    scope,
+                    then,
+                } => {
+                    let entered = scope.map(|scope| self.enter(scope));
+                    let depth = self.depth.saturating_add(1);
+                    if depth > self.facts.max_depth {
+                        let region = self.abandon(start);
+                        if let Some(entered) = entered {
+                            self.leave(entered);
+                        }
+                        then(self, region)
+                    } else {
+                        self.depth = depth;
+                        waiting.push(Waiting { then, entered });
+                        Sequence {
+                            sequence: Vec::new(),
+                            cursor: start,
+                            first: true,
+                            follow,
+                            skip_transfer,
+                        }
+                        .run(self)
+                    }
+                }
+                Next::Done(region) => {
+                    let Some(Waiting { then, entered }) = waiting.pop() else {
+                        return region;
+                    };
+                    self.depth = self.depth.saturating_sub(1);
+                    if let Some(entered) = entered {
+                        self.leave(entered);
+                    }
+                    then(self, region)
+                }
+            };
         }
-        self.depth = depth;
-        let region = self.emit_sequence(start, follow, skip_transfer);
-        self.depth = self.depth.saturating_sub(1);
-        region
     }
 
     /// Gives up on a walk that would exceed the nesting bound.
@@ -483,7 +850,7 @@ where
                     let jump = self.goto(*only);
                     Region::Seq(vec![Region::Block(node), jump])
                 }
-                (Some((taken, _)), Some((not_taken, _))) if arms.len() == 2 => {
+                (Some((taken, _)), Some((not_taken, _))) if self.facts.tests_two_ways(node) => {
                     let then_branch = self.goto(*taken);
                     let else_branch = self.goto(*not_taken);
                     self.metrics.ifs = self.metrics.ifs.saturating_add(1);
@@ -522,153 +889,6 @@ where
             parts.push(region);
         }
         Region::sequence(parts)
-    }
-
-    /// Emits the region beginning at `start` and ending before `follow`.
-    ///
-    /// `skip_transfer` suppresses the `break`/`continue` test for the first
-    /// block only, which is how a loop body may begin at its own header without
-    /// immediately reading as `continue`.
-    fn emit_sequence(
-        &mut self,
-        start: NodeId,
-        follow: Option<NodeId>,
-        skip_transfer: bool,
-    ) -> Region {
-        let mut sequence: Vec<Region> = Vec::new();
-        let mut cursor = start;
-        let mut first = true;
-
-        loop {
-            if Some(cursor) == follow {
-                break;
-            }
-
-            if !(first && skip_transfer) {
-                if let Some(transfer) = self.transfer(cursor) {
-                    sequence.push(transfer);
-                    break;
-                }
-                // A `do`/`while` tests at its latch, so a path that reaches
-                // the latch runs the test again, which is what `continue`
-                // writes. Only inside a region of the body: the body's own
-                // walk, which is bounded by nothing, is what places the latch
-                // and so the test.
-                if follow.is_some()
-                    && let Some(region) = self.latch_continue(cursor)
-                {
-                    sequence.push(region);
-                    break;
-                }
-                if self.enclosing.contains(&cursor) {
-                    sequence.push(self.revisit(cursor, follow));
-                    break;
-                }
-            }
-            first = false;
-
-            if self
-                .confined
-                .last()
-                .is_some_and(|owned| !owned.contains(cursor))
-            {
-                sequence.push(self.goto(cursor));
-                break;
-            }
-
-            if self.visited.contains(cursor) {
-                sequence.push(self.revisit(cursor, follow));
-                break;
-            }
-
-            if let Some(index) = self.take_protected(cursor) {
-                let (region, resume) = self.emit_try(index, follow);
-                sequence.push(region);
-                match resume {
-                    Some(next) => {
-                        cursor = next;
-                        continue;
-                    }
-                    None => break,
-                }
-            }
-
-            // A header already on the frame stack is the loop we are inside,
-            // reached as the first block of its own body. Re-entering it here
-            // would not terminate.
-            let entering_loop = self.facts.headers.contains_key(&cursor)
-                && !self.frames.iter().any(|frame| frame.header == cursor);
-            if entering_loop {
-                let (region, resume) = self.emit_loop(cursor, follow);
-                sequence.push(region);
-                match resume {
-                    Some(next) => {
-                        cursor = next;
-                        continue;
-                    }
-                    None => break,
-                }
-            }
-
-            let arms = self.facts.arms(cursor);
-            // A latch consumed as a loop condition keeps its statements as a
-            // block; its branch is the loop's test, not a conditional.
-            let is_tail = self
-                .enclosing_frame()
-                .is_some_and(|frame| frame.tail == Some(cursor));
-            // A conditional or a dispatch owns the block it branches from, so
-            // that a condition spanning several blocks has one home in the
-            // tree. Its statements still print before the test.
-            let owns_head = !is_tail && arms.len() >= 2;
-
-            self.visited.insert(cursor);
-            self.metrics.blocks = self.metrics.blocks.saturating_add(1);
-            if !owns_head {
-                sequence.push(Region::Block(cursor));
-            }
-
-            if is_tail {
-                break;
-            }
-
-            match arms.len() {
-                0 => break,
-                1 => match arms.first() {
-                    Some((target, _)) => {
-                        cursor = *target;
-                        continue;
-                    }
-                    None => break,
-                },
-                2 => {
-                    let (region, resume) = match CaseTree::of(self, cursor, follow) {
-                        Some(tree) => self.emit_case_switch(cursor, tree, follow),
-                        None => self.emit_if(cursor, &arms, follow),
-                    };
-                    sequence.push(region);
-                    match resume {
-                        Some(next) => {
-                            cursor = next;
-                            continue;
-                        }
-                        None => break,
-                    }
-                }
-                _ => {
-                    let (region, resume) = self.emit_switch(cursor, &arms, follow);
-                    sequence.push(region);
-                    match resume {
-                        Some(next) => {
-                            cursor = next;
-                            continue;
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        Region::sequence(sequence)
     }
 
     /// Emits an arrival at a block whose home in the tree is elsewhere: one
@@ -1010,7 +1230,9 @@ where
             && frame.holds(node)
             && post_dominator.is_none_or(|join| Some(join) == frame.follow || !frame.holds(join))
         {
-            if let Some(rejoin) = frame.continuation.meet(node)
+            if let Some(rejoin) = frame
+                .continuation(self.facts.graph, self.facts.node_count)
+                .meet(node)
                 && rejoin != node
                 && !self.visited.contains(rejoin)
                 && self
@@ -1034,15 +1256,18 @@ where
         // ([`Inputs::fall_out`]): the others leave by their own return, and
         // that arm falls out of the branch to where the region ends, as
         // `kill`'s signal loop is reached from the arms of its option parsing
-        // that do not print and return.
-        if self.facts.fall_out
-            && post_dominator.is_none()
+        // that do not print and return. Where the rule holds, the walk says so
+        // whether it is tried or not ([`Untried::fall_out`]).
+        if post_dominator.is_none()
             && let Some(bound) = follow
             && bound != node
             && !self.visited.contains(bound)
-            && self.facts.reachable_from(node).contains(bound)
+            && self.facts.reaches(node, bound)
         {
-            return Some(bound);
+            self.fall_out_applies.set(true);
+            if self.facts.fall_out {
+                return Some(bound);
+            }
         }
         // `immediate_post_dominator` answers `None` for the virtual exit, so a
         // real block index is all that reaches the guards below.
@@ -1151,7 +1376,8 @@ where
         head: NodeId,
         arms: &[(NodeId, Vec<usize>)],
         follow: Option<NodeId>,
-    ) -> (Region, Option<NodeId>) {
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
         let join = self.join(head, follow);
         let Some(merged) = MergedCondition::merge(
             self,
@@ -1159,7 +1385,7 @@ where
             arms,
             self.facts.max_depth.saturating_sub(self.depth),
         ) else {
-            return (Region::Empty, None);
+            return Next::placed(placed, (Region::Empty, None));
         };
 
         for block in &merged.consumed {
@@ -1187,38 +1413,72 @@ where
         // condition and leaves the taken arm as the parent's continuation,
         // which is both the shorter output and the one that does not nest.
         if join.is_none() && self.ends_the_function(merged.not_taken, follow) {
-            let otherwise = self.in_scope(scope, |walk| walk.emit(merged.not_taken, join, false));
-            self.metrics.ifs = self.metrics.ifs.saturating_add(1);
-            let region = Region::If(Box::new(IfRegion {
-                predicate: merged.predicate.negate(),
-                then_branch: otherwise,
-                else_branch: None,
-            }));
-            return (region, Some(merged.taken));
+            return Next::Emit {
+                start: merged.not_taken,
+                follow: join,
+                skip_transfer: false,
+                scope: Some(scope),
+                then: Box::new(move |walk, otherwise| {
+                    walk.metrics.ifs = walk.metrics.ifs.saturating_add(1);
+                    let region = Region::If(Box::new(IfRegion {
+                        predicate: merged.predicate.negate(),
+                        then_branch: otherwise,
+                        else_branch: None,
+                    }));
+                    placed(walk, (region, Some(merged.taken)))
+                }),
+            };
         }
 
-        let taken = self.in_scope(scope, |walk| walk.emit(merged.taken, join, false));
-        if self.facts.leaves_the_sequence(&taken) {
-            self.metrics.ifs = self.metrics.ifs.saturating_add(1);
-            let region = Region::If(Box::new(IfRegion {
-                predicate: merged.predicate,
-                then_branch: taken,
-                else_branch: None,
-            }));
-            return (region, Some(merged.not_taken));
+        Next::Emit {
+            start: merged.taken,
+            follow: join,
+            skip_transfer: false,
+            scope: Some(scope),
+            then: Box::new(move |walk, taken| {
+                if walk.facts.leaves_the_sequence(&taken) {
+                    walk.metrics.ifs = walk.metrics.ifs.saturating_add(1);
+                    let region = Region::If(Box::new(IfRegion {
+                        predicate: merged.predicate,
+                        then_branch: taken,
+                        else_branch: None,
+                    }));
+                    return placed(walk, (region, Some(merged.not_taken)));
+                }
+                Next::Emit {
+                    start: merged.not_taken,
+                    follow: join,
+                    skip_transfer: false,
+                    scope: Some(scope),
+                    then: Box::new(move |walk, not_taken| {
+                        walk.close_if(merged.predicate, taken, not_taken, resume, placed)
+                    }),
+                }
+            }),
         }
-        let not_taken = self.in_scope(scope, |walk| walk.emit(merged.not_taken, join, false));
+    }
 
+    /// Closes the `if` on `predicate` with its arms `taken` and `not_taken`
+    /// placed ([`Self::emit_if`]), resuming at `resume` where something
+    /// still runs on past it.
+    fn close_if(
+        &mut self,
+        predicate: Predicate,
+        taken: Region,
+        not_taken: Region,
+        resume: Option<NodeId>,
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
         let region = match (taken, not_taken) {
             // Unreachable for any input the walk can produce, and lossy if it
             // were not: the conditional owns the blocks its condition spans.
-            (Region::Empty, Region::Empty) => merged.predicate.statements(),
+            (Region::Empty, Region::Empty) => predicate.statements(),
             // An empty `then` reads as a negated condition with one arm, which
             // is always better than `if (c) {} else { .. }`.
             (Region::Empty, other) => {
                 self.metrics.ifs = self.metrics.ifs.saturating_add(1);
                 Region::If(Box::new(IfRegion {
-                    predicate: merged.predicate.negate(),
+                    predicate: predicate.negate(),
                     then_branch: other,
                     else_branch: None,
                 }))
@@ -1230,7 +1490,7 @@ where
                     self.metrics.if_elses = self.metrics.if_elses.saturating_add(1);
                 }
                 Region::If(Box::new(IfRegion {
-                    predicate: merged.predicate,
+                    predicate,
                     then_branch,
                     else_branch,
                 }))
@@ -1256,7 +1516,7 @@ where
                             .predecessors(*join)
                             .any(|way| !self.visited.contains(way))))
         });
-        (region, resume)
+        placed(self, (region, resume))
     }
 
     /// Places the arms of the switch at `head`, which resumes at `join`, and
@@ -1275,7 +1535,8 @@ where
         arms: Vec<PendingArm>,
         join: Option<NodeId>,
         internal: &[NodeId],
-    ) -> Vec<SwitchCase> {
+        then: PlacedArms<'a, G>,
+    ) -> Next<'a, G> {
         let targets: Vec<NodeId> = arms.iter().map(|arm| arm.target).collect();
         let into = self.fall_into(head, &targets, join, internal);
         // Each arm another falls into is placed after it; the rest keep the
@@ -1304,32 +1565,64 @@ where
             join,
             frames: self.frames.len(),
         });
-        let mut cases = Vec::with_capacity(arms.len());
-        for (position, &index) in order.iter().enumerate() {
-            let Some(arm) = arms.get(index) else {
+        let cases = Vec::with_capacity(arms.len());
+        self.next_arm(
+            ArmsLeft {
+                arms,
+                into,
+                order,
+                position: 0,
+                cases,
+                join,
+            },
+            then,
+        )
+    }
+
+    /// Places the next of the arms `left`, each once the one before it is
+    /// placed, and goes on with `placed` once every arm is
+    /// ([`Self::emit_arms`]).
+    fn next_arm(&mut self, mut left: ArmsLeft, placed: PlacedArms<'a, G>) -> Next<'a, G> {
+        while let Some(index) = left.order.get(left.position).copied() {
+            let position = left.position;
+            left.position = left.position.saturating_add(1);
+            let Some(arm) = left.arms.get(index) else {
                 continue;
             };
-            let next = order
+            let next = left
+                .order
                 .get(position.saturating_add(1))
                 .copied()
-                .filter(|next| into.get(index).copied().flatten() == Some(*next))
-                .and_then(|next| arms.get(next))
+                .filter(|next| left.into.get(index).copied().flatten() == Some(*next))
+                .and_then(|next| left.arms.get(next))
                 .map(|next| next.target);
-            let body = self.emit(arm.target, next.or(join), false);
-            if next.is_some() {
-                self.metrics.fall_throughs = self.metrics.fall_throughs.saturating_add(1);
-            }
-            cases.push(SwitchCase {
-                selectors: arm.selectors.clone(),
-                target: arm.target,
-                body,
-                values: arm.values.clone(),
-                default: arm.default,
-                falls_through: next.is_some(),
-            });
+            let start = arm.target;
+            let follow = next.or(left.join);
+            return Next::Emit {
+                start,
+                follow,
+                skip_transfer: false,
+                scope: None,
+                then: Box::new(move |walk, body| {
+                    if next.is_some() {
+                        walk.metrics.fall_throughs = walk.metrics.fall_throughs.saturating_add(1);
+                    }
+                    if let Some(arm) = left.arms.get(index) {
+                        left.cases.push(SwitchCase {
+                            selectors: arm.selectors.clone(),
+                            target: arm.target,
+                            body,
+                            values: arm.values.clone(),
+                            default: arm.default,
+                            falls_through: next.is_some(),
+                        });
+                    }
+                    walk.next_arm(left, placed)
+                }),
+            };
         }
         self.switches.pop();
-        cases
+        Next::Resume(Box::new(move |walk| placed(walk, left.cases)))
     }
 
     /// For each of a switch's arm `targets`, the arm it can run on into: one
@@ -1418,7 +1711,8 @@ where
         head: NodeId,
         tree: CaseTree,
         follow: Option<NodeId>,
-    ) -> (Region, Option<NodeId>) {
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
         for node in &tree.internal {
             self.visited.insert(*node);
             self.metrics.blocks = self.metrics.blocks.saturating_add(1);
@@ -1454,32 +1748,38 @@ where
                 default: true,
             });
         }
-        let internal = tree.internal.clone();
-        let cases = self.in_scope(scope, |walk| {
-            let mut cases = walk.emit_arms(head, pending, join, &internal);
-            // An empty `default:` says nothing a missing one does not, unless
-            // the arm before it runs on into it.
-            if let Some(index) = cases
-                .iter()
-                .position(|case| case.default && case.body == Region::Empty)
-                && !index
-                    .checked_sub(1)
-                    .and_then(|before| cases.get(before))
-                    .is_some_and(|before| before.falls_through)
-            {
-                cases.remove(index);
-            }
-            cases
-        });
-        self.metrics.switches = self.metrics.switches.saturating_add(1);
-        self.metrics.value_switches = self.metrics.value_switches.saturating_add(1);
-        let region = Region::Switch(Box::new(SwitchRegion {
+        let tests = tree.internal;
+        let entered = self.enter(scope);
+        self.emit_arms(
             head,
-            cases,
-            follow: join,
-            tests: tree.internal,
-        }));
-        (region, join)
+            pending,
+            join,
+            &tests.clone(),
+            Box::new(move |walk, mut cases| {
+                // An empty `default:` says nothing a missing one does not,
+                // unless the arm before it runs on into it.
+                if let Some(index) = cases
+                    .iter()
+                    .position(|case| case.default && case.body == Region::Empty)
+                    && !index
+                        .checked_sub(1)
+                        .and_then(|before| cases.get(before))
+                        .is_some_and(|before| before.falls_through)
+                {
+                    cases.remove(index);
+                }
+                walk.leave(entered);
+                walk.metrics.switches = walk.metrics.switches.saturating_add(1);
+                walk.metrics.value_switches = walk.metrics.value_switches.saturating_add(1);
+                let region = Region::Switch(Box::new(SwitchRegion {
+                    head,
+                    cases,
+                    follow: join,
+                    tests,
+                }));
+                placed(walk, (region, join))
+            }),
+        )
     }
 
     /// Emits a multi-way branch at `head` and returns the block to resume at.
@@ -1488,7 +1788,8 @@ where
         head: NodeId,
         arms: &[(NodeId, Vec<usize>)],
         follow: Option<NodeId>,
-    ) -> (Region, Option<NodeId>) {
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
         let join = self.switch_join(head, follow);
         let scope = Scope {
             confinement: None,
@@ -1505,17 +1806,24 @@ where
                 default: false,
             })
             .collect();
-        let cases = self.in_scope(scope, |walk| walk.emit_arms(head, pending, join, &[]));
-
-        self.metrics.switches = self.metrics.switches.saturating_add(1);
-
-        let region = Region::Switch(Box::new(SwitchRegion {
+        let entered = self.enter(scope);
+        self.emit_arms(
             head,
-            cases,
-            follow: join,
-            tests: Vec::new(),
-        }));
-        (region, join)
+            pending,
+            join,
+            &[],
+            Box::new(move |walk, cases| {
+                walk.leave(entered);
+                walk.metrics.switches = walk.metrics.switches.saturating_add(1);
+                let region = Region::Switch(Box::new(SwitchRegion {
+                    head,
+                    cases,
+                    follow: join,
+                    tests: Vec::new(),
+                }));
+                placed(walk, (region, join))
+            }),
+        )
     }
 
     /// Emits the protected region at `index` and returns the block to resume at.
@@ -1526,10 +1834,15 @@ where
     /// so they also raise the loop-frame barrier: the loop the region sits in
     /// does not bound their joins, although a `break` or `continue` out of them
     /// still names it.
-    fn emit_try(&mut self, index: usize, follow: Option<NodeId>) -> (Region, Option<NodeId>) {
+    fn emit_try(
+        &mut self,
+        index: usize,
+        follow: Option<NodeId>,
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
         let regions: &'a [ProtectedRegion] = self.facts.regions;
         let Some(region) = regions.get(index) else {
-            return (Region::Empty, None);
+            return Next::placed(placed, (Region::Empty, None));
         };
         let entry = region.entry;
         let blocks = &region.blocks;
@@ -1560,64 +1873,112 @@ where
             follow,
             barrier: Barrier::Inherit,
         };
-        let recovered = self.in_scope(outer, |walk| {
-            let body = walk.in_scope(
-                Scope {
-                    confinement: Some(blocks),
-                    follow: None,
-                    barrier: Barrier::Inherit,
-                },
-                |walk| walk.emit(entry, body_follow, false),
-            );
-
-            let mut handlers = Vec::with_capacity(region.handlers.len());
-            for handler in &region.handlers {
-                walk.metrics.handlers = walk.metrics.handlers.saturating_add(1);
-
-                let filter = handler.kind.filter().map(|filter| {
-                    walk.in_scope(
-                        Scope {
-                            confinement: Some(&filter.blocks),
-                            follow: None,
-                            barrier: Barrier::Raise,
-                        },
-                        |walk| walk.emit(filter.entry, None, false),
-                    )
-                });
-
-                // A handler that completes normally resumes after the region,
-                // exactly as the protected body does, so it ends there rather
-                // than jumping there.
-                let body = walk.in_scope(
-                    Scope {
-                        confinement: Some(&handler.blocks),
-                        follow: None,
-                        barrier: Barrier::Raise,
+        let outer = self.enter(outer);
+        Next::Emit {
+            start: entry,
+            follow: body_follow,
+            skip_transfer: false,
+            scope: Some(Scope {
+                confinement: Some(blocks),
+                follow: None,
+                barrier: Barrier::Inherit,
+            }),
+            then: Box::new(move |walk, body| {
+                walk.next_handler(
+                    TryLeft {
+                        region,
+                        body,
+                        handlers: Vec::with_capacity(region.handlers.len()),
+                        try_follow,
+                        outer,
                     },
-                    |walk| walk.emit(handler.entry, try_follow, false),
-                );
+                    placed,
+                )
+            }),
+        }
+    }
 
-                handlers.push(HandlerRegion {
+    /// Places the next handler of the protected region `left`, its filter
+    /// first where it has one, and goes on with `placed` once every handler
+    /// is placed ([`Self::emit_try`]).
+    fn next_handler(&mut self, left: TryLeft<'a>, placed: Placed<'a, G>) -> Next<'a, G> {
+        let region = left.region;
+        let Some(handler) = region.handlers.get(left.handlers.len()) else {
+            let TryLeft {
+                region,
+                body,
+                handlers,
+                try_follow,
+                outer,
+            } = left;
+            self.leave(outer);
+            let recovered = TryRegion {
+                entry: region.entry,
+                body,
+                handlers,
+                follow: try_follow,
+            };
+            return placed(self, (Region::Try(Box::new(recovered)), try_follow));
+        };
+        self.metrics.handlers = self.metrics.handlers.saturating_add(1);
+        match handler.kind.filter() {
+            Some(filter) => Next::Emit {
+                start: filter.entry,
+                follow: None,
+                skip_transfer: false,
+                scope: Some(Scope {
+                    confinement: Some(&filter.blocks),
+                    follow: None,
+                    barrier: Barrier::Raise,
+                }),
+                then: Box::new(move |walk, filter| {
+                    walk.handler_body(left, handler, Some(filter), placed)
+                }),
+            },
+            None => self.handler_body(left, handler, None, placed),
+        }
+    }
+
+    /// Places the body of `handler`, of the protected region `left`, after
+    /// its `filter`, and goes on to the next handler.
+    fn handler_body(
+        &mut self,
+        mut left: TryLeft<'a>,
+        handler: &'a ProtectedHandler,
+        filter: Option<Region>,
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
+        // A handler that completes normally resumes after the region, exactly
+        // as the protected body does, so it ends there rather than jumping
+        // there.
+        Next::Emit {
+            start: handler.entry,
+            follow: left.try_follow,
+            skip_transfer: false,
+            scope: Some(Scope {
+                confinement: Some(&handler.blocks),
+                follow: None,
+                barrier: Barrier::Raise,
+            }),
+            then: Box::new(move |walk, body| {
+                left.handlers.push(HandlerRegion {
                     kind: handler.kind.kind(),
                     entry: handler.entry,
                     filter,
                     body,
                 });
-            }
-
-            TryRegion {
-                entry,
-                body,
-                handlers,
-                follow: try_follow,
-            }
-        });
-
-        (Region::Try(Box::new(recovered)), try_follow)
+                walk.next_handler(left, placed)
+            }),
+        }
     }
 
     /// Emits the loop headed at `header` and returns the block to resume at.
-    fn emit_loop(&mut self, header: NodeId, follow: Option<NodeId>) -> (Region, Option<NodeId>) {
+    fn emit_loop(
+        &mut self,
+        header: NodeId,
+        follow: Option<NodeId>,
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
         let loops: &'a LoopForest = self.facts.loops;
         let Some(info) = self
             .facts
@@ -1626,11 +1987,11 @@ where
             .copied()
             .and_then(|index| loops.loops().get(index))
         else {
-            return (Region::Empty, None);
+            return Next::placed(placed, (Region::Empty, None));
         };
         let body_set: &'a BitSet = &info.body;
 
-        let inside = |node: NodeId| body_set.contains_checked(node.index());
+        let inside = |node: NodeId| body_set.contains(node.index());
         let loop_follow = Exits::of(self, body_set.iter().map(NodeId::new), &inside)
             .follow(self, header, &inside);
         let LoopShape {
@@ -1657,34 +2018,61 @@ where
             follow,
             barrier: Barrier::Inherit,
         };
-        let body = self.in_scope(scope, |walk| {
-            let continuation =
-                Convergence::of_loop(walk.facts.graph, walk.facts.node_count, header, body_set);
-            walk.frames.push(LoopFrame {
-                header,
-                body: body_set,
-                follow: loop_follow,
-                tail,
-                continuation,
-            });
-            let body = match body_start {
-                Some(start) => walk.emit(start, None, start == header),
-                None => Region::Empty,
-            };
-            let body = LoopEnd::new(header).hoisted(body);
-            let body = walk.drop_trailing_continue(body, header);
-            walk.frames.pop();
-            body
+        let entered = self.enter(scope);
+        self.frames.push(LoopFrame {
+            header,
+            body: body_set,
+            follow: loop_follow,
+            tail,
+            continuation: OnceCell::new(),
         });
+        let open = OpenLoop {
+            header,
+            kind,
+            predicate,
+            follow: loop_follow,
+            entered,
+        };
+        match body_start {
+            Some(start) => Next::Emit {
+                start,
+                follow: None,
+                skip_transfer: start == header,
+                scope: None,
+                then: Box::new(move |walk, body| walk.close_loop(open, body, placed)),
+            },
+            None => Next::Resume(Box::new(move |walk| {
+                walk.close_loop(open, Region::Empty, placed)
+            })),
+        }
+    }
 
+    /// Closes the loop `open` with its `body` placed ([`Self::emit_loop`]).
+    fn close_loop(
+        &mut self,
+        open: OpenLoop<'a>,
+        body: Region,
+        placed: Placed<'a, G>,
+    ) -> Next<'a, G> {
+        let OpenLoop {
+            header,
+            kind,
+            predicate,
+            follow,
+            entered,
+        } = open;
+        let body = LoopEnd::new(header).hoisted(body);
+        let body = self.drop_trailing_continue(body, header);
+        self.frames.pop();
+        self.leave(entered);
         let region = Region::Loop(Box::new(LoopRegion {
             header,
             kind,
             predicate,
             body,
-            follow: loop_follow,
+            follow,
         }));
-        (region, loop_follow)
+        placed(self, (region, follow))
     }
 
     /// Rewrites every conditional with an arm that always leaves so that the
@@ -1699,79 +2087,57 @@ where
     /// leave, the shorter arm is the guard. A chain of such conditionals
     /// flattens into a sequence of guards.
     fn early_exits(&mut self, region: Region) -> Region {
-        match region {
-            Region::Seq(parts) => {
-                let parts = parts
-                    .into_iter()
-                    .map(|part| self.early_exits(part))
-                    .collect();
-                Region::sequence(parts)
-            }
-            Region::If(inner) => {
-                let IfRegion {
-                    predicate,
-                    then_branch,
-                    else_branch,
-                } = *inner;
-                let then_branch = self.early_exits(then_branch);
-                let Some(other) = else_branch.map(|other| self.early_exits(other)) else {
-                    return Region::If(Box::new(IfRegion {
-                        predicate,
-                        then_branch,
-                        else_branch: None,
-                    }));
-                };
-                let (then_leaves, other_leaves) =
-                    (self.facts.leaves(&then_branch), self.facts.leaves(&other));
-                if !then_leaves && !other_leaves {
-                    return Region::If(Box::new(IfRegion {
-                        predicate,
-                        then_branch,
-                        else_branch: Some(other),
-                    }));
-                }
-                let size = |region: &Region| {
-                    let mut count = 0usize;
-                    region.for_each_block(&mut |_| count = count.saturating_add(1));
-                    count
-                };
-                let guard_is_then =
-                    then_leaves && (!other_leaves || size(&then_branch) <= size(&other));
-                let (predicate, guard, rest) = if guard_is_then {
-                    (predicate, then_branch, other)
-                } else {
-                    (predicate.negate(), other, then_branch)
-                };
-                self.metrics.if_elses = self.metrics.if_elses.saturating_sub(1);
-                Region::sequence(vec![
-                    Region::If(Box::new(IfRegion {
-                        predicate,
-                        then_branch: guard,
-                        else_branch: None,
-                    })),
-                    rest,
-                ])
-            }
-            Region::Loop(mut inner) => {
-                inner.body = self.early_exits(mem::replace(&mut inner.body, Region::Empty));
-                Region::Loop(inner)
-            }
-            Region::Switch(mut inner) => {
-                for case in &mut inner.cases {
-                    case.body = self.early_exits(mem::replace(&mut case.body, Region::Empty));
-                }
-                Region::Switch(inner)
-            }
-            Region::Try(mut inner) => {
-                inner.body = self.early_exits(mem::replace(&mut inner.body, Region::Empty));
-                for handler in &mut inner.handlers {
-                    handler.body = self.early_exits(mem::replace(&mut handler.body, Region::Empty));
-                    handler.filter = handler.filter.take().map(|filter| self.early_exits(filter));
-                }
-                Region::Try(inner)
-            }
+        region.rebuilt(&mut |region| match region {
+            Region::Seq(parts) => Region::sequence(parts),
+            Region::If(inner) => self.guarded(*inner),
             other => other,
+        })
+    }
+
+    /// `branch`, its arms already rewritten ([`Self::early_exits`]), as a
+    /// guard and the code after it where an arm always leaves.
+    fn guarded(&mut self, branch: IfRegion) -> Region {
+        let IfRegion {
+            predicate,
+            then_branch,
+            else_branch,
+        } = branch;
+        let Some(other) = else_branch else {
+            return Region::If(Box::new(IfRegion {
+                predicate,
+                then_branch,
+                else_branch: None,
+            }));
+        };
+        let (then_leaves, other_leaves) =
+            (self.facts.leaves(&then_branch), self.facts.leaves(&other));
+        if !then_leaves && !other_leaves {
+            return Region::If(Box::new(IfRegion {
+                predicate,
+                then_branch,
+                else_branch: Some(other),
+            }));
         }
+        let size = |region: &Region| {
+            let mut count = 0usize;
+            region.for_each_block(&mut |_| count = count.saturating_add(1));
+            count
+        };
+        let guard_is_then = then_leaves && (!other_leaves || size(&then_branch) <= size(&other));
+        let (predicate, guard, rest) = if guard_is_then {
+            (predicate, then_branch, other)
+        } else {
+            (predicate.negate(), other, then_branch)
+        };
+        self.metrics.if_elses = self.metrics.if_elses.saturating_sub(1);
+        Region::sequence(vec![
+            Region::If(Box::new(IfRegion {
+                predicate,
+                then_branch: guard,
+                else_branch: None,
+            })),
+            rest,
+        ])
     }
 
     /// Removes every `continue` that falls in the loop body's tail position,

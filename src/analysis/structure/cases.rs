@@ -12,7 +12,9 @@ use crate::{
 
 /// A tree of value tests recovered as one `switch`.
 pub struct CaseTree {
-    /// Each case value and the block it selects, in ascending value order.
+    /// Each case value and the block it selects, in ascending order of the
+    /// values as the tree reads them, signed or unsigned: under an unsigned
+    /// reading `0xffff_ffff_ffff_ffff`, held as `-1`, comes last.
     pub cases: Vec<(i64, NodeId)>,
 
     /// The block every value no case names reaches.
@@ -85,7 +87,9 @@ impl CaseTree {
         let reading = Reading { signed };
         let (floor, ceiling) = reading.bounds();
 
-        let mut cases: BTreeMap<i64, NodeId> = BTreeMap::new();
+        // Keyed by the value as the tree reads it, holding the constant as
+        // the test states it.
+        let mut cases: BTreeMap<i128, (i64, NodeId)> = BTreeMap::new();
         let mut defaults: BTreeSet<NodeId> = BTreeSet::new();
         let mut internal = Vec::new();
         let mut pending = vec![(root, floor, ceiling)];
@@ -122,8 +126,8 @@ impl CaseTree {
                     };
                     if (low..=high).contains(&constant)
                         && cases
-                            .insert(test.constant, matched)
-                            .is_some_and(|earlier| earlier != matched)
+                            .insert(constant, (test.constant, matched))
+                            .is_some_and(|(_, earlier)| earlier != matched)
                     {
                         return None;
                     }
@@ -151,7 +155,7 @@ impl CaseTree {
             return None;
         };
         let cases: Vec<(i64, NodeId)> = cases
-            .into_iter()
+            .into_values()
             .filter(|(_, target)| *target != default)
             .collect();
         if cases.len() < 3 {

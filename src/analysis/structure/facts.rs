@@ -1,7 +1,7 @@
 //! What the walk reads of the function and never changes: the graph, its
 //! dominance and loops, and what the caller said of its blocks.
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 use crate::{
     analysis::{
@@ -91,6 +91,10 @@ pub struct Facts<'a, G> {
 
     /// See [`StructureOptions::statements`](crate::analysis::structure::StructureOptions::statements).
     pub statements: Statements,
+
+    /// The blocks that reach each block [`Self::reaches`] was asked about,
+    /// filled as it is asked.
+    pub reaching: RefCell<BTreeMap<NodeId, BlockSet>>,
 }
 
 impl<G> Facts<'_, G>
@@ -159,6 +163,39 @@ where
         seen
     }
 
+    /// Whether a path runs from `node` to `target`; every block reaches itself.
+    ///
+    /// Answered from the blocks that reach `target`, walked back from it once
+    /// and kept: a walk asks about few targets from many blocks.
+    pub fn reaches(&self, node: NodeId, target: NodeId) -> bool {
+        let mut reaching = self.reaching.borrow_mut();
+        let blocks = reaching.entry(target).or_insert_with(|| {
+            let limit = self.node_count;
+            let mut seen = BlockSet::new(limit);
+            let mut stack = vec![target];
+            while let Some(block) = stack.pop() {
+                if block.index() < limit && seen.insert(block) {
+                    stack.extend(self.graph.predecessors(block));
+                }
+            }
+            seen
+        });
+        blocks.contains(node)
+    }
+
+    /// Whether `node` ends in a two-way test: exactly two edges, to two
+    /// different blocks. Only such a branch has a condition to state; a
+    /// dispatch that reaches two blocks by more edges is a `switch`, which no
+    /// `if`'s test states, and a branch whose two edges reach one block is no
+    /// choice at all.
+    pub fn tests_two_ways(&self, node: NodeId) -> bool {
+        let mut successors = self.successors(node);
+        match (successors.next(), successors.next(), successors.next()) {
+            (Some(first), Some(second), None) => first != second,
+            _ => false,
+        }
+    }
+
     /// Returns the distinct successors of `node` with the selector indices that
     /// reach each, in first-selector order.
     ///
@@ -179,21 +216,28 @@ where
     /// `break`, `continue` or goto, in a block that ends the function, or in a
     /// conditional both of whose arms leave.
     pub fn leaves(&self, region: &Region) -> bool {
-        match region {
-            Region::Break(_) | Region::Continue(_) | Region::Goto(_) | Region::SwitchBreak(_) => {
-                true
+        // Every end of the region leaves: a sequence ends where its last part
+        // does, a conditional at the end of each arm.
+        let mut ends = vec![region];
+        while let Some(end) = ends.pop() {
+            match end {
+                Region::Break(_)
+                | Region::Continue(_)
+                | Region::Goto(_)
+                | Region::SwitchBreak(_) => {}
+                Region::Block(node) if self.successors(*node).next().is_none() => {}
+                Region::Seq(parts) => match parts.last() {
+                    Some(last) => ends.push(last),
+                    None => return false,
+                },
+                Region::If(inner) => match &inner.else_branch {
+                    Some(other) => ends.extend([&inner.then_branch, other]),
+                    None => return false,
+                },
+                _ => return false,
             }
-            Region::Block(node) => self.successors(*node).next().is_none(),
-            Region::Seq(parts) => parts.last().is_some_and(|last| self.leaves(last)),
-            Region::If(inner) => {
-                self.leaves(&inner.then_branch)
-                    && inner
-                        .else_branch
-                        .as_ref()
-                        .is_some_and(|other| self.leaves(other))
-            }
-            _ => false,
         }
+        true
     }
 
     /// Returns whether control can reach the statement after `region`.
@@ -203,24 +247,30 @@ where
     /// `else` and leave behind a `continue` that is no longer in tail position
     /// and can no longer be dropped - longer output, for nothing.
     pub fn leaves_the_sequence(&self, region: &Region) -> bool {
-        match region {
-            Region::Break(_) | Region::Goto(_) | Region::SwitchBreak(_) => true,
-            Region::Block(node) => self.successors(*node).next().is_none(),
-            Region::Empty
-            | Region::Continue(_)
-            | Region::Loop(_)
-            | Region::Switch(_)
-            | Region::Try(_) => false,
-            Region::Seq(parts) => parts
-                .last()
-                .is_some_and(|last| self.leaves_the_sequence(last)),
-            Region::If(inner) => match &inner.else_branch {
-                Some(other) => {
-                    self.leaves_the_sequence(&inner.then_branch) && self.leaves_the_sequence(other)
-                }
-                None => false,
-            },
+        // Every end of the region leaves, as in [`Self::leaves`], a
+        // `continue` not counted.
+        let mut ends = vec![region];
+        while let Some(end) = ends.pop() {
+            match end {
+                Region::Break(_) | Region::Goto(_) | Region::SwitchBreak(_) => {}
+                Region::Block(node) if self.successors(*node).next().is_none() => {}
+                Region::Seq(parts) => match parts.last() {
+                    Some(last) => ends.push(last),
+                    None => return false,
+                },
+                Region::If(inner) => match &inner.else_branch {
+                    Some(other) => ends.extend([&inner.then_branch, other]),
+                    None => return false,
+                },
+                Region::Empty
+                | Region::Block(_)
+                | Region::Continue(_)
+                | Region::Loop(_)
+                | Region::Switch(_)
+                | Region::Try(_) => return false,
+            }
         }
+        true
     }
 
     /// Returns where control goes on from `node`: the block a block standing
@@ -248,10 +298,10 @@ where
         if !self.condition_only.contains(header) && !self.condition_expressible.contains(header) {
             return None;
         }
-        let arms = self.arms(header);
-        if arms.len() != 2 {
+        if !self.tests_two_ways(header) {
             return None;
         }
+        let arms = self.arms(header);
         arms.iter()
             .find(|(target, _)| !inside(*target))
             .map(|(target, _)| *target)

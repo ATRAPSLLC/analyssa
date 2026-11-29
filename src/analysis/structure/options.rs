@@ -4,10 +4,15 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    analysis::structure::{
-        BlockSet, CaseTest, HandlerFilter, ProtectedHandler, ProtectedHandlerKind, ProtectedRegion,
+    analysis::{
+        budget::WorkBudget,
+        structure::{
+            BlockSet, CaseTest, HandlerFilter, ProtectedHandler, ProtectedHandlerKind,
+            ProtectedRegion,
+        },
     },
     graph::NodeId,
+    interrupt::Probe,
 };
 
 /// Default nesting bound for a recovered tree; see [`StructureOptions::max_depth`].
@@ -123,6 +128,20 @@ pub struct StructureOptions<'a> {
     /// [`StructureMetrics::depth_limited`](crate::analysis::structure::StructureMetrics::depth_limited).
     pub max_depth: usize,
 
+    /// How much work the recovery may do:
+    /// [`Budget::StructureRecoveries`](crate::analysis::budget::Budget::StructureRecoveries)
+    /// bounds how many whole recoveries its search makes. Its exhaustion keeps
+    /// the best recovery made, which is as total as any
+    /// ([`StructureMetrics::exhausted`](crate::analysis::structure::StructureMetrics::exhausted)).
+    pub budget: WorkBudget,
+
+    /// What the recovery asks, before each whole recovery its search makes,
+    /// whether it must stop. Stopped, it returns the best recovery made so
+    /// far, which is as total as any, and says it stopped
+    /// ([`StructureMetrics::interrupted`](crate::analysis::structure::StructureMetrics::interrupted)):
+    /// the caller discards it with the run the interrupt stopped.
+    pub interrupt: Probe<'a>,
+
     /// The two-way blocks whose successors' order says only which way their
     /// condition reads: a conditional branch, whose first successor is the
     /// arm taken where the condition holds, never a two-case jump table,
@@ -232,6 +251,8 @@ impl<'a> StructureOptions<'a> {
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
             statements: Vec::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         }
     }
 }
