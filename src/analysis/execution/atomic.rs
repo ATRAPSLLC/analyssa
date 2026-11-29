@@ -812,7 +812,10 @@ impl<'a> Atomics<'a> {
         )
     }
 
-    /// Decides a relation through the shared comparison semantics.
+    /// Decides a relation through the shared comparison semantics: `<=` as
+    /// `<` or `==`, `>=` as `>` or `==`, which a float with a NaN answers as
+    /// IEEE 754 does (no ordered relation holds, every unordered one does);
+    /// `!=` as the negation of `==`.
     fn relation<T: Target>(
         &self,
         cmp: CmpKind,
@@ -821,46 +824,57 @@ impl<'a> Atomics<'a> {
         right: &Value<T>,
         layout: TypeLayout,
     ) -> Option<bool> {
-        let op = match cmp {
-            CmpKind::Eq | CmpKind::Ne => SsaOp::Ceq {
-                dest: RESULT,
-                left: LEFT,
-                right: RIGHT,
-                signaling: false,
-            },
-            CmpKind::Lt | CmpKind::Ge => SsaOp::Clt {
-                dest: RESULT,
-                left: LEFT,
-                right: RIGHT,
-                unsigned,
-                signaling: false,
-            },
-            CmpKind::Gt | CmpKind::Le => SsaOp::Cgt {
-                dest: RESULT,
-                left: LEFT,
-                right: RIGHT,
-                unsigned,
-                signaling: false,
-            },
+        let compare = |op: SsaOp<T>| {
+            self.scalar
+                .evaluate_with_operand_layouts(
+                    &op,
+                    Destination::default(),
+                    |id| {
+                        if id == LEFT {
+                            left.clone()
+                        } else {
+                            right.clone()
+                        }
+                    },
+                    |_| OperandLayout::from_type_layout(layout),
+                )
+                .constant()?
+                .as_bool()
         };
-        let compared = self.scalar.evaluate_with_operand_layouts(
-            &op,
-            Destination::default(),
-            |id| {
-                if id == LEFT {
-                    left.clone()
-                } else {
-                    right.clone()
-                }
-            },
-            |_| OperandLayout::from_type_layout(layout),
-        );
-        let result = compared.constant()?.as_bool()?;
-        Some(if matches!(cmp, CmpKind::Ne | CmpKind::Ge | CmpKind::Le) {
-            !result
-        } else {
-            result
-        })
+        let equal = || {
+            compare(SsaOp::Ceq {
+                dest: RESULT,
+                left: LEFT,
+                right: RIGHT,
+                signaling: false,
+            })
+        };
+        let less = || {
+            compare(SsaOp::Clt {
+                dest: RESULT,
+                left: LEFT,
+                right: RIGHT,
+                unsigned,
+                signaling: false,
+            })
+        };
+        let greater = || {
+            compare(SsaOp::Cgt {
+                dest: RESULT,
+                left: LEFT,
+                right: RIGHT,
+                unsigned,
+                signaling: false,
+            })
+        };
+        match cmp {
+            CmpKind::Eq => equal(),
+            CmpKind::Ne => equal().map(|equal| !equal),
+            CmpKind::Lt => less(),
+            CmpKind::Gt => greater(),
+            CmpKind::Le => Some(less()? || equal()?),
+            CmpKind::Ge => Some(greater()? || equal()?),
+        }
     }
 
     /// Evaluates subtraction conditions through shared arithmetic, overflow and comparisons.

@@ -13,7 +13,10 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use crate::analysis::execution::value::{Address, Root};
+use crate::analysis::execution::{
+    renaming::{Rename, Renaming},
+    value::{Address, Root},
+};
 
 /// Which way an access moves bytes: out of memory, or into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,6 +71,20 @@ impl Hash for Through {
 /// its store starts at, with the store's width.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Formed(BTreeMap<(Root, i64), (usize, Address)>);
+
+impl Rename for Through {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { reads, writes } = self;
+        reads.rename(renaming);
+        writes.rename(renaming);
+    }
+}
+
+impl Rename for Formed {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        self.0.rename(renaming);
+    }
+}
 
 impl Formed {
     /// The widest store a pointer takes, which bounds how far before a

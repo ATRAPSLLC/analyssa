@@ -112,15 +112,21 @@ impl CallLimits {
                 return unknown();
             };
             let bytes = match extent {
-                PointeeExtent::Bytes(bytes) => Some(bytes),
-                PointeeExtent::InArgument(index) => {
+                PointeeExtent::Bytes(bytes) | PointeeExtent::Object { bytes } => Some(bytes),
+                PointeeExtent::InArgument {
+                    index,
+                    element_bytes,
+                } => {
                     let Some(value) = usize::try_from(index)
                         .ok()
                         .and_then(|index| arguments.get(index))
                     else {
                         return unknown();
                     };
-                    value.constant().and_then(ConstValue::as_u64)
+                    value
+                        .constant()
+                        .and_then(ConstValue::as_u64)
+                        .and_then(|count| count.checked_mul(u64::from(element_bytes)))
                 }
                 PointeeExtent::Unbounded => None,
             };

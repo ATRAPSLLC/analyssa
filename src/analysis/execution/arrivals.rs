@@ -9,15 +9,17 @@
 //! and are not joined.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     hash::{Hash, Hasher},
     mem,
+    sync::Arc,
 };
 
 use rustc_hash::FxHasher;
 
 use crate::{
     analysis::execution::{
+        access::Numbers,
         frame::{CallScope, Position},
         refine::Facts,
         returning::ReturnBinding,
@@ -93,8 +95,23 @@ impl<T: Target> Bucket<T> {
             Self::One(first) => BTreeMap::from([(0, first)]),
             Self::Many(entries) => entries,
         };
-        entries.insert(entries.len(), entry);
+        // After the last ordinal held: a removal leaves gaps, never reused.
+        let ordinal = entries
+            .last_key_value()
+            .map_or(0, |(ordinal, _)| ordinal.saturating_add(1));
+        entries.insert(ordinal, entry);
         *self = Self::Many(entries);
+    }
+
+    /// Drops the records `drops` says to; `true` where none is left.
+    fn retain(&mut self, mut drops: impl FnMut(&Stand) -> bool) -> bool {
+        match self {
+            Self::One(entry) => drops(&entry.0),
+            Self::Many(entries) => {
+                entries.retain(|_, entry| !drops(&entry.0));
+                entries.is_empty()
+            }
+        }
     }
 
     /// Visits exact keys without hiding scans behind a filtered iterator.
@@ -141,12 +158,15 @@ impl<T: Target> Bucket<T> {
 struct StandMap<T: Target> {
     /// Each bucket retains exact position keys, including colliding fingerprints.
     buckets: BTreeMap<u64, Bucket<T>>,
+    /// The fingerprints of the records whose innermost activation is each.
+    activations: BTreeMap<u32, BTreeSet<u64>>,
 }
 
 impl<T: Target> Default for StandMap<T> {
     fn default() -> Self {
         Self {
             buckets: BTreeMap::new(),
+            activations: BTreeMap::new(),
         }
     }
 }
@@ -155,6 +175,36 @@ impl<T: Target> StandMap<T> {
     /// Clears all retained records.
     fn clear(&mut self) {
         self.buckets.clear();
+        self.activations.clear();
+    }
+
+    /// Drops every record standing innermost in an activation `held` says no
+    /// path holds any more.
+    fn release(&mut self, held: impl Fn(u32) -> bool) {
+        let gone: Vec<u32> = self
+            .activations
+            .keys()
+            .copied()
+            .filter(|activation| !held(*activation))
+            .collect();
+        for activation in gone {
+            let Some(fingerprints) = self.activations.remove(&activation) else {
+                continue;
+            };
+            for fingerprint in fingerprints {
+                let Some(bucket) = self.buckets.get_mut(&fingerprint) else {
+                    continue;
+                };
+                let emptied = bucket.retain(|stand| {
+                    stand
+                        .last()
+                        .is_some_and(|standing| standing.activation == activation)
+                });
+                if emptied {
+                    self.buckets.remove(&fingerprint);
+                }
+            }
+        }
     }
 
     /// Finds the exact position, resolving fingerprint collisions by frame identity.
@@ -171,6 +221,12 @@ impl<T: Target> StandMap<T> {
     /// Installs a record without moving prior execution states.
     fn insert(&mut self, key: Stand, record: Arrival<T>) {
         let fingerprint = key.fingerprint;
+        if let Some(standing) = key.last() {
+            self.activations
+                .entry(standing.activation)
+                .or_default()
+                .insert(fingerprint);
+        }
         let entry = Box::new((key, record));
         match self.buckets.entry(fingerprint) {
             Entry::Vacant(bucket) => {
@@ -209,6 +265,62 @@ pub struct Path<T: Target> {
     pub state: State<T>,
     /// How it got there.
     pub trace: Trace,
+    /// The states it came back round with, watched for one it held before.
+    pub recurrence: Recurrence<T>,
+}
+
+/// The states a path comes back round with, watched for one it held before.
+///
+/// What a path does next is decided by its state alone, so a path that comes
+/// back round with a state it held before does again what it did since then,
+/// and never ends. Each time it comes back round, its state is compared with
+/// one it held earlier, the mark; when as many returns have passed as the
+/// mark's span without meeting it, the state becomes the new mark and the
+/// span doubles (Brent's cycle finding). A cycle of any length is met within
+/// a bounded number of returns after it begins, and a run of `n` returns
+/// takes about `log2 n` marks.
+#[derive(Debug, Clone)]
+pub struct Recurrence<T: Target> {
+    /// The state held at the mark, shared with the copies of this path.
+    mark: Option<Arc<State<T>>>,
+    /// Returns since the mark was taken.
+    since: u64,
+    /// Returns after which the mark moves.
+    span: u64,
+}
+
+impl<T: Target> Default for Recurrence<T> {
+    fn default() -> Self {
+        Self {
+            mark: None,
+            since: 0,
+            span: 1,
+        }
+    }
+}
+
+impl<T: Target> Recurrence<T> {
+    /// Whether `state`, a state the path comes back round with, is the one
+    /// it held at the mark. A state that is not counts as one more return,
+    /// and becomes the mark once the span has passed.
+    pub fn returns(&mut self, state: &State<T>) -> bool {
+        if self.mark.as_deref().is_some_and(|mark| {
+            mark.depth() == state.depth()
+                && mark.frames().iter().zip(state.frames()).all(|(held, now)| {
+                    held.body() == now.body() && held.position() == now.position()
+                })
+                && state.recurs_as(mark)
+        }) {
+            return true;
+        }
+        self.since = self.since.saturating_add(1);
+        if self.since >= self.span {
+            self.mark = Some(Arc::new(state.clone()));
+            self.span = self.span.saturating_mul(2);
+            self.since = 0;
+        }
+        false
+    }
 }
 
 impl<T: Target> Path<T> {
@@ -286,6 +398,22 @@ impl<T: Target> Arrivals<T> {
         self.records.clear();
     }
 
+    /// Drops the arrivals in every activation `held` says no path can stand
+    /// in again: one no path holds, and that no path can still enter, its
+    /// number being below every number a path will give its next activation.
+    /// Each path numbers its activations itself, so two paths forked before a
+    /// call enter the callee under one number, and the second stands where
+    /// the first stood after the first returned.
+    pub fn release(&mut self, held: impl Fn(u32) -> bool) {
+        self.records.release(held);
+    }
+
+    /// How many arrivals are kept.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
     /// Returns the total number of state snapshots created for arrivals.
     pub const fn snapshots(&self) -> usize {
         self.snapshots
@@ -293,8 +421,14 @@ impl<T: Target> Arrivals<T> {
 
     /// Admits `path`, which has just arrived where it stands: returns the path
     /// to run on from here, or `None` when what it could do has already been
-    /// explored.
-    pub fn admit(&mut self, path: Path<T>, live: Live<'_>) -> Option<Path<T>> {
+    /// explored. A path whose state cannot join the one recorded there
+    /// ([`State::join`], as the program's `numbers` lie) runs on apart.
+    pub fn admit(
+        &mut self,
+        path: Path<T>,
+        live: Live<'_>,
+        numbers: Numbers<'_>,
+    ) -> Option<Path<T>> {
         let stand = path.stand(live);
         let Some(record) = self.records.get_mut(&stand) else {
             let copied = path.clone();
@@ -318,7 +452,7 @@ impl<T: Target> Arrivals<T> {
             return Some(path);
         }
 
-        let Some(joined) = record.state.join(&path.state) else {
+        let Some(joined) = record.state.join(&path.state, numbers) else {
             return Some(path);
         };
         if joined == record.state {
@@ -342,6 +476,7 @@ impl<T: Target> Arrivals<T> {
         Some(Path {
             state: joined,
             trace,
+            recurrence: Recurrence::default(),
         })
     }
 }
@@ -352,11 +487,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::execution::{frame::Frame, value::Value},
-        ir::{function::SsaFunction, value::ConstValue, variable::SsaVarId},
+        analysis::{
+            context::AnalysisContext,
+            execution::{frame::Frame, value::Value},
+        },
+        ir::{function::SsaFunction, integer::IntegerBits, value::ConstValue, variable::SsaVarId},
         pointer::PointerSize,
-        testing::MockTarget,
+        testing::{MACHINE, MockTarget},
     };
+
+    /// A program with no image and no numbers reserved.
+    const PLAIN: AnalysisContext<'static> = AnalysisContext::new(MACHINE);
 
     /// Every value is read everywhere.
     fn every(_: usize, _: usize, _: SsaVarId) -> bool {
@@ -374,7 +515,84 @@ mod tests {
         });
         let mut state = State::new(frame);
         state.define(SsaVarId::from_index(0), Value::Const(ConstValue::I32(held)));
-        Path { state, trace }
+        Path {
+            state,
+            trace,
+            recurrence: Recurrence::default(),
+        }
+    }
+
+    /// A path at `block`, from block 0, in `activation`.
+    fn standing_in(activation: u32, block: usize, trace: Trace) -> Path<MockTarget> {
+        let ssa = SsaFunction::<MockTarget>::new(0, 0);
+        let mut frame = Frame::enter(&ssa, 0, activation, 0, vec![], PointerSize::Bit64);
+        frame.move_to(Position {
+            block,
+            previous: Some(0),
+            next: 0,
+        });
+        Path {
+            state: State::new(frame),
+            trace,
+            recurrence: Recurrence::default(),
+        }
+    }
+
+    /// **The arrivals in an activation no path holds any more are let go.**
+    /// Records in activations 1 and 2 are kept while both are held; once
+    /// only 2 is, 1's go and 2's stay; once neither is, none is kept. A path
+    /// arriving again where a dropped record stood starts a record anew.
+    #[test]
+    fn arrivals_go_with_their_activation() {
+        let mut arrivals = Arrivals::default();
+        for (activation, block) in [(1, 1), (1, 2), (2, 1)] {
+            assert!(
+                arrivals
+                    .admit(
+                        standing_in(activation, block, forked(block)),
+                        &every,
+                        Numbers::new(&PLAIN)
+                    )
+                    .is_some()
+            );
+        }
+        assert_eq!(arrivals.len(), 3);
+        arrivals.release(|activation| activation == 1 || activation == 2);
+        assert_eq!(arrivals.len(), 3);
+        arrivals.release(|activation| activation == 2);
+        assert_eq!(arrivals.len(), 1);
+        arrivals.release(|_| false);
+        assert_eq!(arrivals.len(), 0);
+        assert!(arrivals.records.is_empty());
+        assert!(
+            arrivals
+                .admit(standing_in(1, 1, forked(4)), &every, Numbers::new(&PLAIN))
+                .is_some()
+        );
+        assert_eq!(arrivals.len(), 1);
+    }
+
+    /// Records sharing a fingerprint keep their own ordinals across a
+    /// removal: a record inserted after one is dropped replaces none.
+    #[test]
+    fn a_bucket_keeps_every_record_across_a_removal() {
+        let entry = |activation, block| {
+            let path = standing_in(activation, block, Trace::new());
+            Box::new((
+                path.stand(&every),
+                Arrival {
+                    lineage: path.trace.lineage(),
+                    state: path.state,
+                    trace: path.trace,
+                    generation: 0,
+                },
+            ))
+        };
+        let mut bucket = Bucket::One(entry(1, 1));
+        bucket.insert(entry(2, 1));
+        assert!(!bucket.retain(|stand| stand.last().is_some_and(|last| last.activation == 1)));
+        bucket.insert(entry(3, 1));
+        assert_eq!(bucket.len(), 2);
     }
 
     fn forked(successor: usize) -> Trace {
@@ -387,29 +605,60 @@ mod tests {
     #[test]
     fn an_iteration_runs_on() {
         let mut arrivals = Arrivals::default();
-        assert!(arrivals.admit(path(0, Trace::new()), &every).is_some());
-        assert!(arrivals.admit(path(1, Trace::new()), &every).is_some());
-        assert!(arrivals.admit(path(2, Trace::new()), &every).is_some());
+        assert!(
+            arrivals
+                .admit(path(0, Trace::new()), &every, Numbers::new(&PLAIN))
+                .is_some()
+        );
+        assert!(
+            arrivals
+                .admit(path(1, Trace::new()), &every, Numbers::new(&PLAIN))
+                .is_some()
+        );
+        assert!(
+            arrivals
+                .admit(path(2, Trace::new()), &every, Numbers::new(&PLAIN))
+                .is_some()
+        );
     }
 
-    /// An alternative is joined in; one the record already covers stops.
+    /// An alternative is joined in, keeping the bits both hold; one the
+    /// record already covers stops, and one it does not runs on.
     #[test]
     fn alternatives_join_and_stop_once_covered() {
         let mut arrivals = Arrivals::default();
-        arrivals.admit(path(0, forked(1)), &every);
+        arrivals.admit(path(0, forked(1)), &every, Numbers::new(&PLAIN));
         let joined = arrivals
-            .admit(path(1, forked(2)), &every)
+            .admit(path(1, forked(2)), &every, Numbers::new(&PLAIN))
             .unwrap_or_else(|| process::abort());
-        assert_eq!(joined.state.value(SsaVarId::from_index(0)), Value::Unknown);
-        assert!(arrivals.admit(path(5, forked(3)), &every).is_none());
+        assert_eq!(
+            joined.state.value(SsaVarId::from_index(0)),
+            Value::numeric_integer(
+                IntegerBits::new(32, 0xffff_fffe, 0).unwrap_or_else(|| process::abort())
+            )
+        );
+        assert!(
+            arrivals
+                .admit(path(1, forked(3)), &every, Numbers::new(&PLAIN))
+                .is_none()
+        );
+        assert!(
+            arrivals
+                .admit(path(5, forked(4)), &every, Numbers::new(&PLAIN))
+                .is_some()
+        );
     }
 
     /// An alternative that agrees with the record adds nothing.
     #[test]
     fn an_agreeing_alternative_stops() {
         let mut arrivals = Arrivals::default();
-        arrivals.admit(path(4, forked(1)), &every);
-        assert!(arrivals.admit(path(4, forked(2)), &every).is_none());
+        arrivals.admit(path(4, forked(1)), &every, Numbers::new(&PLAIN));
+        assert!(
+            arrivals
+                .admit(path(4, forked(2)), &every, Numbers::new(&PLAIN))
+                .is_none()
+        );
     }
 
     /// Distinct selected call continuations keep separate arrivals after a tail transfer.
@@ -456,10 +705,14 @@ mod tests {
             candidate.state = State::new(frame);
             for state in &states {
                 assert_ne!(&candidate.state, state);
-                assert!(candidate.state.join(state).is_none());
+                assert!(candidate.state.join(state, Numbers::new(&PLAIN)).is_none());
             }
             states.push(candidate.state.clone());
-            assert!(arrivals.admit(candidate, &every).is_some());
+            assert!(
+                arrivals
+                    .admit(candidate, &every, Numbers::new(&PLAIN))
+                    .is_some()
+            );
         }
         assert_eq!(arrivals.records.len(), scopes.len());
     }
@@ -636,14 +889,22 @@ mod tests {
                 );
             }
             retained.push(candidate.clone());
-            assert!(arrivals.admit(candidate, &every).is_some());
+            assert!(
+                arrivals
+                    .admit(candidate, &every, Numbers::new(&PLAIN))
+                    .is_some()
+            );
         }
         assert_eq!(arrivals.records.len(), contracts.len());
         // Identical bindings still use ordinary covered-state admission. This
         // rejects a broken fix that simply disables joins for every new field.
         for (index, mut candidate) in retained.into_iter().enumerate() {
             candidate.trace = forked(index.saturating_add(10));
-            assert!(arrivals.admit(candidate, &every).is_none());
+            assert!(
+                arrivals
+                    .admit(candidate, &every, Numbers::new(&PLAIN))
+                    .is_none()
+            );
         }
         assert_eq!(arrivals.records.len(), contracts.len());
     }

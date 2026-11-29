@@ -11,7 +11,10 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::{analysis::execution::ModelCall, target::Target};
+use crate::{
+    analysis::execution::{ModelCall, StringUnit},
+    target::Target,
+};
 
 /// A call's arguments by position, as a set: bit `n` is argument `n`.
 /// Arguments past the sixty-fourth are never members.
@@ -74,9 +77,11 @@ pub struct DataWrites {
     /// data the program let escape, where any other unknown pointer may
     /// reach anything.
     pub typed: ArgumentSet,
-    /// The argument holding its `printf` format, where it takes one. The
-    /// arguments after it are written through only where the format names
-    /// a `%n` conversion, or where nobody knows the format.
+    /// The argument holding its `printf` format, a string of `char`s, where
+    /// it takes one. The arguments after it are written through only where
+    /// the format names a `%n` conversion, or where nobody knows the format.
+    /// A wide format (`wprintf`'s) is no format here: its routine states
+    /// none, and is written through as any other.
     pub format: Option<u8>,
     /// The argument holding the `va_list` the format's arguments come
     /// through (`vfprintf`), where they do not follow it. What a `%n` writes
@@ -91,19 +96,38 @@ pub struct DataWrites {
     /// [`LibraryModel::accounts_for_callback`]: crate::analysis::execution::LibraryModel::accounts_for_callback
     #[cfg_attr(feature = "serde", serde(default))]
     pub kept: ArgumentSet,
+    /// Whether it reaches memory only through its arguments and, of its own
+    /// state, sets only the runtime's error (`errno`): `read`, `getcwd`,
+    /// `stat`. It writes nothing else the program let escape and ends no
+    /// object; `fprintf` writes its stream's buffer and `fclose` ends it, so
+    /// neither is confined.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub confined: bool,
+    /// The pointers it may keep past the call, by argument, where its
+    /// producer states which: what it stores for a later call to reach
+    /// (`strtok`'s string, `setvbuf`'s buffer). `None` where nothing states
+    /// it, and it may keep any. A function it keeps ([`Self::kept`]) is kept
+    /// whatever this says.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub retained: Option<ArgumentSet>,
+    /// The argument its result points into, where it returns an address in
+    /// what it was handed (`stpcpy`'s end of the copy, `strtok_r`'s token).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub result_into: Option<u8>,
 }
 
 impl DataWrites {
     /// Forgets what the routine may have written: through each argument it
-    /// may write through ([`ModelCall::forget_through`]), and the data the
-    /// program let escape ([`ModelCall::forget_escaped_data`]). It may end
-    /// the lifetime of what it reaches, as `fclose` ends its stream's
-    /// buffers. Its result is unknown.
+    /// may write through ([`ModelCall::forget_through`]), and, unless it is
+    /// [confined](Self::confined), the data the program let escape
+    /// ([`ModelCall::forget_escaped_data`]) - where it may also end the
+    /// lifetime of what it reaches, as `fclose` ends its stream's buffers. Its
+    /// result is unknown.
     pub fn write<T: Target>(self, call: &mut ModelCall<'_, T>) {
         let variadic_written = self.format.is_none_or(|format| {
             let limit = call.access.string_limit();
             call.pointer(usize::from(format))
-                .and_then(|pointer| call.read_string(pointer, limit))
+                .and_then(|pointer| call.read_string(pointer, StringUnit::Byte, limit))
                 .is_none_or(|format| printf_writes(&format))
         });
         if variadic_written && self.format.is_some() && self.list.is_some() {
@@ -121,8 +145,10 @@ impl DataWrites {
             }
             call.forget_through(index, self.typed.contains(index));
         }
-        call.invalidate_lifetimes();
-        call.forget_escaped_data();
+        if !self.confined {
+            call.invalidate_lifetimes();
+            call.forget_escaped_data();
+        }
     }
 }
 

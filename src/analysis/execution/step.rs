@@ -41,7 +41,7 @@ use crate::{
             provenance::{Provenance, Served},
             scalar::Scalar,
             state::State,
-            trace::Trace,
+            trace::{StoredValue, Trace},
             types::{OperationLayout, TypeLayouts},
             value::{Address, Root, Value},
             vectorreads::VectorReads,
@@ -362,7 +362,9 @@ impl<'a, T: Target> Stepper<'a, T> {
         down: bool,
     ) -> Value<T> {
         match self.walked(elements, element_bytes, down) {
-            Some(delta) => self.scalar.pointer_add(pointer, None, 1, delta),
+            Some(delta) => self
+                .scalar
+                .pointer_add(pointer, None, 1, delta, self.access.ptr_size()),
             None => Value::Unknown,
         }
     }
@@ -849,10 +851,13 @@ impl<'a, T: Target> Stepper<'a, T> {
             if self.layouts.is_some_and(TypeLayouts::is_unsupported) {
                 break Stop::UnsupportedType;
             }
-            if let Some(access) = state.memory().fault() {
-                state
-                    .memory()
-                    .record(FindingKind::ReadOnlyWrite, Some(access), None);
+            if let Some((reason, address, len)) = state.memory().fault() {
+                let kind = if reason == MemoryRefusal::Unmapped {
+                    FindingKind::UnmappedWrite
+                } else {
+                    FindingKind::ReadOnlyWrite
+                };
+                state.memory().record(kind, Some((address, len)), None);
                 if let (Some(raises), Some(before)) = (self.raises, before_store) {
                     raises.borrow_mut().push(before);
                 }
@@ -1364,11 +1369,9 @@ impl<'a, T: Target> Stepper<'a, T> {
         let Some(ty) = T::value_type_from_ref(ty) else {
             let pointer = state.value(destination);
             if self.access.has_write_guard()
-                && !self.access.admit_unresolved_write(
-                    state.memory_mut(),
-                    self.access.address_of(&pointer, space),
-                    None,
-                )
+                && !self
+                    .access
+                    .admit_unplaced(state.memory_mut(), &pointer, space, None)
             {
                 return Err(state
                     .memory()
@@ -1385,11 +1388,9 @@ impl<'a, T: Target> Stepper<'a, T> {
         else {
             let pointer = state.value(destination);
             if self.access.has_write_guard()
-                && !self.access.admit_unresolved_write(
-                    state.memory_mut(),
-                    self.access.address_of(&pointer, space),
-                    None,
-                )
+                && !self
+                    .access
+                    .admit_unplaced(state.memory_mut(), &pointer, space, None)
             {
                 return Err(state
                     .memory()
@@ -1501,11 +1502,10 @@ impl<'a, T: Target> Stepper<'a, T> {
         let value = state.value(size);
         let Some(constant) = value.constant() else {
             let pointer = state.value(dest);
-            if !self.access.admit_unresolved_write(
-                state.memory_mut(),
-                self.access.address_of(&pointer, None),
-                None,
-            ) {
+            if !self
+                .access
+                .admit_unplaced(state.memory_mut(), &pointer, None, None)
+            {
                 return Err(state
                     .memory()
                     .refusal()
@@ -1995,14 +1995,29 @@ impl<'a, T: Target> Stepper<'a, T> {
                 access: space,
             } => {
                 let (pointer, stored) = (state.value(*addr), state.value(*value));
-                self.record(
-                    state,
-                    trace,
-                    self.access
-                        .footprint(&pointer, value_type, space.address_space),
-                    None,
-                    *space,
-                );
+                let footprint = self
+                    .access
+                    .footprint(&pointer, value_type, space.address_space);
+                // A scalar store writes one value whole: an integer, an
+                // address or a floating-point number, which a rewrite writes
+                // back as the one value it was. A vector's lanes are bytes.
+                let whole = footprint
+                    .filter(|_| matches!(op, SsaOp::StoreIndirect { .. }))
+                    .zip(self.access.type_layout::<T>(value_type))
+                    .filter(|(_, layout)| {
+                        layout.is_integer() || layout.is_pointer() || layout.is_floating()
+                    })
+                    .and_then(|((_, len), layout)| {
+                        Some(StoredValue {
+                            bytes: u32::try_from(len).ok()?,
+                            float: if layout.is_floating() {
+                                Some(layout.float_format()?)
+                            } else {
+                                None
+                            },
+                        })
+                    });
+                self.record(state, trace, footprint, None, whole, *space);
                 self.access.store(
                     state.memory_mut(),
                     &pointer,
@@ -2040,6 +2055,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                         self.access.block_footprint(&pointer, &size)
                     },
                     Some(storage.map_or(0, |view| view.bytes())),
+                    None,
                     *space,
                 );
                 self.access.fill_storage(
@@ -2086,6 +2102,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                         trace,
                         destination,
                         Some(*element_bytes as usize),
+                        None,
                         *dest_space,
                     );
                 } else {
@@ -2277,7 +2294,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                     .access
                     .copy(state.memory_mut(), &pointer, &source, &size, buffered)
                 {
-                    self.record(state, trace, destination, Some(1), *dest_space);
+                    self.record(state, trace, destination, Some(1), None, *dest_space);
                 } else {
                     trace.taint();
                 }
@@ -2489,6 +2506,7 @@ impl<'a, T: Target> Stepper<'a, T> {
         trace: &mut Trace,
         footprint: Option<(Address, usize)>,
         element_bytes: Option<usize>,
+        stored: Option<StoredValue>,
         access: AccessQualifiers,
     ) {
         match footprint {
@@ -2504,7 +2522,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                 {
                     trace.taint();
                 }
-                self.access.record_write(state, trace, address, len);
+                self.access.record_write(state, trace, address, len, stored);
             }
             None => trace.taint(),
         }
@@ -2895,8 +2913,8 @@ mod tests {
         assert!(visit.clean);
         assert!(
             visit
-                .written
-                .contains(&Address::new(Root::Stack, -8, PointerSize::Bit64))
+                .written()
+                .contains(Address::new(Root::Stack, -8, PointerSize::Bit64))
         );
     }
 
@@ -3100,7 +3118,7 @@ mod tests {
             assert_eq!(stop, Stop::Terminator);
             let visit = trace.loops().first().unwrap_or_else(|| abort(()));
             assert!(visit.clean, "reverse={reverse}");
-            assert_eq!(visit.written.len(), 1);
+            assert_eq!(visit.written_bytes(), 1);
         }
     }
 
@@ -3189,7 +3207,7 @@ mod tests {
                     )));
                     let visit = trace.loops().first().unwrap_or_else(|| abort(()));
                     assert!(visit.clean);
-                    assert_eq!(visit.written.len(), 1);
+                    assert_eq!(visit.written_bytes(), 1);
                 }
             }
         }

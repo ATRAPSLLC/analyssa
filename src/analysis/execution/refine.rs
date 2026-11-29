@@ -21,9 +21,12 @@ use std::cell::OnceCell;
 use crate::{
     analysis::{
         SsaCfg,
+        budget::Unfinished,
         consts::{Machine, OperandLayout},
+        context::AnalysisContext,
         dataflow::{AnalysisResults, DataFlowSolver, LiveVariables, LivenessResult},
         execution::{
+            renaming::{Rename, Renaming},
             state::State,
             types::TypeLayouts,
             value::{Root, Value},
@@ -125,6 +128,13 @@ pub struct Refined<T: Target> {
     facts: Facts,
 }
 
+impl<T: Target> Rename for Refined<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { value, facts: _ } = self;
+        value.rename(renaming);
+    }
+}
+
 impl<T: Target> Refined<T> {
     /// What the value is read as.
     pub const fn value(&self) -> &Value<T> {
@@ -144,8 +154,9 @@ pub struct Conditions<T: Target> {
     /// The function's definitions, which a question and an equality are read
     /// through.
     definitions: OnceCell<Definitions<T>>,
-    /// The values live on entry to each of its blocks.
-    live: OnceCell<AnalysisResults<LivenessResult>>,
+    /// The values live on entry to each of its blocks, or why liveness gave
+    /// no answer.
+    live: OnceCell<Result<AnalysisResults<LivenessResult>, Unfinished>>,
 }
 
 impl<T: Target> Default for Conditions<T> {
@@ -164,14 +175,27 @@ impl<T: Target> Conditions<T> {
     }
 
     /// Whether `value` may be read at or after the entry to `block` of `ssa`,
-    /// the function these conditions are of; every value is, where the
-    /// block is outside it.
-    pub fn live_in(&self, ssa: &SsaFunction<T>, block: usize, value: SsaVarId) -> bool {
+    /// the function these conditions are of, liveness solved in `context`;
+    /// every value is, where the block is outside it, and where liveness gave
+    /// no answer.
+    pub fn live_in(
+        &self,
+        ssa: &SsaFunction<T>,
+        block: usize,
+        value: SsaVarId,
+        context: &AnalysisContext<'_>,
+    ) -> bool {
         self.live
             .get_or_init(|| {
-                DataFlowSolver::new(LiveVariables::new(ssa)).solve(ssa, &SsaCfg::from_ssa(ssa))
+                DataFlowSolver::new(LiveVariables::new(ssa)).solve(
+                    ssa,
+                    &SsaCfg::from_ssa(ssa),
+                    context,
+                )
             })
-            .in_state(block)
+            .as_ref()
+            .ok()
+            .and_then(|live| live.in_state(block))
             .is_none_or(|live| live.is_live(value))
     }
 }
@@ -190,9 +214,6 @@ pub struct Taken<'a, T: Target> {
 }
 
 impl<'a, T: Target> Taken<'a, T> {
-    /// How many definitions a branch's truth value is read back through.
-    const DEPTH: usize = 16;
-
     /// The sides of `ssa`'s forks, read through `definitions` at `layouts`.
     pub const fn new(
         ssa: &'a SsaFunction<T>,
@@ -262,7 +283,7 @@ impl<'a, T: Target> Taken<'a, T> {
     /// already holds the other.
     fn truth(&self, condition: SsaVarId, taken: bool, state: &mut State<T>) -> bool {
         let (mut current, mut holds) = (condition, taken);
-        for _ in 0..Self::DEPTH {
+        for _ in 0..self.definitions.values() {
             if !matches!(self.layouts.operand(current), OperandLayout::Boolean) {
                 return true;
             }
@@ -366,7 +387,7 @@ impl<'a, T: Target> Taken<'a, T> {
             Value::Addr(address) if address.root() == Root::Number => {
                 IntegerBits::constant(width, u128::from(address.offset().cast_unsigned()))
             }
-            Value::Addr(_) | Value::StackDerived | Value::Unknown => None,
+            Value::Addr(_) | Value::Within { .. } | Value::StackDerived | Value::Unknown => None,
         }
     }
 
@@ -483,7 +504,7 @@ impl<'a, T: Target> Taken<'a, T> {
             });
         let read = match whole {
             Some(constant) => Value::Const(constant),
-            None if !pointer && !bits.is_unknown() => Value::partial_integer(bits, stack_derived),
+            None if !pointer && !bits.is_unknown() => Value::integer_like(bits, &defined),
             None => defined,
         };
         state.refine(

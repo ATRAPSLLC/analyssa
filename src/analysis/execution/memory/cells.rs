@@ -11,7 +11,11 @@ use std::{
     sync::Arc,
 };
 
-use crate::analysis::execution::{memory::Cell, value::Root};
+use crate::analysis::execution::{
+    memory::Cell,
+    renaming::{Rename, Renaming},
+    value::Root,
+};
 
 /// An ordered memory coordinate.
 type Key = (Root, i64);
@@ -32,6 +36,13 @@ pub struct Cells {
     pages: Option<Arc<Pages>>,
     /// Populated cells, independently of page occupancy.
     len: usize,
+}
+
+impl Rename for Cells {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { pages, len: _ } = self;
+        pages.rename(renaming);
+    }
 }
 
 impl Cells {

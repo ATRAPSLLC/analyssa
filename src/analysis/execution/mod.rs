@@ -47,6 +47,7 @@ mod observation;
 mod provenance;
 mod refine;
 mod register;
+mod renaming;
 mod returning;
 mod scalar;
 mod shape;
@@ -65,7 +66,8 @@ pub use self::{
     alignment::{RealignedExtent, StackCongruence},
     allocation::{
         AllocatedProtection, Allocation, AllocationFlags, Condition, Conditions, Deallocation,
-        Delivery, Duplication, FreeResult, Operand, Pages, Reallocation, Test,
+        Delivery, Duplication, FreeResult, LengthPrefix, Limit, NullSource, Operand, Pages,
+        Reallocation, Test,
     },
     arguments::ArgumentBindings,
     bank::{MachineEffects, MachineOutput, Placement},
@@ -83,22 +85,22 @@ pub use self::{
         ArgumentBytes, ByteBound, CallFacts, CallObservation, CallTargets, CodeTransfer,
         CodeTransferKind, Completion, ExecutionUsage, ExtentSource, LoopEffect, ObjectKind,
         ObservationSizeRefusal, ReadFootprint, ReplacementProof, StaticFacts, StorageObject,
-        UseBound, WrittenRanges,
+        TransferOrder, UseBound, WholeValue, WrittenRanges,
     },
     findings::{
         Decision, Decisions, Ending, Finding, FindingKind, Findings, FoundObject, ReleaseFault,
         Witness,
     },
     host::{
-        CallModel, CallSite, CallStack, ExecutionHost, LibraryModel, ModelControl, ModelValue,
-        ObjectExtents, ParameterBindings, ProtectionResult,
+        CallModel, CallSite, CallStack, ExecutionHost, KernelError, LibraryModel, ModelControl,
+        ModelValue, ObjectExtents, ParameterBindings, ProtectionResult, RoutineFacts,
     },
     inputs::CallValues,
     integer::PartialInteger,
     marks::{Marks, UnwrittenUseKind},
     memory::{
         Allocator, AllocatorFamily, BlockSize, FreeOutcome, ImageWrite, Lifetime, MemoryRefusal,
-        StringScan, Through, Transfer, WriteSite,
+        StringScan, StringUnit, Through, Transfer, WriteSite,
     },
     provenance::Pointer,
     returning::ReturnBinding,
@@ -106,12 +108,11 @@ pub use self::{
     value::{Address, Root, Value},
     writeguard::{
         InstructionPermissions, InstructionSourceId, InstructionSources, MemoryWriteGuard,
-        ProtectionEncoding,
+        ProtectionEncoding, WritePath,
     },
 };
 use crate::{
     analysis::{
-        budget::{Budget, Exhaustion},
         context::AnalysisContext,
         execution::{
             access::Access, explore::Explorer, inputs::InputIndex, observation::CallSelection,
@@ -293,9 +294,9 @@ impl<'a, T: Target> StaticExecution<'a, T> {
 ///
 /// The executor owns configured call and data limits. Every byte a memory
 /// operation reads, writes or inspects costs one step of
-/// [`Budget::ExecutionSteps`], as the loop the model stands for would, charged
-/// when the model returns: a model that copies a buffer costs what copying it
-/// a byte at a time does. Incomplete executions withhold every fact,
+/// [`Budget::ExecutionSteps`](crate::analysis::budget::Budget::ExecutionSteps),
+/// as the loop the model stands for would, charged when the model returns: a
+/// model that copies a buffer costs what copying it a byte at a time does. Incomplete executions withhold every fact,
 /// including modeled results.
 pub struct ModelCall<'a, T: Target> {
     /// Ordinary arguments followed by separately keyed implicit values.
@@ -321,6 +322,8 @@ pub struct ModelCall<'a, T: Target> {
     work: usize,
     /// Whether the model read bytes no write had reached.
     read_unwritten: bool,
+    /// Whether this alternative is the call's failure, where the model says.
+    failed: Option<bool>,
 }
 
 impl<'a, T: Target> ModelCall<'a, T> {
@@ -343,6 +346,7 @@ impl<'a, T: Target> ModelCall<'a, T> {
             control: ModelControl::Return,
             work: 0,
             read_unwritten: false,
+            failed: None,
         }
     }
 
@@ -417,6 +421,19 @@ impl<'a, T: Target> ModelCall<'a, T> {
     #[must_use]
     pub const fn control(&self) -> ModelControl {
         self.control
+    }
+
+    /// States whether this alternative is the call's failure, which a
+    /// location a kernel reports failure in apart from the result holds
+    /// ([`Placement::Failure`]).
+    pub const fn set_failed(&mut self, failed: bool) {
+        self.failed = Some(failed);
+    }
+
+    /// Whether this alternative is the call's failure, where the model said.
+    #[must_use]
+    pub const fn failed(&self) -> Option<bool> {
+        self.failed
     }
 
     /// Establishes how this alternative transfers control.
@@ -529,8 +546,14 @@ impl<'a, T: Target> ModelCall<'a, T> {
     /// `pointer` points, in the target's byte order; unknown bytes where the
     /// order is not stated.
     pub fn write_count(&mut self, pointer: impl Into<Pointer>, value: u64) {
+        self.write_integer(pointer, value, self.ptr_size().bytes());
+    }
+
+    /// Writes the low `len` bytes of `value`, at most eight, where `pointer`
+    /// points, in the target's byte order; unknown bytes where the order is
+    /// not stated or `len` is wider.
+    pub fn write_integer(&mut self, pointer: impl Into<Pointer>, value: u64, len: usize) {
         let pointer = pointer.into();
-        let len = self.ptr_size().bytes();
         let Some(order) = self.access.byte_order() else {
             self.write_unknown(pointer, len);
             return;
@@ -590,20 +613,28 @@ impl<'a, T: Target> ModelCall<'a, T> {
         Some(run)
     }
 
-    /// Returns bytes before the first NUL when it occurs within `limit`.
+    /// Returns the bytes of a string's units before its terminator when it
+    /// occurs within `limit` units.
     ///
     /// The configured string bound further limits `limit`. Unknown data or a
     /// missing terminator return `None` and prevent loop replacement. Invalid
     /// object lifetimes or extents withhold the execution's facts.
     #[must_use]
-    pub fn read_string(&mut self, pointer: impl Into<Pointer>, limit: usize) -> Option<Vec<u8>> {
+    pub fn read_string(
+        &mut self,
+        pointer: impl Into<Pointer>,
+        unit: StringUnit,
+        limit: usize,
+    ) -> Option<Vec<u8>> {
         let pointer = pointer.into();
         let address = pointer.address();
         self.through(Through {
             reads: pointer.object(),
             writes: None,
         });
-        let scan = self.access.read_string(self.state.memory(), address, limit);
+        let scan = self
+            .access
+            .read_string(self.state.memory(), address, unit, limit);
         if let Ok(scan) = &scan {
             self.inspect(address, scan.inspected);
         }
@@ -614,7 +645,7 @@ impl<'a, T: Target> ModelCall<'a, T> {
             }) => {
                 self.charge(inspected);
                 if let Some(uses) = &self.trace.uses {
-                    uses.access(address, bytes.len().saturating_add(1));
+                    uses.access(address, bytes.len().saturating_add(unit.bytes()));
                 }
                 Some(bytes)
             }
@@ -637,7 +668,8 @@ impl<'a, T: Target> ModelCall<'a, T> {
         }
     }
 
-    /// Returns the number of bytes before a NUL found within `limit`.
+    /// Returns the number of units before a terminator found within `limit`
+    /// units.
     ///
     /// Uses the configured string bound and the same address and lifetime
     /// checks as [`Self::read_string`] while retaining no byte buffer. The
@@ -651,15 +683,23 @@ impl<'a, T: Target> ModelCall<'a, T> {
     /// allocating a copy of its contents.
     ///
     /// ```rust
-    /// use analyssa::{analysis::execution::ModelCall, target::Target};
+    /// use analyssa::{
+    ///     analysis::execution::{ModelCall, StringUnit},
+    ///     target::Target,
+    /// };
     ///
     /// fn argument_length<T: Target>(call: &mut ModelCall<'_, T>, limit: usize) -> Option<usize> {
     ///     let pointer = call.pointer(0)?;
-    ///     call.string_length(pointer, limit)
+    ///     call.string_length(pointer, StringUnit::Byte, limit)
     /// }
     /// ```
     #[must_use]
-    pub fn string_length(&mut self, pointer: impl Into<Pointer>, limit: usize) -> Option<usize> {
+    pub fn string_length(
+        &mut self,
+        pointer: impl Into<Pointer>,
+        unit: StringUnit,
+        limit: usize,
+    ) -> Option<usize> {
         let pointer = pointer.into();
         let address = pointer.address();
         self.through(Through {
@@ -668,7 +708,7 @@ impl<'a, T: Target> ModelCall<'a, T> {
         });
         let scan = self
             .access
-            .string_length(self.state.memory(), address, limit);
+            .string_length(self.state.memory(), address, unit, limit);
         if let Ok(scan) = &scan {
             self.inspect(address, scan.inspected);
         }
@@ -679,7 +719,10 @@ impl<'a, T: Target> ModelCall<'a, T> {
             }) => {
                 self.charge(inspected);
                 if let Some(uses) = &self.trace.uses {
-                    uses.access(address, length.saturating_add(1));
+                    uses.access(
+                        address,
+                        unit.span(length.saturating_add(1)).unwrap_or(usize::MAX),
+                    );
                 }
                 Some(length)
             }
@@ -702,38 +745,31 @@ impl<'a, T: Target> ModelCall<'a, T> {
         }
     }
 
-    /// Checks one modeled write extent before image queries or memory effects.
-    fn check_write_extent(&mut self, len: usize) -> bool {
-        if matches!(self.control, ModelControl::Exhausted(_)) {
-            return false;
-        }
-        let limit = self.access.buffer_limit();
-        if len > limit {
-            self.set_control(ModelControl::Exhausted(Exhaustion {
-                budget: Budget::ExecutionBufferBytes,
-                limit,
-                demand: len,
-            }));
-            false
-        } else {
-            true
-        }
+    /// Whether a model may write `len` bytes byte by byte: at most the
+    /// buffer limit
+    /// ([`Budget::ExecutionBufferBytes`](crate::analysis::budget::Budget::ExecutionBufferBytes)).
+    /// A longer write makes
+    /// its bytes unknown instead ([`Self::write_unknown`]), as a write of
+    /// bytes nobody knows would, which forgets a span at once.
+    pub fn writes_exactly(&self, len: usize) -> bool {
+        len <= self.access.buffer_limit()
     }
 
     /// Writes `bytes` where `pointer` points.
     pub fn write(&mut self, pointer: impl Into<Pointer>, bytes: &[u8]) {
         let pointer = pointer.into();
         let address = pointer.address();
+        if !self.writes_exactly(bytes.len()) {
+            self.write_unknown(pointer, bytes.len());
+            return;
+        }
         self.through(Through {
             reads: None,
             writes: pointer.object(),
         });
-        if !self.check_write_extent(bytes.len()) {
-            return;
-        }
         self.charge(bytes.len());
         self.access
-            .record_write(self.state, self.trace, address, bytes.len());
+            .record_write(self.state, self.trace, address, bytes.len(), None);
         self.access
             .write_bytes(self.state.memory_mut(), address, bytes);
     }
@@ -745,16 +781,17 @@ impl<'a, T: Target> ModelCall<'a, T> {
     pub fn fill(&mut self, pointer: impl Into<Pointer>, byte: u8, len: usize) {
         let pointer = pointer.into();
         let address = pointer.address();
+        if !self.writes_exactly(len) {
+            self.write_unknown(pointer, len);
+            return;
+        }
         self.through(Through {
             reads: None,
             writes: pointer.object(),
         });
-        if !self.check_write_extent(len) {
-            return;
-        }
         self.charge(len);
         self.access
-            .record_write(self.state, self.trace, address, len);
+            .record_write(self.state, self.trace, address, len, None);
         self.access
             .fill_byte(self.state.memory_mut(), address, byte, len);
     }
@@ -763,9 +800,14 @@ impl<'a, T: Target> ModelCall<'a, T> {
     /// where `destination` points, as they are before the call, unknown
     /// bytes included; an unknown source forgets what the destination held.
     /// The source's bytes are judged against the object the caller formed
-    /// the argument into.
+    /// the argument into. A copy longer than a model writes byte by byte
+    /// ([`Self::writes_exactly`]) makes the destination's bytes unknown.
     pub fn copy(&mut self, destination: impl Into<Pointer>, source: usize, len: usize) {
         let destination = destination.into();
+        if !self.writes_exactly(len) {
+            self.write_unknown(destination, len);
+            return;
+        }
         let source_object = self.objects.get(source).copied().flatten();
         let source = self.argument(source).cloned().unwrap_or(Value::Unknown);
         self.through(Through {
@@ -786,7 +828,7 @@ impl<'a, T: Target> ModelCall<'a, T> {
             .copy_model(self.state.memory_mut(), destination, &source, len)
         {
             self.access
-                .record_write(self.state, self.trace, destination, len);
+                .record_write(self.state, self.trace, destination, len, None);
         } else {
             self.trace.taint();
         }
@@ -801,12 +843,9 @@ impl<'a, T: Target> ModelCall<'a, T> {
             writes: pointer.object(),
         });
         let len = self.ptr_size().bytes();
-        if !self.check_write_extent(len) {
-            return;
-        }
         self.charge(len);
         self.access
-            .record_write(self.state, self.trace, address, len);
+            .record_write(self.state, self.trace, address, len, None);
         self.access
             .write_address(self.state.memory_mut(), address, value);
     }
@@ -819,12 +858,11 @@ impl<'a, T: Target> ModelCall<'a, T> {
             reads: None,
             writes: pointer.object(),
         });
-        if !self.check_write_extent(len) {
-            return;
-        }
-        self.charge(len);
+        // Forgetting a span costs what it held, not its length: charged at
+        // most as a write the model makes byte by byte.
+        self.charge(len.min(self.access.buffer_limit()));
         self.access
-            .record_write(self.state, self.trace, address, len);
+            .record_write(self.state, self.trace, address, len, None);
         self.access
             .write_unknown(self.state.memory_mut(), address, len);
     }
@@ -957,11 +995,17 @@ impl<'a, T: Target> ModelCall<'a, T> {
         self.state.memory_mut().destroy_heap(heap, site);
     }
 
-    /// Deallocates the pointer argument `index` by allocator `family` where
-    /// one is stated: [`FreeOutcome::Null`] for a null pointer, which changes
-    /// nothing, [`FreeOutcome::Unknown`] for a value that names no address,
-    /// and otherwise what [`Self::free`] says.
-    pub fn deallocate(&mut self, index: usize, allocator: impl Into<Allocator>) -> FreeOutcome {
+    /// Deallocates the object that begins `header` bytes before the pointer
+    /// argument `index` by allocator `family` where one is stated:
+    /// [`FreeOutcome::Null`] for a null pointer, which changes nothing,
+    /// [`FreeOutcome::Unknown`] for a value that names no address, and
+    /// otherwise what [`Self::free`] says.
+    pub fn deallocate(
+        &mut self,
+        index: usize,
+        header: u64,
+        allocator: impl Into<Allocator>,
+    ) -> FreeOutcome {
         if self
             .argument(index)
             .and_then(Value::constant)
@@ -969,7 +1013,9 @@ impl<'a, T: Target> ModelCall<'a, T> {
         {
             return FreeOutcome::Null;
         }
-        match self.address(index) {
+        match self.address(index).and_then(|address| {
+            address.displaced(i128::from(header).wrapping_neg(), self.ptr_size())
+        }) {
             Some(address) => self.free(address, allocator),
             None => FreeOutcome::Unknown,
         }
@@ -1042,16 +1088,51 @@ impl<'a, T: Target> ModelCall<'a, T> {
         self.state.memory_mut().clobber();
     }
 
+    /// Forgets what a write of `len` bytes, where that is known, through
+    /// argument `index`, which names no exact address, may change: under one
+    /// root, at an offset nobody knows or as a number computed from numbers
+    /// alone, what lies under that root and what may name it, admitted as one
+    /// element of a live
+    /// allocation's bytes where it lies in one; anywhere else, what
+    /// [`Self::clobber`] forgets.
+    pub fn clobber_through(&mut self, index: usize, len: Option<usize>) {
+        let access = self.access;
+        let Some(pointer) = self
+            .argument(index)
+            .filter(|pointer| access.confines(pointer, None))
+            .cloned()
+        else {
+            self.clobber();
+            return;
+        };
+        if let Some(uses) = &self.trace.uses {
+            uses.unresolved();
+        }
+        if matches!(self.control, ModelControl::Exhausted(_))
+            || self.state.memory().refusal().is_some()
+        {
+            return;
+        }
+        self.trace.taint();
+        self.access
+            .write_unplaced(self.state.memory_mut(), &pointer, None, len, &[]);
+    }
+
     /// Forgets what the call may have written through argument `index`, a
     /// pointer it was handed ([`Self::forget_from`]). A null pointer, the
     /// constant zero, reaches nothing: a write through it faults, and the
     /// call returned; nor does another known integer naming no address.
     ///
-    /// An argument whose value nobody knows reaches what nobody can say: a
-    /// write that may reach anything, code included ([`Self::clobber`]),
-    /// unless `typed`: a pointer the routine declares to an object of a type
-    /// that holds no code (a `FILE *`), which can only be data the program
-    /// let escape, for [`Self::forget_escaped_data`] to forget.
+    /// An argument under one root, an address under it at an offset nobody
+    /// knows ([`Value::Within`]) or a number computed from numbers alone,
+    /// which lies under the root numbers name, reaches only what lies under
+    /// that root and what may name it
+    /// ([`Self::clobber_through`]). An argument whose value
+    /// nobody knows reaches what nobody can say: a write that may reach
+    /// anything, code included ([`Self::clobber`]), unless `typed`: a pointer
+    /// the routine declares to an object of a type that holds no code (a
+    /// `FILE *`), which can only be data the program let escape, for
+    /// [`Self::forget_escaped_data`] to forget.
     pub fn forget_through(&mut self, index: usize, typed: bool) {
         if matches!(self.control, ModelControl::Exhausted(_))
             || self.state.memory().refusal().is_some()
@@ -1061,6 +1142,11 @@ impl<'a, T: Target> ModelCall<'a, T> {
         }
         if let Some(pointer) = self.pointer(index) {
             self.forget_from(pointer, typed);
+        } else if self
+            .argument(index)
+            .is_some_and(|argument| self.access.confines(argument, None))
+        {
+            self.clobber_through(index, None);
         } else if !typed
             && self
                 .argument(index)
@@ -1137,7 +1223,7 @@ impl<'a, T: Target> ModelCall<'a, T> {
         });
         self.trace.taint();
         self.access
-            .record_write(self.state, self.trace, address, len);
+            .record_write(self.state, self.trace, address, len, None);
         self.access
             .write_unknown(self.state.memory_mut(), address, len);
     }
@@ -1177,7 +1263,7 @@ mod tests {
     use super::*;
     use crate::{
         analysis::{
-            budget::WorkBudget,
+            budget::{Budget, WorkBudget},
             image::{ImageData, ImageRegion, Mutability},
         },
         ir::{
@@ -1188,19 +1274,13 @@ mod tests {
         testing::{self, MACHINE, MockTarget, MockType},
     };
 
-    /// Rejects any protection query when a configured write extent already excludes it.
-    struct Protection {
-        query_forbidden: bool,
-    }
+    /// Read-only storage at `0x1000..0x1010`.
+    struct Protection;
     impl ImageData for Protection {
         fn endianness(&self) -> Endianness {
             Endianness::Little
         }
         fn region(&self, address: u64) -> Option<ImageRegion> {
-            assert!(
-                !self.query_forbidden,
-                "over-limit write queried image protection"
-            );
             (0x1000..0x1010).contains(&address).then_some(ImageRegion {
                 start: 0x1000,
                 end: 0x1010,
@@ -1239,9 +1319,13 @@ mod tests {
         }
     }
 
-    /// Model writes honor protection and limits before publishing any prefix observations.
+    /// **Model writes honor protection at any length before publishing any
+    /// prefix observation.** A write into read-only storage withholds the
+    /// run's facts, whether it is as short as a model writes byte by byte or
+    /// longer, which makes its bytes unknown instead: the length never ends
+    /// the run before the storage is judged.
     #[test]
-    fn model_writes_withhold_facts_for_readonly_storage_and_configured_extent() {
+    fn model_writes_withhold_facts_for_readonly_storage_at_any_length() {
         let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
         builder
             .in_block(0, |block| {
@@ -1253,9 +1337,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("{error:?}"));
         let ssa = builder.finish().unwrap_or_else(|error| panic!("{error:?}"));
         for excess in [false, true] {
-            let image = Protection {
-                query_forbidden: excess,
-            };
+            let image = Protection;
             let context = AnalysisContext::new(MACHINE)
                 .with_image(&image)
                 .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ExecutionBufferBytes, 4));
@@ -1271,18 +1353,11 @@ mod tests {
                 let facts = StaticExecution::new(&ssa, &context).with_host(&host).run();
                 assert_eq!(
                     facts.completion(),
-                    if excess {
-                        Completion::Exhausted(Exhaustion {
-                            budget: Budget::ExecutionBufferBytes,
-                            limit: 4,
-                            demand: len,
-                        })
-                    } else {
-                        Completion::Memory {
-                            block: 0,
-                            reason: MemoryRefusal::ReadOnlyImage,
-                        }
-                    }
+                    Completion::Memory {
+                        block: 0,
+                        reason: MemoryRefusal::ReadOnlyImage,
+                    },
+                    "kind {kind} len {len}"
                 );
                 assert!(facts.constants().is_empty());
                 assert!(facts.calls().is_empty());

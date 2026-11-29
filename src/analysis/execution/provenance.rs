@@ -27,6 +27,7 @@ use crate::{
     analysis::execution::{
         access::Access,
         memory::Through,
+        renaming::{Rename, Renaming},
         state::State,
         value::{Address, Value},
     },
@@ -111,6 +112,14 @@ pub enum Origin {
     Object(Address),
     /// Indexed from this anchor, whose landing names the object.
     Anchor(Address),
+}
+
+impl Rename for Origin {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        match self {
+            Self::Object(address) | Self::Anchor(address) => address.rename(renaming),
+        }
+    }
 }
 
 impl Origin {

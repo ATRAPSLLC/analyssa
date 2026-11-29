@@ -60,7 +60,7 @@ use crate::{
             arguments::PhysicalArgument,
             facts::StorageObject,
             inputs::InputIndex,
-            memory::{AllocatorFamily, BlockSize, Memory, MemoryRefusal, Through},
+            memory::{AllocatorFamily, BlockSize, Memory, MemoryRefusal, StringUnit, Through},
             provenance::Pointer,
             register,
             scalar::Scalar,
@@ -68,9 +68,10 @@ use crate::{
             uses::UseTrace,
             value::{Address, Value},
         },
+        handed::Reach,
     },
     ir::{
-        AccessMode, CallAccess, CallInputKey, CallLocation, CallMemory, PointeeExtent,
+        AccessMode, CallAccess, CallInputKey, CallLocation, CallMemory, Capture, PointeeExtent,
         function::SsaFunction,
         instruction::SsaInstruction,
         integer::{IntegerBits, IntegerType},
@@ -906,6 +907,18 @@ pub trait ExecutionHost<T: Target> {
         false
     }
 
+    /// Where the bytes of the body `method` names lie in the execution's
+    /// memory, for code the program wrote: each span's first byte and
+    /// length. A recorded transfer into it states the instructions whose
+    /// writes those bytes hold as it enters
+    /// ([`StaticFacts::code_transfer_writers`](crate::analysis::execution::StaticFacts::code_transfer_writers)).
+    /// None by default: a body the image holds was written by no
+    /// instruction of the run.
+    fn code_spans(&self, method: &T::MethodRef) -> Vec<(Address, usize)> {
+        let _ = method;
+        Vec::new()
+    }
+
     /// Returns numeric ranges proven disjoint from the image, stack and allocations.
     ///
     /// The ranges are scoped to this execution root. They establish address
@@ -1307,10 +1320,38 @@ pub enum ModelControl {
     NoReturn,
     /// The call raises an unhandled exception or trap.
     Trap,
-    /// The model cannot establish the control outcome for this alternative.
+    /// The model cannot state what the call does: the run treats it as a
+    /// call it does not follow, which the host admits or not as any other,
+    /// and which may write anything and end any block.
     Unsupported,
     /// A configured operation extent was exceeded before its memory effects were applied.
     Exhausted(Exhaustion),
+}
+
+/// What the host states of a routine beyond its model, which the memory a
+/// call to it touches reads ([`LibraryModel::memory`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RoutineFacts<'a, T: Target> {
+    /// The cell holding the runtime's error state - `errno`, Windows' last
+    /// error - where the host names one. A routine that may set it writes
+    /// that cell, and escaped memory where the host names none: the program
+    /// reaches the state only through a pointer the runtime hands it
+    /// (`__errno_location`), never through an object of its own.
+    pub error: Option<&'a T::FieldRef>,
+    /// What a [confined](DataWrites::confined) routine reaches through its
+    /// arguments, by the host's declaration of each: every argument it
+    /// reaches memory through, with how far and how. An argument none of
+    /// them names is reached through by none.
+    pub reached: &'a [CallAccess<T>],
+}
+
+impl<T: Target> Default for RoutineFacts<'_, T> {
+    fn default() -> Self {
+        Self {
+            error: None,
+            reached: &[],
+        }
+    }
 }
 
 /// The C library's memory, string and allocation functions, and the platform
@@ -1332,12 +1373,22 @@ pub enum LibraryModel {
     Copy,
     /// `memset(dest, byte, n)`: fills `n` bytes, returns `dest`.
     Fill,
-    /// `strlen(s)`: returns the length of a string.
-    Length,
-    /// `strcpy(dest, src)`: copies a string and its terminator, returns `dest`.
-    CopyString,
-    /// `strcat(dest, src)`: appends a string, returns `dest`.
-    AppendString,
+    /// `strlen(s)` and `wcslen`: returns the length of a string, in units.
+    Length {
+        /// The unit the string is written in.
+        unit: StringUnit,
+    },
+    /// `strcpy(dest, src)` and `wcscpy`: copies a string and its terminator,
+    /// returns `dest`.
+    CopyString {
+        /// The unit the string is written in.
+        unit: StringUnit,
+    },
+    /// `strcat(dest, src)` and `wcscat`: appends a string, returns `dest`.
+    AppendString {
+        /// The unit the string is written in.
+        unit: StringUnit,
+    },
     /// An allocator: `malloc`, `calloc`, `aligned_alloc`, `posix_memalign`,
     /// `HeapAlloc`, `operator new`.
     Allocate(Allocation),
@@ -1399,18 +1450,31 @@ pub enum LibraryModel {
     },
     /// A heap's creation: `HeapCreate(options, initial, maximum)` returns a
     /// handle, a block of `family`, that names the heap the blocks allocated
-    /// with it belong to; null on failure.
+    /// with it belong to; null on failure. Where the routine takes a `base`,
+    /// as `RtlCreateHeap(flags, base, reserve, commit, lock, parameters)`
+    /// does, and is handed memory there, it builds the heap in that memory,
+    /// whose bytes its bookkeeping overwrites, and returns the base as the
+    /// handle; a null base makes a handle of its own, and a base nobody can
+    /// tell from null leaves the call unmodeled.
     CreateHeap {
         /// The family of the handle's block.
         family: AllocatorFamily,
+        /// The argument holding the memory the heap is built in, where the
+        /// routine takes one.
+        base: Option<usize>,
     },
     /// A heap's destruction: `HeapDestroy(heap)` ends the handle and every
-    /// block allocated in its heap, and returns a `BOOL`.
+    /// block allocated in its heap, and returns what `result` says
+    /// (`HeapDestroy` a `BOOL`, `RtlDestroyHeap` null). A handle that is no
+    /// block of `family`, the caller's memory a heap was built in, ends
+    /// nothing but the heap's blocks.
     DestroyHeap {
         /// Where the handle is read.
         handle: Operand,
         /// The family of the handle's block.
         family: AllocatorFamily,
+        /// What the routine returns when it succeeds.
+        result: FreeResult,
     },
     /// A host-attested protection routine changing the access of a byte
     /// extent: `mprotect(address, size, protection)` and
@@ -1489,16 +1553,14 @@ pub enum ProtectionResult {
         /// The status a failed call returns.
         failure: i32,
     },
-    /// Zero on success, and on failure a negated `errno` (from -4095 to
-    /// -1) at the pointer width, as a Linux system call returns.
-    ZeroOrNegatedErrno,
+    /// Zero on success at the pointer width, and on failure the error a
+    /// kernel reports in its result register, as a system call returns.
+    Kernel(KernelError),
 }
 
 impl ProtectionResult {
     /// The value the routine returns, on success or on failure, at
-    /// `pointer`'s width where it returns at the pointer width: a failed
-    /// system call's negated `errno` is no one number, only one whose bits
-    /// from 12 up are all set.
+    /// `pointer`'s width where it returns at the pointer width.
     #[must_use]
     pub fn returned<T: Target>(self, succeeded: bool, pointer: PointerSize) -> Value<T> {
         let int = |value| Value::Const(ConstValue::I32(value));
@@ -1509,13 +1571,8 @@ impl ProtectionResult {
             (Self::ZeroOrMinusOne, false) => int(-1),
             (Self::OneOrZero, true) => int(1),
             (Self::NtStatus { failure }, false) => int(failure),
-            (Self::ZeroOrNegatedErrno, true) => Value::Const(ConstValue::native(pointer, 0)),
-            (Self::ZeroOrNegatedErrno, false) => {
-                let width = pointer.bits();
-                let all = IntegerType::new(width, false).map_or(0, IntegerType::mask);
-                IntegerBits::new(width, 0, all & !0xfff)
-                    .map_or(Value::Unknown, |bits| Value::partial_integer(bits, false))
-            }
+            (Self::Kernel(_), true) => Value::Const(ConstValue::native(pointer, 0)),
+            (Self::Kernel(error), false) => error.returned(pointer),
         }
     }
 
@@ -1523,9 +1580,42 @@ impl ProtectionResult {
     #[must_use]
     pub const fn kind(self) -> ModelValue {
         match self {
-            Self::ZeroOrNegatedErrno => ModelValue::Offset,
+            Self::Kernel(_) => ModelValue::Offset,
             Self::ZeroOrMinusOne | Self::OneOrZero | Self::NtStatus { .. } => ModelValue::Int32,
         }
+    }
+}
+
+/// How a kernel reports a failed system call in its result register: the
+/// `errno` negated, or the `errno` itself where it flags the failure apart
+/// from the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum KernelError {
+    /// A negated `errno`, from -4095 to -1, at the pointer width, as Linux
+    /// returns one.
+    Negated,
+    /// The `errno` itself, from 1 to 4095, at the pointer width, as a kernel
+    /// that reports the failure apart from the result returns one: Linux on
+    /// MIPS in `$a3`, macOS in the carry flag
+    /// ([`Placement::Failure`](crate::analysis::execution::Placement::Failure)).
+    Flagged,
+}
+
+impl KernelError {
+    /// The value a failed call returns at `pointer`'s width. An `errno` is
+    /// no one number, only one whose bits from 12 up are all set where it is
+    /// negated and all clear where it is not.
+    #[must_use]
+    pub fn returned<T: Target>(self, pointer: PointerSize) -> Value<T> {
+        let width = pointer.bits();
+        let above = IntegerType::new(width, false).map_or(0, IntegerType::mask) & !0xfff;
+        let (zeros, ones) = match self {
+            Self::Negated => (0, above),
+            Self::Flagged => (above, 0),
+        };
+        IntegerBits::new(width, zeros, ones)
+            .map_or(Value::Unknown, |bits| Value::partial_integer(bits, false))
     }
 }
 
@@ -1534,21 +1624,20 @@ impl<T: Target> CallModel<T> for LibraryModel {
         match *self {
             Self::Copy => call.copy_arguments(),
             Self::Fill => call.fill_arguments(),
-            Self::Length => {
+            Self::Length { unit } => {
                 let Some(string) = call.pointer(0) else {
                     call.trace.taint();
                     return;
                 };
                 if let Some(length) = call
-                    .string_length(string, call.access.string_limit())
+                    .string_length(string, unit, call.access.string_limit())
                     .and_then(|length| i64::try_from(length).ok())
                 {
                     call.return_value(Value::Const(ConstValue::native(call.ptr_size(), length)));
                 }
             }
-            Self::CopyString | Self::AppendString => {
-                call.copy_string(*self == Self::AppendString);
-            }
+            Self::CopyString { unit } => call.copy_string(unit, false),
+            Self::AppendString { unit } => call.copy_string(unit, true),
             Self::Allocate(allocation) => allocation.allocate(call),
             Self::Reallocate(reallocation) => reallocation.reallocate(call),
             Self::Duplicate(duplication) => duplication.duplicate(call),
@@ -1611,17 +1700,41 @@ impl<T: Target> CallModel<T> for LibraryModel {
                 }
                 _ => call.set_control(ModelControl::Unsupported),
             },
-            Self::CreateHeap { family } => {
-                let handle = call.allocate_block(BlockSize::UNSTATED, false, Some(family));
-                call.return_value(Value::Addr(handle));
+            Self::CreateHeap { family, base } => {
+                let null = base.is_none_or(|index| {
+                    call.argument(index)
+                        .and_then(Value::constant)
+                        .is_some_and(ConstValue::is_zero)
+                });
+                if null {
+                    let handle = call.allocate_block(BlockSize::UNSTATED, false, Some(family));
+                    call.return_value(Value::Addr(handle));
+                    return;
+                }
+                let Some((index, memory)) =
+                    base.and_then(|index| Some((index, call.address(index)?)))
+                else {
+                    call.set_control(ModelControl::Unsupported);
+                    return;
+                };
+                call.forget_through(index, false);
+                call.return_value(Value::Addr(memory));
             }
-            Self::DestroyHeap { handle, family } => {
+            Self::DestroyHeap {
+                handle,
+                family,
+                result,
+            } => {
                 let named = handle.address(call);
                 call.destroy_heap(named);
-                if let Some(named) = named {
-                    let _ = call.free(named, Some(family));
+                let own = named.filter(|named| {
+                    call.made_by(*named)
+                        .is_some_and(|made| made.family == Some(family))
+                });
+                if let Some(own) = own {
+                    let _ = call.free(own, Some(family));
                 }
-                call.return_value(Value::Const(ConstValue::I32(1)));
+                result.deliver(call);
             }
             Self::ProtectCode { .. } => self.protect(call, true),
         }
@@ -1632,9 +1745,9 @@ impl<T: Target> CallModel<T> for LibraryModel {
             self,
             Self::Copy
                 | Self::Fill
-                | Self::Length
-                | Self::CopyString
-                | Self::AppendString
+                | Self::Length { .. }
+                | Self::CopyString { .. }
+                | Self::AppendString { .. }
                 | Self::Identity { .. }
                 | Self::ProtectCode { .. }
         )
@@ -1683,7 +1796,11 @@ impl<T: Target> CallModel<T> for LibraryModel {
     fn only_memory(&self) -> bool {
         matches!(
             self,
-            Self::Copy | Self::Fill | Self::Length | Self::CopyString | Self::AppendString
+            Self::Copy
+                | Self::Fill
+                | Self::Length { .. }
+                | Self::CopyString { .. }
+                | Self::AppendString { .. }
         )
     }
 }
@@ -1703,9 +1820,17 @@ impl LibraryModel {
     /// of a `realloc`) changes what its bytes hold without saying to what. A
     /// routine that writes nothing ([`Self::NoWrites`]) may still read
     /// anything the program let escape (`getenv` reads the environment), and
-    /// one that never returns has no footprint a caller sees past it.
+    /// one that never returns has no footprint a caller sees past it. The
+    /// runtime's error state an allocator or a confined routine may set is
+    /// the cell the host names ([`RoutineFacts::error`]); a confined routine
+    /// ([`DataWrites::confined`]) touches what its arguments reach, as the
+    /// host declares them ([`RoutineFacts::reached`]), and nothing else.
     #[must_use]
-    pub fn memory<T: Target>(&self, pointer: PointerSize) -> CallMemory<T> {
+    pub fn memory<T: Target>(
+        &self,
+        pointer: PointerSize,
+        routine: &RoutineFacts<'_, T>,
+    ) -> CallMemory<T> {
         let pointee = |arg: usize, extent: PointeeExtent, access: AccessMode| CallAccess {
             location: CallLocation::Pointee {
                 arg: u32::try_from(arg).unwrap_or(u32::MAX),
@@ -1713,11 +1838,21 @@ impl LibraryModel {
             },
             access,
         };
-        let counted =
-            |arg: usize| PointeeExtent::InArgument(u32::try_from(arg).unwrap_or(u32::MAX));
+        // A count of bytes.
+        let counted = |arg: usize| PointeeExtent::InArgument {
+            index: u32::try_from(arg).unwrap_or(u32::MAX),
+            element_bytes: 1,
+        };
         let escaped = |access: AccessMode| CallAccess {
             location: CallLocation::Escaped,
             access,
+        };
+        // The runtime's error state, which the routine may set.
+        let error = || CallAccess {
+            location: routine.error.map_or(CallLocation::Escaped, |field| {
+                CallLocation::Field(field.clone())
+            }),
+            access: AccessMode::MayWrite,
         };
         let word = PointeeExtent::Bytes(u64::try_from(pointer.bytes()).unwrap_or(u64::MAX));
         // The pointer-width cell an operand read through points at.
@@ -1737,12 +1872,12 @@ impl LibraryModel {
                 pointee(1, counted(2), AccessMode::Read),
             ],
             Self::Fill => vec![pointee(0, counted(2), AccessMode::Write)],
-            Self::Length => vec![pointee(0, PointeeExtent::Unbounded, AccessMode::Read)],
-            Self::CopyString => vec![
+            Self::Length { .. } => vec![pointee(0, PointeeExtent::Unbounded, AccessMode::Read)],
+            Self::CopyString { .. } => vec![
                 pointee(0, PointeeExtent::Unbounded, AccessMode::MayWrite),
                 pointee(1, PointeeExtent::Unbounded, AccessMode::Read),
             ],
-            Self::AppendString => vec![
+            Self::AppendString { .. } => vec![
                 pointee(0, PointeeExtent::Unbounded, AccessMode::Read),
                 pointee(0, PointeeExtent::Unbounded, AccessMode::MayWrite),
                 pointee(1, PointeeExtent::Unbounded, AccessMode::Read),
@@ -1754,7 +1889,7 @@ impl LibraryModel {
                 protection,
                 ..
             }) => {
-                let mut accesses = vec![escaped(AccessMode::MayWrite)];
+                let mut accesses = vec![error()];
                 if let Delivery::Out { out, .. } = delivery {
                     accesses.push(pointee(out, word, AccessMode::MayWrite));
                 }
@@ -1771,13 +1906,23 @@ impl LibraryModel {
                 pointee(old, PointeeExtent::Unbounded, AccessMode::MayWrite),
                 escaped(AccessMode::MayWrite),
             ],
-            Self::Duplicate(Duplication { source, limit, .. }) => vec![
+            Self::Duplicate(Duplication {
+                source,
+                limit,
+                unit,
+                ..
+            }) => vec![
                 pointee(
                     source,
-                    limit.map_or(PointeeExtent::Unbounded, counted),
+                    limit.map_or(PointeeExtent::Unbounded, |limit| {
+                        PointeeExtent::InArgument {
+                            index: u32::try_from(limit.argument()).unwrap_or(u32::MAX),
+                            element_bytes: u32::try_from(unit.bytes()).unwrap_or(u32::MAX),
+                        }
+                    }),
                     AccessMode::Read,
                 ),
-                escaped(AccessMode::MayWrite),
+                error(),
             ],
             Self::Free(Deallocation {
                 pointer: object,
@@ -1806,10 +1951,30 @@ impl LibraryModel {
             Self::NoWrites => vec![escaped(AccessMode::Read)],
             // What its pointers reach of what the program let escape is all
             // the program can name; a pointer into the frame escaped with it.
-            Self::WritesData(_) => vec![escaped(AccessMode::Read), escaped(AccessMode::MayWrite)],
+            Self::WritesData(writes) if writes.confined => {
+                routine.reached.iter().cloned().chain([error()]).collect()
+            }
+            // What it may write of what escaped, and through each pointer it
+            // is handed, which it may keep nothing of
+            // ([`Self::captures`]): reached only as the call states.
+            Self::WritesData(_) => routine
+                .reached
+                .iter()
+                .cloned()
+                .chain([escaped(AccessMode::Read), escaped(AccessMode::MayWrite)])
+                .collect(),
             Self::Identity { .. } => Vec::new(),
-            // The handle is a fresh block, as an allocator's is.
-            Self::CreateHeap { .. } => vec![escaped(AccessMode::MayWrite)],
+            // The handle is a fresh block, as an allocator's is, or the
+            // memory handed it, which the heap's bookkeeping overwrites.
+            Self::CreateHeap { base, .. } => {
+                let mut accesses = vec![error()];
+                accesses.extend(
+                    base.map(|index| {
+                        pointee(index, PointeeExtent::Unbounded, AccessMode::MayWrite)
+                    }),
+                );
+                accesses
+            }
             // Every block of the heap ends, wherever it escaped to.
             Self::DestroyHeap { handle, .. } => {
                 let mut accesses = vec![escaped(AccessMode::MayWrite)];
@@ -1845,6 +2010,97 @@ impl LibraryModel {
         CallMemory::Only(accesses)
     }
 
+    /// The argument the routine's result points into, where it returns an
+    /// address in what it was handed: a copy's, a fill's and a string copy's
+    /// or append's destination, a reallocation's block, an identity's
+    /// argument, and what a data writer's producer states
+    /// ([`DataWrites::result_into`]).
+    #[must_use]
+    pub fn result_into(&self) -> Option<usize> {
+        match self {
+            Self::Copy | Self::Fill | Self::CopyString { .. } | Self::AppendString { .. } => {
+                Some(0)
+            }
+            Self::Reallocate(Reallocation { pointer, .. }) => Some(*pointer),
+            Self::Identity { argument } => Some(*argument),
+            Self::WritesData(writes) => writes.result_into.map(usize::from),
+            _ => None,
+        }
+    }
+
+    /// What a call to the routine with `arguments` arguments may keep of the
+    /// pointers it is handed ([`Capture`]): past the call, where a later one
+    /// reaches what it stored, or in its result ([`Self::result_into`]).
+    ///
+    /// A copy, a fill and a string copy or append keep nothing but return
+    /// their destination; a length, a duplicate, an allocation and a release
+    /// keep nothing; a reallocation may return the block it is handed, and
+    /// an identity the argument it returns. A routine that writes data keeps
+    /// what its producer states it retains and the functions it keeps, and
+    /// may keep anything where nothing states what it retains. Every other
+    /// routine may keep anything: nothing states what a clock's or a
+    /// lookup's result points into (`strchr`'s).
+    #[must_use]
+    pub fn captures(&self, arguments: usize) -> Capture {
+        let into = self.result_into();
+        let all_but = |kept: &dyn Fn(usize) -> bool| {
+            let spared: Vec<u32> = (0..arguments)
+                .filter(|argument| !kept(*argument) && into != Some(*argument))
+                .filter_map(|argument| u32::try_from(argument).ok())
+                .collect();
+            if spared.len() == arguments {
+                Capture::Nothing
+            } else if spared.is_empty() {
+                Capture::Any
+            } else {
+                Capture::AnyBut(spared)
+            }
+        };
+        match self {
+            Self::Copy
+            | Self::Fill
+            | Self::CopyString { .. }
+            | Self::AppendString { .. }
+            | Self::Length { .. }
+            | Self::Duplicate(_)
+            | Self::Allocate(_)
+            | Self::Free(_)
+            | Self::Reallocate(_)
+            | Self::Identity { .. } => all_but(&|_| false),
+            Self::WritesData(writes) => match writes.retained {
+                Some(retained) => all_but(&|argument| {
+                    retained.contains(argument) || writes.kept.contains(argument)
+                }),
+                None => Capture::Any,
+            },
+            _ => Capture::Any,
+        }
+    }
+
+    /// How a call to the routine reaches through the pointers it reads
+    /// through its argument at `argument` ([`Handed::elements`]): a data
+    /// writer handed a `va_list` there it keeps nothing of reads and writes
+    /// through the arguments the list holds, from where each points up, as
+    /// its format says (`%s` reads a string, `%n` writes an integer). What
+    /// every other routine does with the pointers it reads, a copy's among
+    /// them, nothing states.
+    ///
+    /// [`Handed::elements`]: crate::analysis::handed::Handed::elements
+    #[must_use]
+    pub fn elements(&self, argument: usize) -> Reach {
+        match self {
+            Self::WritesData(writes)
+                if writes.list.map(usize::from) == Some(argument)
+                    && writes
+                        .retained
+                        .is_some_and(|retained| !retained.contains(argument)) =>
+            {
+                Reach::Upward(Some(AccessMode::Update))
+            }
+            _ => Reach::Unbounded,
+        }
+    }
+
     /// The arguments the model reads, by position, where it names every
     /// position up to the last one it reads; `None` where it skips one (as
     /// `HeapAlloc`'s heap), whose kind only a signature states, or reads
@@ -1868,8 +2124,8 @@ impl LibraryModel {
                 (1, ModelValue::Int32),
                 (2, ModelValue::Size),
             ],
-            Self::Length => vec![(0, ModelValue::Pointer)],
-            Self::CopyString | Self::AppendString => {
+            Self::Length { .. } => vec![(0, ModelValue::Pointer)],
+            Self::CopyString { .. } | Self::AppendString { .. } => {
                 vec![(0, ModelValue::Pointer), (1, ModelValue::Pointer)]
             }
             Self::Allocate(allocation) => {
@@ -1906,7 +2162,11 @@ impl LibraryModel {
             }
             Self::Duplicate(duplication) => {
                 let mut named = vec![(duplication.source, ModelValue::Pointer)];
-                named.extend(duplication.limit.map(|index| (index, ModelValue::Size)));
+                named.extend(
+                    duplication
+                        .limit
+                        .map(|limit| (limit.argument(), ModelValue::Size)),
+                );
                 named
             }
             Self::Free(deallocation) => {
@@ -1981,10 +2241,10 @@ impl LibraryModel {
             Self::WritesData(writes) => writes.kept.contains(parameter),
             Self::Copy
             | Self::Fill
-            | Self::CopyString
-            | Self::AppendString
+            | Self::CopyString { .. }
+            | Self::AppendString { .. }
             | Self::Identity { .. }
-            | Self::Length
+            | Self::Length { .. }
             | Self::Allocate(_)
             | Self::Reallocate(_)
             | Self::Duplicate(_)
@@ -2009,9 +2269,11 @@ impl LibraryModel {
     #[must_use]
     pub const fn returned_argument(&self) -> Option<usize> {
         match self {
-            Self::Copy | Self::Fill | Self::CopyString | Self::AppendString => Some(0),
+            Self::Copy | Self::Fill | Self::CopyString { .. } | Self::AppendString { .. } => {
+                Some(0)
+            }
             Self::Identity { argument } => Some(*argument),
-            Self::Length
+            Self::Length { .. }
             | Self::Allocate(_)
             | Self::Reallocate(_)
             | Self::Duplicate(_)
@@ -2036,25 +2298,21 @@ impl LibraryModel {
         match self {
             Self::Copy
             | Self::Fill
-            | Self::CopyString
-            | Self::AppendString
+            | Self::CopyString { .. }
+            | Self::AppendString { .. }
             | Self::Reallocate(_)
             | Self::Duplicate(_)
             | Self::Identity { .. }
             | Self::CreateHeap { .. } => Some(ModelValue::Pointer),
-            Self::DestroyHeap { .. } => Some(ModelValue::Int32),
+            Self::DestroyHeap { result, .. } => Some(result.kind()),
             Self::Allocate(Allocation {
                 delivery: Delivery::Out { .. },
                 ..
             }) => Some(ModelValue::Int32),
             Self::ProtectCode { result, .. } => Some(result.kind()),
             Self::Allocate(_) => Some(ModelValue::Pointer),
-            Self::Length => Some(ModelValue::Size),
-            Self::Free(Deallocation { result, .. }) => Some(match result {
-                FreeResult::Nothing => ModelValue::Nothing,
-                FreeResult::One | FreeResult::Zero => ModelValue::Int32,
-                FreeResult::Null => ModelValue::Pointer,
-            }),
+            Self::Length { .. } => Some(ModelValue::Size),
+            Self::Free(Deallocation { result, .. }) => Some(result.kind()),
             Self::BeginCatch => Some(ModelValue::Pointer),
             Self::EndCatch { .. } => Some(ModelValue::Nothing),
             Self::NoWrites
@@ -2086,6 +2344,9 @@ impl LibraryModel {
             call.set_control(ModelControl::Unsupported);
             return;
         }
+        // Whichever way it returns, the call states it: a kernel that reports
+        // a failure apart from its result flags it.
+        call.set_failed(!succeeded);
         if !succeeded {
             call.return_value(result.returned(false, call.ptr_size()));
             return;
@@ -2171,27 +2432,27 @@ impl<T: Target> ModelCall<'_, T> {
         let address_limit = u128::from(self.ptr_size().mask_unsigned(u64::MAX)).checked_add(1)?;
         (physical_end <= address_limit && base.linear_prefix_len(len) == len).then_some((base, len))
     }
-    /// Reads a native byte count, retaining explicit exhaustion for guarded writes.
+    /// Reads a native byte count; `None` for one the run does not know or the
+    /// target cannot hold. A count longer than a model writes byte by byte
+    /// ([`ModelCall::writes_exactly`]) is the count still: the write makes
+    /// its destination's bytes unknown, where it is placed and judged.
     fn checked_size(&mut self, index: usize) -> Option<usize> {
-        let raw = self.count(index)?;
-        let Ok(len) = usize::try_from(raw) else {
-            if self.access.has_write_guard() {
-                self.state.memory_mut().refuse(MemoryRefusal::AddressRange);
+        usize::try_from(self.count(index)?).ok()
+    }
+    /// Records the destination returned on every modeled normal return, and
+    /// returns it where it is exact.
+    ///
+    /// Unknown source bytes or sizes affect memory knowledge independently of
+    /// this pointer. A destination under one root at an offset nobody knows
+    /// ([`Value::Within`]) is returned as it is; any other missing destination
+    /// establishes no return value.
+    fn returned_destination(&mut self) -> Option<Pointer> {
+        let Some(destination) = self.pointer(0) else {
+            if let Some(within @ Value::Within { .. }) = self.argument(0).cloned() {
+                self.return_value(within);
             }
             return None;
         };
-        if self.access.has_write_guard() {
-            self.check_write_extent(len).then_some(len)
-        } else {
-            (len <= self.access.buffer_limit()).then_some(len)
-        }
-    }
-    /// Records the exact destination returned on every modeled normal return.
-    ///
-    /// Unknown source bytes or sizes affect memory knowledge independently of
-    /// this pointer. A missing destination establishes no exact return value.
-    fn returned_destination(&mut self) -> Option<Pointer> {
-        let destination = self.pointer(0)?;
         self.return_value(Value::Addr(destination.address()));
         Some(destination)
     }
@@ -2203,14 +2464,14 @@ impl<T: Target> ModelCall<'_, T> {
     fn copy_arguments(&mut self) {
         let destination = self.returned_destination();
         let Some(len) = self.checked_size(2) else {
-            self.clobber();
+            self.clobber_through(0, None);
             return;
         };
         if len == 0 {
             return;
         }
         let Some(dest) = destination else {
-            self.clobber();
+            self.clobber_through(0, Some(len));
             return;
         };
         self.copy(dest, 1, len);
@@ -2219,14 +2480,14 @@ impl<T: Target> ModelCall<'_, T> {
     fn fill_arguments(&mut self) {
         let destination = self.returned_destination();
         let Some(len) = self.checked_size(2) else {
-            self.clobber();
+            self.clobber_through(0, None);
             return;
         };
         if len == 0 {
             return;
         }
         let Some(dest) = destination else {
-            self.clobber();
+            self.clobber_through(0, Some(len));
             return;
         };
         match self.integer(1) {
@@ -2234,10 +2495,10 @@ impl<T: Target> ModelCall<'_, T> {
             None => self.write_unknown(dest, len),
         }
     }
-    /// Checks the first byte a normal string-copy return must write, then
+    /// Checks the first unit a normal string-copy return must write, then
     /// forgets the unknown tail: the rest of the object the destination
     /// points into ([`ModelCall::forget_from`]).
-    fn unknown_string(&mut self, destination: Pointer) {
+    fn unknown_string(&mut self, destination: Pointer, unit: StringUnit) {
         self.through(Through {
             reads: None,
             writes: destination.object(),
@@ -2247,7 +2508,7 @@ impl<T: Target> ModelCall<'_, T> {
             .preflight_block_write(
                 self.state.memory_mut(),
                 &Value::<T>::Addr(destination.address()),
-                1,
+                unit.bytes(),
                 1,
                 Some(false),
                 false,
@@ -2258,25 +2519,26 @@ impl<T: Target> ModelCall<'_, T> {
         }
         self.forget_from(destination, false);
     }
-    /// Copies or appends a bounded string and its terminator.
+    /// Copies or appends a bounded string of `unit`s and its terminator.
     ///
     /// Append offsets use a scan without retained storage. An unknown
     /// source, or a destination whose end nobody knows, forgets the rest of
     /// the destination's object ([`ModelCall::forget_from`]).
-    fn copy_string(&mut self, append: bool) {
+    fn copy_string(&mut self, unit: StringUnit, append: bool) {
         let Some(dest) = self.returned_destination() else {
-            self.clobber();
+            self.clobber_through(0, None);
             return;
         };
         let at = if append {
             // Nobody knows where the string ends: the append writes
             // somewhere from the destination to the end of its object.
-            let Some(existing) = self.string_length(dest, self.access.string_limit()) else {
+            let Some(existing) = self.string_length(dest, unit, self.access.string_limit()) else {
                 self.forget_from(dest, false);
                 return;
             };
-            let Some(at) = i64::try_from(existing)
-                .ok()
+            let Some(at) = unit
+                .span(existing)
+                .and_then(|bytes| i64::try_from(bytes).ok())
                 .and_then(|length| dest.moved(length, self.ptr_size()))
             else {
                 self.state.memory_mut().refuse(MemoryRefusal::AddressRange);
@@ -2288,15 +2550,15 @@ impl<T: Target> ModelCall<'_, T> {
             dest
         };
         let Some(src) = self.pointer(1) else {
-            self.unknown_string(at);
+            self.unknown_string(at, unit);
             return;
         };
-        match self.read_string(src, self.access.string_limit()) {
+        match self.read_string(src, unit, self.access.string_limit()) {
             Some(mut string) => {
-                string.push(0);
+                string.resize(string.len().saturating_add(unit.bytes()), 0);
                 self.write(at, &string);
             }
-            None => self.unknown_string(at),
+            None => self.unknown_string(at, unit),
         }
     }
 }
@@ -2312,8 +2574,9 @@ mod tests {
             context::AnalysisContext,
             execution::{
                 AllocatedProtection, AllocationFlags, AllocatorFamily, ArgumentSet, Completion,
-                Condition, ExtentSource, FindingKind, Findings, InstructionPermissions, ObjectKind,
-                Pages, StaticExecution, Test,
+                Condition, ExtentSource, FindingKind, Findings, InstructionPermissions,
+                LengthPrefix, Limit, NullSource, ObjectKind, Pages, ReleaseFault, StaticExecution,
+                Test, WritePath,
                 access::Access,
                 frame::Frame,
                 memory::{Loaded, WriteSite},
@@ -2982,7 +3245,7 @@ mod tests {
         arguments: Vec<Value<MockTarget>>,
         state: &mut State<MockTarget>,
         order: Option<Endianness>,
-    ) -> (Option<Value<MockTarget>>, ModelControl) {
+    ) -> (Option<Value<MockTarget>>, ModelControl, Option<bool>) {
         let context = AnalysisContext::new(Machine {
             byte_order: order,
             ..MACHINE
@@ -2995,7 +3258,8 @@ mod tests {
             Access::new(&context).with_write_guard(Some(&ProtectionGuard)),
         );
         model.call_alternative(alternative, &mut call);
-        (call.take_returned(), call.control())
+        let failed = call.failed();
+        (call.take_returned(), call.control(), failed)
     }
 
     /// **A protection call installs the access its argument states over the
@@ -3021,7 +3285,7 @@ mod tests {
         ] {
             let mut state = state();
             state.memory_mut().store_bytes(base, b"content!");
-            let (returned, ended) = protect(
+            let (returned, ended, failed) = protect(
                 MPROTECT,
                 alternative,
                 vec![Value::Addr(base), int(length), protection],
@@ -3032,6 +3296,9 @@ mod tests {
                 returned,
                 expected.map(|value| Value::Const(ConstValue::I32(value)))
             );
+            // Each alternative states whether it is the failure; one that
+            // does not return publishes nothing it states.
+            assert_eq!(failed, Some(alternative == 1), "{alternative} {length}");
             assert_eq!(ended, control);
             assert_eq!(
                 state.memory().instruction_sources().permissions(base),
@@ -3053,7 +3320,7 @@ mod tests {
     /// `mprotect` returns a 32-bit zero or minus one.
     #[test]
     fn a_kernel_protection_call_returns_a_negated_errno_at_the_pointer_width() {
-        let kernel = ProtectionResult::ZeroOrNegatedErrno;
+        let kernel = ProtectionResult::Kernel(KernelError::Negated);
         assert_eq!(kernel.kind(), ModelValue::Offset);
         assert_eq!(
             kernel.returned::<MockTarget>(true, PointerSize::Bit64),
@@ -3064,6 +3331,19 @@ mod tests {
         assert_eq!(bits.width(), 64);
         assert_eq!(bits.ones(), u128::from(u64::MAX) & !0xfff);
         assert_eq!(bits.sign(), Some(true));
+        assert!(failed.constant().is_none());
+        // A kernel that flags its failure apart returns the `errno` itself:
+        // its bits from 12 up all clear.
+        let flagged = ProtectionResult::Kernel(KernelError::Flagged);
+        assert_eq!(flagged.kind(), ModelValue::Offset);
+        assert_eq!(
+            flagged.returned::<MockTarget>(true, PointerSize::Bit64),
+            Value::Const(ConstValue::I64(0))
+        );
+        let failed = flagged.returned::<MockTarget>(false, PointerSize::Bit64);
+        let bits = failed.integer_bits().expect("known bits");
+        assert_eq!(bits.zeros(), u128::from(u64::MAX) & !0xfff);
+        assert_eq!(bits.sign(), Some(false));
         assert!(failed.constant().is_none());
         let library = ProtectionResult::ZeroOrMinusOne;
         assert_eq!(library.kind(), ModelValue::Int32);
@@ -3109,7 +3389,7 @@ mod tests {
             },
         );
         let int = |value| Value::Const(ConstValue::I64(value));
-        let (returned, ended) = protect(
+        let (returned, ended, _) = protect(
             MPROTECT,
             0,
             vec![Value::Addr(base), int(8), int(5)],
@@ -3141,7 +3421,7 @@ mod tests {
         for order in [Some(Endianness::Little), Some(Endianness::Big), None] {
             let mut flipped = state();
             for (protection, reported) in [(0x04, 0x20), (0x20, 0x04)] {
-                let (returned, _) = protect(
+                let (returned, _, _) = protect(
                     VIRTUAL_PROTECT,
                     0,
                     arguments(protection),
@@ -3157,7 +3437,7 @@ mod tests {
         }
 
         let mut failed = state();
-        let (returned, _) = protect(
+        let (returned, _, _) = protect(
             VIRTUAL_PROTECT,
             1,
             arguments(0x04),
@@ -3168,7 +3448,7 @@ mod tests {
         assert!(failed.memory().known_run(at(-8), 4, None).is_empty());
 
         let mut unnamed = state();
-        let (returned, control) = protect(
+        let (returned, control, _) = protect(
             VIRTUAL_PROTECT,
             0,
             vec![Value::Addr(base), int(8), int(0x04), Value::Unknown],
@@ -3418,6 +3698,7 @@ mod tests {
     impl MemoryWriteGuard for AuditGuard {
         fn check_unresolved_write(
             &self,
+            _: &mut WritePath<'_>,
             pointer: Option<Address>,
             _: Option<usize>,
         ) -> Result<(), MemoryRefusal> {
@@ -3430,11 +3711,14 @@ mod tests {
             }
         }
 
-        fn check_unresolved_data_write(&self) -> Result<(), MemoryRefusal> {
+        fn check_unresolved_data_write(
+            &self,
+            path: &mut WritePath<'_>,
+        ) -> Result<(), MemoryRefusal> {
             if self.data {
                 Ok(())
             } else {
-                self.check_unresolved_write(None, None)
+                self.check_unresolved_write(path, None, None)
             }
         }
 
@@ -3582,6 +3866,46 @@ mod tests {
         assert!(!state.memory().initial_image_binding(address(0x3080), 8));
     }
 
+    /// **A confined routine writes no data but what its arguments reach.**
+    /// `read` sets `errno` and fills its buffer: with no argument, the
+    /// writable image's byte at `0x3040`, data the program let escape, keeps
+    /// what it held. The control: the same routine unconfined forgets it.
+    #[test]
+    fn a_confined_routine_keeps_the_data_the_program_let_escape() {
+        let image = DataImage;
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        })
+        .with_image(&image);
+        let guard = AuditGuard {
+            data: true,
+            ..AuditGuard::default()
+        };
+        let address = |at: i64| Address::new(Root::Symbol, at, PointerSize::Bit64);
+        for confined in [true, false] {
+            let mut state = state();
+            state.memory_mut().store_bytes(address(0x3040), b"x");
+            let mut trace = Trace::new();
+            let mut call = ModelCall::new(
+                Vec::new(),
+                &mut state,
+                &mut trace,
+                Access::new(&context).with_write_guard(Some(&guard)),
+            );
+            LibraryModel::WritesData(DataWrites {
+                confined,
+                ..DataWrites::default()
+            })
+            .call(&mut call);
+            let kept = matches!(
+                state.memory().load(address(0x3040), 1, Some(&image)),
+                Loaded::Bytes(bytes) if bytes == b"x"
+            );
+            assert_eq!(kept, confined, "confined: {confined}");
+        }
+    }
+
     /// **A pointer into the frame makes the frame escape.** Nothing bounds
     /// what of the frame such a pointer reaches, so the routine may have
     /// written all of it; one it only reads leaves the frame private. The
@@ -3723,8 +4047,18 @@ mod tests {
     fn an_unknown_string_forgets_the_rest_of_its_destination() {
         for (model, written) in [
             // The copy checks the first byte it must write first.
-            (LibraryModel::CopyString, vec![(0x3010, 1), (0x3010, 0xf0)]),
-            (LibraryModel::AppendString, vec![(0x3010, 0xf0)]),
+            (
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
+                vec![(0x3010, 1), (0x3010, 0xf0)],
+            ),
+            (
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
+                vec![(0x3010, 0xf0)],
+            ),
         ] {
             let guard = AuditGuard::default();
             let state = run_model(&model, vec![symbol(0x3010), Value::Unknown], &guard);
@@ -3896,14 +4230,16 @@ mod tests {
         assert_eq!(returned, Some(stack(-8)));
         assert_eq!(state.memory().known_run(at(-8), 4, None), b"abc\0".to_vec());
         assert_eq!(
-            trace.loops().first().map(|visit| visit.written.len()),
+            trace.loops().first().map(|visit| visit.written_bytes()),
             Some(4)
         );
         assert!(<LibraryModel as CallModel<MockTarget>>::only_memory(
             &LibraryModel::Copy
         ));
         let length = call(
-            LibraryModel::Length,
+            LibraryModel::Length {
+                unit: StringUnit::Byte,
+            },
             vec![stack(-8)],
             &mut state,
             &mut trace,
@@ -3927,9 +4263,24 @@ mod tests {
                 LibraryModel::Fill,
                 vec![stack(-32), Value::Const(ConstValue::I32(0x78)), four],
             ),
-            (LibraryModel::CopyString, vec![stack(-32), stack(-16)]),
-            (LibraryModel::AppendString, vec![stack(-32), stack(-16)]),
-            (LibraryModel::Length, vec![stack(-16)]),
+            (
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
+                vec![stack(-32), stack(-16)],
+            ),
+            (
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
+                vec![stack(-32), stack(-16)],
+            ),
+            (
+                LibraryModel::Length {
+                    unit: StringUnit::Byte,
+                },
+                vec![stack(-16)],
+            ),
         ] {
             let mut state = state();
             let mut trace = Trace::new();
@@ -3959,7 +4310,14 @@ mod tests {
             state.memory_mut().store_bytes(at(-32), b"safe\0");
             trace.enter_loop(0, 0);
             assert_eq!(
-                call(LibraryModel::Length, arguments, &mut state, &mut trace),
+                call(
+                    LibraryModel::Length {
+                        unit: StringUnit::Byte
+                    },
+                    arguments,
+                    &mut state,
+                    &mut trace
+                ),
                 expected
             );
             assert!(trace.loops().iter().all(|visit| !visit.clean));
@@ -3972,7 +4330,9 @@ mod tests {
         trace.enter_loop(0, 0);
         assert_eq!(
             call(
-                LibraryModel::Length,
+                LibraryModel::Length {
+                    unit: StringUnit::Byte
+                },
                 vec![stack(-32)],
                 &mut state,
                 &mut trace
@@ -4002,16 +4362,27 @@ mod tests {
                 vec![stack(-32), Value::Const(ConstValue::I32(0x78)), five],
                 5,
             ),
-            ("length", LibraryModel::Length, vec![stack(-16)], 7),
+            (
+                "length",
+                LibraryModel::Length {
+                    unit: StringUnit::Byte,
+                },
+                vec![stack(-16)],
+                7,
+            ),
             (
                 "copy string",
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
                 vec![stack(-32), stack(-16)],
                 14,
             ),
             (
                 "append string",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
                 vec![stack(-32), stack(-16)],
                 17,
             ),
@@ -4109,6 +4480,7 @@ mod tests {
         LibraryModel::Free(Deallocation {
             family,
             pointer: Operand::Argument(0),
+            header: 0,
             size: None,
             result: FreeResult::Nothing,
             requires: Conditions::NONE,
@@ -4131,7 +4503,9 @@ mod tests {
     /// `free(in.buf)`).
     #[test]
     fn a_model_states_the_memory_a_call_touches() {
-        let only = |model: LibraryModel| match model.memory::<MockTarget>(PointerSize::Bit64) {
+        let only = |model: LibraryModel| match model
+            .memory::<MockTarget>(PointerSize::Bit64, &RoutineFacts::default())
+        {
             CallMemory::Only(accesses) => accesses
                 .into_iter()
                 .map(|access| (access.location, access.access))
@@ -4143,20 +4517,51 @@ mod tests {
         assert_eq!(
             only(LibraryModel::Copy),
             vec![
-                (at(0, PointeeExtent::InArgument(2)), AccessMode::Write),
-                (at(1, PointeeExtent::InArgument(2)), AccessMode::Read),
+                (
+                    at(
+                        0,
+                        PointeeExtent::InArgument {
+                            index: 2,
+                            element_bytes: 1
+                        }
+                    ),
+                    AccessMode::Write
+                ),
+                (
+                    at(
+                        1,
+                        PointeeExtent::InArgument {
+                            index: 2,
+                            element_bytes: 1
+                        }
+                    ),
+                    AccessMode::Read
+                ),
             ]
         );
         assert_eq!(
             only(LibraryModel::Fill),
-            vec![(at(0, PointeeExtent::InArgument(2)), AccessMode::Write)]
+            vec![(
+                at(
+                    0,
+                    PointeeExtent::InArgument {
+                        index: 2,
+                        element_bytes: 1
+                    }
+                ),
+                AccessMode::Write
+            )]
         );
         assert_eq!(
-            only(LibraryModel::Length),
+            only(LibraryModel::Length {
+                unit: StringUnit::Byte
+            }),
             vec![(unbounded(0), AccessMode::Read)]
         );
         assert_eq!(
-            only(LibraryModel::CopyString),
+            only(LibraryModel::CopyString {
+                unit: StringUnit::Byte
+            }),
             vec![
                 (unbounded(0), AccessMode::MayWrite),
                 (unbounded(1), AccessMode::Read)
@@ -4200,9 +4605,249 @@ mod tests {
             vec![(CallLocation::Escaped, AccessMode::Read)]
         );
         assert_eq!(
-            LibraryModel::NoReturn.memory::<MockTarget>(PointerSize::Bit64),
+            LibraryModel::NoReturn
+                .memory::<MockTarget>(PointerSize::Bit64, &RoutineFacts::default()),
             CallMemory::Unknown
         );
+    }
+
+    /// **The runtime's error state is the cell the host names, and a confined
+    /// routine touches only what its arguments reach.** With the host naming
+    /// `errno`'s cell, an allocator and `strdup` may write that cell rather
+    /// than everything the program let escape; `read(fd, buf, n)`, stated
+    /// confined and declared to write `buf`'s `n` elements, may write those
+    /// and the cell, so a frame cell whose address escaped to another callee
+    /// keeps its value across it (dash's `argstr` reloads `local_bc` past
+    /// every `read`). Unconfined, a data writer may still read and write all
+    /// escaped memory, as `fprintf` writes its stream's buffer, beside what
+    /// its arguments reach; and with no cell named, the error state is
+    /// escaped memory again.
+    #[test]
+    fn a_routine_sets_the_error_cell_the_host_names_and_a_confined_one_nothing_else() {
+        let errno: u32 = 7;
+        let buffer = CallAccess::<MockTarget> {
+            location: CallLocation::Pointee {
+                arg: 1,
+                extent: PointeeExtent::InArgument {
+                    index: 2,
+                    element_bytes: 1,
+                },
+            },
+            access: AccessMode::MayWrite,
+        };
+        let reached = [buffer.clone()];
+        let named = RoutineFacts {
+            error: Some(&errno),
+            reached: &reached,
+        };
+        let unnamed = RoutineFacts {
+            error: None,
+            reached: &reached,
+        };
+        let only =
+            |model: LibraryModel, routine: &RoutineFacts<'_, MockTarget>| match model
+                .memory::<MockTarget>(PointerSize::Bit64, routine)
+            {
+                CallMemory::Only(accesses) => accesses,
+                CallMemory::Unknown => panic!("{model:?} states no memory"),
+            };
+        let cell = CallAccess::<MockTarget> {
+            location: CallLocation::Field(errno),
+            access: AccessMode::MayWrite,
+        };
+        let escaped = |access: AccessMode| CallAccess::<MockTarget> {
+            location: CallLocation::Escaped,
+            access,
+        };
+        assert_eq!(only(malloc(false), &named), vec![cell.clone()]);
+        let strdup = LibraryModel::Duplicate(Duplication {
+            source: 0,
+            limit: None,
+            unit: StringUnit::Byte,
+            prefix: None,
+            null_source: NullSource::Reads,
+            family: LIBC,
+        });
+        assert_eq!(
+            only(strdup, &named),
+            vec![
+                CallAccess {
+                    location: CallLocation::Pointee {
+                        arg: 0,
+                        extent: PointeeExtent::Unbounded,
+                    },
+                    access: AccessMode::Read,
+                },
+                cell.clone(),
+            ]
+        );
+        let read = LibraryModel::WritesData(DataWrites {
+            read_only: ArgumentSet::EMPTY.with(0).with(2),
+            confined: true,
+            ..DataWrites::default()
+        });
+        assert_eq!(only(read, &named), vec![buffer.clone(), cell]);
+        assert_eq!(
+            only(read, &unnamed),
+            vec![buffer.clone(), escaped(AccessMode::MayWrite)]
+        );
+        // Control: unconfined, the same writer reaches all escaped memory.
+        let unconfined = LibraryModel::WritesData(DataWrites {
+            confined: false,
+            ..match read {
+                LibraryModel::WritesData(writes) => writes,
+                _ => DataWrites::default(),
+            }
+        });
+        assert_eq!(
+            only(unconfined, &named),
+            vec![
+                buffer,
+                escaped(AccessMode::Read),
+                escaped(AccessMode::MayWrite)
+            ]
+        );
+    }
+
+    /// **`strndup` reads at most its bound.** Of an 8-byte block holding
+    /// no terminator, `strndup(block, 8)` reads the 8 bytes and copies them
+    /// with a terminator, finding nothing: no byte past the block is read.
+    #[test]
+    fn a_bounded_duplicate_reads_no_byte_past_its_bound() {
+        let mut state = state();
+        let findings = Findings::default();
+        state.memory_mut().set_findings(findings.clone());
+        state.memory_mut().set_writer(
+            0,
+            WriteSite {
+                body: 0,
+                block: 0,
+                instruction: 0,
+            },
+        );
+        let block = Address::new(Root::Heap(0), 0, PointerSize::Bit64);
+        state
+            .memory_mut()
+            .allocate(block.root(), Some(8), Some(b'A'), Some(LIBC));
+        let strndup = LibraryModel::Duplicate(Duplication {
+            source: 0,
+            limit: Some(Limit::AtMost(1)),
+            unit: StringUnit::Byte,
+            prefix: None,
+            null_source: NullSource::Reads,
+            family: LIBC,
+        });
+        let (copy, _) = alternative(strndup, 0, vec![Value::Addr(block), number(8)], &mut state);
+        let copy = object(copy);
+        assert!(findings.all().is_empty(), "{:?}", findings.all());
+        assert_eq!(
+            state.memory().object(copy.root()).map(|(size, _)| size),
+            Some(9)
+        );
+        assert_eq!(
+            state.memory().known_run(copy, 9, None),
+            b"AAAAAAAA\0".to_vec()
+        );
+    }
+
+    /// **A routine keeps what its model says, and what its result points
+    /// into.** `memcpy`, `memset` and `strcpy` return their destination and
+    /// keep the rest of what they are handed for nothing; `strlen`, `strdup`
+    /// and `free` keep nothing; `realloc` may return the block it is handed.
+    /// A data writer keeps what its producer states it retains, the functions
+    /// it keeps and what its result points into (`stpncpy`'s destination,
+    /// `strtok`'s string, `signal`'s handler), and anything where nothing
+    /// states what it retains. A lookup states nothing of its result
+    /// (`strchr` returns into its string) and may keep anything.
+    #[test]
+    fn a_routine_keeps_what_its_model_says_and_what_its_result_points_into() {
+        assert_eq!(LibraryModel::Copy.captures(3), Capture::AnyBut(vec![1, 2]));
+        assert_eq!(LibraryModel::Fill.captures(3), Capture::AnyBut(vec![1, 2]));
+        assert_eq!(
+            LibraryModel::CopyString {
+                unit: StringUnit::Byte
+            }
+            .captures(2),
+            Capture::AnyBut(vec![1])
+        );
+        assert_eq!(
+            LibraryModel::Length {
+                unit: StringUnit::Byte
+            }
+            .captures(1),
+            Capture::Nothing
+        );
+        assert_eq!(malloc(false).captures(1), Capture::Nothing);
+        let writes = |retained, result_into, kept| {
+            LibraryModel::WritesData(DataWrites {
+                retained,
+                result_into,
+                kept,
+                ..DataWrites::default()
+            })
+        };
+        let none = Some(ArgumentSet::EMPTY);
+        assert_eq!(
+            writes(none, None, ArgumentSet::EMPTY).captures(6),
+            Capture::Nothing,
+            "a formatter that keeps nothing"
+        );
+        assert_eq!(
+            writes(none, Some(0), ArgumentSet::EMPTY).captures(3),
+            Capture::AnyBut(vec![1, 2]),
+            "stpncpy"
+        );
+        assert_eq!(
+            writes(Some(ArgumentSet::EMPTY.with(0)), None, ArgumentSet::EMPTY).captures(2),
+            Capture::AnyBut(vec![1]),
+            "strtok"
+        );
+        assert_eq!(
+            writes(none, None, ArgumentSet::EMPTY.with(1)).captures(2),
+            Capture::AnyBut(vec![0]),
+            "signal"
+        );
+        assert_eq!(
+            writes(None, None, ArgumentSet::EMPTY).captures(2),
+            Capture::Any,
+            "nothing states what it retains"
+        );
+        assert_eq!(LibraryModel::NoWrites.captures(2), Capture::Any, "strchr");
+        assert_eq!(LibraryModel::Copy.result_into(), Some(0));
+        assert_eq!(
+            writes(none, Some(0), ArgumentSet::EMPTY).result_into(),
+            Some(0)
+        );
+        assert_eq!(
+            LibraryModel::Length {
+                unit: StringUnit::Byte
+            }
+            .result_into(),
+            None
+        );
+    }
+
+    /// **A formatter handed a `va_list` it keeps nothing of reaches the
+    /// arguments the list holds from where each points up.** `vsnprintf`'s
+    /// list reads a string through one argument and writes an integer
+    /// through another; its other arguments, a list nothing states it keeps
+    /// nothing of, and a copy's source, whose pointers it copies on, state
+    /// nothing of what is read through them.
+    #[test]
+    fn a_formatter_reaches_the_arguments_its_list_holds() {
+        let formatter = |retained| {
+            LibraryModel::WritesData(DataWrites {
+                format: Some(2),
+                list: Some(3),
+                retained,
+                ..DataWrites::default()
+            })
+        };
+        let lends = formatter(Some(ArgumentSet::EMPTY));
+        assert_eq!(lends.elements(3), Reach::Upward(Some(AccessMode::Update)));
+        assert_eq!(lends.elements(0), Reach::Unbounded);
+        assert_eq!(formatter(None).elements(3), Reach::Unbounded);
+        assert_eq!(LibraryModel::Copy.elements(1), Reach::Unbounded);
     }
 
     /// Runs one alternative of `model`, returning what it returned and its
@@ -4425,6 +5070,7 @@ mod tests {
         LibraryModel::Free(Deallocation {
             family: AllocatorFamily(8),
             pointer: Operand::Through { through: 1 },
+            header: 0,
             size: None,
             result: FreeResult::Zero,
             requires: Conditions::of([
@@ -4529,6 +5175,69 @@ mod tests {
         ] {
             let (_, control) = alternative(page_allocator(true), 0, refused, &mut state());
             assert_eq!(control, ModelControl::Unsupported);
+        }
+    }
+
+    /// **A mapping entered by its trap fails as its kernel reports a
+    /// failure.** `mmap` entered by a system call returns the block, or the
+    /// error its kernel reports: a negated `errno` (bits from 12 up all set)
+    /// on Linux, the `errno` itself (those bits all clear) on a kernel that
+    /// flags the failure apart. Either way the call states whether it failed,
+    /// for the kernel that reports it apart. The control: the library's
+    /// `mmap` returns `MAP_FAILED` and states nothing of a flag.
+    #[test]
+    fn a_mapping_entered_by_its_trap_fails_as_its_kernel_reports() {
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        });
+        let arguments = vec![number(0), number(100), number(COMMIT), number(READ_WRITE)];
+        for delivery in [
+            Delivery::Kernel(KernelError::Negated),
+            Delivery::Kernel(KernelError::Flagged),
+            Delivery::ReturnedOr { failure: -1 },
+        ] {
+            let LibraryModel::Allocate(allocation) = page_allocator(true) else {
+                process::abort()
+            };
+            let mapping = LibraryModel::Allocate(Allocation {
+                delivery,
+                ..allocation
+            });
+            let kernel = matches!(delivery, Delivery::Kernel(_));
+            for alternative in [0, 1] {
+                let mut state = state();
+                let mut trace = Trace::new();
+                let mut call = ModelCall::new(
+                    arguments.clone(),
+                    &mut state,
+                    &mut trace,
+                    Access::new(&context),
+                );
+                mapping.call_alternative(alternative, &mut call);
+                let failed = call.failed();
+                let returned = call.take_returned();
+                assert_eq!(failed, kernel.then_some(alternative == 1), "{delivery:?}");
+                if alternative == 0 {
+                    object(returned);
+                    continue;
+                }
+                let returned = returned.unwrap_or(Value::Unknown);
+                match delivery {
+                    Delivery::Kernel(error) => {
+                        let bits = returned.integer_bits().unwrap_or_else(|| process::abort());
+                        let above = u128::from(u64::MAX) & !0xfff;
+                        let (zeros, ones) = if error == KernelError::Negated {
+                            (0, above)
+                        } else {
+                            (above, 0)
+                        };
+                        assert_eq!((bits.zeros() & above, bits.ones()), (zeros, ones));
+                        assert!(returned.constant().is_none());
+                    }
+                    _ => assert_eq!(returned, Value::Const(ConstValue::I64(-1))),
+                }
+            }
         }
     }
 
@@ -4669,6 +5378,7 @@ mod tests {
         let munmap = LibraryModel::Free(Deallocation {
             family: AllocatorFamily(7),
             pointer: Operand::Argument(0),
+            header: 0,
             size: None,
             result: FreeResult::Zero,
             requires: Conditions::NONE,
@@ -4745,6 +5455,7 @@ mod tests {
         LibraryModel::Free(Deallocation {
             family: HEAP,
             pointer: Operand::Argument(2),
+            header: 0,
             size: None,
             result: FreeResult::One,
             requires: Conditions::NONE,
@@ -4774,7 +5485,10 @@ mod tests {
                 instruction: 0,
             },
         );
-        let create = LibraryModel::CreateHeap { family: HANDLES };
+        let create = LibraryModel::CreateHeap {
+            family: HANDLES,
+            base: None,
+        };
         let (first, _) = alternative(create, 0, Vec::new(), &mut state);
         let (second, _) = alternative(create, 0, Vec::new(), &mut state);
         let (first, second) = (object(first), object(second));
@@ -4808,6 +5522,7 @@ mod tests {
         let destroy = LibraryModel::DestroyHeap {
             handle: Operand::Argument(0),
             family: HANDLES,
+            result: FreeResult::One,
         };
         let (returned, _) = alternative(destroy, 0, vec![Value::Addr(first)], &mut state);
         assert_eq!(returned, Some(Value::Const(ConstValue::I32(1))));
@@ -4825,6 +5540,100 @@ mod tests {
             "the control: a block of a heap the run cannot name"
         );
         assert_eq!(findings.all().len(), 1);
+    }
+
+    /// **A heap built in the caller's memory is that memory.**
+    /// `RtlCreateHeap(flags, base, ...)` handed a block builds the heap in it:
+    /// it returns the block as the handle, and its bookkeeping overwrites what
+    /// the block held. A block allocated with that handle is the heap's, and
+    /// `RtlDestroyHeap` ends it and returns null, while the caller's block it
+    /// was built in stays live, no release of the handle's family and no
+    /// finding. The controls: a null base makes a handle of its own, and a
+    /// base nobody can tell from null leaves the call unmodeled.
+    #[test]
+    fn a_heap_built_in_the_callers_memory_is_that_memory() {
+        let mut state = state();
+        let findings = Findings::default();
+        state.memory_mut().set_findings(findings.clone());
+        state.memory_mut().set_writer(
+            0,
+            WriteSite {
+                body: 0,
+                block: 0,
+                instruction: 0,
+            },
+        );
+        let create = LibraryModel::CreateHeap {
+            family: HANDLES,
+            base: Some(1),
+        };
+        let arguments = |base: Value<MockTarget>| {
+            vec![number(0), base, number(0), number(0), number(0), number(0)]
+        };
+        let buffer = object(
+            alternative(
+                heap_alloc(),
+                0,
+                vec![Value::Unknown, number(0), number(64)],
+                &mut state,
+            )
+            .0,
+        );
+        alternative(
+            LibraryModel::Fill,
+            0,
+            vec![Value::Addr(buffer), number(0x41), number(8)],
+            &mut state,
+        );
+        let (handle, control) = alternative(create, 0, arguments(Value::Addr(buffer)), &mut state);
+        assert_eq!(control, ModelControl::Return);
+        assert_eq!(handle, Some(Value::Addr(buffer)), "the base is the handle");
+        assert!(
+            !matches!(state.memory().load(buffer, 1, None), Loaded::Bytes(_)),
+            "the heap's bookkeeping overwrites the base"
+        );
+        let block = object(
+            alternative(
+                heap_alloc(),
+                0,
+                vec![Value::Addr(buffer), number(0), number(8)],
+                &mut state,
+            )
+            .0,
+        );
+        let destroy = LibraryModel::DestroyHeap {
+            handle: Operand::Argument(0),
+            family: HANDLES,
+            result: FreeResult::Null,
+        };
+        let (returned, _) = alternative(destroy, 0, vec![Value::Addr(buffer)], &mut state);
+        assert_eq!(
+            returned,
+            Some(Value::Const(ConstValue::native(PointerSize::Bit64, 0)))
+        );
+        assert!(
+            state.memory().object(block.root()).is_none(),
+            "the heap's block ends"
+        );
+        assert!(
+            state.memory().object(buffer.root()).is_some(),
+            "the caller's memory stays"
+        );
+        assert!(findings.all().is_empty(), "{:?}", findings.all());
+
+        let (own, _) = alternative(create, 0, arguments(number(0)), &mut state);
+        let own = object(own);
+        assert_ne!(own.root(), buffer.root(), "a null base makes a handle");
+        assert_eq!(
+            state.memory().object(own.root()).map(|(_, family)| family),
+            Some(Some(HANDLES))
+        );
+        let (_, control) = alternative(create, 0, arguments(Value::Unknown), &mut state);
+        assert_eq!(
+            control,
+            ModelControl::Unsupported,
+            "a base that may be null"
+        );
     }
 
     /// **An allocator hands its object over as its routine does.**
@@ -5006,11 +5815,14 @@ mod tests {
     /// all of a shorter one; its failure returns null.
     #[test]
     fn a_duplicate_holds_the_string_and_its_terminator() {
-        let duplicate = |limit| {
+        let duplicate = |limit: Option<usize>| {
             LibraryModel::Duplicate(Duplication {
                 family: LIBC,
                 source: 0,
-                limit,
+                limit: limit.map(Limit::AtMost),
+                unit: StringUnit::Byte,
+                prefix: None,
+                null_source: NullSource::Reads,
             })
         };
         for (model, source, limit, expected) in [
@@ -5032,6 +5844,198 @@ mod tests {
             assert_eq!(state.memory().known_run(copy, 8, None), expected);
             let (returned, _) = alternative(model, 1, arguments, &mut state);
             assert_eq!(returned, Some(Value::Const(ConstValue::I64(0))));
+        }
+    }
+
+    /// **A wide string ends at its first unit that is all zero, and its
+    /// length counts units.** `wcslen` over a 16-bit `L"a\u{100}"`, whose
+    /// second unit has a zero low byte, and over the same string in 32-bit
+    /// units, is two; `strlen` over the 16-bit bytes stops at the first zero
+    /// byte. `wcscpy` copies every unit and a whole zero unit, and `wcscat`
+    /// appends after the destination's own units.
+    #[test]
+    fn a_wide_string_ends_at_a_whole_zero_unit() {
+        let narrow16 = [0x61, 0, 0, 1, 0, 0];
+        let wide32 = [0x61, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for (unit, source, units) in [
+            (StringUnit::Wide16, narrow16.as_slice(), 2),
+            (StringUnit::Wide32, wide32.as_slice(), 2),
+            (StringUnit::Byte, narrow16.as_slice(), 1),
+        ] {
+            let mut state = state();
+            state.memory_mut().store_bytes(at(-16), source);
+            let (returned, _) = alternative(
+                LibraryModel::Length { unit },
+                0,
+                vec![stack(-16)],
+                &mut state,
+            );
+            assert_eq!(
+                returned,
+                Some(Value::Const(ConstValue::I64(units))),
+                "{unit:?}"
+            );
+        }
+        let mut state = state();
+        state.memory_mut().store_bytes(at(-16), &narrow16);
+        alternative(
+            LibraryModel::CopyString {
+                unit: StringUnit::Wide16,
+            },
+            0,
+            vec![stack(-64), stack(-16)],
+            &mut state,
+        );
+        assert_eq!(state.memory().known_run(at(-64), 8, None), narrow16);
+        state.memory_mut().store_bytes(at(-48), &[0x78, 0, 0, 0]);
+        alternative(
+            LibraryModel::AppendString {
+                unit: StringUnit::Wide16,
+            },
+            0,
+            vec![stack(-48), stack(-16)],
+            &mut state,
+        );
+        assert_eq!(
+            state.memory().known_run(at(-48), 8, None),
+            [0x78, 0, 0x61, 0, 0, 1, 0, 0]
+        );
+    }
+
+    /// **A `BSTR` block holds its byte count before the string the pointer
+    /// names.** `SysAllocString(L"ab")` makes a block of ten bytes: the
+    /// count four, the units, a zero unit, and returns the block plus four;
+    /// of a null source it returns null. `SysAllocStringLen(s, 3)` copies
+    /// three units, a zero among them, and of a null source holds three
+    /// units nobody wrote; of a source nobody can read, three units nobody
+    /// knows, still in a block of known size.
+    #[test]
+    fn a_counted_string_block_holds_its_length_before_the_string() {
+        let bstr = AllocatorFamily(9);
+        let allocate = |limit, null_source| {
+            LibraryModel::Duplicate(Duplication {
+                family: bstr,
+                source: 0,
+                limit,
+                unit: StringUnit::Wide16,
+                prefix: Some(LengthPrefix { bytes: 4 }),
+                null_source,
+            })
+        };
+        let string = allocate(None, NullSource::Null);
+        let counted = allocate(Some(Limit::Exactly(1)), NullSource::Unwritten);
+        let block_of = |pointer: Address| Address::new(pointer.root(), 0, PointerSize::Bit64);
+        let byte = |pointer: Address, offset| {
+            pointer
+                .moved(offset, PointerSize::Bit64)
+                .unwrap_or_else(|| process::abort())
+        };
+
+        let mut state = state();
+        state
+            .memory_mut()
+            .store_bytes(at(-16), &[0x61, 0, 0x62, 0, 0, 0]);
+        let pointer = object(alternative(string, 0, vec![stack(-16)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(pointer.offset(), 4);
+        assert_eq!(state.memory().object(block.root()), Some((10, Some(bstr))));
+        assert_eq!(
+            state.memory().known_run(block, 10, None),
+            [4, 0, 0, 0, 0x61, 0, 0x62, 0, 0, 0]
+        );
+        let null = Value::Const(ConstValue::native(PointerSize::Bit64, 0));
+        assert_eq!(
+            alternative(string, 0, vec![null.clone()], &mut state).0,
+            Some(null.clone())
+        );
+
+        state
+            .memory_mut()
+            .store_bytes(at(-32), &[0x61, 0, 0, 0, 0x62, 0, 0x63, 0]);
+        let pointer = object(alternative(counted, 0, vec![stack(-32), number(3)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(state.memory().object(block.root()), Some((12, Some(bstr))));
+        assert_eq!(
+            state.memory().known_run(block, 12, None),
+            [6, 0, 0, 0, 0x61, 0, 0, 0, 0x62, 0, 0, 0]
+        );
+
+        let pointer = object(alternative(counted, 0, vec![null, number(3)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(state.memory().object(block.root()), Some((12, Some(bstr))));
+        assert_eq!(state.memory().known_run(block, 4, None), [6, 0, 0, 0]);
+        assert!(state.memory().unwritten_bits(pointer, 6).is_some());
+        assert_eq!(state.memory().known_run(byte(pointer, 6), 2, None), [0, 0]);
+
+        let pointer =
+            object(alternative(counted, 0, vec![Value::Unknown, number(3)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(state.memory().object(block.root()), Some((12, Some(bstr))));
+        assert_eq!(state.memory().unwritten_bits(pointer, 6), None);
+        assert!(state.memory().known_run(pointer, 6, None).is_empty());
+        assert_eq!(state.memory().known_run(byte(pointer, 6), 2, None), [0, 0]);
+    }
+
+    /// **A release by a header frees the block the pointer points into.**
+    /// `SysFreeString(bstr)` ends the block that begins four bytes before the
+    /// `BSTR` and finds nothing; of null it does nothing. The control:
+    /// `free(bstr)`, with no header, releases an interior pointer, a finding
+    /// that ends nothing.
+    #[test]
+    fn a_release_by_a_header_frees_the_block_the_pointer_points_into() {
+        let bstr = AllocatorFamily(9);
+        let allocate = LibraryModel::Duplicate(Duplication {
+            family: bstr,
+            source: 0,
+            limit: None,
+            unit: StringUnit::Wide16,
+            prefix: Some(LengthPrefix { bytes: 4 }),
+            null_source: NullSource::Null,
+        });
+        let release = |header| {
+            LibraryModel::Free(Deallocation {
+                family: bstr,
+                pointer: Operand::Argument(0),
+                header,
+                size: None,
+                result: FreeResult::Nothing,
+                requires: Conditions::NONE,
+                whole: None,
+                released: None,
+                heap: None,
+            })
+        };
+        for (header, ends) in [(4, true), (0, false)] {
+            let mut state = state();
+            let findings = Findings::default();
+            state.memory_mut().set_findings(findings.clone());
+            state.memory_mut().set_writer(
+                0,
+                WriteSite {
+                    body: 0,
+                    block: 0,
+                    instruction: 0,
+                },
+            );
+            state.memory_mut().store_bytes(at(-16), &[0x61, 0, 0, 0]);
+            let pointer = object(alternative(allocate, 0, vec![stack(-16)], &mut state).0);
+            let null = Value::Const(ConstValue::native(PointerSize::Bit64, 0));
+            let (_, control) = alternative(release(header), 0, vec![null], &mut state);
+            assert_eq!(control, ModelControl::Return);
+            let (_, control) =
+                alternative(release(header), 0, vec![Value::Addr(pointer)], &mut state);
+            assert_eq!(control, ModelControl::Return);
+            assert_eq!(
+                state.memory().object(pointer.root()).is_none(),
+                ends,
+                "{header}"
+            );
+            let kinds: Vec<_> = findings.all().into_iter().map(|found| found.kind).collect();
+            if ends {
+                assert!(kinds.is_empty(), "{kinds:?}");
+            } else {
+                assert_eq!(kinds, [FindingKind::Release(ReleaseFault::Interior)]);
+            }
         }
     }
 
@@ -5065,12 +6069,16 @@ mod tests {
     }
 
     /// **A deallocator returns as its routine does.** `HeapFree` returns a
-    /// `BOOL` one and `LocalFree` a null pointer.
+    /// `BOOL` one, `LocalFree` a null pointer, and `munmap` entered by its
+    /// trap a zero at the pointer width, where the library's returns a
+    /// 32-bit one.
     #[test]
     fn deallocators_return_as_their_routines_do() {
         for (result, expected) in [
             (FreeResult::One, Some(Value::Const(ConstValue::I32(1)))),
             (FreeResult::Null, Some(Value::Const(ConstValue::I64(0)))),
+            (FreeResult::Zero, Some(Value::Const(ConstValue::I32(0)))),
+            (FreeResult::Kernel, Some(Value::Const(ConstValue::I64(0)))),
             (FreeResult::Nothing, None),
         ] {
             let mut state = state();
@@ -5079,6 +6087,7 @@ mod tests {
             let model = LibraryModel::Free(Deallocation {
                 family: LIBC,
                 pointer: Operand::Argument(0),
+                header: 0,
                 size: None,
                 result,
                 requires: Conditions::NONE,
@@ -5161,42 +6170,54 @@ mod tests {
     fn string_models_write_exact_terminated_bytes() {
         for (model, source, before, expected, written) in [
             (
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
                 b"abc\0extra".as_slice(),
                 b"XXXXXX".as_slice(),
                 b"abc\0XX".as_slice(),
                 4,
             ),
             (
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
                 b"\xff\x80\0tail".as_slice(),
                 b"abcdef".as_slice(),
                 b"\xff\x80\0def".as_slice(),
                 3,
             ),
             (
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
                 b"\0hidden".as_slice(),
                 b"ABCD".as_slice(),
                 b"\0BCD".as_slice(),
                 1,
             ),
             (
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
                 b"xy\0tail".as_slice(),
                 b"ab\0???".as_slice(),
                 b"abxy\0?".as_slice(),
                 3,
             ),
             (
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
                 b"\0hidden".as_slice(),
                 b"ab\0???".as_slice(),
                 b"ab\0???".as_slice(),
                 1,
             ),
             (
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
                 b"xy\0tail".as_slice(),
                 b"\0?????".as_slice(),
                 b"xy\0???".as_slice(),
@@ -5220,7 +6241,7 @@ mod tests {
                 source,
                 "{model:?}"
             );
-            assert_eq!(trace.loops()[0].written.len(), written, "{model:?}");
+            assert_eq!(trace.loops()[0].written_bytes(), written, "{model:?}");
             assert!(trace.loops()[0].clean, "{model:?}");
             assert!(<LibraryModel as CallModel<MockTarget>>::only_memory(&model));
         }
@@ -5252,31 +6273,41 @@ mod tests {
             ),
             (
                 "string source pointer",
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
                 vec![stack(-64), Value::Unknown],
                 false,
             ),
             (
                 "append source pointer",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
                 vec![stack(-64), Value::Unknown],
                 false,
             ),
             (
                 "append prefix",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
                 vec![stack(-64), stack(-128)],
                 true,
             ),
             (
                 "string source bytes",
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                },
                 vec![stack(-64), stack(-128)],
                 false,
             ),
             (
                 "append source bytes",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                },
                 vec![stack(-64), stack(-128)],
                 false,
             ),
@@ -5320,8 +6351,12 @@ mod tests {
         for model in [
             LibraryModel::Copy,
             LibraryModel::Fill,
-            LibraryModel::CopyString,
-            LibraryModel::AppendString,
+            LibraryModel::CopyString {
+                unit: StringUnit::Byte,
+            },
+            LibraryModel::AppendString {
+                unit: StringUnit::Byte,
+            },
         ] {
             let mut state = state();
             let mut trace = Trace::new();
@@ -5352,8 +6387,11 @@ mod tests {
         let mut trace = Trace::new();
         state.memory_mut().store_bytes(at(-64), b"abcd\0tail");
         let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-        assert_eq!(call.read_string(at(-64), 4), None);
-        assert_eq!(call.read_string(at(-64), 5), Some(b"abcd".to_vec()));
+        assert_eq!(call.read_string(at(-64), StringUnit::Byte, 4), None);
+        assert_eq!(
+            call.read_string(at(-64), StringUnit::Byte, 5),
+            Some(b"abcd".to_vec())
+        );
         assert_eq!(state.memory().known_run(at(-64), 9, None), b"abcd\0tail");
     }
 
@@ -5371,7 +6409,10 @@ mod tests {
             &mut trace,
             Access::new(&context),
         );
-        LibraryModel::Length.call(&mut call);
+        LibraryModel::Length {
+            unit: StringUnit::Byte,
+        }
+        .call(&mut call);
         assert_eq!(call.take_returned(), Some(Value::Const(ConstValue::I64(4))));
     }
 
@@ -5392,7 +6433,10 @@ mod tests {
             state.memory_mut().store_bytes(at(-64), bytes);
             trace.enter_loop(0, 0);
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-            assert_eq!(call.string_length(at(-64), limit), expected);
+            assert_eq!(
+                call.string_length(at(-64), StringUnit::Byte, limit),
+                expected
+            );
             assert_eq!(call.work(), inspected);
             assert_eq!(trace.loops()[0].clean, expected.is_some());
         }
@@ -5425,7 +6469,11 @@ mod tests {
                 address
             };
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-            assert_eq!(call.string_length(address, 4), None, "{made} {wraps}");
+            assert_eq!(
+                call.string_length(address, StringUnit::Byte, 4),
+                None,
+                "{made} {wraps}"
+            );
             assert_eq!(
                 state.memory().refusal(),
                 wraps.then_some(MemoryRefusal::AddressRange),
@@ -5454,7 +6502,11 @@ mod tests {
                 .memory_mut()
                 .store_bytes(Address::new(Root::Symbol, 0, width), b"\0");
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-            assert_eq!(call.string_length(address, 2), Some(1), "{width:?}");
+            assert_eq!(
+                call.string_length(address, StringUnit::Byte, 2),
+                Some(1),
+                "{width:?}"
+            );
             assert_eq!(state.memory().refusal(), None);
         }
     }
@@ -5469,10 +6521,10 @@ mod tests {
             state.memory_mut().store_bytes(at(-64), b"abcd\0tail");
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
             assert_eq!(
-                call.read_string(at(-64), 32),
+                call.read_string(at(-64), StringUnit::Byte, 32),
                 (maximum >= 4).then(|| b"abcd".to_vec())
             );
-            assert_eq!(call.string_length(at(-64), 32), Some(4));
+            assert_eq!(call.string_length(at(-64), StringUnit::Byte, 32), Some(4));
             assert_eq!(state.memory().known_run(at(-64), 9, None), b"abcd\0tail");
         }
     }

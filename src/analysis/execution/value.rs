@@ -22,7 +22,10 @@ use std::{cmp::Ordering, ops::RangeInclusive};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    analysis::execution::integer::PartialInteger,
+    analysis::execution::{
+        integer::PartialInteger,
+        renaming::{Rename, Renaming},
+    },
     ir::{
         integer::{BitWidth, IntegerBits},
         value::ConstValue,
@@ -268,12 +271,27 @@ impl Address {
     }
 
     /// Returns the coordinate used to order linear byte ranges.
-    fn linear_coordinate(self) -> i128 {
+    #[must_use]
+    pub fn linear_coordinate(self) -> i128 {
         if self.root.unsigned_offsets() {
             i128::from(self.offset.cast_unsigned())
         } else {
             i128::from(self.offset)
         }
+    }
+
+    /// The address at `coordinate` under this one's root and width, as
+    /// [`Self::linear_coordinate`] reads one; `None` for a coordinate the
+    /// root's offsets cannot hold.
+    #[must_use]
+    pub fn at_linear_coordinate(self, coordinate: i128) -> Option<Self> {
+        let offset = if self.root.unsigned_offsets() {
+            u64::try_from(coordinate).ok()?.cast_signed()
+        } else {
+            i64::try_from(coordinate).ok()?
+        };
+        let address = Self::new(self.root, offset, self.coordinate_width);
+        (address.linear_coordinate() == coordinate).then_some(address)
     }
 
     /// Returns whether this byte immediately follows a linear run at `start`.
@@ -436,6 +454,21 @@ pub enum Value<T: Target> {
     /// An address - which is also what a value the execution names but cannot
     /// compute is, rooted at itself.
     Addr(Address),
+    /// An address under this root at an offset the execution does not know:
+    /// two paths held addresses under it that differ, or numbers as wide as
+    /// a pointer, which as addresses lie under the root the program's
+    /// numbers name.
+    ///
+    /// It names no identity, so two such values are not known equal, and
+    /// every use answers what it would of the root at every offset: a store
+    /// through it may write any byte under the root, and none under a root
+    /// the root cannot alias.
+    Within {
+        /// The root every address it may be lies under.
+        root: Root,
+        /// Target width governing arithmetic under the root.
+        width: PointerSize,
+    },
     /// Unknown bits derived from a stack address.
     ///
     /// Publication or use as a pointer may expose private stack storage even
@@ -481,6 +514,47 @@ impl<T: Target> Value<T> {
         PartialInteger::new(bits, stack_derived).map_or(Self::Unknown, Self::Integer)
     }
 
+    /// Constructs the partial facts of a number computed from numbers alone
+    /// ([`PartialInteger::of_numbers`]): used as an address, it lies under
+    /// the root the program's numbers name, as a constant does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use analyssa::{analysis::execution::Value, ir::integer::IntegerBits, testing::MockTarget};
+    /// let bits = IntegerBits::new(64, 0xffff_ffff_ffff_0000, 0x2000).unwrap();
+    /// let value = Value::<MockTarget>::numeric_integer(bits);
+    /// assert!(value.of_numbers_alone());
+    /// assert!(!Value::<MockTarget>::partial_integer(bits, false).of_numbers_alone());
+    /// ```
+    #[must_use]
+    pub fn numeric_integer(bits: IntegerBits) -> Self {
+        PartialInteger::of_numbers(bits).map_or(Self::Unknown, Self::Integer)
+    }
+
+    /// Constructs partial facts `bits` of what `source` holds, with its
+    /// provenance: the stack's where it may hold a stack address, numbers
+    /// alone where it is a number computed from them.
+    #[must_use]
+    pub fn integer_like(bits: IntegerBits, source: &Self) -> Self {
+        if source.of_numbers_alone() {
+            Self::numeric_integer(bits)
+        } else {
+            Self::partial_integer(bits, source.may_reference_stack())
+        }
+    }
+
+    /// Whether every number this value may be was computed from numbers
+    /// alone: a constant, or partial facts of one ([`Self::numeric_integer`]).
+    #[must_use]
+    pub const fn of_numbers_alone(&self) -> bool {
+        match self {
+            Self::Const(_) => true,
+            Self::Integer(bits) => bits.of_numbers_alone(),
+            Self::Addr(_) | Self::Within { .. } | Self::StackDerived | Self::Unknown => false,
+        }
+    }
+
     /// Returns partial integer facts without allocating or resolving host types.
     ///
     /// Constants and addresses return `None`; reading their bits requires an
@@ -515,7 +589,11 @@ impl<T: Target> Value<T> {
     pub const fn constant(&self) -> Option<&ConstValue<T>> {
         match self {
             Self::Const(value) => Some(value),
-            Self::Addr(_) | Self::Integer(_) | Self::StackDerived | Self::Unknown => None,
+            Self::Addr(_)
+            | Self::Within { .. }
+            | Self::Integer(_)
+            | Self::StackDerived
+            | Self::Unknown => None,
         }
     }
 
@@ -524,7 +602,11 @@ impl<T: Target> Value<T> {
     pub const fn address(&self) -> Option<Address> {
         match self {
             Self::Addr(address) => Some(*address),
-            Self::Const(_) | Self::Integer(_) | Self::StackDerived | Self::Unknown => None,
+            Self::Const(_)
+            | Self::Within { .. }
+            | Self::Integer(_)
+            | Self::StackDerived
+            | Self::Unknown => None,
         }
     }
 
@@ -553,6 +635,56 @@ impl<T: Target> Value<T> {
         matches!(self, Self::StackDerived)
             || matches!(self, Self::Integer(bits) if bits.may_reference_stack())
             || matches!(self, Self::Addr(address) if address.root().may_reference_stack())
+            || matches!(self, Self::Within { root, .. } if root.may_reference_stack())
+    }
+
+    /// The root every address this value may be lies under, and the width
+    /// governing arithmetic under it, where one does.
+    #[must_use]
+    pub const fn region(&self) -> Option<(Root, PointerSize)> {
+        match self {
+            Self::Addr(address) => Some((address.root(), address.pointer_size())),
+            Self::Within { root, width } => Some((*root, *width)),
+            Self::Const(_) | Self::Integer(_) | Self::StackDerived | Self::Unknown => None,
+        }
+    }
+
+    /// The least and the greatest number this value may be at the pointer
+    /// width `ptr_size`: an integer constant's own, and the span the known
+    /// bits of a pointer-wide partial integer allow. `None` for anything
+    /// else, and for bits that may be a stack address's.
+    #[must_use]
+    pub fn numeric_span(&self, ptr_size: PointerSize) -> Option<(u64, u64)> {
+        match self {
+            Self::Const(constant) if constant.is_integer() => {
+                let number =
+                    u64::try_from(constant.scalar_pattern_at_width(ptr_size.bits(), ptr_size)?)
+                        .ok()?;
+                Some((number, number))
+            }
+            Self::Integer(_) if !self.may_reference_stack() => {
+                let bits = self
+                    .integer_bits()
+                    .filter(|bits| bits.width() == ptr_size.bits())?;
+                Some((
+                    u64::try_from(bits.ones()).ok()?,
+                    u64::try_from(bits.possibly_set()).ok()?,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether every number this value may be at the pointer width
+    /// `ptr_size` ([`Self::numeric_span`]) lies in one of `ranges`.
+    #[must_use]
+    pub fn lies_within(&self, ranges: &[RangeInclusive<u64>], ptr_size: PointerSize) -> bool {
+        self.numeric_span(ptr_size)
+            .is_some_and(|(least, greatest)| {
+                ranges
+                    .iter()
+                    .any(|range| *range.start() <= least && greatest <= *range.end())
+            })
     }
 
     /// Returns `true` when nothing is known.
@@ -563,10 +695,12 @@ impl<T: Target> Value<T> {
 
     /// Returns facts that hold on both paths.
     ///
-    /// Equal constants and addresses retain their value. Partial scalar integers
-    /// retain the zero and one positions shared at the same width. Other
-    /// disagreements become [`Self::StackDerived`] when either path may contain
-    /// a private stack address, or [`Self::Unknown`] otherwise.
+    /// Equal constants and addresses retain their value. Addresses under one
+    /// root at one width that differ become that root at an unknown offset
+    /// ([`Self::Within`]). Partial scalar integers retain the zero and one
+    /// positions shared at the same width. Other disagreements become
+    /// [`Self::StackDerived`] when either path may contain a private stack
+    /// address, or [`Self::Unknown`] otherwise.
     ///
     /// # Arguments
     ///
@@ -577,12 +711,18 @@ impl<T: Target> Value<T> {
             && let Some(bits) = left.join(right)
         {
             if left == right {
-                let source = if self.may_reference_stack() {
+                // The bits of either, with the provenance neither excludes:
+                // the stack's where either may hold it, numbers alone only
+                // where both are.
+                let source = if self.may_reference_stack() || !self.of_numbers_alone() {
                     self
                 } else {
                     other
                 };
                 return source.clone();
+            }
+            if self.of_numbers_alone() && other.of_numbers_alone() {
+                return Self::numeric_integer(bits);
             }
             return Self::partial_integer(
                 bits,
@@ -591,6 +731,11 @@ impl<T: Target> Value<T> {
         }
         if self == other {
             self.clone()
+        } else if let Some((root, width)) = self
+            .region()
+            .filter(|region| other.region() == Some(*region))
+        {
+            Self::Within { root, width }
         } else if self.may_reference_stack() || other.may_reference_stack() {
             Self::StackDerived
         } else {
@@ -614,7 +759,8 @@ impl<T: Target> Value<T> {
             Value::Integer(_) => self
                 .integer_bits()
                 .and_then(|bits| (bits.ones() != 0).then_some(true)),
-            Value::StackDerived | Value::Unknown => None,
+            // An offset the execution does not know may be the one at null.
+            Value::Within { .. } | Value::StackDerived | Value::Unknown => None,
         }
     }
 
@@ -631,6 +777,61 @@ impl<T: Target> Value<T> {
             u64::try_from(bits.ones()).ok()?,
             u64::try_from(bits.possibly_set()).ok()?,
         ))
+    }
+}
+
+impl Rename for Root {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        match self {
+            Self::Symbol | Self::Number | Self::Stack => {}
+            Self::StackFrame(activation) => renaming.activation(activation),
+            Self::Heap(block) => renaming.heap(block),
+            Self::StackDerived {
+                activation,
+                value: _,
+                run,
+            }
+            | Self::Opaque {
+                activation,
+                value: _,
+                run,
+            } => {
+                // Run zero, a value no instruction defines, is older than
+                // every mark, so no renamed run lands on it.
+                renaming.activation(activation);
+                renaming.run(run);
+            }
+            Self::StackAligned {
+                frame,
+                at: _,
+                bits: _,
+            } => {
+                if let Some(activation) = frame {
+                    renaming.activation(activation);
+                }
+            }
+        }
+    }
+}
+
+impl Rename for Address {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            root,
+            offset: _,
+            coordinate_width: _,
+        } = self;
+        root.rename(renaming);
+    }
+}
+
+impl<T: Target> Rename for Value<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        match self {
+            Self::Addr(address) => address.rename(renaming),
+            Self::Within { root, width: _ } => root.rename(renaming),
+            Self::Const(_) | Self::StackDerived | Self::Integer(_) | Self::Unknown => {}
+        }
     }
 }
 
@@ -721,6 +922,65 @@ mod tests {
         assert_eq!(one.join(&one), one);
         assert_eq!(one.join(&two), Value::Unknown);
         assert_eq!(one.join(&Value::Unknown), Value::Unknown);
+    }
+
+    /// Two addresses under one root at one width join as that root at an
+    /// offset nobody knows, under every root, and stay so joined with
+    /// either; under different roots or widths they keep only the stack
+    /// provenance either may carry.
+    #[test]
+    fn addresses_under_one_root_join_within_it() {
+        let named = SsaVarId::from_index(3);
+        let roots = [
+            Root::Symbol,
+            Root::Number,
+            Root::Stack,
+            Root::StackFrame(2),
+            Root::Heap(0),
+            Root::StackDerived {
+                activation: 0,
+                value: named,
+                run: 1,
+            },
+            Root::StackAligned {
+                frame: None,
+                at: -16,
+                bits: 4,
+            },
+            Root::Opaque {
+                activation: 0,
+                value: named,
+                run: 1,
+            },
+        ];
+        let width = PointerSize::Bit64;
+        let at = |root, offset| Value::<MockTarget>::Addr(Address::new(root, offset, width));
+        for root in roots {
+            let within = Value::Within { root, width };
+            assert_eq!(at(root, 8).join(&at(root, 24)), within, "{root:?}");
+            assert_eq!(within.join(&at(root, 40)), within, "{root:?}");
+            assert_eq!(at(root, 40).join(&within), within, "{root:?}");
+            assert_eq!(within.join(&within), within, "{root:?}");
+            assert_eq!(within.may_reference_stack(), root.may_reference_stack());
+            assert_eq!(within.address(), None);
+            assert_eq!(within.truth(), None);
+            assert_eq!(within.region(), Some((root, width)));
+            let narrow = Value::<MockTarget>::Addr(Address::new(root, 8, PointerSize::Bit32));
+            for other in [
+                Value::Addr(Address::new(Root::Heap(1), 8, width)),
+                narrow,
+                Value::Unknown,
+                Value::Const(ConstValue::I64(8)),
+            ] {
+                let expected = if root.may_reference_stack() || other.may_reference_stack() {
+                    Value::StackDerived
+                } else {
+                    Value::Unknown
+                };
+                assert_eq!(within.join(&other), expected, "{root:?} {other:?}");
+                assert_eq!(at(root, 8).join(&other), expected, "{root:?} {other:?}");
+            }
+        }
     }
 
     /// Small target spaces use signed stack coordinates and unsigned object offsets.

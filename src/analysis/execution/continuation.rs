@@ -67,6 +67,12 @@ pub struct ContinuationBinding {
     /// How `from` fills the register `into` enters with, where it is
     /// narrower.
     pub widened: Option<Widening>,
+    /// Where in the register `from` fills the view `into` enters with
+    /// begins, in bits past its lowest: `0` for the register itself or its
+    /// low bits, and for a view of a group the view's offset in the group
+    /// (AAPCS-VFP's `s1`, bits 32 to 63 of `q0`). A view past the low bits
+    /// is a lane of the register's value, one of as many lanes as fit it.
+    pub bit_offset: u32,
 }
 
 /// A value the code before a continuation holds in SSA that belongs in the

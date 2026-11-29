@@ -134,7 +134,7 @@ impl ReturnBinding {
                         |low| {
                             low.value()
                                 .and_then(|pattern| ConstValue::of_lane(bits, pattern))
-                                .map_or_else(|| Value::partial_integer(low, stack), Value::Const)
+                                .map_or_else(|| Value::integer_like(low, &value), Value::Const)
                         },
                     )
             });
@@ -161,6 +161,7 @@ fn compatible<T: Target>(value: &Value<T>, binding: ReturnBinding, ptr_size: Poi
     }
     match (binding, value) {
         (ReturnBinding::Word(bits), Value::Addr(address)) => address.pointer_size().bits() == bits,
+        (ReturnBinding::Word(bits), Value::Within { width, .. }) => width.bits() == bits,
         (ReturnBinding::Word(bits), Value::Integer(partial)) => {
             partial.bits().is_some_and(|value| value.width() == bits)
         }

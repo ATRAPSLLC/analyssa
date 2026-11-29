@@ -124,7 +124,7 @@ impl<T: Target> Explorer<'_, T> {
             self.end(Completion::Exhausted(exhaustion));
             return false;
         }
-        path.trace.record_write(entry, pointer.bytes(), pointer);
+        path.trace.record_write(entry, pointer.bytes(), None);
         if let Some(reason) = path.state.memory().refusal() {
             self.end(Completion::Memory { block, reason });
             return false;

@@ -30,8 +30,8 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     ops::{
-        Bound::{Excluded, Included, Unbounded},
-        Range,
+        Bound::{self, Excluded, Included, Unbounded},
+        Range, RangeInclusive,
     },
     ptr,
     sync::Arc,
@@ -41,6 +41,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Runs,
     analysis::{
         execution::{
             InstructionSources, MemoryWriteGuard, ObjectExtents, ObservationSizeRefusal, Value,
@@ -53,10 +54,11 @@ use crate::{
                 formed::Formed,
                 origins::ImageOrigins,
                 unwritten::Unwritten,
-                writers::{CurrentWriter, ImageWriters, Writer},
+                writers::{CurrentWriter, ImageWriters, StorageWriters, Writer},
             },
+            renaming::{Rename, Renaming},
             value::{Address, Root},
-            writeguard::check_write,
+            writeguard::{WritePath, check_write},
         },
         image::{ImageData, Mutability},
     },
@@ -142,6 +144,13 @@ pub enum MemoryRefusal {
     /// one element of a span). A store the program makes there faults its
     /// path instead, found as [`FindingKind::ReadOnlyWrite`].
     ReadOnlyImage,
+    /// A write the program may not make reaches numeric addresses no mapping
+    /// of the program ever holds, as the host reserves them
+    /// ([`AnalysisContext::with_reserved`](crate::analysis::context::AnalysisContext::with_reserved)):
+    /// a model's write, which the routine may hand to the kernel and fail
+    /// rather than fault. A store the program makes there faults its path
+    /// instead, found as [`FindingKind::UnmappedWrite`].
+    Unmapped,
     /// Instruction-source conditions could not be preserved across a write.
     InstructionSource,
     /// The configured write policy requires a footprint that could not be established.
@@ -210,6 +219,44 @@ enum Cell {
         /// How many bytes it was stored in.
         width: u8,
     },
+    /// Byte `index` of a number as wide as a pointer, stored whole `width`
+    /// bytes wide: read as its byte, and joined with another number stored
+    /// there as the address under the root numbers name ([`Self::Within`]).
+    Numeral {
+        /// The byte.
+        byte: u8,
+        /// Which of the number's bytes this is, from the lowest address up.
+        index: u8,
+        /// How many bytes it was stored in.
+        width: u8,
+    },
+    /// Byte `index` of an address under `root` at an offset nobody knows
+    /// ([`Value::Within`]), stored `width` bytes wide: what two addresses, or
+    /// two numbers, stored there on two paths join to.
+    Within {
+        /// The root every address it may be lies under.
+        root: Root,
+        /// The width governing arithmetic under the root.
+        pointer: PointerSize,
+        /// Which of its bytes this is, from the lowest address up.
+        index: u8,
+        /// How many bytes it was stored in.
+        width: u8,
+    },
+}
+
+impl Rename for Cell {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        match self {
+            Self::Byte(_) | Self::StackBits | Self::Numeral { .. } => {}
+            Self::Piece {
+                address,
+                index: _,
+                width: _,
+            } => address.rename(renaming),
+            Self::Within { root, .. } => root.rename(renaming),
+        }
+    }
 }
 
 impl Cell {
@@ -217,6 +264,60 @@ impl Cell {
     const fn may_reference_stack(self) -> bool {
         matches!(self, Self::StackBits)
             || matches!(self, Self::Piece { address, .. } if address.root().may_reference_stack())
+            || matches!(self, Self::Within { root, .. } if root.may_reference_stack())
+    }
+
+    /// Whether two cells hold the same: they are one cell, or both a known
+    /// byte, the same one, whatever value it is a byte of.
+    fn agrees(self, other: Self) -> bool {
+        self == other || self.byte().is_some_and(|byte| other.byte() == Some(byte))
+    }
+
+    /// The byte it holds, where it holds a known one.
+    const fn byte(self) -> Option<u8> {
+        match self {
+            Self::Byte(byte) | Self::Numeral { byte, .. } => Some(byte),
+            Self::StackBits | Self::Piece { .. } | Self::Within { .. } => None,
+        }
+    }
+
+    /// What two bytes of one address or number, stored on two paths, join
+    /// to, where they differ: an address under one root at an offset nobody
+    /// knows, where both are addresses under it or numbers, which as
+    /// addresses lie under `numeric`.
+    fn join_within(self, other: Self, numeric: Option<Root>) -> Option<Self> {
+        let region = |cell: Self| match cell {
+            Self::Piece {
+                address,
+                index,
+                width,
+            } => Some((address.root(), Some(address.pointer_size()), index, width)),
+            Self::Within {
+                root,
+                pointer,
+                index,
+                width,
+            } => Some((root, Some(pointer), index, width)),
+            Self::Numeral { index, width, .. } => Some((numeric?, None, index, width)),
+            Self::Byte(_) | Self::StackBits => None,
+        };
+        let (root, left, index, width) = region(self)?;
+        let (other_root, right, other_index, other_width) = region(other)?;
+        if (root, index, width) != (other_root, other_index, other_width) {
+            return None;
+        }
+        let pointer = match (left, right) {
+            (Some(left), Some(right)) if left == right => left,
+            (Some(pointer), None) | (None, Some(pointer)) => pointer,
+            (None, None) => PointerSize::try_from_bytes(u32::from(width))?,
+            _ => return None,
+        };
+        Some(Self::Within {
+            root,
+            pointer,
+            index,
+            width,
+        })
     }
 }
 
@@ -227,6 +328,14 @@ pub enum Loaded {
     Bytes(Vec<u8>),
     /// An address stored whole at exactly the bytes read.
     Address(Address),
+    /// An address under a root at an offset nobody knows, stored whole at
+    /// exactly the bytes read ([`Value::Within`]).
+    Within {
+        /// The root every address it may be lies under.
+        root: Root,
+        /// The width governing arithmetic under the root.
+        pointer: PointerSize,
+    },
     /// Unknown bits retaining stack-pointer provenance.
     StackDerived,
     /// Anything else.
@@ -236,12 +345,56 @@ pub enum Loaded {
 /// What a bounded string scan found, and how many bytes it inspected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringScan<S> {
-    /// What came before the first NUL, or `None` where unknown data or the
-    /// limit came first.
+    /// What came before the first terminator, or `None` where unknown data
+    /// or the limit came first.
     pub string: Option<S>,
     /// The bytes the scan inspected, the terminator or the unknown byte that
     /// stopped it included.
     pub inspected: usize,
+}
+
+/// The code unit a string is written in: a `char`, or a `wchar_t` of the
+/// platform's width.
+///
+/// A string ends at its first unit whose bytes are all zero, and its length
+/// counts units: `wcslen` returns characters, not bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum StringUnit {
+    /// One byte: `char`.
+    #[default]
+    Byte,
+    /// Two bytes: Windows' `wchar_t`, UTF-16 code units.
+    Wide16,
+    /// Four bytes: the `wchar_t` of glibc and most Unix systems.
+    Wide32,
+}
+
+impl StringUnit {
+    /// The bytes one unit takes.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Wide16 => 2,
+            Self::Wide32 => 4,
+        }
+    }
+
+    /// The bytes `units` units take, `None` past the address space.
+    #[must_use]
+    pub const fn span(self, units: usize) -> Option<usize> {
+        units.checked_mul(self.bytes())
+    }
+
+    /// The whole units `bytes` bytes hold.
+    #[must_use]
+    pub const fn units_in(self, bytes: usize) -> usize {
+        match bytes.checked_div(self.bytes()) {
+            Some(units) => units,
+            None => 0,
+        }
+    }
 }
 
 /// The bytes an allocation holds: those it holds on every path, and the most
@@ -374,6 +527,18 @@ impl Lifetime {
         matches!(self, Self::Live)
     }
 
+    /// How surely the object has ended: `None` where it is live on every
+    /// path.
+    #[must_use]
+    pub const fn ending(&self) -> Option<Ending> {
+        match self {
+            Self::Live => None,
+            Self::Ended { .. } => Some(Ending::Every),
+            Self::EndedOnSome { .. } => Some(Ending::Some),
+            Self::PossiblyEnded { .. } => Some(Ending::Possibly),
+        }
+    }
+
     /// The stated deallocations that ended the object on some path.
     #[must_use]
     pub fn sites(&self) -> Option<&BTreeSet<(usize, usize)>> {
@@ -462,16 +627,28 @@ pub enum FreeOutcome {
 
 impl FreeOutcome {
     /// What was wrong with the release, where it was one no allocator
-    /// defines; `None` for a release, a null and an address the execution
-    /// cannot name.
+    /// defines, as surely as the paths that reach it say: a release of a
+    /// block an effect the run could not follow may have ended is possibly a
+    /// second one, and one of a block the paths made with different families
+    /// is of another family on some of them. `None` for a release, a null and
+    /// an address the execution cannot name.
     #[must_use]
     pub const fn fault(&self) -> Option<ReleaseFault> {
         match self {
             Self::Released | Self::Null | Self::Unknown => None,
-            Self::Ended { .. } => Some(ReleaseFault::Repeated),
+            Self::Ended { lifetime } => match lifetime.ending() {
+                Some(ending) => Some(ReleaseFault::Repeated(ending)),
+                None => None,
+            },
             Self::Interior { .. } => Some(ReleaseFault::Interior),
             Self::NotHeap => Some(ReleaseFault::NotHeap),
-            Self::OtherFamily { .. } => Some(ReleaseFault::OtherFamily),
+            Self::OtherFamily { made_by } => {
+                Some(ReleaseFault::OtherFamily(if made_by.is_some() {
+                    Ending::Every
+                } else {
+                    Ending::Some
+                }))
+            }
         }
     }
 }
@@ -498,8 +675,24 @@ struct Object {
     lifetime: Lifetime,
     /// Initial byte value, when a zeroing allocator established one.
     initial: Option<u8>,
-    /// Half-open ranges that no longer have known initial contents.
-    unknown: BTreeMap<u64, u64>,
+    /// Offsets that no longer have known initial contents.
+    unknown: Runs<u64>,
+}
+
+impl Rename for Object {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            size: _,
+            extent: _,
+            family: _,
+            heap,
+            site: _,
+            lifetime: _,
+            initial: _,
+            unknown: _,
+        } = self;
+        heap.rename(renaming);
+    }
 }
 
 impl Object {
@@ -514,44 +707,24 @@ impl Object {
             site: None,
             lifetime: Lifetime::Live,
             initial,
-            unknown: BTreeMap::new(),
+            unknown: Runs::default(),
         }
     }
 
     /// Returns an unwritten byte unless an unknown write reached it.
     fn byte(&self, offset: u64) -> Option<u8> {
-        if offset >= self.size
-            || self
-                .unknown
-                .range(..=offset)
-                .next_back()
-                .is_some_and(|(_, end)| offset < *end)
-        {
+        if offset >= self.size || self.unknown.contains(offset) {
             None
         } else {
             self.initial
         }
     }
 
-    /// Marks an unknown interval, merging overlapping and adjacent ranges.
-    fn forget(&mut self, mut start: u64, mut end: u64) {
-        end = end.min(self.size);
-        if self.initial.is_none() || start >= end {
-            return;
+    /// Marks the offsets of `run` the allocation holds unknown.
+    fn forget(&mut self, run: Range<u64>) {
+        if self.initial.is_some() {
+            self.unknown.insert(run.start..run.end.min(self.size));
         }
-        if let Some((&prior, &prior_end)) = self.unknown.range(..=start).next_back()
-            && prior_end >= start
-        {
-            start = prior;
-            end = end.max(prior_end);
-            self.unknown.remove(&prior);
-        }
-        while let Some((&next, &next_end)) = self.unknown.range(start..=end).next() {
-            end = end.max(next_end);
-            self.unknown.remove(&next);
-        }
-
-        self.unknown.insert(start, end);
     }
 
     /// Returns the allocation extent and initial bytes common to both paths.
@@ -569,10 +742,10 @@ impl Object {
             initial: self
                 .initial
                 .filter(|initial| other.initial == Some(*initial)),
-            unknown: BTreeMap::new(),
+            unknown: Runs::default(),
         };
-        for (start, end) in self.unknown.iter().chain(other.unknown.iter()) {
-            joined.forget(*start, *end);
+        for run in self.unknown.iter().chain(other.unknown.iter()) {
+            joined.forget(run);
         }
         joined
     }
@@ -608,7 +781,7 @@ impl ImageContents {
             if cancelled() {
                 return Err(ObservationSizeRefusal::Cancelled);
             }
-            if matches!(cell, Cell::Byte(_)) {
+            if cell.byte().is_some() {
                 bytes = bytes
                     .checked_add(1)
                     .filter(|bytes| *bytes <= maximum_bytes)
@@ -627,7 +800,12 @@ impl ImageContents {
         for page in self.cells.page_keys() {
             let shared = self.cells.shares_page(&other.cells, page);
             for key in self.cells.keys_on_page(page) {
-                if (!shared && self.cells.get(&key) != other.cells.get(&key))
+                if (!shared
+                    && !self
+                        .cells
+                        .get(&key)
+                        .zip(other.cells.get(&key))
+                        .is_some_and(|(mine, theirs)| mine.agrees(*theirs)))
                     || self.writers.writer(key.1).is_none()
                 {
                     removed.push(key);
@@ -652,7 +830,7 @@ impl ImageContents {
         let mut next = None;
         let mut run_owner = None;
         for ((_, at), cell) in nonnegative.chain(negative) {
-            let Cell::Byte(byte) = cell else {
+            let Some(byte) = cell.byte() else {
                 next = None;
                 continue;
             };
@@ -668,7 +846,7 @@ impl ImageContents {
             let owner = writer.map(|writer| (writer.activation, writer.site.is_some()));
             match runs.last_mut() {
                 Some(run) if next == Some(at) && run_owner == owner => {
-                    run.bytes.push(*byte);
+                    run.bytes.push(byte);
                     if let Some(site) = writer.and_then(|writer| writer.site)
                         && let Err(index) = run.sites.binary_search(&site)
                     {
@@ -679,7 +857,7 @@ impl ImageContents {
                     run_owner = owner;
                     runs.push(ImageWrite {
                         address: at.cast_unsigned(),
-                        bytes: vec![*byte],
+                        bytes: vec![byte],
                         sites: writer.and_then(|writer| writer.site).into_iter().collect(),
                     });
                 }
@@ -701,6 +879,8 @@ pub struct Memory {
     image_origins: ImageOrigins,
     /// The write that produced each image byte.
     writers: ImageWriters,
+    /// The write that produced each byte under any other root.
+    storage_writers: StorageWriters,
     /// The write the running instruction performs.
     current: CurrentWriter,
     /// Live heap objects; absence prevents dereferencing a stale allocation identity.
@@ -710,9 +890,9 @@ pub struct Memory {
     /// A memory operation whose contract could not be established.
     refusal: Option<MemoryRefusal>,
     /// The write that reached storage that may not be written, which the
-    /// machine faults: its first byte and how many it writes. The path goes
-    /// no further than that write.
-    fault: Option<(Address, u64)>,
+    /// machine faults: why it may not be written, its first byte and how many
+    /// it writes. The path goes no further than that write.
+    fault: Option<(MemoryRefusal, Address, u64)>,
     /// Whether an address into the stack has escaped where the execution
     /// cannot follow it.
     stack_escaped: bool,
@@ -759,6 +939,44 @@ impl Eq for Extents {}
 impl Hash for Extents {
     fn hash<H: Hasher>(&self, state: &mut H) {
         ptr::hash(Arc::as_ptr(&self.table).cast::<u8>(), state);
+    }
+}
+
+impl Rename for Memory {
+    /// Findings are recorded for the whole execution, not held by a path:
+    /// they are shared, and compared by identity, as they are.
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            cells,
+            sources,
+            image_origins: _,
+            writers,
+            storage_writers,
+            current,
+            objects,
+            disjoint_numeric: _,
+            refusal: _,
+            fault,
+            stack_escaped: _,
+            extents: _,
+            findings: _,
+            unwritten,
+            formed,
+            through,
+            decisions: _,
+        } = self;
+        cells.rename(renaming);
+        sources.rename(renaming);
+        writers.rename(renaming);
+        storage_writers.rename(renaming);
+        current.rename(renaming);
+        objects.rename(renaming);
+        if let Some((_, address, _)) = fault {
+            address.rename(renaming);
+        }
+        unwritten.rename(renaming);
+        formed.rename(renaming);
+        through.rename(renaming);
     }
 }
 
@@ -835,6 +1053,39 @@ impl Memory {
         self.refusal.is_none() && self.image_origins.unchanged(address, len)
     }
 
+    /// The image stretches a write of this path reached, by unsigned offset
+    /// and in order, from the one reaching `from` on; `None` where a write it
+    /// could not place may have reached any, or an access was refused. A
+    /// cell no stretch reaches holds its initial binding
+    /// ([`Self::initial_image_binding`]).
+    pub fn written_image(
+        &self,
+        from: u64,
+    ) -> Option<impl Iterator<Item = RangeInclusive<u64>> + '_> {
+        self.refusal
+            .is_none()
+            .then(|| self.image_origins.written(from))
+            .flatten()
+    }
+
+    /// The instructions whose writes the `len` bytes at `address` hold, where
+    /// one instruction wrote each byte: bytes no write of this path reached,
+    /// and bytes joined paths wrote at different instructions, name none.
+    #[must_use]
+    pub fn write_sites(&self, address: Address, len: usize) -> BTreeSet<WriteSite> {
+        (0..len)
+            .filter_map(|index| address.offset_at(index))
+            .filter_map(|at| {
+                if address.root() == Root::Symbol {
+                    self.writers.writer(at)
+                } else {
+                    self.storage_writers.writer(address.root(), at)
+                }
+            })
+            .filter_map(|writer| writer.site)
+            .collect()
+    }
+
     /// Returns a memory-contract refusal, when one occurred.
     pub const fn refusal(&self) -> Option<MemoryRefusal> {
         self.refusal
@@ -846,17 +1097,18 @@ impl Memory {
     }
 
     /// The write that reached storage that may not be written
-    /// ([`Self::deny_write`]), its first byte and how many it writes: the
-    /// machine faults it, and the path goes no further. `None` where no
-    /// write faulted.
-    pub const fn fault(&self) -> Option<(Address, u64)> {
+    /// ([`Self::deny_write`]): why it may not be, its first byte and how many
+    /// it writes. The machine faults it, and the path goes no further. `None`
+    /// where no write faulted.
+    pub const fn fault(&self) -> Option<(MemoryRefusal, Address, u64)> {
         self.fault
     }
 
     /// Denies the write of `len` bytes at `address` for `reason`. A write
     /// the run places exactly into storage the image or the write guard
-    /// states may not be written ([`MemoryRefusal::ReadOnlyImage`]) is one
-    /// the machine faults, where the program's own store makes it
+    /// states may not be written ([`MemoryRefusal::ReadOnlyImage`]), or at
+    /// addresses no mapping holds ([`MemoryRefusal::Unmapped`]), is one the
+    /// machine faults, where the program's own store makes it
     /// ([`Self::fault`]). One through an address the run cannot place (in an
     /// opaque or stack-derived root, which the guard judges as a write it
     /// cannot place) may land elsewhere, and like any other reason refuses
@@ -866,9 +1118,13 @@ impl Memory {
             address.root(),
             Root::Opaque { .. } | Root::StackDerived { .. }
         );
-        if reason == MemoryRefusal::ReadOnlyImage && placed {
+        if matches!(
+            reason,
+            MemoryRefusal::ReadOnlyImage | MemoryRefusal::Unmapped
+        ) && placed
+        {
             self.fault
-                .get_or_insert((address, u64::try_from(len).unwrap_or(u64::MAX)));
+                .get_or_insert((reason, address, u64::try_from(len).unwrap_or(u64::MAX)));
         } else {
             self.refuse(reason);
         }
@@ -908,7 +1164,9 @@ impl Memory {
     }
 
     /// The refusal of an access of `len` bytes at `address` the executor
-    /// cannot model: one whose span wraps the address space.
+    /// cannot model: one whose last byte has no offset in its root, which only
+    /// a 128-bit coordinate leaving the 64-bit offsets can have. At narrower
+    /// widths a span runs on modulo the width, as the machine computes it.
     pub fn access_refusal(&self, address: Address, len: usize) -> Option<MemoryRefusal> {
         (len != 0 && address.offset_at(len.saturating_sub(1)).is_none())
             .then_some(MemoryRefusal::AddressRange)
@@ -930,13 +1188,7 @@ impl Memory {
                 .then_some(FindingKind::PastExtent(object.source));
         }
         let object = self.objects.get(&address.root())?;
-        let ending = match object.lifetime {
-            Lifetime::Live => None,
-            Lifetime::Ended { .. } => Some(Ending::Every),
-            Lifetime::EndedOnSome { .. } => Some(Ending::Some),
-            Lifetime::PossiblyEnded { .. } => Some(Ending::Possibly),
-        };
-        if let Some(ending) = ending {
+        if let Some(ending) = object.lifetime.ending() {
             return Some(FindingKind::Ended(ending));
         }
         let extent = object.extent?;
@@ -1147,50 +1399,15 @@ impl Memory {
             })
     }
 
-    /// Whether every one of the `len` image bytes from `address` may not be
-    /// written now, so a write anywhere among them faults: where a
-    /// protection change installed permissions over a byte, those say;
-    /// elsewhere the image's own, a byte no region holds being none it
-    /// denies. A span that wraps the address space is not.
-    pub fn denies_every_image_write(
-        &self,
-        address: Address,
-        len: usize,
-        image: &dyn ImageData,
-    ) -> bool {
-        let (Some(at), Ok(span)) = (address.image_address(), u64::try_from(len)) else {
-            return false;
-        };
-        if len == 0 || address.linear_prefix_len(len) != len {
-            return false;
-        }
-        self.sources
-            .permissions_over(address, span)
-            .into_iter()
-            .all(|(piece, bytes, installed)| match installed {
-                Some(permissions) => !permissions.writable,
-                None => {
-                    let mut from = at.wrapping_add(
-                        piece
-                            .offset()
-                            .wrapping_sub(address.offset())
-                            .cast_unsigned(),
-                    );
-                    let end = from.saturating_add(bytes);
-                    while from < end {
-                        match image.region(from) {
-                            Some(region)
-                                if region.mutability == Mutability::ReadOnly
-                                    && region.end > from =>
-                            {
-                                from = region.end;
-                            }
-                            _ => return false,
-                        }
-                    }
-                    true
-                }
-            })
+    /// The path a write is checked on, whose addresses are `width` wide, over
+    /// `image`: what it may write, and its instruction-source history.
+    #[must_use]
+    pub fn write_path<'a>(
+        &'a mut self,
+        image: Option<&'a dyn ImageData>,
+        width: PointerSize,
+    ) -> WritePath<'a> {
+        WritePath::new(&mut self.sources, image, width)
     }
 
     /// Whether the image byte at `address` still holds what the image binds,
@@ -1286,6 +1503,17 @@ impl Memory {
         self.live(root).map(|object| (object.size, object.family))
     }
 
+    /// The length of the live allocation `root`, where it is known: where
+    /// every path holds exactly as many bytes as it is sure to, the block
+    /// made of one size. `None` for a block the paths made at different
+    /// sizes, or one an allocator granted at least some bytes of.
+    #[must_use]
+    pub fn length(&self, root: Root) -> Option<u64> {
+        self.live(root)
+            .filter(|object| object.extent == Some(object.size))
+            .map(|object| object.size)
+    }
+
     /// Returns the allocator that made the live allocation `root`: its
     /// family and its heap, each where every path agrees on it.
     #[must_use]
@@ -1348,9 +1576,16 @@ impl Memory {
             return FreeOutcome::Unknown;
         };
         if !object.lifetime.is_live() {
-            return FreeOutcome::Ended {
-                lifetime: object.lifetime.clone(),
-            };
+            // Where it was still live, this release ends it: after it the
+            // block has ended on every path.
+            let before = object.lifetime.clone();
+            let mut sites = before.sites().cloned().unwrap_or_default();
+            if !matches!(before, Lifetime::Ended { .. }) {
+                sites.extend(site);
+            }
+            object.lifetime = Lifetime::Ended { sites };
+            self.erase_interval(root, i64::MIN, i64::MAX);
+            return FreeOutcome::Ended { lifetime: before };
         }
         if address.offset() != 0 {
             return FreeOutcome::Interior {
@@ -1449,7 +1684,7 @@ impl Memory {
             && let start = offset.cast_unsigned()
             && let Some(end) = start.checked_add(len as u64)
         {
-            object.forget(start, end);
+            object.forget(start..end);
         }
     }
 
@@ -1548,11 +1783,57 @@ impl Memory {
             self.refuse(MemoryRefusal::BlockLayout);
             return;
         }
+        let may_name_stack = value.root().may_reference_stack();
+        self.store_cells(address, bytes, may_name_stack, |index| Cell::Piece {
+            address: value,
+            index,
+            width,
+        });
+    }
+
+    /// Writes `bytes`, a number as wide as a pointer, at `address`: read as
+    /// its bytes, and joined with another number stored there as the address
+    /// under the root numbers name ([`Cell::Numeral`]).
+    pub fn store_numeral(&mut self, address: Address, bytes: &[u8]) {
+        let Ok(width) = u8::try_from(bytes.len()) else {
+            self.store_encoded(address, bytes.iter().copied());
+            return;
+        };
+        self.store_cells(address, width, false, |index| Cell::Numeral {
+            byte: bytes.get(usize::from(index)).copied().unwrap_or_default(),
+            index,
+            width,
+        });
+    }
+
+    /// Writes an address under `root` at an offset nobody knows
+    /// ([`Value::Within`]), at `pointer`'s width, `width` bytes wide at
+    /// `address`.
+    pub fn store_within(&mut self, address: Address, root: Root, pointer: PointerSize, width: u8) {
+        let may_name_stack = root.may_reference_stack();
+        self.store_cells(address, width, may_name_stack, |index| Cell::Within {
+            root,
+            pointer,
+            index,
+            width,
+        });
+    }
+
+    /// Writes `bytes` cells of one value at `address`, each as `cell` makes
+    /// the byte of that index; a value that `may_name_stack` lets the stack
+    /// escape where the bytes are not all private.
+    fn store_cells(
+        &mut self,
+        address: Address,
+        bytes: u8,
+        may_name_stack: bool,
+        cell: impl Fn(u8) -> Cell,
+    ) {
         let len = usize::from(bytes);
         if !self.admit_write(address, len) {
             return;
         }
-        if value.root().may_reference_stack()
+        if may_name_stack
             && len > 0
             && (!self.is_private(address.root(), address.offset())
                 || address
@@ -1564,14 +1845,7 @@ impl Memory {
         self.forget_aliases(address, len);
         for index in 0..bytes {
             if let Some(at) = address.offset_at(usize::from(index)) {
-                self.cells.insert(
-                    (address.root(), at),
-                    Cell::Piece {
-                        address: value,
-                        index,
-                        width,
-                    },
-                );
+                self.cells.insert((address.root(), at), cell(index));
             }
         }
     }
@@ -1692,6 +1966,7 @@ impl Memory {
             self.image_origins.write(address, len);
         }
         self.writers.write(address, len, self.current.0);
+        self.storage_writers.write(address, len, self.current.0);
         let root = address.root();
         let end = i64::try_from(len)
             .ok()
@@ -1705,8 +1980,31 @@ impl Memory {
                 } => end.is_some_and(|end| at.saturating_add(end) <= 0),
                 _ => false,
             };
+        self.forget_named_elsewhere(root, private, disjoint_numeric);
+        // The window a realigned store may land in, in the frame it was
+        // realigned from; and the realigned cells a store into that frame may
+        // overlap.
+        let last = address
+            .offset()
+            .saturating_add(i64::try_from(len).unwrap_or(i64::MAX))
+            .saturating_sub(1);
+        if let Some((frame, window)) = root.realigned_window() {
+            self.erase_interval(
+                frame,
+                window.start().saturating_add(address.offset()),
+                window.end().saturating_add(last),
+            );
+        } else if matches!(root, Root::Stack | Root::StackFrame(_)) {
+            self.erase_realigned(root, address.offset(), last);
+        }
+    }
+
+    /// Forgets every byte under another root than `own` that a store under
+    /// `own` may also write: `private` where the store stays in private stack
+    /// storage, `disjoint_numeric` where a numeric store lies in a span no
+    /// other root maps.
+    fn forget_named_elsewhere(&mut self, own: Root, private: bool, disjoint_numeric: bool) {
         let escaped = self.stack_escaped;
-        let own = root;
         let named_elsewhere = |key: &(Root, i64)| -> bool {
             let (other, at) = *key;
             if other == own {
@@ -1736,15 +2034,12 @@ impl Memory {
             }
         };
         // Skip complete root ranges instead of testing every byte in the
-        // destination's growing buffer on each store. Only aliased roots pay
-        // for visiting their cells, exactly when those facts are invalidated.
-        let mut next = self.cells.first_key_value().map(|((root, _), _)| root);
+        // destination's growing buffer on each store, and every root of a
+        // kind `own` cannot alias: only aliased roots pay for visiting their
+        // cells, exactly when those facts are invalidated.
+        let mut next = self.next_cell_root(own, None);
         while let Some(other) = next {
-            next = self
-                .cells
-                .range((Excluded((other, i64::MAX)), Unbounded))
-                .next()
-                .map(|((root, _), _)| root);
+            next = self.next_cell_root(own, Some(other));
             let start = if !escaped
                 && other == Root::Stack
                 && matches!(own, Root::Number | Root::Opaque { .. })
@@ -1798,34 +2093,97 @@ impl Memory {
                 }
             }
         }
-        // The window a realigned store may land in, in the frame it was
-        // realigned from; and the realigned cells a store into that frame may
-        // overlap.
-        let last = address
-            .offset()
-            .saturating_add(i64::try_from(len).unwrap_or(i64::MAX))
-            .saturating_sub(1);
-        if let Some((frame, window)) = root.realigned_window() {
-            self.erase_interval(
-                frame,
-                window.start().saturating_add(address.offset()),
-                window.end().saturating_add(last),
-            );
-        } else if matches!(root, Root::Stack | Root::StackFrame(_)) {
-            self.erase_realigned(root, address.offset(), last);
-        }
         if !private {
-            let mut next = self.objects.first_key_value().map(|(root, _)| *root);
+            let mut next = self.next_object_root(own, None);
             while let Some(root) = next {
-                next = self
-                    .objects
-                    .range((Excluded(root), Unbounded))
-                    .next()
-                    .map(|(root, _)| *root);
+                next = self.next_object_root(own, Some(root));
                 if named_elsewhere(&(root, 0)) {
                     self.clear_backing(root);
                 }
             }
+        }
+    }
+
+    /// Where the roots a store under `own` may alias resume past `root`, when
+    /// `root` is of a kind it cannot alias; `None` where `root` is one it may.
+    ///
+    /// An integer, an opaque value or a stack-derived address may name any
+    /// root. Every other root is named only by those and by realigned frames:
+    /// [`Root::Number`] and, in [`Root`]'s order, the roots past every heap
+    /// block. The symbol, the stacks and the heap blocks between are skipped
+    /// whole, so a store into one of many heap blocks visits none of the rest.
+    fn alias_resumes(own: Root, root: Root) -> Option<Bound<Root>> {
+        if matches!(
+            own,
+            Root::Number | Root::Opaque { .. } | Root::StackDerived { .. }
+        ) {
+            return None;
+        }
+        match root {
+            Root::Symbol => Some(Included(Root::Number)),
+            Root::Stack | Root::StackFrame(_) | Root::Heap(_) => {
+                Some(Excluded(Root::Heap(u32::MAX)))
+            }
+            Root::Number
+            | Root::StackDerived { .. }
+            | Root::StackAligned { .. }
+            | Root::Opaque { .. } => None,
+        }
+    }
+
+    /// The first root holding a cell past `after` (from the first with
+    /// `None`) of a kind a store under `own` may alias
+    /// ([`Self::alias_resumes`]).
+    fn next_cell_root(&self, own: Root, after: Option<Root>) -> Option<Root> {
+        let mut from = after.map_or(Unbounded, |root| Excluded((root, i64::MAX)));
+        loop {
+            let ((root, _), _) = self.cells.range((from, Unbounded)).next()?;
+            match Self::alias_resumes(own, root) {
+                None => return Some(root),
+                Some(Included(resume)) => from = Included((resume, i64::MIN)),
+                Some(Excluded(resume)) => from = Excluded((resume, i64::MAX)),
+                Some(Unbounded) => from = Unbounded,
+            }
+        }
+    }
+
+    /// The first root holding an object past `after` (from the first with
+    /// `None`) of a kind a store under `own` may alias
+    /// ([`Self::alias_resumes`]).
+    fn next_object_root(&self, own: Root, after: Option<Root>) -> Option<Root> {
+        let mut from = after.map_or(Unbounded, Excluded);
+        loop {
+            let (root, _) = self.objects.range((from, Unbounded)).next()?;
+            match Self::alias_resumes(own, *root) {
+                None => return Some(*root),
+                Some(resume) => from = resume,
+            }
+        }
+    }
+
+    /// Makes unknown every byte a store under `root` at an offset nothing
+    /// knows may write ([`Value::Within`]): every byte under `root`, and every
+    /// byte under another root that may name it. Where `root` may name image
+    /// storage, no image byte is still the one the image binds.
+    pub fn store_unknown_within(&mut self, root: Root) {
+        match root {
+            Root::Symbol | Root::Number | Root::Opaque { .. } | Root::StackDerived { .. } => {
+                self.image_origins.clobber();
+            }
+            Root::Stack | Root::StackFrame(_) | Root::StackAligned { .. } | Root::Heap(_) => {}
+        }
+        self.clear_backing(root);
+        self.erase_interval(root, i64::MIN, i64::MAX);
+        let private = !self.stack_escaped
+            && matches!(
+                root,
+                Root::StackFrame(_) | Root::StackAligned { frame: Some(_), .. }
+            );
+        self.forget_named_elsewhere(root, private, false);
+        if let Some((frame, _)) = root.realigned_window() {
+            self.erase_interval(frame, i64::MIN, i64::MAX);
+        } else if matches!(root, Root::Stack | Root::StackFrame(_)) {
+            self.erase_realigned(root, i64::MIN, i64::MAX);
         }
     }
 
@@ -2062,6 +2420,9 @@ impl Memory {
         if let Some(address) = self.load_address(address, len) {
             return Loaded::Address(address);
         }
+        if let Some((root, pointer)) = self.load_within(address, len) {
+            return Loaded::Within { root, pointer };
+        }
         let mut bytes = Vec::with_capacity(len);
         for index in 0..len {
             match self.byte_at(address, index, image) {
@@ -2166,7 +2527,7 @@ impl Memory {
         }
         if bytes != 0
             && let Some(guard) = guard
-            && let Err(reason) = check_write(guard, &mut self.sources, to, bytes)
+            && let Err(reason) = check_write(guard, &mut self.sources, image, to, bytes)
         {
             self.refuse(reason);
             return false;
@@ -2214,6 +2575,12 @@ impl Memory {
             match cell {
                 Some(cell) => {
                     memory.cells.insert(key, cell);
+                    // The byte replaces whatever pointer the destination
+                    // held there, as a store does: that pointer no longer
+                    // names the object it was formed into.
+                    memory
+                        .formed
+                        .write(address.root(), offset, offset.saturating_add(1));
                 }
                 None => {
                     memory.cells.remove(&key);
@@ -2321,7 +2688,43 @@ impl Memory {
                     }
                     found = Some(*stored);
                 }
-                Cell::Piece { .. } | Cell::Byte(_) | Cell::StackBits => return None,
+                Cell::Piece { .. }
+                | Cell::Byte(_)
+                | Cell::StackBits
+                | Cell::Numeral { .. }
+                | Cell::Within { .. } => return None,
+            }
+        }
+        found
+    }
+
+    /// The address under a root at an offset nobody knows stored whole at
+    /// exactly the `len` bytes at `address`: every byte one of it, but those
+    /// both paths stored the same number's byte at, which a join leaves the
+    /// number's ([`Cell::Within`]).
+    fn load_within(&self, address: Address, len: usize) -> Option<(Root, PointerSize)> {
+        let width = u8::try_from(len).ok()?;
+        let mut found = None;
+        for index in 0..width {
+            let at = address.offset_at(usize::from(index))?;
+            match self.cells.get(&(address.root(), at))? {
+                Cell::Within {
+                    root,
+                    pointer,
+                    index: piece,
+                    width: stored,
+                } if *piece == index && *stored == width => {
+                    if found.is_some_and(|first| first != (*root, *pointer)) {
+                        return None;
+                    }
+                    found = Some((*root, *pointer));
+                }
+                Cell::Numeral {
+                    index: piece,
+                    width: stored,
+                    ..
+                } if *piece == index && *stored == width => {}
+                _ => return None,
             }
         }
         found
@@ -2332,23 +2735,39 @@ impl Memory {
     fn byte_at(&self, address: Address, index: usize, image: Option<&dyn ImageData>) -> Option<u8> {
         let at = address.offset_at(index)?;
         match self.cell(address.root(), at) {
-            Some(Cell::Byte(byte)) => Some(byte),
-            Some(Cell::Piece { .. } | Cell::StackBits) => None,
+            Some(cell @ (Cell::Byte(_) | Cell::Numeral { .. })) => cell.byte(),
+            Some(Cell::Piece { .. } | Cell::StackBits | Cell::Within { .. }) => None,
             None if address.root() == Root::Symbol => {
                 let image = image?;
                 let location = at.cast_unsigned();
-                let region = image.region(location)?;
                 let byte = Address::new(Root::Symbol, at, address.pointer_size());
-                if region.mutability != Mutability::ReadOnly || !self.image_byte_holds(byte) {
-                    return None;
+                match image.region(location) {
+                    Some(region) => {
+                        if region.mutability != Mutability::ReadOnly || !self.image_byte_holds(byte)
+                        {
+                            return None;
+                        }
+                        image.bytes(location, 1)?.first().copied()
+                    }
+                    // Code holds what the file does until a write may have
+                    // reached it, read as data as it is fetched
+                    // ([`ImageData::instruction_bytes`]): a packer's input
+                    // beside its stub, a table or a literal among
+                    // instructions. Code may be writable as well, so a
+                    // write anywhere it may lie, protection changed or not,
+                    // leaves it unknown.
+                    None if self.image_origins.unchanged(byte, 1) => {
+                        image.instruction_bytes(location, 1)?.first().copied()
+                    }
+                    None => None,
                 }
-                image.bytes(location, 1)?.first().copied()
             }
             None => None,
         }
     }
 
-    /// Collects bytes before a string's first NUL within `limit`.
+    /// Collects the bytes of a string's units before its first terminator
+    /// within `limit` units.
     ///
     /// Unknown bytes or a missing terminator leave no string, without
     /// exposing a partial buffer. Either way the scan says how many bytes it
@@ -2361,12 +2780,13 @@ impl Memory {
     pub fn read_string(
         &self,
         address: Address,
+        unit: StringUnit,
         limit: usize,
         image: Option<&dyn ImageData>,
     ) -> Result<StringScan<Vec<u8>>, MemoryRefusal> {
         let mut bytes = Vec::new();
-        let scan = self.scan_string(address, limit, image, |byte| {
-            bytes.push(byte);
+        let scan = self.scan_string(address, unit, limit, image, |piece| {
+            bytes.extend_from_slice(piece);
             true
         })?;
         Ok(StringScan {
@@ -2375,11 +2795,12 @@ impl Memory {
         })
     }
 
-    /// Counts bytes before a bounded string's first NUL without retained storage.
+    /// Counts the units before a bounded string's first terminator without
+    /// retained storage.
     ///
     /// Uses the same byte, lifetime and coordinate checks as
     /// [`Self::read_string`]. Unknown bytes or an absent terminator within
-    /// `limit` leave no length.
+    /// `limit` units leave no length.
     ///
     /// # Errors
     ///
@@ -2388,14 +2809,15 @@ impl Memory {
     pub fn string_length(
         &self,
         address: Address,
+        unit: StringUnit,
         limit: usize,
         image: Option<&dyn ImageData>,
     ) -> Result<StringScan<usize>, MemoryRefusal> {
-        self.scan_string(address, limit, image, |_| true)
+        self.scan_string(address, unit, limit, image, |_| true)
     }
 
-    /// Visits known nonzero bytes and returns the first NUL's offset, with the
-    /// bytes inspected.
+    /// Visits known units that are not a terminator and returns the first
+    /// terminator's index, in units, with the bytes inspected.
     ///
     /// A visitor returning `false` stops the scan immediately, as does unknown
     /// data. The terminator is inspected but never passed to the visitor.
@@ -2407,43 +2829,59 @@ impl Memory {
     fn scan_string(
         &self,
         address: Address,
+        unit: StringUnit,
         limit: usize,
         image: Option<&dyn ImageData>,
-        mut accept: impl FnMut(u8) -> bool,
+        mut accept: impl FnMut(&[u8]) -> bool,
     ) -> Result<StringScan<usize>, MemoryRefusal> {
+        let width = unit.bytes();
+        let mut piece = Vec::with_capacity(width);
+        let mut inspected = 0usize;
         for index in 0..limit {
-            let offset = address
-                .offset_at(index)
-                .ok_or(MemoryRefusal::AddressRange)?;
-            // The coordinate is already normalized; a single-byte admission
-            // check cannot advance it into another target coordinate.
-            if let Some(reason) = self.admit(
-                Address::new(address.root(), offset, PointerSize::Bit64),
-                1,
-                Transfer::Read,
-            ) {
-                return Err(reason);
+            piece.clear();
+            for byte in 0..width {
+                let at = index
+                    .checked_mul(width)
+                    .and_then(|start| start.checked_add(byte))
+                    .ok_or(MemoryRefusal::AddressRange)?;
+                let offset = address.offset_at(at).ok_or(MemoryRefusal::AddressRange)?;
+                // The coordinate is already normalized; a single-byte
+                // admission check cannot advance it into another target
+                // coordinate.
+                if let Some(reason) = self.admit(
+                    Address::new(address.root(), offset, PointerSize::Bit64),
+                    1,
+                    Transfer::Read,
+                ) {
+                    return Err(reason);
+                }
+                inspected = at.saturating_add(1);
+                match self.byte_at(address, at, image) {
+                    Some(value) => piece.push(value),
+                    None => {
+                        return Ok(StringScan {
+                            string: None,
+                            inspected,
+                        });
+                    }
+                }
             }
-            let inspected = index.saturating_add(1);
-            match self.byte_at(address, index, image) {
-                Some(0) => {
-                    return Ok(StringScan {
-                        string: Some(index),
-                        inspected,
-                    });
-                }
-                Some(byte) if accept(byte) => {}
-                Some(_) | None => {
-                    return Ok(StringScan {
-                        string: None,
-                        inspected,
-                    });
-                }
+            if piece.iter().all(|byte| *byte == 0) {
+                return Ok(StringScan {
+                    string: Some(index),
+                    inspected,
+                });
+            }
+            if !accept(&piece) {
+                return Ok(StringScan {
+                    string: None,
+                    inspected,
+                });
             }
         }
         Ok(StringScan {
             string: None,
-            inspected: limit,
+            inspected,
         })
     }
 
@@ -2525,13 +2963,13 @@ impl Memory {
             (negative, nonnegative)
         };
         for ((_, at), cell) in first.chain(second) {
-            let Cell::Byte(byte) = cell else {
+            let Some(byte) = cell.byte() else {
                 next = None;
                 continue;
             };
             match runs.last_mut() {
-                Some((_, run)) if next == Some(at) => run.push(*byte),
-                _ => runs.push((at, vec![*byte])),
+                Some((_, run)) if next == Some(at) => run.push(byte),
+                _ => runs.push((at, vec![byte])),
             }
             next = if root.unsigned_offsets() {
                 at.cast_unsigned().checked_add(1).map(u64::cast_signed)
@@ -2567,15 +3005,23 @@ impl Memory {
         }));
     }
 
-    /// Returns what both of two memories hold: the bytes they agree on.
+    /// Returns what both of two memories hold: the bytes they agree on, and
+    /// where they hold different addresses under one root, or different
+    /// numbers as wide as a pointer, stored whole, an address under that
+    /// root at an offset nobody knows ([`Cell::Within`]).
     ///
     /// # Arguments
     ///
     /// * `other` - The memory on the other path.
+    /// * `numeric` - The root every number used as an address names, where
+    ///   one does ([`Numbers::root`](crate::analysis::execution::access::Numbers::root)).
     #[must_use]
-    pub fn join(&self, other: &Self) -> Self {
+    pub fn join(&self, other: &Self, numeric: Option<Root>) -> Self {
         if self == other {
-            return self.clone();
+            // Equal memories may still differ in who wrote their bytes.
+            let mut joined = self.clone();
+            joined.storage_writers = self.storage_writers.join(&other.storage_writers);
+            return joined;
         }
         let mut objects = BTreeMap::new();
         for (root, object) in &self.objects {
@@ -2588,6 +3034,7 @@ impl Memory {
             sources: self.sources.union(&other.sources),
             image_origins: self.image_origins.union(&other.image_origins),
             writers: self.writers.join(&other.writers),
+            storage_writers: self.storage_writers.join(&other.storage_writers),
             current: self.current,
             objects,
             disjoint_numeric: if self.disjoint_numeric == other.disjoint_numeric {
@@ -2630,6 +3077,19 @@ impl Memory {
                                 if left == right && joined.accessible(root, offset, 1) =>
                             {
                                 Some(left)
+                            }
+                            // The same byte, of a number stored whole on one
+                            // path and on its own on the other.
+                            (Some(left), Some(right))
+                                if left.agrees(right) && joined.accessible(root, offset, 1) =>
+                            {
+                                left.byte().map(Cell::Byte)
+                            }
+                            (Some(left), Some(right))
+                                if joined.accessible(root, offset, 1)
+                                    && let Some(within) = left.join_within(right, numeric) =>
+                            {
+                                Some(within)
                             }
                             (left, right)
                                 if (left.is_some_and(Cell::may_reference_stack)
@@ -2723,6 +3183,52 @@ mod tests {
         pointer::PointerSize,
         target::Endianness,
     };
+
+    /// **A store visits only the roots it may alias.** With 20,000 heap
+    /// blocks and the symbol each holding a byte, a store under one of them
+    /// visits none of the others and keeps their bytes; an integer store may
+    /// name any of them and visits every one.
+    #[test]
+    fn a_store_visits_only_the_roots_it_may_alias() {
+        const BLOCKS: u32 = 20_000;
+        let at = |root, offset| Address::new(root, offset, PointerSize::Bit64);
+        let byte = |memory: &Memory, root| memory.known_byte(at(root, 0));
+        let mut memory = Memory::default();
+        memory.store_bytes(at(Root::Symbol, 0), &[3]);
+        for block in 0..BLOCKS {
+            memory.allocate(Root::Heap(block), Some(1), None, None);
+            memory.store_bytes(at(Root::Heap(block), 0), &[1]);
+        }
+        let visits = |memory: &Memory, own| {
+            iter::successors(memory.next_cell_root(own, None), |root| {
+                memory.next_cell_root(own, Some(*root))
+            })
+            .collect::<Vec<_>>()
+        };
+        let objects = |memory: &Memory, own| {
+            iter::successors(memory.next_object_root(own, None), |root| {
+                memory.next_object_root(own, Some(*root))
+            })
+            .count()
+        };
+        assert_eq!(visits(&memory, Root::Heap(7)), Vec::new());
+        assert_eq!(visits(&memory, Root::Symbol), Vec::new());
+        assert_eq!(objects(&memory, Root::Heap(7)), 0);
+        assert_eq!(
+            objects(&memory, Root::Number),
+            usize::try_from(BLOCKS).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            visits(&memory, Root::Number).len(),
+            usize::try_from(BLOCKS).unwrap_or(usize::MAX) + 1
+        );
+        memory.store_bytes(at(Root::Heap(7), 0), &[9]);
+        assert_eq!(byte(&memory, Root::Heap(7)), Some(9));
+        assert_eq!(byte(&memory, Root::Heap(8)), Some(1));
+        assert_eq!(byte(&memory, Root::Symbol), Some(3));
+        memory.store_bytes(at(Root::Number, 0x40), &[2]);
+        assert_eq!(byte(&memory, Root::Heap(8)), None, "an integer may name it");
+    }
 
     /// **Read-only image a path made writable is written, and served only
     /// while unwritten.** A write into read-only image is refused, until a
@@ -2950,6 +3456,42 @@ mod tests {
         assert!(image.runs(0).unwrap().is_empty());
     }
 
+    /// **Bytes under any root name the instruction that wrote them.** A
+    /// stack store's bytes name its instruction, and bytes two stores wrote
+    /// name both; a join keeps a writer only where both paths wrote the byte
+    /// at one instruction. The writers say how bytes got there, not what they
+    /// are: memories that differ only in them compare equal.
+    #[test]
+    fn written_bytes_under_any_root_name_their_writer() {
+        let site = |instruction| WriteSite {
+            body: 0,
+            block: 0,
+            instruction,
+        };
+        let stack = |offset| at(Root::Stack, offset);
+        let mut memory = Memory::default();
+        memory.set_writer(1, site(1));
+        memory.store_bytes(stack(-16), &[1, 2, 3, 4]);
+        memory.set_writer(1, site(2));
+        memory.store_bytes(stack(-12), &[5, 6]);
+        assert_eq!(memory.write_sites(stack(-16), 4), BTreeSet::from([site(1)]));
+        assert_eq!(
+            memory.write_sites(stack(-16), 6),
+            BTreeSet::from([site(1), site(2)])
+        );
+        assert!(memory.write_sites(stack(-32), 4).is_empty());
+
+        let mut other = Memory::default();
+        other.set_writer(1, site(3));
+        other.store_bytes(stack(-16), &[1, 2, 3, 4]);
+        other.set_writer(1, site(2));
+        other.store_bytes(stack(-12), &[5, 6]);
+        assert_eq!(memory, other, "writers do not tell paths apart");
+        let joined = memory.join(&other, None);
+        assert!(joined.write_sites(stack(-16), 4).is_empty());
+        assert_eq!(joined.write_sites(stack(-12), 2), BTreeSet::from([site(2)]));
+    }
+
     /// **An observation keeps its own activation's writes, one run per
     /// writing activation.** Bytes a caller wrote before the call are not the
     /// callee's; a later call's write over the start of an earlier call's
@@ -3010,13 +3552,111 @@ mod tests {
     }
 
     /// Paths agree only on bytes both hold alike.
+    /// **What two paths stored whole as one pointer joins to an address
+    /// under its root at an offset nobody knows.** Two addresses under one
+    /// root, two numbers as wide as a pointer, which as addresses lie under
+    /// the root numbers name, and a number and such an address, stored at
+    /// one slot, load whole as an address under that root; a byte of one
+    /// loads unknown, and a byte the numbers share loads as it is. Two
+    /// addresses under different roots, a number and a heap address, or
+    /// numbers where no one root names them all, load unknown. A number
+    /// stored whole on one path and its bytes on their own on the other are
+    /// those bytes.
+    #[test]
+    fn different_pointers_stored_whole_join_under_their_root() {
+        let slot = at(Root::Stack, -16);
+        let heap = |offset| at(Root::Heap(0), offset);
+        let stored = |write: &dyn Fn(&mut Memory)| {
+            let mut memory = Memory::default();
+            write(&mut memory);
+            memory
+        };
+        let address =
+            |value: Address| move |memory: &mut Memory| memory.store_address(slot, value, 8);
+        let number = |value: u64| {
+            move |memory: &mut Memory| memory.store_numeral(slot, &value.to_le_bytes())
+        };
+        let within = |root| Loaded::Within {
+            root,
+            pointer: PointerSize::Bit64,
+        };
+        let shared = |byte| Loaded::Bytes(vec![byte]);
+        for (left, right, numeric, whole, second) in [
+            (
+                stored(&address(heap(0))),
+                stored(&address(heap(4))),
+                None,
+                within(Root::Heap(0)),
+                Loaded::Unknown,
+            ),
+            (
+                stored(&number(0x2000)),
+                stored(&number(0x2003)),
+                Some(Root::Symbol),
+                within(Root::Symbol),
+                shared(0x20),
+            ),
+            (
+                stored(&number(0x2000)),
+                stored(&address(at(Root::Symbol, 0x2008))),
+                Some(Root::Symbol),
+                within(Root::Symbol),
+                Loaded::Unknown,
+            ),
+            (
+                stored(&address(heap(0))),
+                stored(&address(at(Root::Heap(1), 0))),
+                None,
+                Loaded::Unknown,
+                Loaded::Unknown,
+            ),
+            (
+                stored(&number(0x2000)),
+                stored(&address(heap(0))),
+                Some(Root::Symbol),
+                Loaded::Unknown,
+                Loaded::Unknown,
+            ),
+            (
+                stored(&number(0x2000)),
+                stored(&number(0x2003)),
+                None,
+                Loaded::Unknown,
+                shared(0x20),
+            ),
+            (
+                stored(&number(0x2000)),
+                stored(&|memory: &mut Memory| {
+                    memory.store_bytes(slot, &0x2000u64.to_le_bytes());
+                }),
+                Some(Root::Symbol),
+                Loaded::Bytes(0x2000u64.to_le_bytes().to_vec()),
+                shared(0x20),
+            ),
+        ] {
+            let joined = left.join(&right, numeric);
+            let case = format!(
+                "{:?} {:?}",
+                left.load(slot, 8, None),
+                right.load(slot, 8, None)
+            );
+            assert_eq!(joined.load(slot, 8, None), whole, "{case}");
+            assert_eq!(
+                joined.load(slot, 1, None) == Loaded::Unknown,
+                !matches!(whole, Loaded::Bytes(_)),
+                "{case}"
+            );
+            assert_eq!(joined.load(at(Root::Stack, -15), 1, None), second, "{case}");
+        }
+    }
+
     #[test]
     fn join_keeps_only_agreement() {
         let mut left = Memory::default();
         let mut right = Memory::default();
         left.store_bytes(at(Root::Stack, -2), &[1, 2]);
         right.store_bytes(at(Root::Stack, -2), &[1, 5]);
-        let joined = left.join(&right);
+        let joined = left.join(&right, None);
         assert_eq!(
             joined.load(at(Root::Stack, -2), 1, None),
             Loaded::Bytes(vec![1])
@@ -3260,7 +3900,7 @@ mod tests {
         assert_eq!(memory.cells.range(..).count(), 0);
         assert_eq!(
             memory
-                .read_string(at(root, 0), 1 << 20, None)
+                .read_string(at(root, 0), StringUnit::Byte, 1 << 20, None)
                 .map(|scan| scan.string),
             Ok(Some(vec![]))
         );
@@ -3297,7 +3937,7 @@ mod tests {
         left.store_unknown(at(root, 5), 2);
         left.store_bytes(at(root, 6), &[9]);
         right.store_bytes(at(root, 6), &[9]);
-        let joined = left.join(&right);
+        let joined = left.join(&right, None);
         for (index, expected) in [
             Some(0),
             None,
@@ -3313,17 +3953,17 @@ mod tests {
         {
             assert_eq!(joined.byte_at(at(root, index as i64), 0, None), expected);
         }
-        assert_eq!(joined, right.join(&left));
+        assert_eq!(joined, right.join(&left, None));
         right.allocate(root, Some(8), Some(0), None);
-        assert_eq!(left.join(&right).byte_at(at(root, 8), 0, None), None);
-        assert_eq!(left.join(&right).access_finding(at(root, 8), 1), None);
+        assert_eq!(left.join(&right, None).byte_at(at(root, 8), 0, None), None);
+        assert_eq!(left.join(&right, None).access_finding(at(root, 8), 1), None);
         assert_eq!(
-            left.join(&right).access_finding(at(root, 16), 1),
+            left.join(&right, None).access_finding(at(root, 16), 1),
             Some(FindingKind::PastExtent(ExtentSource::Allocator))
         );
         assert_eq!(right.free(at(root, 0), None, None), FreeOutcome::Released);
         assert_eq!(
-            left.join(&right).access_finding(at(root, 0), 1),
+            left.join(&right, None).access_finding(at(root, 0), 1),
             Some(FindingKind::Ended(Ending::Some))
         );
     }
@@ -3347,7 +3987,7 @@ mod tests {
             Some(FindingKind::PastExtent(ExtentSource::Allocator)),
             "the control: past a stated size is past the block"
         );
-        for joined in [unstated.join(&stated), stated.join(&unstated)] {
+        for joined in [unstated.join(&stated, None), stated.join(&unstated, None)] {
             assert_eq!(joined.access_finding(at(root, 8), 1), None);
             assert_eq!(joined.load(at(root, 0), 1, None), Loaded::Unknown);
         }
@@ -3363,11 +4003,11 @@ mod tests {
         let (libc, heap) = (AllocatorFamily(1), AllocatorFamily(2));
         let mut left = Memory::default();
         left.allocate(root, Some(8), None, Some(libc));
-        let same = left.join(&left.clone());
+        let same = left.join(&left.clone(), None);
         assert_eq!(same.object(root), Some((8, Some(libc))));
         let mut right = Memory::default();
         right.allocate(root, Some(8), None, Some(heap));
-        let mut joined = left.join(&right);
+        let mut joined = left.join(&right, None);
         assert_eq!(joined.object(root), Some((8, None)));
         assert_eq!(
             joined.free(at(root, 0), Some(libc), None),
@@ -3447,13 +4087,15 @@ mod tests {
         assert_eq!(returned.unwritten_bits(at(Root::Stack, -8), 8), None);
 
         assert_eq!(
-            frame.join(&stored).unwritten_bits(at(Root::Stack, -8), 8),
+            frame
+                .join(&stored, None)
+                .unwritten_bits(at(Root::Stack, -8), 8),
             None,
             "written on one path"
         );
         assert_eq!(
             frame
-                .join(&frame.clone())
+                .join(&frame.clone(), None)
                 .unwritten_bits(at(Root::Stack, -8), 8),
             Some(vec![0xff; 8])
         );
@@ -3507,22 +4149,25 @@ mod tests {
         };
         let sites = |list: &[(usize, usize)]| list.iter().copied().collect::<BTreeSet<_>>();
 
-        let one_arm = freed((1, 2)).join(&live());
+        let one_arm = freed((1, 2)).join(&live(), None);
         assert_eq!(
             lifetime(&one_arm, root),
             Some(&Lifetime::EndedOnSome {
                 sites: sites(&[(1, 2)])
             })
         );
-        assert_eq!(one_arm, live().join(&freed((1, 2))));
-        let both = freed((1, 2)).join(&freed((3, 0)));
+        assert_eq!(one_arm, live().join(&freed((1, 2)), None));
+        let both = freed((1, 2)).join(&freed((3, 0)), None);
         assert_eq!(
             lifetime(&both, root),
             Some(&Lifetime::Ended {
                 sites: sites(&[(1, 2), (3, 0)])
             })
         );
-        assert_eq!(lifetime(&live().join(&live()), root), Some(&Lifetime::Live));
+        assert_eq!(
+            lifetime(&live().join(&live(), None), root),
+            Some(&Lifetime::Live)
+        );
 
         let mut unknown = live();
         unknown.invalidate_lifetimes();
@@ -3547,7 +4192,7 @@ mod tests {
             })
         );
         assert_eq!(
-            lifetime(&unknown.join(&freed((1, 2))), root),
+            lifetime(&unknown.join(&freed((1, 2)), None), root),
             Some(&Lifetime::PossiblyEnded {
                 sites: sites(&[(1, 2)])
             })
@@ -3610,14 +4255,76 @@ mod tests {
                 }
             }
         );
-        let mut some = released.join(&live());
+        let mut some = released.join(&live(), None);
         assert_eq!(
-            some.free(at(root, 0), Some(libc), None),
+            some.free(at(root, 0), Some(libc), Some((7, 0))),
             FreeOutcome::Ended {
                 lifetime: Lifetime::EndedOnSome {
                     sites: BTreeSet::from([(5, 1)])
                 }
             }
+        );
+        // A release that is possibly or on some paths a second one ends the
+        // block where it was live: after it, the block has ended on every
+        // path, and a further release is a second one for certain.
+        for (mut memory, sites) in [
+            (possibly, BTreeSet::new()),
+            (some, BTreeSet::from([(5, 1), (7, 0)])),
+        ] {
+            assert_eq!(
+                memory
+                    .objects
+                    .get(&root)
+                    .map(|object| object.lifetime.clone()),
+                Some(Lifetime::Ended { sites }),
+            );
+            assert_eq!(
+                memory.free(at(root, 0), Some(libc), Some((8, 0))).fault(),
+                Some(ReleaseFault::Repeated(Ending::Every))
+            );
+        }
+        for (lifetime, ending) in [
+            (
+                Lifetime::Ended {
+                    sites: BTreeSet::new(),
+                },
+                Ending::Every,
+            ),
+            (
+                Lifetime::EndedOnSome {
+                    sites: BTreeSet::new(),
+                },
+                Ending::Some,
+            ),
+            (
+                Lifetime::PossiblyEnded {
+                    sites: BTreeSet::new(),
+                },
+                Ending::Possibly,
+            ),
+        ] {
+            assert_eq!(
+                FreeOutcome::Ended { lifetime }.fault(),
+                Some(ReleaseFault::Repeated(ending))
+            );
+        }
+        // Paths that made the block with different families release it with
+        // another family's routine on some of them.
+        let mut other = Memory::default();
+        other.allocate(root, Some(8), Some(0), Some(heap));
+        let mut mixed = live().join(&other, None);
+        let outcome = mixed.free(at(root, 0), Some(libc), None);
+        assert_eq!(outcome, FreeOutcome::OtherFamily { made_by: None });
+        assert_eq!(
+            outcome.fault(),
+            Some(ReleaseFault::OtherFamily(Ending::Some))
+        );
+        assert_eq!(
+            FreeOutcome::OtherFamily {
+                made_by: Some(heap)
+            }
+            .fault(),
+            Some(ReleaseFault::OtherFamily(Ending::Every))
         );
 
         unchanged(at(root, 3), Some(libc), FreeOutcome::Interior { offset: 3 });
@@ -3721,7 +4428,7 @@ mod tests {
                 ),
                 found(
                     6,
-                    FindingKind::Release(ReleaseFault::Repeated),
+                    FindingKind::Release(ReleaseFault::Repeated(Ending::Every)),
                     (block, 0),
                     &[(2, 3)]
                 ),
@@ -3761,14 +4468,14 @@ mod tests {
         memory.allocate(root, Some(4), None, None);
         memory.store_bytes(at(root, 0), b"abc\0");
         assert_eq!(
-            memory.read_string(at(root, 0), 1 << 20, None),
+            memory.read_string(at(root, 0), StringUnit::Byte, 1 << 20, None),
             Ok(StringScan {
                 string: Some(b"abc".to_vec()),
                 inspected: 4,
             })
         );
         assert_eq!(
-            memory.string_length(at(root, 0), 2, None),
+            memory.string_length(at(root, 0), StringUnit::Byte, 2, None),
             Ok(StringScan {
                 string: None,
                 inspected: 2,
@@ -3778,7 +4485,7 @@ mod tests {
         // Past the block nothing is known: the scan reads its fifth byte as
         // unknown, where the program reads past the block.
         assert_eq!(
-            memory.read_string(at(root, 0), 1 << 20, None),
+            memory.read_string(at(root, 0), StringUnit::Byte, 1 << 20, None),
             Ok(StringScan {
                 string: None,
                 inspected: 5,
@@ -3786,7 +4493,7 @@ mod tests {
         );
         memory.store_unknown(at(root, 2), 1);
         assert_eq!(
-            memory.read_string(at(root, 0), 1 << 20, None),
+            memory.read_string(at(root, 0), StringUnit::Byte, 1 << 20, None),
             Ok(StringScan {
                 string: None,
                 inspected: 3,
@@ -3840,7 +4547,7 @@ mod tests {
         assert_eq!(left.load(slot, 8, None), Loaded::StackDerived);
         let mut right = Memory::default();
         right.store_address(slot, at(Root::Stack, -48), 8);
-        let mut joined = left.join(&right);
+        let mut joined = left.join(&right, None);
         assert_eq!(joined.load(slot, 8, None), Loaded::StackDerived);
         joined.copy(at(Root::Symbol, 0x2000), slot, 1, None, true);
         assert!(joined.stack_escaped());
@@ -3938,6 +4645,102 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A store under a root at an offset nothing knows forgets every byte
+    /// under that root, at every offset, and of every other root just what a
+    /// placed store under it forgets: a public one for the stack, which may
+    /// lie at or above the entry pointer.
+    #[test]
+    fn a_store_within_a_root_forgets_that_root_and_its_aliases() {
+        // Columns: image, numeric, private stack, public stack, detached
+        // stack, heap, opaque, stack-derived. Rows: what a placed store under
+        // each writer forgets of the other roots.
+        let private = [
+            [false, true, false, false, false, false, true, true],
+            [true, false, false, true, false, true, true, true],
+            [false, true, false, false, false, false, true, true],
+            [false, false, false, false, false, false, false, true],
+            [false, true, false, false, false, false, true, true],
+            [true, true, false, true, false, true, false, true],
+            [true, true, true, true, true, true, true, false],
+        ];
+        let escaped = [
+            [false, true, false, false, false, false, true, true],
+            [true, false, true, true, true, true, true, true],
+            [false, true, false, false, false, false, true, true],
+            [false, true, false, false, false, false, true, true],
+            [false, true, false, false, false, false, true, true],
+            [true, true, true, true, true, true, false, true],
+            [true, true, true, true, true, true, true, false],
+        ];
+        let derived = Root::StackDerived {
+            activation: 0,
+            value: SsaVarId::from_index(7),
+            run: 1,
+        };
+        let roots = [
+            Root::Symbol,
+            Root::Number,
+            Root::Stack,
+            Root::Stack,
+            Root::StackFrame(1),
+            Root::Heap(0),
+            opaque(1),
+            derived,
+        ];
+        let writers = [
+            Root::Symbol,
+            Root::Number,
+            Root::Stack,
+            Root::StackFrame(1),
+            Root::Heap(0),
+            opaque(1),
+            derived,
+        ];
+        let stored_offsets = [0, 0, -8, 8, 0, 0, 0, 0];
+        for (escaped_stack, matrix) in [(false, private), (true, escaped)] {
+            for (row, writer) in writers.iter().enumerate() {
+                let mut memory = Memory::default();
+                memory.allocate(Root::Heap(0), Some(32), None, None);
+                if escaped_stack {
+                    memory.escape_stack();
+                }
+                for (root, offset) in roots.iter().zip(stored_offsets) {
+                    memory.cells.insert((*root, offset), Cell::Byte(55));
+                }
+                memory.store_unknown_within(*writer);
+                for (column, (root, offset)) in roots.iter().zip(stored_offsets).enumerate() {
+                    let expected = if matrix[row][column] || root == writer {
+                        Loaded::Unknown
+                    } else {
+                        Loaded::Bytes(vec![55])
+                    };
+                    assert_eq!(
+                        memory.load(at(*root, offset), 1, None),
+                        expected,
+                        "escaped={escaped_stack} writer={writer:?} column={column}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A copy over a stored pointer replaces it, as a store does: the object
+    /// the old pointer was formed into is no longer what the span holds, so
+    /// a load of the span finds none, whichever order the copy runs in.
+    #[test]
+    fn a_copy_forgets_the_object_its_destination_pointer_was_formed_into() {
+        for buffered in [false, true] {
+            let mut memory = Memory::default();
+            let slot = at(Root::Stack, -16);
+            memory.store_address(slot, at(Root::Symbol, 0x2000), 8);
+            memory.keep_formed(slot, 8, at(Root::Symbol, 0x2000));
+            assert_eq!(memory.formed(slot, 8), Some(at(Root::Symbol, 0x2000)));
+            memory.store_bytes(at(Root::Stack, -32), &[7; 8]);
+            assert!(memory.copy(slot, at(Root::Stack, -32), 8, None, buffered));
+            assert_eq!(memory.formed(slot, 8), None, "buffered={buffered}");
         }
     }
 
@@ -4070,7 +4873,7 @@ mod tests {
                 lifetime: Lifetime::Live,
                 initial: Some(0),
                 unknown: (0..intervals)
-                    .map(|index| ((index * 2) as u64, (index * 2 + 1) as u64))
+                    .map(|index| (index * 2) as u64..(index * 2 + 1) as u64)
                     .collect(),
             },
         );
@@ -4114,7 +4917,7 @@ mod tests {
                         .get_mut(&Root::Heap(3))
                         .unwrap()
                         .unknown
-                        .insert(0, 2);
+                        .insert(0..2);
                 }
                 _ => {
                     let object = changed.objects.remove(&Root::Heap(3)).unwrap();
@@ -4139,7 +4942,7 @@ mod tests {
         right.stack_escaped = true;
         right.refusal = Some(MemoryRefusal::AddressRange);
         assert!(left.cells.shares(&right.cells));
-        for joined in [left.join(&right), right.join(&left)] {
+        for joined in [left.join(&right, None), right.join(&left, None)] {
             assert_eq!(joined.load(at(heap, 0), 1, None), Loaded::Bytes(vec![0x11]));
             assert_eq!(joined.load(at(heap, 1), 1, None), Loaded::Unknown);
             // Past the four bytes one path holds is inside the other's eight,
@@ -4153,7 +4956,7 @@ mod tests {
             assert!(joined.stack_escaped());
         }
         right.objects.remove(&heap);
-        let joined = left.join(&right);
+        let joined = left.join(&right, None);
         assert_eq!(joined.load(at(heap, 0), 1, None), Loaded::Unknown);
         assert_eq!(joined.access_finding(at(heap, 0), 1), None);
     }
@@ -4168,7 +4971,7 @@ mod tests {
         let mut right = left.clone();
         right.store_bytes(last, &[0x11]);
 
-        let joined = left.join(&right);
+        let joined = left.join(&right, None);
 
         assert_eq!(joined.known_run(address, 8192, None), vec![0x5a; 8191]);
         assert_eq!(joined.load(last, 1, None), Loaded::Unknown);
@@ -4190,7 +4993,7 @@ mod tests {
             left.store_bytes(address, &vec![0x42; count]);
             let mut right = left.clone();
             right.objects.get_mut(&root).unwrap().size = joined_size;
-            for joined in [left.join(&right), right.join(&left)] {
+            for joined in [left.join(&right, None), right.join(&left, None)] {
                 assert_eq!(joined.known_run(address, count, None), vec![0x42; retained]);
                 let explicit: Vec<_> = joined
                     .held_runs(root)
@@ -4201,7 +5004,7 @@ mod tests {
             }
             assert_eq!(left.known_run(address, count, None), vec![0x42; count]);
             right.objects.remove(&root);
-            let joined = left.join(&right);
+            let joined = left.join(&right, None);
             assert!(joined.held_runs(root).is_empty());
             assert_eq!(joined.access_finding(address, 1), None);
         }

@@ -151,6 +151,18 @@ struct Link {
     previous: Option<Arc<Link>>,
 }
 
+/// A chain is as long as the path that made it: each link goes one at a time,
+/// its predecessor taken out first while this chain alone holds it, so no
+/// drop waits on the one before it.
+impl Drop for Link {
+    fn drop(&mut self) {
+        let mut previous = self.previous.take();
+        while let Some(link) = previous {
+            previous = Arc::into_inner(link).and_then(|mut link| link.previous.take());
+        }
+    }
+}
+
 impl Decisions {
     /// No decision: the path that entered the function.
     #[must_use]
@@ -239,9 +251,16 @@ pub enum FindingKind {
     /// path's protection changes leave it. The machine faults the store: the
     /// path ends there, unless a handler receives the raise.
     ReadOnlyWrite,
+    /// A store can land only at addresses no mapping of the program ever
+    /// holds, as the host reserves them (the page Linux keeps for the error
+    /// values its calls return, which a program writes through when it uses
+    /// a failed `mmap`'s result unchecked). The machine faults the store: the
+    /// path ends there, unless a handler receives the raise.
+    UnmappedWrite,
 }
 
-/// How surely the storage an access reached had ended.
+/// How surely the storage an access or a release reached had ended, or how
+/// surely a release's family was another's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Ending {
@@ -257,14 +276,18 @@ pub enum Ending {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ReleaseFault {
-    /// The block had already ended: a second release.
-    Repeated,
+    /// The block had already ended, as surely as the `Ending` says: on every
+    /// path a second release, on some a second release there, or possibly,
+    /// where an effect the run could not follow may have ended it.
+    Repeated(Ending),
     /// The pointer lies inside a block, not at its start.
     Interior,
     /// The pointer names no heap storage.
     NotHeap,
-    /// The block was made by another allocator family.
-    OtherFamily,
+    /// The block was made by another allocator family: on every path
+    /// ([`Ending::Every`]), or on some, where the paths that reach the
+    /// release made it with different families ([`Ending::Some`]).
+    OtherFamily(Ending),
 }
 
 /// Where a finding was made and what it found: the identity of a finding,
@@ -325,7 +348,39 @@ impl Hash for Findings {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
+
+    /// **A chain as long as a path drops on a small stack.** Two hundred
+    /// thousand decisions dropped on a thread of 256 KiB; a fork that shares
+    /// the chain keeps every decision it holds while the other goes.
+    #[test]
+    fn a_long_decision_chain_drops_without_recursing() {
+        let dropped = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut chain = Decisions::new();
+                for successor in 0..200_000 {
+                    chain = chain.then(Decision::Branch {
+                        body: 0,
+                        block: 1,
+                        successor,
+                    });
+                }
+                let fork = chain.then(Decision::Alternative {
+                    body: 0,
+                    site: (2, 0),
+                    alternative: 1,
+                });
+                drop(chain);
+                let held = fork.witness().decisions.len();
+                drop(fork);
+                held
+            })
+            .map(|handle| handle.join());
+        assert!(matches!(dropped, Ok(Ok(200_001))), "{dropped:?}");
+    }
 
     /// A decision chain reads out first to last, a fork of it shares what
     /// came before without changing it, and a join marks the witness joined.

@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::control::CallControlEntry;
 use crate::{
@@ -25,16 +25,16 @@ use crate::{
             ArgumentBindings, BranchContinuation, BranchSite, CodeMemory, CodeRefusal,
             CodeTransfer, CodeTransferKind, ContinuationBinding, EnteredCode, EntrySite,
             InstructionSources, MachineEffects, ReturnBinding,
-            access::Access,
+            access::{Access, Numbers},
             alignment::StackCongruences,
             arguments::ExecutorArguments,
-            arrivals::{Arrivals, Path},
+            arrivals::{Arrivals, Path, Recurrence},
             body::{ExecutorCodeMemory, SourceBody},
             branch::{Branches, Decision},
             edges::{EdgeAllowance, EdgeObservationPlan},
             facts::{
                 ArgumentBytes, CallFacts, CallTargets, Completion, ExecutionUsage, Observations,
-                StaticFacts,
+                StaticFacts, TransferOrder,
             },
             findings::{Finding, FindingKind, Findings},
             frame::{CallScope, Entry, Frame, HeldRegister, Resumption},
@@ -44,7 +44,7 @@ use crate::{
             },
             inputs::CallInputs,
             marks::{Marker, UnwrittenUseKind},
-            memory::{MemoryRefusal, Through},
+            memory::{MemoryRefusal, Through, WriteSite},
             observation::{CallLimits, CallSelection},
             provenance::{Origin, Provenance},
             refine::{Conditions, Taken},
@@ -122,6 +122,9 @@ struct EnteredBy {
     tail: bool,
     /// The call's target was a value the execution computed.
     computed: bool,
+    /// The call is stated never to return, or is a tail call out of an
+    /// activation one such entered.
+    never_returns: bool,
 }
 
 impl<T: Target> CallRecord<T> {
@@ -197,6 +200,11 @@ pub struct Explorer<'a, T: Target> {
     queue: BinaryHeap<Reverse<(Vec<usize>, u64)>>,
     /// The waiting paths, by number.
     waiting: FxHashMap<u64, Path<T>>,
+    /// How many waiting paths hold each activation in their frames.
+    holders: FxHashMap<u32, usize>,
+    /// How many waiting paths will give their next activation each number:
+    /// the least is the lowest activation a waiting path can still enter.
+    entering: BTreeMap<u64, usize>,
     /// The next path number.
     next_path: u64,
     /// Where paths have arrived.
@@ -221,8 +229,17 @@ pub struct Explorer<'a, T: Target> {
     code_transfers: BTreeSet<CodeTransfer>,
     /// Whether a distinct selected transfer exceeded the limit.
     code_transfers_exhausted: bool,
+    /// How the recorded transfers follow one another along the paths.
+    code_transfer_order: TransferOrder,
+    /// The instructions whose writes the code each recorded transfer entered
+    /// held, as it entered.
+    code_transfer_writers: BTreeMap<CodeTransfer, BTreeSet<WriteSite>>,
     /// Every visited indirect call site's resolution, recorded on every visit.
     call_targets: CallTargets<T::MethodRef>,
+    /// Whether each callee a never-returning call names leaves by a jump
+    /// ([`Self::leaves_by_jump`]), for the callees whose answer read only code
+    /// the host knows, which no run changes.
+    jump_exits: FxHashMap<T::MethodRef, bool>,
     /// Indexed explicit root sites, built once for logarithmic membership.
     call_sites: BTreeSet<(usize, usize)>,
     /// Whether an actual selected entry could not retain a new observation domain.
@@ -267,6 +284,8 @@ impl<'a, T: Target> Explorer<'a, T> {
             conditions: Vec::new(),
             queue: BinaryHeap::new(),
             waiting: FxHashMap::default(),
+            holders: FxHashMap::default(),
+            entering: BTreeMap::new(),
             next_path: 0,
             arrivals: Arrivals::default(),
             observed: Observations::default(),
@@ -278,8 +297,11 @@ impl<'a, T: Target> Explorer<'a, T> {
             findings: Findings::default(),
             code_transfer_limit: None,
             code_transfers: BTreeSet::new(),
+            code_transfer_order: TransferOrder::default(),
+            code_transfer_writers: BTreeMap::new(),
             code_transfers_exhausted: false,
             call_targets: CallTargets::default(),
+            jump_exits: FxHashMap::default(),
             call_sites: BTreeSet::new(),
             calls_truncated: false,
             call_indices: BTreeMap::new(),
@@ -327,7 +349,7 @@ impl<'a, T: Target> Explorer<'a, T> {
 
     /// Retains a distinct selected transfer only after the body actually
     /// enters; `computed` when its target came from a computed value.
-    fn record_code_transfer(&mut self, transfer: CodeTransfer, computed: bool) {
+    fn record_code_transfer(&mut self, path: &mut Path<T>, transfer: CodeTransfer, computed: bool) {
         let Some(maximum) = self.code_transfer_limit else {
             return;
         };
@@ -341,16 +363,40 @@ impl<'a, T: Target> Explorer<'a, T> {
         let Some(to) = self.methods.get(transfer.to_body).and_then(Option::as_ref) else {
             return;
         };
-        if !self.host.observes_code_transfer(from, to, computed)
-            || self.code_transfers.contains(&transfer)
-        {
+        if !self.host.observes_code_transfer(from, to, computed) {
             return;
         }
-        if self.code_transfers.len() == maximum {
-            self.code_transfers_exhausted = true;
-            return;
+        if !self.code_transfers.contains(&transfer) {
+            if self.code_transfers.len() == maximum {
+                self.code_transfers_exhausted = true;
+                return;
+            }
+            self.code_transfers.insert(transfer);
         }
-        self.code_transfers.insert(transfer);
+        // Who wrote the code the path enters, as it enters it.
+        let written: BTreeSet<WriteSite> = self
+            .host
+            .code_spans(to)
+            .into_iter()
+            .flat_map(|(address, len)| path.state.memory().write_sites(address, len))
+            .collect();
+        if !written.is_empty() {
+            self.code_transfer_writers
+                .entry(transfer)
+                .or_default()
+                .extend(written);
+        }
+        // Where the path came from, among the transfers it recorded.
+        let before = path.trace.take_transfer(transfer);
+        if before.is_empty() {
+            self.code_transfer_order.first.insert(transfer);
+        } else {
+            self.code_transfer_order
+                .after
+                .entry(transfer)
+                .or_default()
+                .extend(before);
+        }
     }
 
     /// Records an actual admitted transfer after phis, before any arrival-state join.
@@ -453,11 +499,8 @@ impl<'a, T: Target> Explorer<'a, T> {
         // hand the storage to the kernel and fail rather than fault) into
         // storage that may not be written leaves no way on the execution
         // can state.
-        if path.state.memory().fault().is_some() {
-            self.end(Completion::Memory {
-                block,
-                reason: MemoryRefusal::ReadOnlyImage,
-            });
+        if let Some((reason, ..)) = path.state.memory().fault() {
+            self.end(Completion::Memory { block, reason });
             return false;
         }
         true
@@ -485,6 +528,15 @@ impl<'a, T: Target> Explorer<'a, T> {
             return;
         };
         self.next_path = next;
+        for frame in path.state.frames() {
+            let holders = self.holders.entry(frame.activation()).or_default();
+            *holders = holders.saturating_add(1);
+        }
+        let entering = self
+            .entering
+            .entry(path.state.next_activation())
+            .or_default();
+        *entering = entering.saturating_add(1);
         self.queue.push(Reverse((self.order(&path), number)));
         self.waiting.insert(number, path);
     }
@@ -492,7 +544,23 @@ impl<'a, T: Target> Explorer<'a, T> {
     /// Takes the path that runs next.
     fn pop(&mut self) -> Option<Path<T>> {
         let Reverse((_, number)) = self.queue.pop()?;
-        self.waiting.remove(&number)
+        let path = self.waiting.remove(&number)?;
+        for frame in path.state.frames() {
+            if let Some(holders) = self.holders.get_mut(&frame.activation()) {
+                *holders = holders.saturating_sub(1);
+                if *holders == 0 {
+                    self.holders.remove(&frame.activation());
+                }
+            }
+        }
+        let next = path.state.next_activation();
+        if let Some(entering) = self.entering.get_mut(&next) {
+            *entering = entering.saturating_sub(1);
+            if *entering == 0 {
+                self.entering.remove(&next);
+            }
+        }
+        Some(path)
     }
 
     /// Charges `demand` against `budget`, ending the exploration when it is
@@ -646,6 +714,7 @@ impl<'a, T: Target> Explorer<'a, T> {
                     Path {
                         state: raised.state,
                         trace: raised.trace,
+                        recurrence: Recurrence::default(),
                     },
                     at,
                 );
@@ -709,9 +778,14 @@ impl<'a, T: Target> Explorer<'a, T> {
                         .frame()
                         .map_or(0, |frame| frame.position().next.saturating_sub(1));
                     if self.raise_reaches_handler(&path) && raised_before != Some(at) {
+                        let reason = path
+                            .state
+                            .memory()
+                            .fault()
+                            .map_or(MemoryRefusal::ReadOnlyImage, |(reason, ..)| reason);
                         self.end(Completion::Memory {
                             block: position.block,
-                            reason: MemoryRefusal::ReadOnlyImage,
+                            reason,
                         });
                     } else {
                         self.abandon(path);
@@ -802,9 +876,18 @@ impl<'a, T: Target> Explorer<'a, T> {
             .collect();
         let mut inputs =
             CallInputs::capture(arguments, implicit, staged, &path.state)?.with_objects(objects);
-        let never_returns = op
+        let stated = op
             .stated_call_effects()
             .is_some_and(|effects| effects.termination == CallTermination::NeverReturns);
+        // A tail call out of an activation a call stated never to return
+        // entered leaves it as that call was stated to: it never comes back.
+        let inherited = !stated
+            && tail
+            && path
+                .state
+                .frame()
+                .is_some_and(Frame::entered_never_returning);
+        let never_returns = stated || inherited;
         // Resolve one implementation while the caller and its memory are live.
         // A body owns its behavior even when the host also offers a model.
         let refusals = Cell::new(None);
@@ -819,13 +902,37 @@ impl<'a, T: Target> Explorer<'a, T> {
         if self.check_cancelled() || self.check_code_refusal(&refusals, site.0) {
             return None;
         }
-        // A call stated never to return enters no body: the statement already
-        // decides that its continuation is never reached. The host's model of
-        // it still runs, as it states how the call leaves: a throw raises
-        // into the handlers, `exit` ends the path.
-        let body = match method.as_ref().filter(|_| !never_returns) {
+        // A call stated never to return enters no body where it ends there,
+        // as `exit` does: the statement already decides that its continuation
+        // is never reached. The host's model of it still runs, as it states
+        // how the call leaves: a throw raises into the handlers, `exit` ends
+        // the path. A callee that leaves by a jump goes on in code the run can
+        // follow, as an unpacking stub does, and runs.
+        let entered = !never_returns || self.leaves_by_jump(&path, method.as_ref());
+        let body = match method.as_ref().filter(|_| entered) {
             Some(method) => self.source_body(&path, method, site)?,
             None => None,
+        };
+        // A call deeper than the run follows enters no body: it is a call to
+        // code the run does not follow, as a recursion with no known base
+        // makes, which the host admits or not. Where it does not, the depth
+        // is why the run ends.
+        let deeper = (!tail)
+            .then(|| {
+                self.context
+                    .budget()
+                    .check(Budget::ExecutionDepth, path.state.depth().saturating_add(1))
+            })
+            .flatten();
+        let body = match (body, deeper) {
+            (Some(_), Some(exhaustion)) => {
+                if !self.host_admits_unevaluated_call(&path, site)? {
+                    self.end(Completion::Exhausted(exhaustion));
+                    return None;
+                }
+                None
+            }
+            (body, _) => body,
         };
         let model = if body.is_none() {
             method.as_ref().and_then(|method| self.host.model(method))
@@ -907,12 +1014,14 @@ impl<'a, T: Target> Explorer<'a, T> {
             }
             path.state.release_stack()?;
         }
-        if never_returns && model.is_none() {
+        if never_returns && body.is_none() && model.is_none() {
             // What the callee did before not returning is seen only where a
             // handler catches its raise. Elsewhere the path ends there, as at
-            // `exit`, where the statement stands on the callee's code.
+            // `exit`, where the statement stands on the callee's code; one a
+            // tail call inherits stood on the code the activation runs, which
+            // was admitted as it was entered, wherever the call goes.
             if self.raise_reaches_handler(&path)
-                || !self.never_returns_stands(&mut path, method.as_ref(), site)?
+                || !(inherited || self.never_returns_stands(&mut path, method.as_ref(), site)?)
             {
                 self.admit_unevaluated_call(&path, site)?;
             }
@@ -941,7 +1050,11 @@ impl<'a, T: Target> Explorer<'a, T> {
                     &method,
                     body,
                     &inputs,
-                    EnteredBy { tail, computed },
+                    EnteredBy {
+                        tail,
+                        computed,
+                        never_returns,
+                    },
                 );
             }
             if let Some(model) = model {
@@ -985,6 +1098,84 @@ impl<'a, T: Target> Explorer<'a, T> {
             }
         }
         self.resumed(path, site, dest, Some(returned))
+    }
+
+    /// Whether the callee `method` of a call stated never to return leaves
+    /// by a jump: its code, or the code of a call at which a path through it
+    /// ends ([`SsaFunction::terminal_direct_calls`]), leaves by a computed
+    /// transfer ([`SsaFunction::leaves_by_computed_transfer`]). A callee
+    /// whose paths end only at calls to code the execution does not know, or
+    /// that leave no other way, ends where `exit` does. Each body is read as
+    /// the code holds it on `path`; one the host cannot read is not followed.
+    /// An answer read only from bodies the host knows, not from code a run
+    /// wrote, holds for every call and is kept: a callee that does not leave
+    /// by a jump, and none of those it ends at either.
+    fn leaves_by_jump(&mut self, path: &Path<T>, method: Option<&T::MethodRef>) -> bool {
+        let Some(method) = method else {
+            return false;
+        };
+        if let Some(&known) = self.jump_exits.get(method) {
+            return known;
+        }
+        let mut pending = vec![method.clone()];
+        let mut seen = FxHashSet::default();
+        let mut stable = true;
+        let mut found = false;
+        while let Some(method) = pending.pop() {
+            if !seen.insert(method.clone()) {
+                continue;
+            }
+            if let Some(&known) = self.jump_exits.get(&method) {
+                found = known;
+                if found {
+                    break;
+                }
+                continue;
+            }
+            let memory = || {
+                CodeMemory::new(path.state.memory(), self.context).with_stack_owners(&path.state)
+            };
+            let snapshot = match self.host.body_snapshot(&method, memory()) {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    stable = false;
+                    continue;
+                }
+            };
+            stable &= snapshot.is_none();
+            let body = match snapshot.as_deref() {
+                Some(body) => body,
+                None => match self.host.body(&method) {
+                    Some(body) => body,
+                    None => continue,
+                },
+            };
+            if body.leaves_by_computed_transfer() {
+                found = true;
+                break;
+            }
+            for (block, instruction, callee) in body.terminal_direct_calls() {
+                let site = CallSite {
+                    caller: body,
+                    caller_method: Some(&method),
+                    block,
+                    instruction,
+                };
+                if let Some(callee) = self.host.method_for_call(site, callee, memory()) {
+                    pending.push(callee);
+                }
+            }
+        }
+        if stable {
+            if found {
+                self.jump_exits.insert(method.clone(), true);
+            } else {
+                // Each body the walk read ends only where the first does.
+                self.jump_exits
+                    .extend(seen.into_iter().map(|method| (method, false)));
+            }
+        }
+        found
     }
 
     /// The body `method` runs as on `path`: what the code there holds now,
@@ -1073,17 +1264,21 @@ impl<'a, T: Target> Explorer<'a, T> {
         }
     }
 
-    /// Checks the configured policy before skipping call effects.
-    fn admit_unevaluated_call(&mut self, path: &Path<T>, site: (usize, usize)) -> Option<()> {
+    /// Whether the host admits skipping the effects of the call at `site`.
+    fn host_admits_unevaluated_call(&self, path: &Path<T>, site: (usize, usize)) -> Option<bool> {
         let caller = path.state.frame()?;
         let caller_source = self.body(caller.body())?;
-        let admitted = self.host.admit_unevaluated_call(CallSite {
+        Some(self.host.admit_unevaluated_call(CallSite {
             caller: &caller_source,
             caller_method: self.methods.get(caller.body()).and_then(Option::as_ref),
             block: site.0,
             instruction: site.1,
-        });
-        if admitted {
+        }))
+    }
+
+    /// Checks the configured policy before skipping call effects.
+    fn admit_unevaluated_call(&mut self, path: &Path<T>, site: (usize, usize)) -> Option<()> {
+        if self.host_admits_unevaluated_call(path, site)? {
             Some(())
         } else {
             self.end(Completion::UnevaluatedEffects);
@@ -1179,14 +1374,12 @@ impl<'a, T: Target> Explorer<'a, T> {
         inputs: &CallInputs<T>,
         by: EnteredBy,
     ) -> Option<Path<T>> {
-        let EnteredBy { tail, computed } = by;
+        let EnteredBy {
+            tail,
+            computed,
+            never_returns,
+        } = by;
         let body = &*source;
-        if !self.check_limit(
-            Budget::ExecutionDepth,
-            path.state.depth().saturating_add(usize::from(!tail)),
-        ) {
-            return None;
-        }
         let caller = path.state.frame()?;
         let caller_body = caller.body();
         let caller_activation = caller.activation();
@@ -1440,14 +1633,32 @@ impl<'a, T: Target> Explorer<'a, T> {
             bound.push((entry, entered.expected.clone()));
         }
         // A register the callee reads that its call binds nothing to holds
-        // what the caller left there; its stack pointer is the one it is
-        // entered on.
+        // what the caller left there, read at the view the callee reads it
+        // through ([`register::entered`]): a callee that reads `ebx` of the
+        // `rbx` its caller holds is entered with its low 32 bits, and one
+        // that reads it through no view of it with nothing. Its stack
+        // pointer is the one it is entered on.
         for input in body.register_entries() {
             if body.entry_stack_pointer() != Some(input.value)
                 && bound.iter().all(|(value, _)| *value != input.value)
                 && let Some(held) = registers.get(&input.key)
             {
-                bound.push((input.value, held.value.clone()));
+                let entered = match (held.layout, body.variable(input.value)) {
+                    (Some(layout), Some(entry)) => register::entered(
+                        &held.value,
+                        Some(layout),
+                        self.layouts
+                            .get(index)
+                            .and_then(|layouts| layouts.get(input.value)),
+                        entry.var_type(),
+                        0,
+                        self.context.machine(),
+                    ),
+                    _ => Some(held.value.clone()),
+                };
+                if let Some(value) = entered {
+                    bound.push((input.value, value));
+                }
             }
         }
         // The callee's copy of a pointer argument is formed into its object;
@@ -1473,7 +1684,8 @@ impl<'a, T: Target> Explorer<'a, T> {
         .with_stack_extent(self.host.stack_extent(body, Some(method)))
         .with_realigned_extent(self.host.realigned_stack_extent(body, Some(method)))
         .with_stack_input_aliases(inputs.may_reference_stack())
-        .with_observation(observation);
+        .with_observation(observation)
+        .with_never_returning(never_returns);
         frame.set_registers(registers);
         frame.set_expected_return(entered.map(|entered| entered.expected));
         // The callee's code is checked as it is now, on entry.
@@ -1490,6 +1702,7 @@ impl<'a, T: Target> Explorer<'a, T> {
             path.state.call(frame);
         }
         self.record_code_transfer(
+            &mut path,
             CodeTransfer {
                 from_body: caller_body,
                 block: position.0,
@@ -1917,17 +2130,19 @@ impl<'a, T: Target> Explorer<'a, T> {
                 },
             };
             // A register's value the entry reads through another view of the
-            // register is that view's bits of it.
-            let same = from.zip(into).is_some_and(|(from, into)| {
-                let from = ReturnBinding::for_layout(from, self.context.machine().ptr_size);
-                let into = ReturnBinding::for_layout(into, self.context.machine().ptr_size);
-                from != ReturnBinding::Unknown && from == into
-            });
-            // A representation no view of the register reads is no
-            // unchanged value the code there enters with.
+            // register, or through a view past its low bits, is that view's
+            // bits of it; a representation no view of the register reads is
+            // no unchanged value the code there enters with.
             let value = match source.variable(binding.into) {
-                Some(entry) if !same => {
-                    match register::view(&carried, from, entry.var_type(), self.context.machine()) {
+                Some(entry) => {
+                    match register::entered(
+                        &carried,
+                        from,
+                        into,
+                        entry.var_type(),
+                        binding.bit_offset,
+                        self.context.machine(),
+                    ) {
                         Some(value) => value,
                         None => {
                             self.end(Completion::UnstableCode);
@@ -1935,7 +2150,7 @@ impl<'a, T: Target> Explorer<'a, T> {
                         }
                     }
                 }
-                _ => carried,
+                None => carried,
             };
             if source.entry_stack_pointer() == Some(binding.into) && value.address() != Some(stack)
             {
@@ -2021,6 +2236,7 @@ impl<'a, T: Target> Explorer<'a, T> {
         }
         path.state.frame_mut()?.set_registers(registers);
         self.record_code_transfer(
+            &mut path,
             CodeTransfer {
                 from_body: caller_index,
                 block: site.0,
@@ -2033,6 +2249,14 @@ impl<'a, T: Target> Explorer<'a, T> {
         // The lift entered is of the code as it is now.
         let generation = path.state.memory().instruction_sources().generation();
         path.state.frame_mut()?.set_code_generation(generation);
+        // A path that continues into a body comes back round there, as one
+        // does at an edge back to an earlier block: holding a state it held
+        // before, up to the run the continuation takes, it does again what
+        // it did since, and ends.
+        if path.recurrence.returns(&path.state) {
+            self.abandon(path);
+            return None;
+        }
         Some(path)
     }
 
@@ -2134,9 +2358,9 @@ impl<'a, T: Target> Explorer<'a, T> {
         }
         if alternatives == 1 {
             let mut path = path;
-            let (returned, control, read) = self.model(&mut path, model, 0, &inputs);
+            let (returned, control, read, failed) = self.model(&mut path, model, 0, &inputs);
             self.record_model_read(&path, site, read);
-            return self.after_model(path, site, dest, returned, control, &boundary);
+            return self.after_model(path, site, dest, (returned, failed), control, &boundary);
         }
         for alternative in 0..alternatives {
             let mut fork = path.clone();
@@ -2144,9 +2368,12 @@ impl<'a, T: Target> Explorer<'a, T> {
             let body = fork.state.frame().map(Frame::body).unwrap_or_default();
             fork.trace.fork_call(body, site, alternative);
 
-            let (returned, control, read) = self.model(&mut fork, model, alternative, &inputs);
+            let (returned, control, read, failed) =
+                self.model(&mut fork, model, alternative, &inputs);
             self.record_model_read(&fork, site, read);
-            if let Some(fork) = self.after_model(fork, site, dest, returned, control, &boundary) {
+            if let Some(fork) =
+                self.after_model(fork, site, dest, (returned, failed), control, &boundary)
+            {
                 self.push(fork);
             }
             if self.ended.is_some() {
@@ -2162,7 +2389,7 @@ impl<'a, T: Target> Explorer<'a, T> {
         mut path: Path<T>,
         site: (usize, usize),
         dest: Option<SsaVarId>,
-        returned: Value<T>,
+        (returned, failed): (Value<T>, Option<bool>),
         control: ModelControl,
         boundary: &ModelBoundary,
     ) -> Option<Path<T>> {
@@ -2210,7 +2437,7 @@ impl<'a, T: Target> Explorer<'a, T> {
                     let pointer = self.context.machine().ptr_size;
                     path.state.publish_machine(
                         output.key,
-                        output.value(returned.clone(), pointer),
+                        output.value(returned.clone(), failed, pointer),
                         output.layout,
                         pointer,
                     );
@@ -2227,9 +2454,15 @@ impl<'a, T: Target> Explorer<'a, T> {
                 self.raise(path, site);
                 None
             }
+            // A model that cannot state what this call does (an argument
+            // it needs that the run does not know, a case each library
+            // decides for itself) leaves it a call the run does not follow:
+            // the host admits it or not as any other, and it may write
+            // anything and end any block.
             ModelControl::Unsupported => {
-                self.end(Completion::Stuck { block: site.0 });
-                None
+                self.admit_unevaluated_call(&path, site)?;
+                let returned = self.unanswered_at(&mut path, site);
+                self.resumed(path, site, dest, Some(returned))
             }
             ModelControl::Exhausted(exhaustion) => {
                 self.end(Completion::Exhausted(exhaustion));
@@ -2248,9 +2481,9 @@ impl<'a, T: Target> Explorer<'a, T> {
         model: &dyn CallModel<T>,
         alternative: usize,
         inputs: &CallInputs<T>,
-    ) -> (Value<T>, ModelControl, bool) {
+    ) -> (Value<T>, ModelControl, bool, Option<bool>) {
         if self.check_cancelled() {
-            return (Value::Unknown, ModelControl::Unsupported, false);
+            return (Value::Unknown, ModelControl::Unsupported, false, None);
         }
         if !model.only_memory() {
             path.trace.taint();
@@ -2268,6 +2501,7 @@ impl<'a, T: Target> Explorer<'a, T> {
         let read_unwritten = call.read_unwritten();
         let work = call.work();
         let control = call.control();
+        let failed = call.failed();
         let returned = call.take_returned();
         // The objects the model's last access went through describe no
         // access after it.
@@ -2282,9 +2516,15 @@ impl<'a, T: Target> Explorer<'a, T> {
                 Value::Unknown,
                 ModelControl::Exhausted(exhaustion),
                 read_unwritten,
+                failed,
             );
         }
-        (returned.unwrap_or(Value::Unknown), control, read_unwritten)
+        (
+            returned.unwrap_or(Value::Unknown),
+            control,
+            read_unwritten,
+            failed,
+        )
     }
 
     /// Records the use a model at `site` made of never-written bits it read
@@ -2383,6 +2623,27 @@ impl<'a, T: Target> Explorer<'a, T> {
         Value::Unknown
     }
 
+    /// What the call at `site` of the running activation does where the run
+    /// does not follow it ([`Self::unanswered`]), read from the call and the
+    /// values its arguments hold.
+    fn unanswered_at(&self, path: &mut Path<T>, site: (usize, usize)) -> Value<T> {
+        let Some(body) = path.state.frame().and_then(|frame| self.body(frame.body())) else {
+            return Value::Unknown;
+        };
+        let Some(op) = body
+            .block(site.0)
+            .and_then(|block| block.instruction(site.1))
+            .map(|instruction| instruction.op())
+        else {
+            return Value::Unknown;
+        };
+        let mut arguments = Vec::new();
+        if let Some(call) = op.as_call() {
+            arguments.extend(call.args.iter().map(|argument| path.state.value(*argument)));
+        }
+        self.unanswered(path, op, &arguments)
+    }
+
     /// Moves the running activation past the call at `site`, defining its
     /// result as `returned`.
     fn resume_after(
@@ -2471,6 +2732,18 @@ impl<'a, T: Target> Explorer<'a, T> {
         if !self.entered_change(&mut path, from, matches!(entry, Entry::Edge(_)), to) {
             return None;
         }
+        // Every cycle of a function's blocks takes an edge back to a block
+        // no later in reverse postorder. A path that comes back round with a
+        // state it held before does again what it did since, without end:
+        // it ends here, as a halt does.
+        let returns = self
+            .shapes
+            .get(body)
+            .is_some_and(|shape| shape.rank(to) <= shape.rank(from));
+        if returns && path.recurrence.returns(&path.state) {
+            self.abandon(path);
+            return None;
+        }
         if enters {
             path.trace.enter_loop(to, activation);
         }
@@ -2489,14 +2762,14 @@ impl<'a, T: Target> Explorer<'a, T> {
             // Paths that disagree on what their conditions establish of a
             // value still read stand apart; a refinement of one no later
             // instruction reads keeps no path from joining another.
-            let (conditions, bodies) = (&self.conditions, &self.bodies);
+            let (conditions, bodies, context) = (&self.conditions, &self.bodies, self.context);
             let live = |body: usize, block: usize, value: SsaVarId| {
                 conditions
                     .get(body)
                     .zip(bodies.get(body))
-                    .is_none_or(|(conditions, ssa)| conditions.live_in(ssa, block, value))
+                    .is_none_or(|(conditions, ssa)| conditions.live_in(ssa, block, value, context))
             };
-            self.arrivals.admit(path, &live)
+            self.arrivals.admit(path, &live, Numbers::new(self.context))
         } else {
             // This execution has never admitted alternatives. Exact loops can
             // advance owned state without cloning growing memory on each byte.
@@ -2544,7 +2817,12 @@ impl<'a, T: Target> Explorer<'a, T> {
             for value in values {
                 exit_values.push(value);
             }
-            visit.effect(exit, path.state.memory(), exit_values)
+            visit.effect(
+                exit,
+                path.state.memory(),
+                exit_values,
+                self.context.machine().byte_order,
+            )
         });
         self.observed.loop_visit(visit.header, effect);
     }
@@ -2647,6 +2925,7 @@ impl<'a, T: Target> Explorer<'a, T> {
         let mut path = Path {
             state,
             trace: Trace::new().with_uses(self.uses.clone()),
+            recurrence: Recurrence::default(),
         };
         // The root's code is checked against the memory it starts in, as a
         // callee's is on entry.
@@ -2675,6 +2954,14 @@ impl<'a, T: Target> Explorer<'a, T> {
                 break;
             };
             self.advance(path);
+            // No path runs between blocks: an activation no waiting path
+            // holds, and none can still enter, can never be stood in again.
+            let holders = &self.holders;
+            let lowest = self.entering.first_key_value().map(|(next, _)| *next);
+            self.arrivals.release(|activation| {
+                holders.contains_key(&activation)
+                    || lowest.is_some_and(|lowest| u64::from(activation) >= lowest)
+            });
         }
         let completion = self.ended.unwrap_or_else(|| {
             if self.layouts.iter().any(TypeLayouts::is_unsupported) {
@@ -2725,6 +3012,8 @@ impl<'a, T: Target> Explorer<'a, T> {
             .into_facts(completion)
             .with_body_methods(self.methods)
             .with_code_transfers(self.code_transfers, self.code_transfers_exhausted)
+            .with_code_transfer_order(self.code_transfer_order)
+            .with_code_transfer_writers(self.code_transfer_writers)
             .with_call_targets(self.call_targets)
             .with_instruction_sources(sources)
             .with_invocations(invocations, self.calls_truncated)

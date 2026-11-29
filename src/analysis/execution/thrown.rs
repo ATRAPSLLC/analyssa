@@ -13,7 +13,10 @@
 //! [`SsaExceptionHandler::selector`]: crate::ir::SsaExceptionHandler::selector
 
 use crate::{
-    analysis::execution::value::{Address, Root, Value},
+    analysis::execution::{
+        renaming::{Rename, Renaming},
+        value::{Address, Root, Value},
+    },
     target::Target,
 };
 
@@ -29,6 +32,18 @@ pub struct Thrown<T: Target> {
     pub type_info: Option<u64>,
     /// The destructor, a function pointer or null.
     pub destructor: Value<T>,
+}
+
+impl<T: Target> Rename for Thrown<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            object,
+            type_info: _,
+            destructor,
+        } = self;
+        object.rename(renaming);
+        destructor.rename(renaming);
+    }
 }
 
 impl<T: Target> Thrown<T> {
@@ -92,6 +107,18 @@ impl<T: Target> Default for Exceptions<T> {
             caught: Vec::new(),
             selector: None,
         }
+    }
+}
+
+impl<T: Target> Rename for Exceptions<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            in_flight,
+            caught,
+            selector: _,
+        } = self;
+        in_flight.rename(renaming);
+        caught.rename(renaming);
     }
 }
 

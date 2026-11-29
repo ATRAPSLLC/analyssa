@@ -322,17 +322,28 @@ impl<'a, T: Target> Branches<'a, T> {
         }
     }
 
-    /// Whether `condition` holds of the flags `flags` names, when the result
-    /// of the instruction that set them is known.
+    /// Whether `condition` holds of the flags `flags` names: where the run
+    /// knows the bit it tests of the flags word itself, as a flag read of it
+    /// ([`SsaOp::ReadFlags`]) does, and otherwise where the result of the
+    /// instruction that set them is known.
+    ///
+    /// A word the code composes of flag bits (`adc`'s carry inserted beside
+    /// the rest, [`SsaOp::InsertFlag`]) describes no result; only its bits
+    /// say what a branch on it does.
     fn flag(
         &self,
         flags: SsaVarId,
         condition: FlagCondition,
         value: &impl Fn(SsaVarId) -> Value<T>,
     ) -> Option<bool> {
-        let definition = self.ssa.recorded_definition(flags)?;
-        let op = definition.op();
-        let result = op.dest().filter(|dest| *dest != flags)?;
+        if let Some(holds) = value(flags)
+            .integer_bits()
+            .and_then(|word| condition.holds_in_word(word))
+        {
+            return Some(holds);
+        }
+        let result = self.ssa.flag_source(flags)?;
+        let op = self.ssa.recorded_definition(flags)?.op();
         let result = value(result);
         // A partially known result settles what its known bits do: zero is
         // ruled out by a bit known set, the sign by a known sign bit.
@@ -599,5 +610,88 @@ mod tests {
             Value::<MockTarget>::Addr(Address::new(Root::Heap(0), 0, PointerSize::Bit8)).truth(),
             Some(true)
         );
+    }
+
+    /// **A branch on a word the code composes of flag bits reads the bit it
+    /// tests.** UPX's NRV bit reader tests the carry `adc` left (`adc ebx,
+    /// ebx; jb`), which the lift inserts into the flags word beside the rest;
+    /// the word describes no result, so the branch was never decided and
+    /// every bit test forked. Each condition is decided by its bit, known set
+    /// or clear, as a flag read of the word decides it, and forks where the
+    /// word leaves its bit open.
+    #[test]
+    fn a_composed_flags_word_decides_by_the_bit_it_tests() {
+        let conditions = [
+            FlagCondition::Carry,
+            FlagCondition::NotCarry,
+            FlagCondition::Zero,
+            FlagCondition::NotZero,
+            FlagCondition::Overflow,
+            FlagCondition::NotOverflow,
+            FlagCondition::Negative,
+            FlagCondition::Positive,
+            FlagCondition::ParityEven,
+            FlagCondition::ParityOdd,
+        ];
+        for condition in conditions {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+            let word = builder
+                .in_block(0, |b| {
+                    let base = b.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(0))?;
+                    let bit = b.const_value(SsaDefSpec::tmp(MockType::Bool), ConstValue::True)?;
+                    let word =
+                        b.emit_def(SsaDefSpec::tmp(MockType::U64), |dest| SsaOp::InsertFlag {
+                            dest,
+                            base,
+                            bit,
+                            mask: condition.required_flags(),
+                        })?;
+                    b.branch_flags(word, condition, 1, 2)?;
+                    Ok(word)
+                })
+                .unwrap_or_else(abort);
+            for block in [1, 2] {
+                builder
+                    .in_block(block, |b| b.ret(None))
+                    .unwrap_or_else(abort);
+            }
+            let ssa = builder.finish().unwrap_or_else(abort);
+            let block = ssa.block(0).unwrap_or_else(|| abort(()));
+            let branches = Branches::new(&ssa, PointerSize::Bit64);
+            let bit = u128::from(condition.required_flags().bits());
+            let holding = |zeros: u128, ones: u128| {
+                move |var: SsaVarId| {
+                    if var == word {
+                        Value::partial_integer(
+                            IntegerBits::new(64, zeros, ones).unwrap_or_else(|| abort(())),
+                            false,
+                        )
+                    } else {
+                        Value::Unknown
+                    }
+                }
+            };
+            let (set, clear) = if condition.holds_when_set() {
+                (1, 2)
+            } else {
+                (2, 1)
+            };
+            assert_eq!(
+                branches.decide(block, holding(0, bit)),
+                Decision::Goto(set),
+                "{condition:?} on a set bit"
+            );
+            assert_eq!(
+                branches.decide(block, holding(bit, 0)),
+                Decision::Goto(clear),
+                "{condition:?} on a clear bit"
+            );
+            let others = 0x1ff & !bit;
+            assert_eq!(
+                branches.decide(block, holding(0, others)),
+                Decision::Either(vec![1, 2]),
+                "{condition:?} with only the other bits known"
+            );
+        }
     }
 }

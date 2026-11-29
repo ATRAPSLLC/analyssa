@@ -25,7 +25,7 @@ pub struct PartialInteger(IntegerStorage);
 /// An inline window or a shared immutable allocation.
 ///
 /// Nonzero geometry leaves the zero encoding available for the shared case.
-/// Width, window offset and stack provenance occupy a single scalar header.
+/// Width, window offset and provenance occupy a single scalar header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IntegerStorage {
     /// Positional masks in one 64-bit window, with unknown bits outside it.
@@ -34,7 +34,8 @@ enum IntegerStorage {
         zeros: u64,
         /// Certainly set positions relative to the window.
         ones: u64,
-        /// One plus width-minus-one, offset and stack provenance bit fields.
+        /// One plus width-minus-one, offset and provenance bit fields: bit 14
+        /// stack provenance, bit 15 numbers alone.
         geometry: NonZeroU16,
     },
     /// Complete facts whose known positions span more than 64 bits.
@@ -43,8 +44,16 @@ enum IntegerStorage {
         bits: Arc<IntegerBits>,
         /// Whether unknown positions may contain private stack pointers.
         stack_derived: bool,
+        /// Whether every number it may be was computed from numbers alone.
+        numbers: bool,
     },
 }
+
+/// Bit 14 of a window's header: unknown positions may hold a stack address.
+const STACK: u16 = 1 << 14;
+
+/// Bit 15 of a window's header: computed from numbers alone.
+const NUMBERS: u16 = 1 << 15;
 
 impl PartialInteger {
     /// Preserves a complete pattern in an inline window or shared immutable storage.
@@ -52,6 +61,21 @@ impl PartialInteger {
     /// `stack_derived` records possible private-stack aliases independently of
     /// known positions. Returns `None` when geometry cannot be encoded.
     pub fn new(bits: IntegerBits, stack_derived: bool) -> Option<Self> {
+        Self::encode(bits, stack_derived, false)
+    }
+
+    /// Preserves the bits of a number computed from numbers alone, never an
+    /// address but one under the root the program's numbers name: used as an
+    /// address, it lies under that root. Returns `None` when geometry cannot be
+    /// encoded.
+    pub fn of_numbers(bits: IntegerBits) -> Option<Self> {
+        Self::encode(bits, false, true)
+    }
+
+    /// Encodes `bits` with their provenance: possibly a stack address, or a
+    /// number computed from numbers alone, which excludes it.
+    fn encode(bits: IntegerBits, stack_derived: bool, numbers: bool) -> Option<Self> {
+        let numbers = numbers && !stack_derived;
         let known = bits.zeros() | bits.ones();
         let offset = if known == 0 {
             0
@@ -61,8 +85,9 @@ impl PartialInteger {
         if known.checked_shr(offset)? <= u128::from(u64::MAX) {
             let width = u16::try_from(bits.width().checked_sub(1)?).ok()?;
             let offset_field = u16::try_from(offset).ok()?.checked_shl(7)?;
-            let stack = if stack_derived { 1u16 << 14 } else { 0 };
-            let geometry = NonZeroU16::new((width | offset_field | stack).checked_add(1)?)?;
+            let stack = if stack_derived { STACK } else { 0 };
+            let alone = if numbers { NUMBERS } else { 0 };
+            let geometry = NonZeroU16::new((width | offset_field | stack | alone).checked_add(1)?)?;
             return Some(Self(IntegerStorage::Window {
                 zeros: u64::try_from(bits.zeros().checked_shr(offset)?).ok()?,
                 ones: u64::try_from(bits.ones().checked_shr(offset)?).ok()?,
@@ -72,6 +97,7 @@ impl PartialInteger {
         Some(Self(IntegerStorage::Shared {
             bits: Arc::new(bits),
             stack_derived,
+            numbers,
         }))
     }
 
@@ -90,6 +116,7 @@ impl PartialInteger {
                 let header = geometry.get().checked_sub(1)?;
                 let width = u32::from(header & 127).checked_add(1)?;
                 let offset = u32::from((header >> 7) & 127);
+                // The provenance bits sit above the offset's seven.
                 IntegerBits::new(
                     width,
                     u128::from(*zeros).checked_shl(offset)?,
@@ -105,9 +132,21 @@ impl PartialInteger {
     pub const fn may_reference_stack(&self) -> bool {
         match &self.0 {
             IntegerStorage::Window { geometry, .. } => {
-                geometry.get().saturating_sub(1) & (1 << 14) != 0
+                geometry.get().saturating_sub(1) & STACK != 0
             }
             IntegerStorage::Shared { stack_derived, .. } => *stack_derived,
+        }
+    }
+
+    /// Returns whether every number it may be was computed from numbers
+    /// alone ([`Self::of_numbers`]).
+    #[must_use]
+    pub const fn of_numbers_alone(&self) -> bool {
+        match &self.0 {
+            IntegerStorage::Window { geometry, .. } => {
+                geometry.get().saturating_sub(1) & NUMBERS != 0
+            }
+            IntegerStorage::Shared { numbers, .. } => *numbers,
         }
     }
 }

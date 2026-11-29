@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use crate::{
     analysis::execution::{
         StackCongruence,
+        access::Numbers,
         alignment::StackCongruences,
         bank::Bank,
         facts::StorageObject,
@@ -25,6 +26,7 @@ use crate::{
         memory::{Memory, MemoryRefusal},
         provenance::Origin,
         refine::Refined,
+        renaming::{Rename, Renaming},
         thrown::Exceptions,
         value::{Address, Root, Value},
     },
@@ -266,6 +268,66 @@ impl<T: Target> State<T> {
         Some(Address::of_root(Root::Heap(block)))
     }
 
+    /// Whether this state, which a path comes back round with, is the one it
+    /// held at `mark` up to the numbers it took since: every activation, run
+    /// and block taken after the mark renamed to the one taken as many before
+    /// it ([`Renaming`]), every older one kept, and the renaming a bijection
+    /// that keeps their order. A path holding such a state does from here
+    /// what it did from the mark, under its own numbers.
+    ///
+    /// The frames are compared first, the memory only where they agree: a
+    /// round that changes a value its function holds differs there.
+    pub fn recurs_as(&self, mark: &Self) -> bool {
+        if self == mark {
+            return true;
+        }
+        let counters = |state: &Self| [state.next_activation, state.next_run, state.next_heap];
+        let mut renaming = Renaming::since(counters(mark), counters(self));
+        if renaming.is_identity() {
+            return false;
+        }
+        let Self {
+            frames,
+            memory,
+            machine,
+            next_run: _,
+            next_heap: _,
+            next_activation: _,
+            reservation_possible,
+            identity_exhausted,
+            exceptions,
+            handed,
+        } = self;
+        let mut renamed_frames = frames.clone();
+        renamed_frames.rename(&mut renaming);
+        if !renaming.holds() || renamed_frames != mark.frames {
+            return false;
+        }
+        let (mut memory, mut machine, mut exceptions, mut handed) = (
+            memory.clone(),
+            machine.clone(),
+            exceptions.clone(),
+            handed.clone(),
+        );
+        memory.rename(&mut renaming);
+        machine.rename(&mut renaming);
+        exceptions.rename(&mut renaming);
+        handed.rename(&mut renaming);
+        renaming.holds()
+            && memory == mark.memory
+            && machine == mark.machine
+            && *reservation_possible == mark.reservation_possible
+            && *identity_exhausted == mark.identity_exhausted
+            && exceptions == mark.exceptions
+            && handed == mark.handed
+    }
+
+    /// The number this state gives the next activation it enters.
+    #[must_use]
+    pub const fn next_activation(&self) -> u64 {
+        self.next_activation
+    }
+
     /// Returns an unused activation identity, refusing namespace exhaustion.
     pub fn fresh_activation(&mut self) -> Option<u32> {
         let Ok(activation) = u32::try_from(self.next_activation) else {
@@ -435,12 +497,15 @@ impl<T: Target> State<T> {
     }
 
     /// Returns what both of two states know, when every activation of one
-    /// stands where the other's does; `None` when they do not.
+    /// stands where the other's does; `None` when they do not, or where an
+    /// activation of one holds an address the other's holds a number no
+    /// mapping holds for ([`Frame::join`]).
     ///
     /// # Arguments
     ///
     /// * `other` - The state on another path.
-    pub fn join(&self, other: &Self) -> Option<Self> {
+    /// * `numbers` - How the program's numbers lie in its memory.
+    pub fn join(&self, other: &Self, numbers: Numbers<'_>) -> Option<Self> {
         // Paths handling different exceptions stay apart: a handler's
         // `__cxa_end_catch` acts on the exception its own path caught. So do
         // paths a return handed different values to, which the call it
@@ -455,9 +520,9 @@ impl<T: Target> State<T> {
 
         let mut frames = Vec::with_capacity(self.frames.len());
         for (left, right) in self.frames.iter().zip(&other.frames) {
-            frames.push(Arc::new(left.join(right)?));
+            frames.push(Arc::new(left.join(right, numbers)?));
         }
-        let memory = self.memory.join(&other.memory);
+        let memory = self.memory.join(&other.memory, numbers.root());
 
         Some(Self {
             frames,
@@ -545,10 +610,14 @@ mod tests {
 
     use super::*;
     use crate::{
+        analysis::context::AnalysisContext,
         ir::{function::SsaFunction, value::ConstValue},
         pointer::PointerSize,
-        testing::MockTarget,
+        testing::{MACHINE, MockTarget},
     };
+
+    /// A program with no image and no numbers reserved.
+    const PLAIN: AnalysisContext<'static> = AnalysisContext::new(MACHINE);
 
     /// A function with no body worth running: the frames here only carry
     /// values.
@@ -558,6 +627,46 @@ mod tests {
 
     fn stack(offset: i64) -> Address {
         Address::new(Root::Stack, offset, PointerSize::Bit64)
+    }
+
+    /// **A state recurs as its mark up to the runs taken since, never by
+    /// merging two of them.** The mark holds `x` and `y` as one unknown; a
+    /// round that names `x` afresh holds it again up to that run. A state
+    /// that still holds the mark's unknown as `y` while `x` is new holds two
+    /// values where the mark held one, though renaming `x` would make it
+    /// read as the mark: it does not recur.
+    #[test]
+    fn a_state_recurs_up_to_new_runs_but_never_by_merging_two() {
+        let ssa = empty();
+        let (x, y) = (SsaVarId::from_index(1), SsaVarId::from_index(2));
+        let mut mark = State::new(Frame::enter(&ssa, 0, 0, 0, vec![], PointerSize::Bit64));
+        mark.define(x, Value::Unknown);
+        let named = mark
+            .frame()
+            .map(|frame| frame.value(x))
+            .unwrap_or(Value::Unknown);
+        mark.define(y, Value::Unknown);
+
+        let mut round = mark.clone();
+        round.define(x, Value::Unknown);
+        round.define(y, Value::Unknown);
+        assert_ne!(round, mark);
+        assert!(round.recurs_as(&mark));
+
+        let mut aliased = mark.clone();
+        if let Some(frame) = aliased.frame_mut() {
+            frame.define(y, named.clone(), 0);
+        }
+        // Two runs taken since the mark land the new `x` on the mark's run
+        // for it, which the state still holds as `y`.
+        let mut merged = aliased.clone();
+        merged.define(x, Value::Unknown);
+        merged.fresh_run();
+        assert!(merged.frame().is_some_and(|frame| frame.value(y) == named));
+        assert!(
+            !merged.recurs_as(&aliased),
+            "the old unknown and the new one would merge"
+        );
     }
 
     /// Every name a path mints is new.
@@ -606,7 +715,9 @@ mod tests {
         let mut right = base.clone();
         left.memory_mut().store_bytes(stack(-2), &[1, 2]);
         right.memory_mut().store_bytes(stack(-2), &[1, 3]);
-        let joined = left.join(&right).unwrap_or_else(|| process::abort());
+        let joined = left
+            .join(&right, Numbers::new(&PLAIN))
+            .unwrap_or_else(|| process::abort());
         assert_eq!(joined.memory().known_run(stack(-2), 2, None), vec![1]);
         let activation = right.fresh_activation().unwrap_or_else(|| process::abort());
         right.call(Frame::enter(
@@ -617,7 +728,7 @@ mod tests {
             vec![],
             PointerSize::Bit64,
         ));
-        assert!(left.join(&right).is_none());
+        assert!(left.join(&right, Numbers::new(&PLAIN)).is_none());
     }
     /// Every identity namespace stops at its last representable value instead of reusing it.
     #[test]

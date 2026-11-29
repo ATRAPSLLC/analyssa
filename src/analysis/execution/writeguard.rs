@@ -5,7 +5,16 @@ use std::{collections::BTreeMap, fmt, ops::Range};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::execution::{Address, MemoryRefusal, Root};
+use crate::{
+    analysis::{
+        execution::{
+            Address, MemoryRefusal, Root,
+            renaming::{Rename, Renaming},
+        },
+        image::{ImageData, Mutability},
+    },
+    pointer::PointerSize,
+};
 
 /// A host-local identity for one instruction source within a root trial.
 ///
@@ -84,6 +93,35 @@ struct Protections {
     /// Every range a change covered, by start, with its end: disjoint and
     /// never adjacent.
     changed: BTreeMap<Address, i64>,
+}
+
+impl Rename for InstructionPermissions {
+    fn rename(&mut self, _: &mut Renaming) {}
+}
+
+impl Rename for Protections {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { current, changed } = self;
+        current.rename(renaming);
+        changed.rename(renaming);
+    }
+}
+
+impl Rename for InstructionSources {
+    /// Sources are named by the code they hold, not by a path's numbers;
+    /// only the protections a path installed are placed under its roots.
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            states: _,
+            active: _,
+            synchronized: _,
+            protections,
+            generation: _,
+            changes: _,
+            widest: _,
+        } = self;
+        protections.rename(renaming);
+    }
 }
 
 impl Protections {
@@ -546,6 +584,109 @@ impl InstructionSources {
     }
 }
 
+/// The path a write is checked on: what it may write, the permissions its
+/// protection changes installed over a byte, else the image's own; and its
+/// instruction-source history, where a guard records what a write may have
+/// changed. A guard asks it whether a write whose place nobody knows may
+/// reach the storage the guard watches.
+pub struct WritePath<'a> {
+    /// The path's instruction-source history, holding the permissions its
+    /// protection changes installed.
+    sources: &'a mut InstructionSources,
+    /// The image whose own permissions hold where no change installed any.
+    image: Option<&'a dyn ImageData>,
+    /// The width of the path's addresses.
+    width: PointerSize,
+}
+
+impl fmt::Debug for WritePath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritePath")
+            .field("sources", &self.sources)
+            .field("width", &self.width)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> WritePath<'a> {
+    /// The path with history `sources` over `image`, whose addresses are
+    /// `width` wide.
+    #[must_use]
+    pub const fn new(
+        sources: &'a mut InstructionSources,
+        image: Option<&'a dyn ImageData>,
+        width: PointerSize,
+    ) -> Self {
+        Self {
+            sources,
+            image,
+            width,
+        }
+    }
+
+    /// The width of the path's addresses.
+    #[must_use]
+    pub const fn width(&self) -> PointerSize {
+        self.width
+    }
+
+    /// The path's instruction-source history.
+    #[must_use]
+    pub const fn sources(&self) -> &InstructionSources {
+        self.sources
+    }
+
+    /// The path's instruction-source history, to record in.
+    pub const fn sources_mut(&mut self) -> &mut InstructionSources {
+        self.sources
+    }
+
+    /// Whether the path may write none of the `len` image bytes from
+    /// `address`, so a write anywhere among them faults: where a protection
+    /// change installed permissions over a byte, those say; elsewhere the
+    /// image's own, a byte no region holds being none it denies. A span that
+    /// wraps the address space, or lies outside the image, is not; neither is
+    /// any span where the path knows no image.
+    #[must_use]
+    pub fn writes_none(&self, address: Address, len: usize) -> bool {
+        let (Some(image), Some(at), Ok(span)) =
+            (self.image, address.image_address(), u64::try_from(len))
+        else {
+            return false;
+        };
+        if len == 0 || address.linear_prefix_len(len) != len {
+            return false;
+        }
+        self.sources
+            .permissions_over(address, span)
+            .into_iter()
+            .all(|(piece, bytes, installed)| match installed {
+                Some(permissions) => !permissions.writable,
+                None => {
+                    let mut from = at.wrapping_add(
+                        piece
+                            .offset()
+                            .wrapping_sub(address.offset())
+                            .cast_unsigned(),
+                    );
+                    let end = from.saturating_add(bytes);
+                    while from < end {
+                        match image.region(from) {
+                            Some(region)
+                                if region.mutability == Mutability::ReadOnly
+                                    && region.end > from =>
+                            {
+                                from = region.end;
+                            }
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+            })
+    }
+}
+
 /// A host's execution-local constraint on memory-write footprints.
 ///
 /// The executor checks the full destination before storing any byte, changing
@@ -558,7 +699,9 @@ impl InstructionSources {
 /// records changes in the supplied path-local history. It must not keep
 /// mutable write history shared between paths or independent root trials.
 /// Refused preflights can remain recorded: an execution with a memory refusal
-/// publishes no observations. This interface supplies no read-only image data.
+/// publishes no observations. This interface supplies no image bytes; a check
+/// of a write nobody can place asks its [`WritePath`] what the path may write,
+/// and records there what the write may have changed.
 pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     /// Checks a possible write whose complete physical footprint is unavailable.
     ///
@@ -566,8 +709,10 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     /// describe a checked linear range when direction, layout or placement is
     /// unresolved. A known empty write does not invoke this method. The default
     /// permits ordinary conservative value execution. A source-effect audit
-    /// can refuse rather than treating unknown writes as evaluated effects.
-    /// Checked destinations with unknown payloads use [`Self::check_write`].
+    /// can refuse rather than treating unknown writes as evaluated effects,
+    /// or admit one where its `path` shows the path may write none of the
+    /// storage it watches, recording there what the write may change. Checked destinations with unknown payloads use
+    /// [`Self::check_write`].
     ///
     /// # Errors
     ///
@@ -575,6 +720,7 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     /// missing footprint, such as [`MemoryRefusal::UnresolvedWrite`].
     fn check_unresolved_write(
         &self,
+        _path: &mut WritePath<'_>,
         _pointer: Option<Address>,
         _len: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
@@ -593,8 +739,8 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     /// # Errors
     ///
     /// Returns the semantic reason the configured policy cannot admit them.
-    fn check_unresolved_data_write(&self) -> Result<(), MemoryRefusal> {
-        self.check_unresolved_write(None, None)
+    fn check_unresolved_data_write(&self, path: &mut WritePath<'_>) -> Result<(), MemoryRefusal> {
+        self.check_unresolved_write(path, None, None)
     }
 
     /// Checks alias authority for an exact numeric write span.
@@ -605,8 +751,13 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns a refusal when the mapping does not establish the required write.
-    fn check_numeric_write(&self, address: Address, len: usize) -> Result<(), MemoryRefusal> {
-        self.check_unresolved_write(Some(address), Some(len))
+    fn check_numeric_write(
+        &self,
+        path: &mut WritePath<'_>,
+        address: Address,
+        len: usize,
+    ) -> Result<(), MemoryRefusal> {
+        self.check_unresolved_write(path, Some(address), Some(len))
     }
 
     /// Applies an established protection change to exactly one declared
@@ -657,20 +808,22 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
 pub fn check_write(
     guard: &dyn MemoryWriteGuard,
     sources: &mut InstructionSources,
+    image: Option<&dyn ImageData>,
     address: Address,
     len: usize,
 ) -> Result<(), MemoryRefusal> {
     if len == 0 {
         return Ok(());
     }
+    let mut path = WritePath::new(sources, image, address.pointer_size());
     match address.root() {
-        Root::Number => guard.check_numeric_write(address, len)?,
+        Root::Number => guard.check_numeric_write(&mut path, address, len)?,
         Root::Opaque { .. } | Root::StackDerived { .. } => {
-            guard.check_unresolved_write(Some(address), Some(len))?;
+            guard.check_unresolved_write(&mut path, Some(address), Some(len))?;
         }
         _ => {}
     }
-    guard.check_write(sources, address, len)
+    guard.check_write(path.sources_mut(), address, len)
 }
 
 #[cfg(test)]

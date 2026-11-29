@@ -24,7 +24,7 @@ use crate::{
             InstructionSources,
             edges::{EdgeObservation, EdgeRecords},
             findings::Finding,
-            memory::{ImageContents, ImageWrite, Memory, MemoryRefusal},
+            memory::{ImageContents, ImageWrite, Memory, MemoryRefusal, WriteSite},
             trace::Trace,
             uses::{UseSite, Uses},
             value::{Address, Value},
@@ -164,6 +164,20 @@ pub struct CodeTransfer {
     pub to_body: usize,
     /// Actual activation or source action.
     pub kind: CodeTransferKind,
+}
+
+/// How the code transfers a run recorded follow one another along its paths
+/// ([`StaticFacts::code_transfer_order`]): read back from a transfer, the
+/// transfers before it name the code each path ran before it, in the order
+/// it ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct TransferOrder {
+    /// The transfers some path took before any other recorded one.
+    pub first: BTreeSet<CodeTransfer>,
+    /// For each transfer, the recorded ones some path took immediately
+    /// before it.
+    pub after: BTreeMap<CodeTransfer, BTreeSet<CodeTransfer>>,
 }
 
 /// What proves where an observed run of bytes ends ([`ArgumentBytes::bound`]).
@@ -673,9 +687,45 @@ pub struct LoopEffect<T: Target> {
     /// The bytes the run leaves written, as runs of consecutive addresses in
     /// address order.
     pub writes: Vec<(Address, Vec<u8>)>,
+    /// The values among [`Self::writes`] that a store left whole, in address
+    /// order: a counter the loop kept in memory as a word is the word it
+    /// ended at, not its bytes.
+    pub values: Vec<WholeValue<T>>,
     /// What each value defined in the loop holds when control leaves it, in
     /// id order.
     pub exit_values: Vec<(SsaVarId, Value<T>)>,
+}
+
+/// One value a store left whole among a loop run's writes
+/// ([`LoopEffect::values`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WholeValue<T: Target> {
+    /// Where the value begins.
+    pub address: Address,
+    /// The bytes the store wrote it in.
+    pub bytes: u32,
+    /// The constant its bytes spell in the machine's byte order.
+    pub value: ConstValue<T>,
+}
+
+impl<T: Target> LoopEffect<T> {
+    /// Whether `other` is the same run of the loop: the same exit, the same
+    /// bytes and the same values leaving it, whichever values its stores
+    /// left whole.
+    fn same_run(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.exit == other.exit
+            && self.writes == other.writes
+            && self.exit_values == other.exit_values
+    }
+
+    /// This run with only the whole values `other`, the same run, states
+    /// too: a value one visit stored whole and another wrote byte by byte
+    /// is bytes.
+    fn sharing_values(mut self, other: Self) -> Self {
+        self.values.retain(|value| other.values.contains(value));
+        self
+    }
 }
 
 /// Evidence that an instruction can be replaced without losing an observable access or trap.
@@ -797,6 +847,8 @@ impl<T: Target> Observations<T> {
             body_methods: Vec::new(),
             code_transfers: Vec::new(),
             code_transfers_exhausted: false,
+            code_transfer_order: TransferOrder::default(),
+            code_transfer_writers: BTreeMap::new(),
             call_targets: CallTargets::default(),
             instruction_sources: None,
             invocations: Vec::new(),
@@ -977,8 +1029,8 @@ impl<T: Target> Observations<T> {
         let record = match (self.loops.get(&header), effect) {
             (_, None) | (Some(LoopRecord::Spoiled), _) => LoopRecord::Spoiled,
             (None, Some(effect)) => LoopRecord::Effect(effect),
-            (Some(LoopRecord::Effect(known)), Some(effect)) if known == &effect => {
-                LoopRecord::Effect(effect)
+            (Some(LoopRecord::Effect(known)), Some(effect)) if known.same_run(&effect) => {
+                LoopRecord::Effect(known.clone().sharing_values(effect))
             }
             (Some(LoopRecord::Effect(_)), Some(_)) => LoopRecord::Spoiled,
         };
@@ -1047,6 +1099,11 @@ pub struct StaticFacts<T: Target> {
     code_transfers: Vec<CodeTransfer>,
     /// Whether a distinct selected transfer exceeded the owner's limit.
     code_transfers_exhausted: bool,
+    /// How the recorded transfers follow one another along the paths.
+    code_transfer_order: TransferOrder,
+    /// The instructions whose writes the code each recorded transfer
+    /// entered held, as it entered.
+    code_transfer_writers: BTreeMap<CodeTransfer, BTreeSet<WriteSite>>,
     /// Every indirect call site's resolution across all of a complete trial's visits.
     call_targets: CallTargets<T::MethodRef>,
     /// Complete trial source events, shared by root and selected call observations.
@@ -1201,6 +1258,49 @@ impl<T: Target> StaticFacts<T> {
             }
         }
         self
+    }
+
+    /// Retains how the recorded transfers follow one another along the
+    /// paths, where the transfers themselves are retained
+    /// ([`Self::with_code_transfers`]).
+    #[must_use]
+    pub fn with_code_transfer_order(mut self, order: TransferOrder) -> Self {
+        if self.is_complete() && !self.code_transfers_exhausted {
+            self.code_transfer_order = order;
+        }
+        self
+    }
+
+    /// Retains the instructions whose writes the code each recorded transfer
+    /// entered held, where the transfers themselves are retained
+    /// ([`Self::with_code_transfers`]).
+    #[must_use]
+    pub fn with_code_transfer_writers(
+        mut self,
+        writers: BTreeMap<CodeTransfer, BTreeSet<WriteSite>>,
+    ) -> Self {
+        if self.is_complete() && !self.code_transfers_exhausted {
+            self.code_transfer_writers = writers;
+        }
+        self
+    }
+
+    /// The instructions whose writes the bytes of the code each recorded
+    /// transfer entered held as it entered, on any path that took it
+    /// ([`ExecutionHost::code_spans`](crate::analysis::execution::ExecutionHost::code_spans)):
+    /// who wrote the code that ran. A transfer into code no instruction of
+    /// the run wrote names none.
+    #[must_use]
+    pub const fn code_transfer_writers(&self) -> &BTreeMap<CodeTransfer, BTreeSet<WriteSite>> {
+        &self.code_transfer_writers
+    }
+
+    /// How the recorded transfers follow one another along the paths: the
+    /// ones each path took first, and for each transfer the ones taken
+    /// immediately before it. Empty where no transfer is retained.
+    #[must_use]
+    pub const fn code_transfer_order(&self) -> &TransferOrder {
+        &self.code_transfer_order
     }
 
     /// Returns the admitted source transfers in deterministic order.
@@ -1850,7 +1950,7 @@ mod tests {
             trace.record_write(
                 Address::new(Root::Stack, *offset, PointerSize::Bit64),
                 1,
-                PointerSize::Bit64,
+                None,
             );
         }
         if !clean {
@@ -1871,7 +1971,7 @@ mod tests {
         memory.store_bytes(at(-8), b"ab");
         memory.store_bytes(at(-4), b"c");
         let effect = visit(&[-8, -7, -4], true)
-            .effect::<MockTarget>((1, 2), &memory, vec![])
+            .effect::<MockTarget>((1, 2), &memory, vec![], None)
             .unwrap_or_else(|| process::abort());
         assert_eq!(
             effect.writes,
@@ -1879,12 +1979,12 @@ mod tests {
         );
         assert!(
             visit(&[-8, -2], true)
-                .effect::<MockTarget>((1, 2), &memory, vec![])
+                .effect::<MockTarget>((1, 2), &memory, vec![], None)
                 .is_none()
         );
         assert!(
             visit(&[-8], false)
-                .effect::<MockTarget>((1, 2), &memory, vec![])
+                .effect::<MockTarget>((1, 2), &memory, vec![], None)
                 .is_none()
         );
     }
@@ -1896,6 +1996,7 @@ mod tests {
             header: 1,
             exit,
             writes: vec![],
+            values: vec![],
             exit_values: vec![],
         };
         let mut observed = Observations::<MockTarget>::default();
@@ -1909,6 +2010,43 @@ mod tests {
         assert!(facts.loop_effect(4).is_none());
     }
 
+    /// **Visits with the same bytes are one run, whatever values they left
+    /// whole.** A visit that stored a word and another that wrote its bytes
+    /// one by one leave the same bytes: the loop keeps its effect, with the
+    /// word as bytes, the value neither states alike.
+    #[test]
+    fn visits_with_the_same_bytes_share_only_the_values_both_state() {
+        let at = |offset| Address::new(Root::Stack, offset, PointerSize::Bit64);
+        let word = WholeValue::<MockTarget> {
+            address: at(-8),
+            bytes: 4,
+            value: ConstValue::U32(0x20),
+        };
+        let effect = |values| LoopEffect::<MockTarget> {
+            header: 1,
+            exit: (1, 2),
+            writes: vec![(at(-8), vec![0x20, 0, 0, 0])],
+            values,
+            exit_values: vec![],
+        };
+        let mut observed = Observations::<MockTarget>::default();
+        observed.loop_visit(1, Some(effect(vec![word.clone()])));
+        observed.loop_visit(1, Some(effect(vec![word.clone()])));
+        let facts = observed.into_facts(Completion::Complete);
+        assert_eq!(
+            facts.loop_effect(1).map(|effect| effect.values.clone()),
+            Some(vec![word.clone()])
+        );
+        let mut observed = Observations::<MockTarget>::default();
+        observed.loop_visit(1, Some(effect(vec![word])));
+        observed.loop_visit(1, Some(effect(vec![])));
+        let facts = observed.into_facts(Completion::Complete);
+        assert_eq!(
+            facts.loop_effect(1).map(|effect| effect.values.clone()),
+            Some(vec![])
+        );
+    }
+
     /// A decoded loop's bytes are publication payload; a spoiled loop's are
     /// not, having none to publish.
     #[test]
@@ -1918,6 +2056,7 @@ mod tests {
             header,
             exit: (header, header.saturating_add(1)),
             writes,
+            values: vec![],
             exit_values: vec![],
         };
         let mut observed = Observations::<MockTarget>::default();
@@ -2057,7 +2196,7 @@ mod tests {
             for (location, byte) in stored {
                 let address = Address::new(Root::Symbol, location.cast_signed(), width);
                 memory.store_bytes(address, &[byte]);
-                trace.record_write(address, 1, width);
+                trace.record_write(address, 1, None);
             }
             let mut observed = Observations::<MockTarget>::default();
             observed.exit(&memory, None, 0);
@@ -2068,7 +2207,7 @@ mod tests {
                 .pop()
                 .unwrap_or_else(|| process::abort());
             let effect = visit
-                .effect::<MockTarget>((1, 2), &memory, vec![])
+                .effect::<MockTarget>((1, 2), &memory, vec![], None)
                 .unwrap_or_else(|| process::abort());
             assert_eq!(
                 effect.writes,
@@ -2090,14 +2229,14 @@ mod tests {
         for (offset, byte) in [(127, 4), (-128, 1), (-1, 2), (0, 3)] {
             let address = Address::new(Root::Stack, offset, width);
             memory.store_bytes(address, &[byte]);
-            trace.record_write(address, 1, width);
+            trace.record_write(address, 1, None);
         }
         let visit = trace
             .leave_loops(|_| true)
             .pop()
             .unwrap_or_else(|| process::abort());
         let effect = visit
-            .effect::<MockTarget>((1, 2), &memory, vec![])
+            .effect::<MockTarget>((1, 2), &memory, vec![], None)
             .unwrap_or_else(|| process::abort());
         assert_eq!(
             effect.writes,

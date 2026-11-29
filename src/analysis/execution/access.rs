@@ -7,7 +7,7 @@
 //! Where the pointer, the width or the byte order is not known, a load is
 //! unknown and a store forgets what it may have overwritten.
 
-use std::num::NonZeroU16;
+use std::{num::NonZeroU16, ops::RangeInclusive};
 
 use crate::{
     analysis::{
@@ -19,9 +19,9 @@ use crate::{
             facts::{
                 ByteBound, ExtentSource, ObjectKind, ReplacementProof, StorageObject, UseBound,
             },
-            memory::{CopyOrder, Loaded, Memory, MemoryRefusal, StringScan, Transfer},
+            memory::{CopyOrder, Loaded, Memory, MemoryRefusal, StringScan, StringUnit, Transfer},
             state::State,
-            trace::Trace,
+            trace::{StoredValue, Trace},
             types::OperationLayout,
             value::{Address, Root, Value},
             writeguard::check_write,
@@ -29,6 +29,7 @@ use crate::{
         image::Mutability,
     },
     ir::{
+        integer::IntegerBits,
         ops::{AccessPermission, AccessQualifiers},
         value::ConstValue,
     },
@@ -66,6 +67,147 @@ pub enum WritePreflight {
     Empty,
     /// A possible write was processed by its configured admission policy.
     Possible,
+}
+
+/// How the program's numbers lie in its memory: the address a number names
+/// used as one, the numbers no mapping holds, and so what two values a
+/// program holds as numbers on two paths join to.
+#[derive(Debug, Clone, Copy)]
+pub struct Numbers<'a> {
+    /// The pointer width, the image and the ranges the host keeps apart.
+    context: &'a AnalysisContext<'a>,
+}
+
+impl<'a> Numbers<'a> {
+    /// The numbers of the program `context` runs.
+    pub const fn new(context: &'a AnalysisContext<'a>) -> Self {
+        Self { context }
+    }
+
+    /// The numbers no mapping of the program ever holds.
+    pub const fn reserved(self) -> &'a [RangeInclusive<u64>] {
+        self.context.reserved()
+    }
+
+    /// The root every number names used as an address, where one does: the
+    /// image's symbol space where the image relates its numbers to its
+    /// symbols, else the integer space; none where the host keeps ranges of
+    /// numbers apart, which a number names or not as its value says.
+    pub fn root(self) -> Option<Root> {
+        if !self.context.disjoint_numeric().is_empty() {
+            return None;
+        }
+        Some(
+            match self.context.image().and_then(|image| image.number_offset()) {
+                Some(_) => Root::Symbol,
+                None => Root::Number,
+            },
+        )
+    }
+
+    /// The address `constant` names used as one: in the program's integer
+    /// space where a range the host keeps apart holds it, else in the image's
+    /// symbol space where the image relates its numbers to its symbols, else
+    /// in the integer space.
+    pub fn address<T: Target>(self, constant: &ConstValue<T>) -> Option<Address> {
+        let ptr_size = self.context.machine().ptr_size;
+        let number = constant.scalar_pattern_at_width(ptr_size.bits(), ptr_size)?;
+        if let Ok(physical) = u64::try_from(number)
+            && self
+                .context
+                .disjoint_numeric()
+                .iter()
+                .any(|range| range.contains(&physical))
+        {
+            return Some(Address::new(Root::Number, physical.cast_signed(), ptr_size));
+        }
+        let shift = self.context.image().and_then(|image| image.number_offset());
+        let (root, coordinate) = match shift {
+            Some(shift) => (
+                Root::Symbol,
+                ptr_size.mask_unsigned_128(number.wrapping_add(i128::from(shift).cast_unsigned())),
+            ),
+            None => (Root::Number, number),
+        };
+        let coordinate = u64::try_from(coordinate).ok()?;
+        Some(Address::new(root, coordinate.cast_signed(), ptr_size))
+    }
+
+    /// What `left` and `right`, one value on two paths, join to
+    /// ([`Value::join`]), a number as wide as a pointer read as the address
+    /// it names: two numbers, or a number and an address, under one root are
+    /// an address under it at an offset nobody knows ([`Value::Within`]), as
+    /// two addresses under it are. A loop stepping a pointer the program
+    /// formed from a number (an image address held as an integer) keeps the
+    /// root its stores lie under, and a store through it forgets only what
+    /// that root may name. Read as an integer it is unknown, as the two
+    /// numbers' join is.
+    pub fn join<T: Target>(self, left: &Value<T>, right: &Value<T>) -> Value<T> {
+        let joined = left.join(right);
+        if !matches!(joined, Value::Unknown) {
+            return joined;
+        }
+        if let (Some((root, width)), Some(other)) = (self.region(left), self.region(right))
+            && other == (root, width)
+        {
+            return Value::Within { root, width };
+        }
+        // Any other two numbers of one width keep the bits both share, and
+        // partial facts of a number keep what they know where a number they
+        // allow joins them. Partial facts that a number they do not allow
+        // would wear down further are unknown at once: a counter loses a bit
+        // a round otherwise, and its loop settles only once every bit is lost.
+        let partial = matches!(left, Value::Integer(_)) || matches!(right, Value::Integer(_));
+        let Some(bits) = self
+            .bits(left)
+            .zip(self.bits(right))
+            .and_then(|(mine, theirs)| mine.join(theirs))
+            .filter(|bits| !bits.is_unknown())
+            .filter(|bits| {
+                !partial
+                    || [left, right].iter().any(|side| {
+                        matches!(side, Value::Integer(_)) && side.integer_bits() == Some(*bits)
+                    })
+            })
+        else {
+            return joined;
+        };
+        if left.of_numbers_alone() && right.of_numbers_alone() {
+            Value::numeric_integer(bits)
+        } else {
+            Value::partial_integer(
+                bits,
+                left.may_reference_stack() || right.may_reference_stack(),
+            )
+        }
+    }
+
+    /// What is known of the bits of `value`: a constant's, at its own width,
+    /// or partial facts as far as they are known.
+    fn bits<T: Target>(self, value: &Value<T>) -> Option<IntegerBits> {
+        match value {
+            Value::Const(constant) => constant
+                .conversion_integer_pattern(self.context.machine().ptr_size)
+                .and_then(|(pattern, width)| IntegerBits::constant(width, pattern)),
+            Value::Integer(_) => value.integer_bits(),
+            Value::Addr(_) | Value::Within { .. } | Value::StackDerived | Value::Unknown => None,
+        }
+    }
+
+    /// The root every address `value` may be lies under, and the width
+    /// governing arithmetic under it ([`Value::region`]): for a number as wide
+    /// as a pointer, the address it names.
+    fn region<T: Target>(self, value: &Value<T>) -> Option<(Root, PointerSize)> {
+        let Value::Const(constant) = value else {
+            return value.region();
+        };
+        let ptr_size = self.context.machine().ptr_size;
+        if constant.bit_width(ptr_size) != Some(ptr_size.bits()) {
+            return None;
+        }
+        self.address(constant)
+            .map(|address| (address.root(), address.pointer_size()))
+    }
 }
 
 /// Loads and stores against one host's image and target.
@@ -155,10 +297,11 @@ impl<'a> Access<'a> {
         if len == Some(0) {
             return true;
         }
-        if let Some(reason) = self
-            .write_guard
-            .and_then(|guard| guard.check_unresolved_write(pointer, len).err())
-        {
+        let refused = self.write_guard.and_then(|guard| {
+            let mut path = memory.write_path(self.context.image(), self.ptr_size());
+            guard.check_unresolved_write(&mut path, pointer, len).err()
+        });
+        if let Some(reason) = refused {
             memory.refuse(reason);
             false
         } else {
@@ -170,10 +313,11 @@ impl<'a> Access<'a> {
     /// loses the footprint of what it writes of escaped data
     /// ([`MemoryWriteGuard::check_unresolved_data_write`]).
     pub fn admit_unresolved_data_write(self, memory: &mut Memory) -> bool {
-        if let Some(reason) = self
-            .write_guard
-            .and_then(|guard| guard.check_unresolved_data_write().err())
-        {
+        let refused = self.write_guard.and_then(|guard| {
+            let mut path = memory.write_path(self.context.image(), self.ptr_size());
+            guard.check_unresolved_data_write(&mut path).err()
+        });
+        if let Some(reason) = refused {
             memory.refuse(reason);
             false
         } else {
@@ -220,7 +364,7 @@ impl<'a> Access<'a> {
             return Ok(());
         }
         let Some(first) = self.address_of(pointer, None) else {
-            return if self.admit_unresolved_write(memory, None, Some(len)) {
+            return if self.admit_unplaced(memory, pointer, None, Some(len)) {
                 Ok(())
             } else {
                 Err(memory.refusal().unwrap_or(MemoryRefusal::UnresolvedWrite))
@@ -299,8 +443,11 @@ impl<'a> Access<'a> {
         use_bound: Option<(u64, UseBound)>,
         stated: Option<StorageObject>,
     ) -> (Vec<u8>, ByteBound) {
+        // A block is a whole object only where its length is known; one the
+        // paths made at different sizes holds at least its guaranteed bytes,
+        // of which what is known is a prefix.
         let object = match address.root() {
-            root @ Root::Heap(_) => memory.object(root).map(|(bytes, _)| StorageObject {
+            root @ Root::Heap(_) => memory.length(root).map(|bytes| StorageObject {
                 start: 0,
                 bytes,
                 kind: ObjectKind::Heap,
@@ -388,35 +535,11 @@ impl<'a> Access<'a> {
         if address_space.is_some() {
             return None;
         }
-        let ptr_size = self.context.machine().ptr_size;
         match value {
             Value::Addr(address) => Some(*address),
-            Value::Const(constant) => {
-                let number = constant.scalar_pattern_at_width(ptr_size.bits(), ptr_size)?;
-                if let Ok(physical) = u64::try_from(number)
-                    && self
-                        .context
-                        .disjoint_numeric()
-                        .iter()
-                        .any(|range| range.contains(&physical))
-                {
-                    return Some(Address::new(Root::Number, physical.cast_signed(), ptr_size));
-                }
-                let shift = self.context.image().and_then(|image| image.number_offset());
-                let (root, coordinate) = match shift {
-                    Some(shift) => (
-                        Root::Symbol,
-                        ptr_size.mask_unsigned_128(
-                            number.wrapping_add(i128::from(shift).cast_unsigned()),
-                        ),
-                    ),
-                    None => (Root::Number, number),
-                };
-                let coordinate = u64::try_from(coordinate).ok()?;
-                Some(Address::new(root, coordinate.cast_signed(), ptr_size))
-            }
+            Value::Const(constant) => Numbers::new(self.context).address(constant),
 
-            Value::Integer(_) | Value::StackDerived | Value::Unknown => None,
+            Value::Within { .. } | Value::Integer(_) | Value::StackDerived | Value::Unknown => None,
         }
     }
 
@@ -555,6 +678,10 @@ impl<'a> Access<'a> {
         }
         match memory.load(address, width, self.context.image()) {
             Loaded::Address(stored) => Value::Addr(stored),
+            Loaded::Within { root, pointer } => Value::Within {
+                root,
+                width: pointer,
+            },
             Loaded::Bytes(bytes) => self
                 .context
                 .machine()
@@ -814,18 +941,21 @@ impl<'a> Access<'a> {
         true
     }
 
-    /// Records a write only after proving backing for every intermediate destination.
+    /// Records a write only after proving backing for every intermediate
+    /// destination: one value of `stored` where a store wrote one whole
+    /// ([`Trace::record_write`]).
     pub fn record_write<T: Target>(
         self,
         state: &State<T>,
         trace: &mut Trace,
         address: Address,
         len: usize,
+        stored: Option<StoredValue>,
     ) {
         if trace.clean_headers().next().is_some() && !self.writable_span(state, address, len) {
             trace.taint();
         }
-        trace.record_write(address, len, self.ptr_size());
+        trace.record_write(address, len, stored);
     }
 
     /// Returns whether every byte of the `len` bytes at `address` is image
@@ -920,24 +1050,37 @@ impl<'a> Access<'a> {
         (live && len != 0).then_some(ReplacementProof::Accessible)
     }
 
-    /// Reads a bounded NUL-terminated string using the target's memory oracle.
+    /// Reads a bounded string of `unit`s, ended by an all-zero unit, using
+    /// the target's memory oracle.
+    ///
+    /// `limit` counts units; the configured string and buffer bounds, which
+    /// count bytes, bound it further.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`crate::analysis::execution::MemoryRefusal`] for an invalid
+    /// visited coordinate, object lifetime or extent.
     pub fn read_string(
         self,
         memory: &Memory,
         address: Address,
+        unit: StringUnit,
         limit: usize,
     ) -> Result<StringScan<Vec<u8>>, MemoryRefusal> {
         memory.read_string(
             address,
+            unit,
             limit
-                .min(self.string_limit())
-                .min(self.buffer_limit().saturating_add(1)),
+                .min(unit.units_in(self.string_limit()))
+                .min(unit.units_in(self.buffer_limit()).saturating_add(1)),
             self.context.image(),
         )
     }
 
-    /// Counts bytes before a bounded NUL without allocating a string buffer.
+    /// Counts the units before a bounded string's terminator without
+    /// allocating a string buffer.
     ///
+    /// `limit` counts units, bounded further by the configured string bound.
     /// Uses the target image oracle. Unknown data or a missing terminator
     /// yield no length; the scan says how many bytes it inspected either way.
     ///
@@ -949,11 +1092,13 @@ impl<'a> Access<'a> {
         self,
         memory: &Memory,
         address: Address,
+        unit: StringUnit,
         limit: usize,
     ) -> Result<StringScan<usize>, MemoryRefusal> {
         memory.string_length(
             address,
-            limit.min(self.string_limit()),
+            unit,
+            limit.min(unit.units_in(self.string_limit())),
             self.context.image(),
         )
     }
@@ -981,18 +1126,7 @@ impl<'a> Access<'a> {
         address_space: Option<NonZeroU16>,
     ) -> Result<(), Exhaustion> {
         let Some(layout) = self.type_layout::<T>(ty) else {
-            if self.has_write_guard()
-                && !self.admit_unresolved_write(
-                    memory,
-                    self.address_of(pointer, address_space),
-                    None,
-                )
-            {
-                return Ok(());
-            }
-            memory.escape_if_stack(value);
-            memory.escape_if_stack(pointer);
-            memory.clobber();
+            self.write_unplaced(memory, pointer, address_space, None, &[value]);
             return Ok(());
         };
         self.store_layout(memory, pointer, value, layout, address_space)
@@ -1010,19 +1144,7 @@ impl<'a> Access<'a> {
         len: usize,
         stored: &[Value<T>],
     ) {
-        // The store reaches one element of the span, which faults for
-        // certain only where the image denies a write to every byte of it.
-        if let Some(reason) = self.write_denial(memory, start, len) {
-            if reason == MemoryRefusal::ReadOnlyImage
-                && self
-                    .context
-                    .image()
-                    .is_some_and(|image| memory.denies_every_image_write(start, len, image))
-            {
-                memory.deny_write(reason, start, len);
-            } else {
-                memory.refuse(reason);
-            }
+        if !self.admit_element_write(memory, start, len) {
             return;
         }
         if !memory.holds_privately(start) {
@@ -1031,6 +1153,166 @@ impl<'a> Access<'a> {
             }
         }
         memory.store_unknown(start, len);
+    }
+
+    /// Admits a store that reaches one element of the `len` bytes at
+    /// `start`, which faults for certain only where every byte of them may
+    /// not be written: the image denies a write to each, or each lies where
+    /// no mapping is. A denial of some of them refuses the execution.
+    fn admit_element_write(self, memory: &mut Memory, start: Address, len: usize) -> bool {
+        let Some(reason) = self.write_denial(memory, start, len) else {
+            return true;
+        };
+        let certain = match reason {
+            MemoryRefusal::ReadOnlyImage => self.context.image().is_some_and(|image| {
+                memory
+                    .write_path(Some(image), start.pointer_size())
+                    .writes_none(start, len)
+            }),
+            MemoryRefusal::Unmapped => self.within_reserved(start, len),
+            _ => false,
+        };
+        if certain {
+            memory.deny_write(reason, start, len);
+        } else {
+            memory.refuse(reason);
+        }
+        false
+    }
+
+    /// The bytes of the live allocation a write of `len` bytes, where that
+    /// is known, through `pointer` reaches one element of: the allocation it
+    /// lies in at an offset nobody knows ([`Value::Within`]), where every
+    /// byte of it may be written and it can hold the write.
+    fn element_span<T: Target>(
+        self,
+        memory: &Memory,
+        pointer: &Value<T>,
+        address_space: Option<NonZeroU16>,
+        len: Option<usize>,
+    ) -> Option<(Address, usize)> {
+        let Value::Within {
+            root: root @ Root::Heap(_),
+            width,
+        } = *pointer
+        else {
+            return None;
+        };
+        if address_space.is_some() {
+            return None;
+        }
+        let (size, _) = memory.object(root)?;
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|size| *size != 0 && len.is_none_or(|len| *size >= len))?;
+        let start = Address::new(root, 0, width);
+        memory
+            .write_refusal(start, size, self.context.image())
+            .is_none()
+            .then_some((start, size))
+    }
+
+    /// The root a write through `pointer`, which names no exact address in
+    /// `address_space`, stays under, where one holds it: an address under it
+    /// at an offset nobody knows ([`Value::Within`]), or a number computed
+    /// from numbers alone, which as an address lies under the root the
+    /// program's numbers name ([`Numbers::root`]).
+    pub fn confined_root<T: Target>(
+        self,
+        pointer: &Value<T>,
+        address_space: Option<NonZeroU16>,
+    ) -> Option<Root> {
+        if address_space.is_some() {
+            return None;
+        }
+        match pointer {
+            Value::Within { root, .. } => Some(*root),
+            Value::Integer(bits) if bits.of_numbers_alone() => Numbers::new(self.context).root(),
+            _ => None,
+        }
+    }
+
+    /// Whether a write through `pointer`, which names no exact address in
+    /// `address_space`, stays under one root ([`Self::confined_root`]).
+    pub fn confines<T: Target>(
+        self,
+        pointer: &Value<T>,
+        address_space: Option<NonZeroU16>,
+    ) -> bool {
+        self.confined_root(pointer, address_space).is_some()
+    }
+
+    /// Admits a write of `len` bytes, where that is known, through
+    /// `pointer`, which names no exact address in `address_space`. Within a
+    /// live allocation at an offset nobody knows it reaches one element of
+    /// the allocation's bytes ([`Self::element_span`]), admitted as
+    /// [`Self::store_element`] admits one; anywhere else nothing places it,
+    /// and the write guard is asked about an unresolved write, told the
+    /// address the pointer names where it names one.
+    pub fn admit_unplaced<T: Target>(
+        self,
+        memory: &mut Memory,
+        pointer: &Value<T>,
+        address_space: Option<NonZeroU16>,
+        len: Option<usize>,
+    ) -> bool {
+        // A store that can land only where no mapping is faults; nothing
+        // need be refused for it.
+        if address_space.is_none() && self.reserved_reach(pointer).is_some() {
+            return true;
+        }
+        if let Some((start, span)) = self.element_span(memory, pointer, address_space, len) {
+            return self.admit_element_write(memory, start, span);
+        }
+        self.admit_unresolved_write(memory, self.address_of(pointer, address_space), len)
+    }
+
+    /// Writes `len` bytes, where that is known, of what `stored` holds,
+    /// through `pointer`, which names no exact address in `address_space`,
+    /// once [`Self::admit_unplaced`] admits it. Under one root
+    /// ([`Self::confined_root`]) it makes unknown what lies under the root
+    /// and what may name it ([`Memory::store_unknown_within`]); anywhere
+    /// else every byte but the private stack, and the pointer escapes. What
+    /// it stores escapes, and where no allocation holds it nothing places the
+    /// write, so no instruction fetched since is vouched for.
+    pub fn write_unplaced<T: Target>(
+        self,
+        memory: &mut Memory,
+        pointer: &Value<T>,
+        address_space: Option<NonZeroU16>,
+        len: Option<usize>,
+        stored: &[&Value<T>],
+    ) {
+        if len == Some(0) {
+            return;
+        }
+        if address_space.is_none()
+            && let Some(start) = self.reserved_reach(pointer)
+        {
+            memory.deny_write(MemoryRefusal::Unmapped, start, len.unwrap_or(1));
+            return;
+        }
+        if !self.admit_unplaced(memory, pointer, address_space, len) {
+            return;
+        }
+        for value in stored {
+            memory.escape_if_stack(value);
+        }
+        match self.confined_root(pointer, address_space) {
+            Some(root) => {
+                if self
+                    .element_span(memory, pointer, address_space, len)
+                    .is_none()
+                {
+                    memory.instruction_sources_mut().dirty_fetch();
+                }
+                memory.store_unknown_within(root);
+            }
+            None => {
+                memory.escape_if_stack(pointer);
+                memory.clobber();
+            }
+        }
     }
 
     /// Writes an already resolved physical layout under the same memory rules.
@@ -1048,18 +1330,7 @@ impl<'a> Access<'a> {
         address_space: Option<NonZeroU16>,
     ) -> Result<(), Exhaustion> {
         let Some(storage) = layout.storage_layout(self.ptr_size()) else {
-            if self.has_write_guard()
-                && !self.admit_unresolved_write(
-                    memory,
-                    self.address_of(pointer, address_space),
-                    None,
-                )
-            {
-                return Ok(());
-            }
-            memory.escape_if_stack(value);
-            memory.escape_if_stack(pointer);
-            memory.clobber();
+            self.write_unplaced(memory, pointer, address_space, None, &[value]);
             return Ok(());
         };
         let width = storage.bytes();
@@ -1074,16 +1345,13 @@ impl<'a> Access<'a> {
             return Err(exhaustion);
         }
         let Some(address) = self.address_of(pointer, address_space) else {
-            if !self.admit_unresolved_write(memory, None, Some(width)) {
-                return Ok(());
-            }
             if self.has_write_guard() && address_space.is_some() {
-                memory.refuse(MemoryRefusal::InstructionSource);
+                if self.admit_unresolved_write(memory, None, Some(width)) {
+                    memory.refuse(MemoryRefusal::InstructionSource);
+                }
                 return Ok(());
             }
-            memory.escape_if_stack(value);
-            memory.escape_if_stack(pointer);
-            memory.clobber();
+            self.write_unplaced(memory, pointer, address_space, Some(width), &[value]);
             return Ok(());
         };
         if !self.admit_write(memory, address, width) {
@@ -1105,7 +1373,16 @@ impl<'a> Access<'a> {
                     }
                 }
             }
+            // A number as wide as a pointer stored whole keeps its bytes as
+            // a number's, which another stored there joins with as the
+            // address it names.
             Value::Const(constant) => match self.bytes_of(constant, storage) {
+                Some(bytes)
+                    if width == self.ptr_size().bytes()
+                        && constant.bit_width(self.ptr_size()) == Some(self.ptr_size().bits()) =>
+                {
+                    memory.store_numeral(address, &bytes.collect::<Vec<u8>>());
+                }
                 Some(bytes) => memory.store_encoded(address, bytes),
                 None => memory.store_unknown(address, width),
             },
@@ -1113,6 +1390,18 @@ impl<'a> Access<'a> {
                 memory.escape_stack();
                 memory.store_unknown(address, width);
             }
+            Value::Within {
+                root,
+                width: pointer,
+            } => match u8::try_from(width) {
+                Ok(bytes) if width == pointer.bytes() => {
+                    memory.store_within(address, *root, *pointer, bytes);
+                }
+                _ => {
+                    memory.escape_if_stack(value);
+                    memory.store_unknown(address, width);
+                }
+            },
             Value::Integer(bits) => {
                 if bits.may_reference_stack() {
                     memory.escape_stack();
@@ -1135,13 +1424,95 @@ impl<'a> Access<'a> {
         memory
             .write_refusal(address, len, self.context.image())
             .or_else(|| {
+                self.touches_reserved(address, len)
+                    .then_some(MemoryRefusal::Unmapped)
+            })
+            .or_else(|| {
                 (len != 0)
                     .then_some(self.write_guard)
                     .flatten()
                     .and_then(|guard| {
-                        check_write(guard, memory.instruction_sources_mut(), address, len).err()
+                        check_write(
+                            guard,
+                            memory.instruction_sources_mut(),
+                            self.context.image(),
+                            address,
+                            len,
+                        )
+                        .err()
                     })
             })
+    }
+
+    /// The number `address` is, where it names one: a numeric address's own,
+    /// an image address's less what the image adds to a number to name it.
+    fn number_of(self, address: Address) -> Option<u64> {
+        let coordinate = address.offset().cast_unsigned();
+        match address.root() {
+            Root::Number => Some(coordinate),
+            Root::Symbol => {
+                let shift = self.context.image()?.number_offset()?;
+                Some(
+                    address
+                        .pointer_size()
+                        .mask_unsigned(coordinate.wrapping_sub(shift.cast_unsigned())),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `len` bytes at `address` reach a number no mapping of the
+    /// program ever holds ([`AnalysisContext::reserved`]): an access that
+    /// reaches one faults, wherever its other bytes lie.
+    fn touches_reserved(self, address: Address, len: usize) -> bool {
+        let Some(first) = self.number_of(address).filter(|_| len != 0) else {
+            return false;
+        };
+        let last = len
+            .checked_sub(1)
+            .and_then(|extra| u64::try_from(extra).ok())
+            .and_then(|extra| first.checked_add(extra))
+            .map_or(u64::MAX, |last| {
+                last.min(address.pointer_size().mask_unsigned(u64::MAX))
+            });
+        self.context
+            .reserved()
+            .iter()
+            .any(|range| *range.start() <= last && first <= *range.end())
+    }
+
+    /// Whether every byte of the `len` at `address` lies in numbers no
+    /// mapping of the program ever holds ([`AnalysisContext::reserved`]).
+    fn within_reserved(self, address: Address, len: usize) -> bool {
+        let Some(first) = self.number_of(address).filter(|_| len != 0) else {
+            return false;
+        };
+        let Some(last) = len
+            .checked_sub(1)
+            .and_then(|extra| u64::try_from(extra).ok())
+            .and_then(|extra| first.checked_add(extra))
+        else {
+            return false;
+        };
+        self.context
+            .reserved()
+            .iter()
+            .any(|range| *range.start() <= first && last <= *range.end())
+    }
+
+    /// The least address a store through `pointer`, which names no exact
+    /// address, may land at, where every address it may land at lies in
+    /// numbers no mapping of the program ever holds
+    /// ([`AnalysisContext::reserved`]): the bits of a pointer-wide integer
+    /// pin it there, as those of the error a failed system call returns do.
+    /// The machine faults such a store.
+    fn reserved_reach<T: Target>(self, pointer: &Value<T>) -> Option<Address> {
+        let ptr_size = self.ptr_size();
+        let (least, _) = pointer
+            .numeric_span(ptr_size)
+            .filter(|_| pointer.lies_within(self.context.reserved(), ptr_size))?;
+        Some(Address::new(Root::Number, least.cast_signed(), ptr_size))
     }
 
     /// Checks the whole destination of a write that may not happen: where
@@ -1250,12 +1621,7 @@ impl<'a> Access<'a> {
         let first = self.address_of(pointer, None);
         let len = self.block_len(size);
         let (Some(first), Some(len)) = (first, len) else {
-            if !self.admit_unresolved_write(memory, first, len) {
-                return None;
-            }
-            memory.escape_if_stack(pointer);
-            memory.escape_if_stack(value);
-            memory.clobber();
+            self.write_unplaced(memory, pointer, None, len, &[value]);
             return None;
         };
         let address = if reverse {
@@ -1320,7 +1686,11 @@ impl<'a> Access<'a> {
             Value::Addr(stored) if storage.bytes() == self.ptr_size().bytes() => {
                 self.fill_address(memory, address, *stored, storage.bytes(), len);
             }
-            Value::Addr(_) | Value::Integer(_) | Value::StackDerived | Value::Unknown => {
+            Value::Addr(_)
+            | Value::Within { .. }
+            | Value::Integer(_)
+            | Value::StackDerived
+            | Value::Unknown => {
                 memory.escape_if_stack(value);
                 memory.store_unknown(address, len);
             }
@@ -1409,15 +1779,14 @@ impl<'a> Access<'a> {
         let extent = self.block_len(size);
         let (Some(to), Some(len)) = (destination, extent.and_then(|len| i64::try_from(len).ok()))
         else {
-            let admitted = match (destination, extent) {
-                (Some(address), Some(len)) => self.admit_write(memory, address, len),
-                _ => self.admit_unresolved_write(memory, destination, extent),
-            };
-            if !admitted {
-                return false;
+            if let (Some(address), Some(len)) = (destination, extent) {
+                if self.admit_write(memory, address, len) {
+                    memory.escape_if_stack(pointer);
+                    memory.clobber();
+                }
+            } else {
+                self.write_unplaced(memory, pointer, None, extent, &[]);
             }
-            memory.escape_if_stack(pointer);
-            memory.clobber();
             return false;
         };
 
@@ -1425,9 +1794,7 @@ impl<'a> Access<'a> {
             if let Ok(bytes) = usize::try_from(len)
                 && self.admit_write(memory, to, bytes)
             {
-                memory.escape_if_stack(pointer);
-                memory.escape_if_stack(source);
-                memory.clobber();
+                Self::copy_unknown(memory, to, bytes, source);
             }
             return false;
         };
@@ -1452,6 +1819,17 @@ impl<'a> Access<'a> {
         )
     }
 
+    /// Copies into the `len` admitted bytes at `start` from `source`, which
+    /// names no exact address: they become unknown, and nothing else does. A
+    /// stack address the source bytes may hold escapes where the destination
+    /// is not private stack storage.
+    fn copy_unknown<T: Target>(memory: &mut Memory, start: Address, len: usize, source: &Value<T>) {
+        if !memory.holds_privately(start) {
+            memory.escape_if_stack(source);
+        }
+        memory.store_unknown(start, len);
+    }
+
     /// Copies a model's already bounded extent independently of the native block-instruction limit.
     pub fn copy_model<T: Target>(
         self,
@@ -1469,9 +1847,7 @@ impl<'a> Access<'a> {
         };
         let Some(from) = self.address_of(source, None) else {
             if self.admit_write(memory, destination, len) {
-                memory.escape_if_stack(&Value::<T>::Addr(destination));
-                memory.escape_if_stack(source);
-                memory.clobber();
+                Self::copy_unknown(memory, destination, len, source);
             }
             return false;
         };
@@ -1505,11 +1881,7 @@ impl<'a> Access<'a> {
         let destination = self.address_of(pointer, None);
         let extent = self.block_len(size);
         let (Some(to), Some(len)) = (destination, extent) else {
-            if !self.admit_unresolved_write(memory, destination, extent) {
-                return false;
-            }
-            memory.escape_if_stack(pointer);
-            memory.clobber();
+            self.write_unplaced(memory, pointer, None, extent, &[]);
             return false;
         };
 
@@ -1522,9 +1894,7 @@ impl<'a> Access<'a> {
             {
                 Ok(start) => {
                     if self.admit_write(memory, start, len) {
-                        memory.escape_if_stack(pointer);
-                        memory.escape_if_stack(source);
-                        memory.clobber();
+                        Self::copy_unknown(memory, start, len, source);
                     }
                 }
                 Err(reason) => memory.refuse(reason),
@@ -1557,7 +1927,7 @@ impl<'a> Access<'a> {
 #[cfg(test)]
 mod tests {
 
-    use std::num::NonZeroU8;
+    use std::{num::NonZeroU8, ops::RangeInclusive, process, slice};
 
     use super::*;
     use crate::{
@@ -1565,12 +1935,12 @@ mod tests {
             Machine,
             budget::WorkBudget,
             execution::{
-                ExtentSource, FindingKind, InstructionSourceId, InstructionSources, frame::Frame,
-                memory::Loaded,
+                BlockSize, ExtentSource, FindingKind, InstructionSourceId, InstructionSources,
+                frame::Frame, memory::Loaded,
             },
             image::{ImageData, ImageRegion, Mutability},
         },
-        ir::{FloatBits, exception::HandlerKind, integer::IntegerBits, lanes::VectorConst},
+        ir::{FloatBits, exception::HandlerKind, lanes::VectorConst},
         testing::{MACHINE, MockTarget, MockType},
     };
 
@@ -1842,6 +2212,67 @@ mod tests {
         );
     }
 
+    /// Code at `0x2000` that no region serves: the bytes a fetch reads
+    /// there.
+    struct Code;
+
+    impl ImageData for Code {
+        fn endianness(&self) -> Endianness {
+            Endianness::Little
+        }
+
+        fn region(&self, _: u64) -> Option<ImageRegion> {
+            None
+        }
+
+        fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
+            None
+        }
+
+        fn instruction_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+            const BYTES: [u8; 8] = [0x78, 0x56, 0x34, 0x12, 0xc3, 0x90, 0x90, 0x90];
+            let start = usize::try_from(address.checked_sub(0x2000)?).ok()?;
+            BYTES.get(start..start.checked_add(len)?)
+        }
+    }
+
+    /// **Code reads as the bytes it is fetched as until a write may reach
+    /// it.** No region serves `0x2000`, so no fold rests on it, but a run
+    /// reads the word there as the file holds it: `0x1234_5678`. Its own
+    /// store there reads back as stored, and a store under the symbols at an
+    /// offset nobody knows, which may have written the code, leaves it
+    /// unknown.
+    #[test]
+    fn code_reads_as_it_is_fetched_until_a_write_may_reach_it() {
+        let context = AnalysisContext::new(MACHINE).with_image(&Code);
+        let access = Access::new(&context);
+        let code =
+            Value::<MockTarget>::Addr(Address::new(Root::Symbol, 0x2000, PointerSize::Bit64));
+        let load = |memory: &Memory| {
+            access
+                .load_with_footprint(memory, &code, &MockType::U32, None)
+                .map(|read| read.value)
+        };
+        let mut memory = Memory::default();
+        assert_eq!(
+            load(&memory),
+            Ok(Value::Const(ConstValue::U32(0x1234_5678)))
+        );
+        let mut written = memory.clone();
+        access
+            .store(
+                &mut written,
+                &code,
+                &Value::Const(ConstValue::U32(7)),
+                &MockType::U32,
+                None,
+            )
+            .expect("a store the image allows");
+        assert_eq!(load(&written), Ok(Value::Const(ConstValue::U32(7))));
+        memory.store_unknown_within(Root::Symbol);
+        assert_eq!(load(&memory), Ok(Value::Unknown));
+    }
+
     /// Read-only bytes at `0x1000`, and integers that equal symbols.
     struct Image;
 
@@ -1867,6 +2298,111 @@ mod tests {
         fn number_offset(&self) -> Option<i64> {
             Some(0)
         }
+    }
+
+    /// **Two numbers as wide as a pointer join as the addresses they
+    /// name.** Where the image relates its numbers to its symbols, two
+    /// numbers, a number and a symbol address, and a number and an address
+    /// under the symbols at an offset nobody knows join to the latter;
+    /// where nothing relates them, two numbers join under the integer space.
+    /// Equal numbers stay the number. Two numbers as narrow as a byte or a
+    /// word, and two one of which a range the host keeps apart holds, keep
+    /// the bits both share, as numbers computed from numbers alone; so do a
+    /// number and partly known bits of one that allow it, and partly known
+    /// bits a number they do not allow would wear down are unknown. A number
+    /// and a heap address are unknown, and partly known bits join as bits.
+    #[test]
+    fn numbers_as_wide_as_a_pointer_join_as_the_addresses_they_name() {
+        let imaged = AnalysisContext::new(MACHINE).with_image(&Image);
+        let plain = AnalysisContext::new(MACHINE);
+        let apart = 0x3000..0x4000;
+        let kept_apart = AnalysisContext::new(MACHINE)
+            .with_image(&Image)
+            .with_disjoint_numeric(slice::from_ref(&apart));
+        let number = |value: u64| Value::<MockTarget>::Const(ConstValue::U64(value));
+        let within = |root| Value::<MockTarget>::Within {
+            root,
+            width: PointerSize::Bit64,
+        };
+        let at = |root, offset| {
+            Value::<MockTarget>::Addr(Address::new(root, offset, PointerSize::Bit64))
+        };
+        let byte = |value| Value::<MockTarget>::Const(ConstValue::U8(value));
+        let word = |value| Value::<MockTarget>::Const(ConstValue::U32(value));
+        let shared = |width, zeros| {
+            Value::<MockTarget>::numeric_integer(IntegerBits::new(width, zeros, 0).unwrap())
+        };
+        let bits = Value::<MockTarget>::partial_integer(
+            IntegerBits::new(64, 0xffff_ffff_ffff_ff00, 0x10).unwrap(),
+            false,
+        );
+        let other_bits = Value::<MockTarget>::partial_integer(
+            IntegerBits::new(64, 0xffff_ffff_ffff_ff00, 0x20).unwrap(),
+            false,
+        );
+        for (context, left, right, joined) in [
+            (
+                &imaged,
+                number(0x2000),
+                number(0x2004),
+                within(Root::Symbol),
+            ),
+            (
+                &imaged,
+                number(0x2000),
+                at(Root::Symbol, 0x2008),
+                within(Root::Symbol),
+            ),
+            (
+                &imaged,
+                within(Root::Symbol),
+                number(0x2004),
+                within(Root::Symbol),
+            ),
+            (&plain, number(0x2000), number(0x2004), within(Root::Number)),
+            (&imaged, number(0x2000), number(0x2000), number(0x2000)),
+            (&imaged, byte(1), byte(2), shared(8, 0xfc)),
+            (&imaged, word(0x1000), word(0x2000), shared(32, 0xffff_cfff)),
+            (
+                &imaged,
+                number(0x2000),
+                at(Root::Heap(0), 0),
+                Value::Unknown,
+            ),
+            (
+                &kept_apart,
+                number(0x2000),
+                number(0x3004),
+                Value::numeric_integer(
+                    IntegerBits::new(64, 0xffff_ffff_ffff_cffb, 0x2000).unwrap(),
+                ),
+            ),
+            (
+                &imaged,
+                byte(0x10),
+                Value::numeric_integer(IntegerBits::new(8, 0xe0, 0x10).unwrap()),
+                Value::numeric_integer(IntegerBits::new(8, 0xe0, 0x10).unwrap()),
+            ),
+            (
+                &imaged,
+                byte(0x30),
+                Value::numeric_integer(IntegerBits::new(8, 0xe0, 0x10).unwrap()),
+                Value::Unknown,
+            ),
+            (
+                &imaged,
+                bits.clone(),
+                other_bits.clone(),
+                bits.join(&other_bits),
+            ),
+        ] {
+            let numbers = Numbers::new(context);
+            assert_eq!(numbers.join(&left, &right), joined, "{left:?} {right:?}");
+            assert_eq!(numbers.join(&right, &left), joined, "{right:?} {left:?}");
+        }
+        assert_eq!(Numbers::new(&imaged).root(), Some(Root::Symbol));
+        assert_eq!(Numbers::new(&plain).root(), Some(Root::Number));
+        assert_eq!(Numbers::new(&kept_apart).root(), None);
     }
 
     fn stack(offset: i64) -> Value<MockTarget> {
@@ -1901,9 +2437,24 @@ mod tests {
         let access = Access::new(&context);
         let at = |offset| Address::new(Root::Symbol, offset, PointerSize::Bit64);
         for (exact, start, fault, refusal) in [
-            (true, 0x0ffc, Some((at(0x0ffc), 8)), None),
-            (true, 0x1000, Some((at(0x1000), 8)), None),
-            (false, 0x1000, Some((at(0x1000), 8)), None),
+            (
+                true,
+                0x0ffc,
+                Some((MemoryRefusal::ReadOnlyImage, at(0x0ffc), 8)),
+                None,
+            ),
+            (
+                true,
+                0x1000,
+                Some((MemoryRefusal::ReadOnlyImage, at(0x1000), 8)),
+                None,
+            ),
+            (
+                false,
+                0x1000,
+                Some((MemoryRefusal::ReadOnlyImage, at(0x1000), 8)),
+                None,
+            ),
             (false, 0x0ffc, None, Some(MemoryRefusal::ReadOnlyImage)),
         ] {
             let mut memory = Memory::default();
@@ -1914,6 +2465,103 @@ mod tests {
             }
             assert_eq!(memory.fault(), fault, "exact={exact} start={start:#x}");
             assert_eq!(memory.refusal(), refusal, "exact={exact} start={start:#x}");
+        }
+    }
+
+    /// **A store faults where it can land only at numbers no mapping
+    /// holds.** With the last page reserved, a store the run places exactly
+    /// faults where any byte it writes lies in the page; a store to some
+    /// element of a span faults where the whole span does, and refuses the
+    /// execution where only part of it does; a store through bits that pin
+    /// every address it may land at inside the page (the error a failed
+    /// system call returns) faults, and one whose bits allow an address
+    /// outside it is a write nobody can place. A model's write into the page
+    /// refuses, since the routine may fail rather than fault. Nothing
+    /// faults without the reservation.
+    #[test]
+    fn a_store_faults_where_it_can_land_only_where_no_mapping_is() {
+        const PAGE: RangeInclusive<u64> = 0xffff_ffff_ffff_f000..=u64::MAX;
+        let at = |number: u64| Address::new(Root::Number, number.cast_signed(), PointerSize::Bit64);
+        let pinned = |ones: u128| {
+            Value::<MockTarget>::partial_integer(
+                IntegerBits::new(64, 0, ones).unwrap_or_else(|| process::abort()),
+                false,
+            )
+        };
+        enum Store {
+            Exact(u64),
+            Element(u64),
+            Through(Value<MockTarget>),
+            Model(u64),
+        }
+        for reserved in [slice::from_ref(&PAGE), &[]] {
+            let context = AnalysisContext::new(MACHINE).with_reserved(reserved);
+            let access = Access::new(&context);
+            let faults = !reserved.is_empty();
+            for (store, fault, refusal) in [
+                (
+                    Store::Exact(0xffff_ffff_ffff_fff0),
+                    Some((MemoryRefusal::Unmapped, at(0xffff_ffff_ffff_fff0), 8)),
+                    None,
+                ),
+                (
+                    Store::Exact(0xffff_ffff_ffff_effc),
+                    Some((MemoryRefusal::Unmapped, at(0xffff_ffff_ffff_effc), 8)),
+                    None,
+                ),
+                (Store::Exact(0x1000), None, None),
+                (
+                    Store::Element(0xffff_ffff_ffff_f000),
+                    Some((MemoryRefusal::Unmapped, at(0xffff_ffff_ffff_f000), 8)),
+                    None,
+                ),
+                (
+                    Store::Element(0xffff_ffff_ffff_effc),
+                    None,
+                    Some(MemoryRefusal::Unmapped),
+                ),
+                (
+                    Store::Through(pinned(0xffff_ffff_ffff_f000)),
+                    Some((MemoryRefusal::Unmapped, at(0xffff_ffff_ffff_f000), 8)),
+                    None,
+                ),
+                (Store::Through(pinned(0xffff_ffff_ffff_e000)), None, None),
+                (
+                    Store::Model(0xffff_ffff_ffff_fff0),
+                    None,
+                    Some(MemoryRefusal::Unmapped),
+                ),
+            ] {
+                let mut memory = Memory::default();
+                match &store {
+                    Store::Exact(number) => access.write_bytes(&mut memory, at(*number), &[0; 8]),
+                    Store::Element(number) => {
+                        access.store_element::<MockTarget>(&mut memory, at(*number), 8, &[]);
+                    }
+                    Store::Through(pointer) => {
+                        access.write_unplaced(&mut memory, pointer, None, Some(8), &[]);
+                    }
+                    Store::Model(number) => {
+                        access.admit_possible_write(&mut memory, at(*number), 8);
+                    }
+                }
+                let case = match &store {
+                    Store::Exact(number) => format!("exact {number:#x}"),
+                    Store::Element(number) => format!("element {number:#x}"),
+                    Store::Through(pointer) => format!("through {pointer:?}"),
+                    Store::Model(number) => format!("model {number:#x}"),
+                };
+                assert_eq!(
+                    memory.fault(),
+                    fault.filter(|_| faults),
+                    "{case} reserved={faults}"
+                );
+                assert_eq!(
+                    memory.refusal(),
+                    refusal.filter(|_| faults),
+                    "{case} reserved={faults}"
+                );
+            }
         }
     }
 
@@ -2299,6 +2947,86 @@ mod tests {
             memory.known_run(Address::new(Root::Stack, -16, PointerSize::Bit64), 6, None),
             vec![0x34, 0x12, 0x34, 0x12, 0x34, 0x12]
         );
+    }
+
+    /// A copy whose source names no address into a known destination makes
+    /// the destination unknown and nothing else, whether a block copy, a
+    /// stream or a model's copy: another slot of the frame and an
+    /// allocation keep their bytes.
+    #[test]
+    fn a_copy_from_nowhere_forgets_only_its_destination() {
+        let context = AnalysisContext::new(MACHINE);
+        let access = Access::new(&context);
+        let four = Value::<MockTarget>::Const(ConstValue::U64(4));
+        let destination = Address::new(Root::Stack, -8, PointerSize::Bit64);
+        let kept = Address::new(Root::Stack, -32, PointerSize::Bit64);
+        let heap = Address::new(Root::Heap(0), 0, PointerSize::Bit64);
+        for copy in 0..4 {
+            let mut memory = Memory::default();
+            memory.allocate(Root::Heap(0), Some(8), None, None);
+            for at in [destination, kept, heap] {
+                memory.store_bytes(at, &[1, 2, 3, 4]);
+            }
+            let source = Value::<MockTarget>::Unknown;
+            match copy {
+                0 | 1 => {
+                    access.copy(&mut memory, &stack(-8), &source, &four, copy == 1);
+                }
+                2 => {
+                    access.copy_stream(&mut memory, &stack(-8), &source, &four, 1, false);
+                }
+                _ => {
+                    access.copy_model(&mut memory, destination, &source, 4);
+                }
+            }
+            assert!(memory.refusal().is_none(), "copy {copy}");
+            assert_eq!(
+                memory.known_run(destination, 4, None),
+                Vec::<u8>::new(),
+                "copy {copy}"
+            );
+            for at in [kept, heap] {
+                assert_eq!(
+                    memory.known_run(at, 4, None),
+                    vec![1, 2, 3, 4],
+                    "copy {copy} {at:?}"
+                );
+            }
+        }
+    }
+
+    /// **A heap block is a whole object only where its length is known.**
+    /// Paths that made it 4 and 8 bytes long join as a block that holds at
+    /// least 4: its first 4 bytes, known, are a prefix of it, not all of it.
+    /// Where every path made it 4 bytes long they are all of it.
+    #[test]
+    fn a_block_whose_length_the_paths_disagree_on_bounds_a_prefix() {
+        let context = AnalysisContext::new(MACHINE);
+        let access = Access::new(&context);
+        let root = Root::Heap(0);
+        let block = Address::new(root, 0, PointerSize::Bit64);
+        let made = |bytes: u64| {
+            let mut memory = Memory::default();
+            memory.allocate(root, Some(bytes), Some(0), None);
+            memory
+        };
+        for (other, whole) in [(4, true), (8, false)] {
+            let mut joined = made(4).join(&made(other), None);
+            joined.store_bytes(block, &[1, 2, 3, 4]);
+            let (bytes, bound) = access.bounded_run(&joined, block, 64, None, None);
+            assert_eq!(bytes, vec![1, 2, 3, 4], "{other}");
+            assert_eq!(
+                matches!(bound, ByteBound::Object { bytes: 4, .. }),
+                whole,
+                "{other}: {bound:?}"
+            );
+        }
+        // Pages granted at least 4 bytes are no object of 4 either.
+        let mut pages = Memory::default();
+        pages.allocate(root, BlockSize::at_least(4), Some(0), None);
+        pages.store_bytes(block, &[1, 2, 3, 4]);
+        let (_, bound) = access.bounded_run(&pages, block, 64, None, None);
+        assert!(!matches!(bound, ByteBound::Object { .. }), "{bound:?}");
     }
 
     /// Copying a block one byte above itself: forward (`memcpy`, `rep

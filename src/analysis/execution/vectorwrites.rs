@@ -140,11 +140,10 @@ impl<'a> VectorWrites<'a> {
             .and_then(|ty| ty.vector_shape())
         else {
             let pointer = state.value(base);
-            if !self.access.admit_unresolved_write(
-                state.memory_mut(),
-                self.access.address_of(&pointer, space),
-                None,
-            ) {
+            if !self
+                .access
+                .admit_unplaced(state.memory_mut(), &pointer, space, None)
+            {
                 return Err(state
                     .memory()
                     .refusal()
@@ -201,7 +200,7 @@ impl<'a> VectorWrites<'a> {
         let Some(base) = self.access.address_of(&pointer, None) else {
             if !self
                 .access
-                .admit_unresolved_write(state.memory_mut(), None, Some(extent))
+                .admit_unplaced(state.memory_mut(), &pointer, None, Some(extent))
             {
                 return Err(state
                     .memory()

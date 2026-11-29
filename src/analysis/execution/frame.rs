@@ -17,10 +17,12 @@ use std::{collections::BTreeMap, ops::Range};
 use crate::{
     analysis::execution::{
         RealignedExtent, ReturnBinding, StackCongruence,
+        access::Numbers,
         facts::{ExtentSource, ObjectKind, StorageObject},
         marks::Marks,
         provenance::Origin,
         refine::{Facts, Refined},
+        renaming::{Rename, Renaming},
         value::{Address, Root, Value},
     },
     ir::{
@@ -222,8 +224,56 @@ pub struct Frame<T: Target> {
     /// Where the activation goes on in a lift of what the code holds now,
     /// once it has finished what it still runs of the lift it runs.
     resuming: Option<Resumption>,
+    /// Whether a call stated never to return entered the activation, or a
+    /// tail call out of one such: it never returns to its caller.
+    entered_never_returning: bool,
     /// Where it stands.
     position: Position,
+}
+
+impl<T: Target> Rename for HeldRegister<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { value, layout: _ } = self;
+        value.rename(renaming);
+    }
+}
+
+impl<T: Target> Rename for Frame<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            body: _,
+            activation,
+            entry_run,
+            release_entry_stack: _,
+            observation: _,
+            return_binding: _,
+            expected_return,
+            registers,
+            ptr_size: _,
+            values,
+            marks: _,
+            formed,
+            refined,
+            unbound_stack_aliases: _,
+            entry_stack: _,
+            stack_root,
+            stack_congruence: _,
+            stack_extent: _,
+            realigned_extent: _,
+            code_generation: _,
+            resuming: _,
+            entered_never_returning: _,
+            position: _,
+        } = self;
+        renaming.activation(activation);
+        renaming.run(entry_run);
+        expected_return.rename(renaming);
+        registers.rename(renaming);
+        values.for_each_mut(|value| value.rename(renaming));
+        formed.for_each_mut(|origin| origin.rename(renaming));
+        refined.for_each_mut(|refined| refined.rename(renaming));
+        stack_root.rename(renaming);
+    }
 }
 
 impl<T: Target> Frame<T> {
@@ -261,6 +311,7 @@ impl<T: Target> Frame<T> {
             realigned_extent: None,
             code_generation: 0,
             resuming: None,
+            entered_never_returning: false,
             position: Position {
                 block: 0,
                 previous: None,
@@ -274,6 +325,21 @@ impl<T: Target> Frame<T> {
             frame.values.insert(value, held);
         }
         frame
+    }
+
+    /// Records whether a call stated never to return entered the activation
+    /// ([`Self::entered_never_returning`]).
+    #[must_use]
+    pub const fn with_never_returning(mut self, entered: bool) -> Self {
+        self.entered_never_returning = entered;
+        self
+    }
+
+    /// Whether a call stated never to return entered the activation, or a
+    /// tail call out of one such: it never returns to its caller.
+    #[must_use]
+    pub const fn entered_never_returning(&self) -> bool {
+        self.entered_never_returning
     }
 
     /// Retains the actual result contract independently of observation selection.
@@ -554,7 +620,9 @@ impl<T: Target> Frame<T> {
         self.position = position;
     }
 
-    /// Returns whether both frames name the same target-width activation and position.
+    /// Returns whether both frames name the same target-width activation and
+    /// position, and go on alike from there: in the same lift, or resuming
+    /// in a lift of changed code from the same place, and returning or not.
     fn same_activation(&self, other: &Self) -> bool {
         self.body == other.body
             && self.activation == other.activation
@@ -569,6 +637,8 @@ impl<T: Target> Frame<T> {
             && self.realigned_extent == other.realigned_extent
             && self.entry_stack == other.entry_stack
             && self.position == other.position
+            && self.resuming == other.resuming
+            && self.entered_never_returning == other.entered_never_returning
     }
 
     /// Borrows the expected physical return target across source replacements.
@@ -675,16 +745,45 @@ impl<T: Target> Frame<T> {
     }
 
     /// Returns what both of two activations hold, when they stand at one
-    /// place in one function; `None` when they do not.
+    /// place in one function; `None` when they do not, or when one holds an
+    /// address where the other holds partly known bits every number of which
+    /// lies in the numbers no mapping of the program ever holds
+    /// ([`Numbers::reserved`]). Such
+    /// a value is no address the program can use (the error a failed system
+    /// call returns in place of the block it maps, of which the run knows only
+    /// that it is one): joined, the address would be lost for it, so the paths
+    /// stay apart, and the first access through it faults. A constant joins
+    /// as any other: a program holds -1 as a sentinel as often as an error.
+    /// Each value joins as [`Numbers::join`] says, a number as wide as a
+    /// pointer read as the address it names.
     ///
     /// # Arguments
     ///
     /// * `other` - The same activation on another path.
-    pub fn join(&self, other: &Self) -> Option<Self> {
+    /// * `numbers` - How the program's numbers lie in its memory.
+    pub fn join(&self, other: &Self, numbers: Numbers<'_>) -> Option<Self> {
         if !self.same_activation(other) {
             return None;
         }
-        let values = self.values.empty_union(&other.values);
+        // What each path defined joins as defined, so a value one path's
+        // conditions refined keeps the identity both paths gave it. A page of
+        // values both paths still share joins to itself unread.
+        let reserved = numbers.reserved();
+        let address_apart = |left: &Value<T>, right: &Value<T>| {
+            left.region().is_some()
+                && right.integer_bits().is_some()
+                && right.lies_within(reserved, self.ptr_size)
+        };
+        let values = self.values.union_with(&other.values, |value| {
+            let (left, right) = (self.defined(value), other.defined(value));
+            if !reserved.is_empty()
+                && left != right
+                && (address_apart(&left, &right) || address_apart(&right, &left))
+            {
+                return None;
+            }
+            Some(numbers.join(&left, &right))
+        })?;
         let marks = self.marks.empty_union(&other.marks);
         let formed = self.formed.empty_union(&other.formed);
         let refined = self.refined.empty_union(&other.refined);
@@ -719,38 +818,42 @@ impl<T: Target> Frame<T> {
             // Made before the earlier of the two: a write after it may have
             // changed the code on the other path.
             code_generation: self.code_generation.min(other.code_generation),
-            resuming: self.resuming.or(other.resuming),
+            resuming: self.resuming,
+            entered_never_returning: self.entered_never_returning,
             position: self.position,
         };
-        // What each path defined joins as defined, so a value one path's
-        // conditions refined keeps the identity both paths gave it.
-        for source in [&self.values, &other.values] {
-            for (value, _) in source.iter() {
-                let held = self.defined(value).join(&other.defined(value));
-
-                joined.values.insert(value, held);
+        // A bit stays marked where both paths marked it.
+        if self.marks.shares(&other.marks) {
+            joined.marks = self.marks.clone();
+        } else {
+            for (value, marks) in self.marks.iter() {
+                let both = marks
+                    .as_ref()
+                    .zip(other.marks(value))
+                    .and_then(|(left, right)| left.join(right));
+                joined.set_marks(value, both);
             }
         }
-        // A bit stays marked where both paths marked it.
-        for (value, marks) in self.marks.iter() {
-            let both = marks
-                .as_ref()
-                .zip(other.marks(value))
-                .and_then(|(left, right)| left.join(right));
-            joined.set_marks(value, both);
-        }
         // A pointer stays formed into the object both paths formed it into.
-        for (value, formed) in self.formed.iter() {
-            let both = formed.filter(|object| other.formed(value) == Some(*object));
-            joined.set_formed(value, both);
+        if self.formed.shares(&other.formed) {
+            joined.formed = self.formed.clone();
+        } else {
+            for (value, formed) in self.formed.iter() {
+                let both = formed.filter(|object| other.formed(value) == Some(*object));
+                joined.set_formed(value, both);
+            }
         }
         // A refinement stays where both paths established it.
-        for (value, refined) in self.refined.iter() {
-            let both = refined
-                .as_ref()
-                .filter(|refined| other.refinement(value) == Some(*refined))
-                .cloned();
-            joined.refine(value, both);
+        if self.refined.shares(&other.refined) {
+            joined.refined = self.refined.clone();
+        } else {
+            for (value, refined) in self.refined.iter() {
+                let both = refined
+                    .as_ref()
+                    .filter(|refined| other.refinement(value) == Some(*refined))
+                    .cloned();
+                joined.refine(value, both);
+            }
         }
         Some(joined)
     }
@@ -826,18 +929,23 @@ impl<T: Target> Frame<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::process;
+    use std::{ops::RangeInclusive, process, slice};
 
     use super::*;
     use crate::{
+        analysis::context::AnalysisContext,
         ir::{
             function::{SsaDefSpec, SsaFunctionBuilder},
+            integer::IntegerBits,
             ops::SsaOp,
             value::ConstValue,
             variable::{DefSite, VariableOrigin, VariableRole},
         },
-        testing::{MockTarget, MockType},
+        testing::{MACHINE, MockTarget, MockType},
     };
+
+    /// A program with no image and no numbers reserved.
+    const PLAIN: AnalysisContext<'static> = AnalysisContext::new(MACHINE);
 
     /// Ends the test: a fixture the builder rejects is a broken test.
     fn abort<E, R>(_: E) -> R {
@@ -988,15 +1096,100 @@ mod tests {
         let mut right = left.clone();
         left.define(second, Value::Const(ConstValue::I32(1)), 8);
         right.define(second, Value::Const(ConstValue::I32(2)), 8);
-        let joined = left.join(&right).unwrap_or_else(|| abort(()));
+        let joined = left
+            .join(&right, Numbers::new(&PLAIN))
+            .unwrap_or_else(|| abort(()));
         assert_eq!(joined.value(first), left.value(first));
-        assert_eq!(joined.value(second), Value::Unknown);
+        assert_eq!(
+            joined.value(second),
+            Value::numeric_integer(
+                IntegerBits::new(32, 0xffff_fffc, 0).unwrap_or_else(|| abort(()))
+            )
+        );
         right.move_to(Position {
             block: 2,
             previous: Some(1),
             next: 0,
         });
-        assert!(left.join(&right).is_none());
+        assert!(left.join(&right, Numbers::new(&PLAIN)).is_none());
+    }
+
+    /// **A frame joined with a copy of itself is that frame, shared.** Its
+    /// values, marks, formed pointers and refinements are the copy's own
+    /// maps, read and made anew by no join; one defined differently on one
+    /// side makes the values anew, and keeps what both agree on.
+    #[test]
+    fn a_frame_joined_with_its_copy_shares_its_maps() {
+        let (ssa, _, _, first, second) = swapping_loop();
+        let mut frame = Frame::enter(&ssa, 0, 0, 0, vec![], PointerSize::Bit64);
+        frame.define(first, Value::Const(ConstValue::I32(3)), 7);
+        frame.define(second, Value::Unknown, 8);
+        let joined = frame
+            .join(&frame.clone(), Numbers::new(&PLAIN))
+            .unwrap_or_else(|| abort(()));
+        assert_eq!(joined, frame);
+        assert!(joined.values.shares(&frame.values));
+        assert!(joined.marks.shares(&frame.marks));
+        assert!(joined.formed.shares(&frame.formed));
+        assert!(joined.refined.shares(&frame.refined));
+        let mut other = frame.clone();
+        other.define(first, Value::Const(ConstValue::I32(4)), 9);
+        let joined = frame
+            .join(&other, Numbers::new(&PLAIN))
+            .unwrap_or_else(|| abort(()));
+        assert!(!joined.values.shares(&frame.values));
+        assert_eq!(
+            joined.value(first),
+            Value::numeric_integer(
+                IntegerBits::new(32, 0xffff_fff8, 0).unwrap_or_else(|| abort(()))
+            )
+        );
+        assert_eq!(joined.value(second), frame.value(second));
+    }
+
+    /// An address and partly known bits every number of which lies in a
+    /// reserved range are never two values of one usable pointer: the
+    /// activations holding them stay apart, under every root. Without the
+    /// reservation, with a number outside it, with a constant in it (a
+    /// sentinel -1 as much as an error), or with two reserved numbers, they
+    /// join as before.
+    #[test]
+    fn an_address_never_joins_a_reserved_number() {
+        const PAGE: RangeInclusive<u64> = 0xffff_ffff_ffff_f000..=u64::MAX;
+        let paged = AnalysisContext::new(MACHINE).with_reserved(slice::from_ref(&PAGE));
+        let (ssa, _, _, first, _) = swapping_loop();
+        let heap = Value::Addr(Address::new(Root::Heap(0), 0, PointerSize::Bit64));
+        let within = Value::Within {
+            root: Root::Stack,
+            width: PointerSize::Bit64,
+        };
+        let error = Value::Const(ConstValue::I64(-12));
+        let pinned = Value::partial_integer(
+            IntegerBits::new(64, 0, 0xffff_ffff_ffff_f000).unwrap_or_else(|| abort(())),
+            false,
+        );
+        let number = Value::Const(ConstValue::I64(5));
+        let frame = |held: &Value<MockTarget>| {
+            let mut frame = Frame::enter(&ssa, 0, 0, 0, vec![], PointerSize::Bit64);
+            frame.define(first, held.clone(), 1);
+            frame
+        };
+        for (left, right, apart) in [
+            (&heap, &pinned, true),
+            (&pinned, &heap, true),
+            (&within, &pinned, true),
+            (&heap, &error, false),
+            (&heap, &number, false),
+            (&error, &pinned, false),
+        ] {
+            let (left, right) = (frame(left), frame(right));
+            assert_eq!(
+                left.join(&right, Numbers::new(&paged)).is_none(),
+                apart,
+                "{left:?} {right:?}"
+            );
+            assert!(left.join(&right, Numbers::new(&PLAIN)).is_some());
+        }
     }
 
     /// Declares many variables without executable instructions for storage-policy fixtures.
@@ -1048,7 +1241,7 @@ mod tests {
         let narrow = Frame::enter(&ssa, 0, 0, 0, vec![], PointerSize::Bit32);
         let wide = Frame::enter(&ssa, 0, 0, 0, vec![], PointerSize::Bit64);
         assert!(!(narrow.eq(&wide)));
-        assert!(narrow.join(&wide).is_none());
+        assert!(narrow.join(&wide, Numbers::new(&PLAIN)).is_none());
     }
     /// Missing-input alias provenance survives snapshots and joins without
     /// tainting explicit bindings or independently computed unknown definitions.
@@ -1069,7 +1262,9 @@ mod tests {
         let copied = possible.clone();
         assert!(copied.value(input).may_reference_stack());
         for (left, right) in [(&ordinary, &possible), (&possible, &ordinary)] {
-            let mut joined = left.join(right).expect("same activation");
+            let mut joined = left
+                .join(right, Numbers::new(&PLAIN))
+                .expect("same activation");
             assert!(joined.value(input).may_reference_stack());
             let address = joined.value(input).address().expect("named input");
             assert_eq!(
@@ -1106,11 +1301,14 @@ mod tests {
             .with_stack_congruence(StackCongruence::from_low_bits(4, 12));
         assert_ne!(first, empty);
         assert_eq!(
-            first.join(&first).unwrap().stack_congruence(Root::Stack),
+            first
+                .join(&first, Numbers::new(&PLAIN))
+                .unwrap()
+                .stack_congruence(Root::Stack),
             StackCongruence::from_low_bits(4, 8)
         );
         for (left, right) in [(&first, &second), (&second, &first)] {
-            let joined = left.join(right).unwrap();
+            let joined = left.join(right, Numbers::new(&PLAIN)).unwrap();
             assert_eq!(
                 joined.stack_congruence(Root::Stack),
                 StackCongruence::from_low_bits(2, 0)
@@ -1120,7 +1318,7 @@ mod tests {
         }
         for (left, right) in [(&empty, &first), (&first, &empty)] {
             assert!(
-                left.join(right)
+                left.join(right, Numbers::new(&PLAIN))
                     .unwrap()
                     .stack_congruence(Root::Stack)
                     .is_none()
@@ -1150,9 +1348,16 @@ mod tests {
             let mut alternative = first.clone();
             alternative.define(parameter, Value::Const(ConstValue::I32(9)), 1);
             for (left, right) in [(&first, &alternative), (&alternative, &first)] {
-                let joined = left.join(right).unwrap_or_else(|| process::abort());
+                let joined = left
+                    .join(right, Numbers::new(&PLAIN))
+                    .unwrap_or_else(|| process::abort());
                 assert_eq!(joined.return_binding(), binding);
-                assert_eq!(joined.value(parameter), Value::Unknown);
+                assert_eq!(
+                    joined.value(parameter),
+                    Value::numeric_integer(
+                        IntegerBits::new(32, 0xffff_fff0, 1).unwrap_or_else(|| process::abort())
+                    )
+                );
             }
             let different =
                 first
@@ -1163,8 +1368,58 @@ mod tests {
                         ReturnBinding::Unknown
                     });
             assert_ne!(first, different);
-            assert!(first.join(&different).is_none());
-            assert!(different.join(&first).is_none());
+            assert!(first.join(&different, Numbers::new(&PLAIN)).is_none());
+            assert!(different.join(&first, Numbers::new(&PLAIN)).is_none());
+        }
+    }
+
+    /// **Paths that go on differently stay apart.** An activation that goes
+    /// on in a lift of changed code, from one place or another, and one
+    /// that goes on in the lift it runs do not join, nor do one a call
+    /// stated never to return entered and one it did not; frames that agree
+    /// join to what they agree on.
+    #[test]
+    fn frames_that_go_on_differently_do_not_join() {
+        let (ssa, _, parameter, _, _) = swapping_loop();
+        let baseline = Frame::enter(
+            &ssa,
+            0,
+            3,
+            0,
+            vec![(parameter, Value::Const(ConstValue::I32(7)))],
+            PointerSize::Bit64,
+        );
+        let resuming = |at| {
+            let mut frame = baseline.clone();
+            frame.set_resuming(at);
+            frame
+        };
+        let entry = Resumption::Entry {
+            from: 0,
+            edge: true,
+            block: 1,
+            host: 0x1000,
+        };
+        let frames = [
+            resuming(None),
+            resuming(Some(Resumption::After(0, 0))),
+            resuming(Some(entry)),
+            baseline.clone().with_never_returning(true),
+        ];
+        for (index, left) in frames.iter().enumerate() {
+            for (other, right) in frames.iter().enumerate() {
+                let joined = left.join(right, Numbers::new(&PLAIN));
+                if index == other {
+                    let joined = joined.unwrap_or_else(|| process::abort());
+                    assert_eq!(joined.resuming(), left.resuming());
+                    assert_eq!(
+                        joined.entered_never_returning(),
+                        left.entered_never_returning()
+                    );
+                } else {
+                    assert!(joined.is_none(), "{index} with {other}");
+                }
+            }
         }
     }
 
@@ -1181,7 +1436,9 @@ mod tests {
         let first = Frame::enter(&ssa, 0, 3, 0, vec![], PointerSize::Bit64)
             .with_return_binding(ReturnBinding::Unknown)
             .with_observation(Some(scope));
-        let same = first.join(&first).unwrap_or_else(|| process::abort());
+        let same = first
+            .join(&first, Numbers::new(&PLAIN))
+            .unwrap_or_else(|| process::abort());
         assert_eq!(same.return_binding(), ReturnBinding::Unknown);
         assert_eq!(same.observation(), Some(scope));
         let different = first.clone().with_observation(Some(CallScope {
@@ -1189,8 +1446,8 @@ mod tests {
             ..scope
         }));
         assert_ne!(first, different);
-        assert!(first.join(&different).is_none());
-        assert!(different.join(&first).is_none());
+        assert!(first.join(&different, Numbers::new(&PLAIN)).is_none());
+        assert!(different.join(&first, Numbers::new(&PLAIN)).is_none());
     }
 
     /// Source namespaces retain stack lifetime and permissions while separating unknown inputs.

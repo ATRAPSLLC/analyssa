@@ -3,7 +3,11 @@
 use std::{collections::BTreeMap, fmt, mem, rc::Rc};
 
 use crate::{
-    analysis::execution::{returning::ReturnBinding, value::Value},
+    analysis::execution::{
+        renaming::{Rename, Renaming},
+        returning::ReturnBinding,
+        value::Value,
+    },
     ir::{CallInputKey, integer::IntegerBits},
     pointer::PointerSize,
     target::{Target, TypeLayout},
@@ -22,14 +26,45 @@ pub struct MachineOutput {
 
 impl MachineOutput {
     /// Returns the location's value after a call whose result is `result`
-    /// ([`Placement::place`]).
+    /// ([`Placement::place`]), and which failed where `failed` says so: a
+    /// [`Placement::Failure`] location holds one where it failed and zero
+    /// where it succeeded, and is unknown where the model stated neither.
     ///
     /// # Arguments
     ///
     /// * `result` - The model's actual result, at the width its contract states.
+    /// * `failed` - Whether the call failed, as its model's alternative states.
     /// * `pointer` - The machine's pointer size.
-    pub fn value<T: Target>(&self, result: Value<T>, pointer: PointerSize) -> Value<T> {
-        self.placement.place(result, self.layout, pointer)
+    pub fn value<T: Target>(
+        &self,
+        result: Value<T>,
+        failed: Option<bool>,
+        pointer: PointerSize,
+    ) -> Value<T> {
+        let Placement::Failure { bit } = self.placement else {
+            return self.placement.place(result, self.layout, pointer);
+        };
+        let Some(failed) = failed else {
+            return Value::Unknown;
+        };
+        match bit {
+            None => self
+                .layout
+                .integer_conversion_type()
+                .and_then(|integer| integer.constant(u128::from(failed), pointer))
+                .map_or(Value::Unknown, Value::Const),
+            Some(bit) => {
+                let mask = 1u128.checked_shl(bit).unwrap_or(0);
+                self.layout
+                    .bit_width()
+                    .filter(|width| bit < *width)
+                    .and_then(|width| {
+                        let (zeros, ones) = if failed { (0, mask) } else { (mask, 0) };
+                        IntegerBits::new(width, zeros, ones)
+                    })
+                    .map_or(Value::Unknown, |bits| Value::partial_integer(bits, false))
+            }
+        }
     }
 }
 
@@ -49,6 +84,16 @@ pub enum Placement {
         bits: u32,
         /// Whether the rest holds copies of the result's sign rather than zeros.
         signed: bool,
+    },
+    /// The location states whether the call failed, apart from its result,
+    /// and holds no part of the result ([`MachineOutput::value`]): the whole
+    /// location is one where the call failed and zero where it succeeded
+    /// (MIPS Linux's `$a3`), or, where `bit` names one, that bit is and the
+    /// rest is unknown (the carry flag of a macOS system call in a flags
+    /// word).
+    Failure {
+        /// The one bit the outcome sets; `None` for the whole location.
+        bit: Option<u32>,
     },
 }
 
@@ -78,6 +123,9 @@ impl Placement {
             Self::Whole => return result,
             Self::Low { bits } => (bits, None),
             Self::Extended { bits, signed } => (bits, Some(signed)),
+            // No part of the result: what the location holds is the call's
+            // outcome, which only its output knows.
+            Self::Failure { .. } => return Value::Unknown,
         };
         let narrow = match &result {
             Value::Const(value) => value
@@ -108,7 +156,7 @@ impl Placement {
             .filter(|_| !stack)
             .zip(layout.integer_conversion_type())
             .and_then(|(pattern, integer)| integer.constant(pattern, pointer))
-            .map_or_else(|| Value::partial_integer(cell, stack), Value::Const)
+            .map_or_else(|| Value::integer_like(cell, &result), Value::Const)
     }
 }
 
@@ -189,6 +237,24 @@ impl<T: Target> Default for Bank<T> {
         Self {
             values: Rc::new(BTreeMap::new()),
         }
+    }
+}
+
+impl<T: Target> Rename for Entry<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            value,
+            representation: _,
+            layout: _,
+        } = self;
+        value.rename(renaming);
+    }
+}
+
+impl<T: Target> Rename for Bank<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { values } = self;
+        values.rename(renaming);
     }
 }
 
@@ -313,7 +379,46 @@ mod tests {
             layout,
             placement,
         }
-        .value(Value::Const(result), MACHINE.ptr_size)
+        .value(Value::Const(result), None, MACHINE.ptr_size)
+    }
+
+    /// **A failure location holds the call's outcome, not its result.** A
+    /// whole location is one where the model's alternative failed and zero
+    /// where it succeeded, whatever the result; a location whose one bit the
+    /// outcome sets knows that bit and nothing else. Unknown where the model
+    /// stated neither, and as a placement of the result alone.
+    #[test]
+    fn a_failure_location_holds_the_outcome_of_the_call() {
+        let layout = MockTarget::type_layout(&MockType::U64, MACHINE.ptr_size).unwrap();
+        let output = |bit| MachineOutput {
+            key: CallInputKey::new(0),
+            layout,
+            placement: Placement::Failure { bit },
+        };
+        let result = Value::<MockTarget>::Const(ConstValue::U64(13));
+        for (failed, expected) in [
+            (Some(true), Value::Const(ConstValue::U64(1))),
+            (Some(false), Value::Const(ConstValue::U64(0))),
+            (None, Value::Unknown),
+        ] {
+            assert_eq!(
+                output(None).value(result.clone(), failed, MACHINE.ptr_size),
+                expected,
+                "{failed:?}"
+            );
+        }
+        for failed in [true, false] {
+            let flag = output(Some(3)).value(result.clone(), Some(failed), MACHINE.ptr_size);
+            let bits = flag.integer_bits().expect("one known bit");
+            assert_eq!(
+                (bits.ones(), bits.zeros()),
+                if failed { (1 << 3, 0) } else { (0, 1 << 3) }
+            );
+        }
+        assert_eq!(
+            Placement::Failure { bit: None }.place(result, layout, MACHINE.ptr_size),
+            Value::Unknown
+        );
     }
 
     /// A narrow result fills the low bits; the rest is unknown or extended per the contract.

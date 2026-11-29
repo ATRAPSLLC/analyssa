@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     analysis::execution::{
-        ModelCall, ModelControl,
-        memory::{Allocator, AllocatorFamily, BlockSize, FreeOutcome},
+        KernelError, ModelCall, ModelControl, ModelValue,
+        memory::{Allocator, AllocatorFamily, BlockSize, FreeOutcome, StringUnit},
         provenance::Pointer,
         value::{Address, Root, Value},
         writeguard::ProtectionEncoding,
@@ -282,6 +282,11 @@ pub enum Delivery {
         /// The value a failed call returns.
         failure: i64,
     },
+    /// Returns the object, or the error the kernel reports, as a system call
+    /// does (`mmap` entered by its trap); a kernel that flags its failure
+    /// apart from the result flags the failed call, and clears the flag on
+    /// the call that succeeds ([`ModelCall::set_failed`]).
+    Kernel(KernelError),
     /// Writes the object to the pointer cell argument `out` points at and
     /// returns a signed 32-bit zero, or returns `failure` and writes nothing
     /// (`posix_memalign`, whose failure is `ENOMEM`).
@@ -301,7 +306,8 @@ impl Delivery {
             Self::Returned
             | Self::ReturnedOrRaises
             | Self::ReturnedOrEnds
-            | Self::ReturnedOr { .. } => true,
+            | Self::ReturnedOr { .. }
+            | Self::Kernel(_) => true,
             Self::Out { out, .. } => call.address(out).is_some(),
         }
     }
@@ -313,6 +319,10 @@ impl Delivery {
             | Self::ReturnedOrRaises
             | Self::ReturnedOrEnds
             | Self::ReturnedOr { .. } => {
+                call.return_value(Value::Addr(object));
+            }
+            Self::Kernel(_) => {
+                call.set_failed(false);
                 call.return_value(Value::Addr(object));
             }
             Self::Out { out, .. } => {
@@ -334,6 +344,10 @@ impl Delivery {
             }
             Self::ReturnedOr { failure } => {
                 call.return_value(Value::Const(ConstValue::native(call.ptr_size(), failure)))
+            }
+            Self::Kernel(error) => {
+                call.set_failed(true);
+                call.return_value(error.returned(call.ptr_size()));
             }
             Self::ReturnedOrRaises => call.set_control(ModelControl::Trap),
             Self::ReturnedOrEnds => call.set_control(ModelControl::NoReturn),
@@ -614,7 +628,9 @@ impl Reallocation {
         let allocator = self.allocator(call);
         // The old object ends before the new one is made: one the execution
         // cannot name may be any live object, and the new one is none.
-        if old == Old::Unnamed && call.deallocate(self.pointer, allocator) == FreeOutcome::Unknown {
+        if old == Old::Unnamed
+            && call.deallocate(self.pointer, 0, allocator) == FreeOutcome::Unknown
+        {
             call.invalidate_lifetimes();
         }
         let object = call.allocate_block(size, false, allocator);
@@ -623,7 +639,7 @@ impl Reallocation {
             Old::Object(old, held) => {
                 // A new size the call does not state keeps no byte known.
                 let kept = usize::try_from(held.min(size.unwrap_or(0))).unwrap_or(usize::MAX);
-                if kept > 0 && call.check_write_extent(kept) {
+                if kept > 0 {
                     call.copy(object, self.pointer, kept);
                 }
                 call.free(old, allocator);
@@ -631,7 +647,6 @@ impl Reallocation {
             Old::Unnamed => {
                 if let Some(len) = size.and_then(|size| usize::try_from(size).ok())
                     && len > 0
-                    && call.check_write_extent(len)
                 {
                     call.write_unknown(object, len);
                 }
@@ -674,11 +689,15 @@ impl Reallocation {
     }
 }
 
-/// A string duplicator: `strdup(source)`, `strndup(source, limit)`.
+/// A string duplicator: `strdup(source)`, `strndup(source, limit)`,
+/// `wcsdup(source)`, `SysAllocString(source)`, `SysAllocStringLen(source,
+/// length)`.
 ///
-/// The new object holds the string's bytes, at most `limit` of them where
-/// there is a limit, and a terminator; a string the call cannot read makes
-/// an object of unknown size. On failure the call returns a null pointer.
+/// The new object holds the string's units, as many as its [`Limit`] says
+/// where it has one, and a terminator, after the count a [`LengthPrefix`]
+/// states where it has one; a string the call cannot read makes an object of
+/// unknown size, unless the limit is an exact count. On failure the call
+/// returns a null pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Duplication {
@@ -686,45 +705,198 @@ pub struct Duplication {
     pub family: AllocatorFamily,
     /// Which argument holds the string.
     pub source: usize,
-    /// Which argument holds the most bytes copied, when there is one.
-    pub limit: Option<usize>,
+    /// How many units it copies, where an argument says.
+    pub limit: Option<Limit>,
+    /// The unit the string is written in.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub unit: StringUnit,
+    /// The count the block holds before the string, where it holds one: the
+    /// pointer returned points past it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub prefix: Option<LengthPrefix>,
+    /// What a null source does.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub null_source: NullSource,
+}
+
+/// How many units of its source a duplicator copies, by the argument that
+/// counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum Limit {
+    /// At most as many as the argument says: a terminator among them ends
+    /// the copy (`strndup`).
+    AtMost(usize),
+    /// Exactly as many as the argument says, whatever they hold
+    /// (`SysAllocStringLen`).
+    Exactly(usize),
+}
+
+impl Limit {
+    /// The argument that counts the units.
+    #[must_use]
+    pub const fn argument(self) -> usize {
+        match self {
+            Self::AtMost(index) | Self::Exactly(index) => index,
+        }
+    }
+}
+
+/// The count of a string's bytes, its terminator not among them, that a
+/// block holds before the string: a `BSTR`'s 32-bit length. The pointer the
+/// routine returns points past it, at the string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct LengthPrefix {
+    /// The bytes the count takes, in the target's byte order.
+    pub bytes: u8,
+}
+
+/// What a duplicator handed a null source does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum NullSource {
+    /// Reads through it as through any pointer (`strdup`).
+    #[default]
+    Reads,
+    /// Allocates nothing and returns a null pointer (`SysAllocString`).
+    Null,
+    /// Copies nothing: the block's units are ones nobody wrote
+    /// (`SysAllocStringLen`).
+    Unwritten,
+}
+
+/// What a duplicator's copy holds.
+enum Copied {
+    /// The string's units, as bytes.
+    Known(Vec<u8>),
+    /// This many units, whose values nobody knows.
+    Unknown(usize),
+    /// This many units nobody wrote.
+    Unwritten(usize),
+    /// Units nobody can count.
+    Unsized,
 }
 
 impl Duplication {
     /// Copies the string into a new object.
     pub fn duplicate<T: Target>(self, call: &mut ModelCall<'_, T>) {
-        if self.limit.is_some_and(|index| call.count(index).is_none()) {
+        if self
+            .limit
+            .is_some_and(|limit| call.count(limit.argument()).is_none())
+        {
             call.set_control(ModelControl::Unsupported);
             return;
         }
-        let string = self.string(call);
-        let size = string
-            .as_ref()
-            .map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        let object = call.allocate_block(size, false, Some(self.family));
-        if let Some(bytes) = string {
-            call.write(object, &bytes);
+        let null = call
+            .argument(self.source)
+            .and_then(Value::constant)
+            .is_some_and(ConstValue::is_zero);
+        if null && self.null_source == NullSource::Null {
+            call.return_value(Value::Const(ConstValue::native(call.ptr_size(), 0)));
+            return;
         }
-        call.return_value(Value::Addr(object));
+        let Some(copied) = self.copied(call, null) else {
+            call.set_control(ModelControl::Unsupported);
+            return;
+        };
+        let width = self.unit.bytes();
+        let prefix = self.prefix.map_or(0, |prefix| usize::from(prefix.bytes));
+        let units = match &copied {
+            Copied::Known(bytes) => Some(self.unit.units_in(bytes.len())),
+            Copied::Unknown(units) | Copied::Unwritten(units) => Some(*units),
+            Copied::Unsized => None,
+        };
+        let string = units.and_then(|units| self.unit.span(units));
+        let size = string
+            .and_then(|bytes| bytes.checked_add(width))
+            .and_then(|bytes| bytes.checked_add(prefix));
+        if units.is_some() && size.is_none() {
+            call.set_control(ModelControl::Unsupported);
+            return;
+        }
+        let block = call.allocate_block(
+            size.map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX)),
+            false,
+            Some(self.family),
+        );
+        let Some(at) = i64::try_from(prefix)
+            .ok()
+            .and_then(|prefix| block.moved(prefix, call.ptr_size()))
+        else {
+            call.set_control(ModelControl::Unsupported);
+            return;
+        };
+        if let (Some(header), Some(bytes)) = (self.prefix, string) {
+            call.write_integer(
+                block,
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+                usize::from(header.bytes),
+            );
+        }
+        let terminator = string.and_then(|bytes| {
+            i64::try_from(bytes)
+                .ok()
+                .and_then(|bytes| at.moved(bytes, call.ptr_size()))
+        });
+        match copied {
+            Copied::Known(mut bytes) => {
+                bytes.resize(bytes.len().saturating_add(width), 0);
+                call.write(at, &bytes);
+            }
+            Copied::Unknown(_) | Copied::Unwritten(_) => {
+                if let (Copied::Unknown(_), Some(bytes)) = (&copied, string) {
+                    call.write_unknown(at, bytes);
+                }
+                if let Some(end) = terminator {
+                    call.write(end, &vec![0; width]);
+                }
+            }
+            Copied::Unsized => {}
+        }
+        call.return_value(Value::Addr(at));
     }
 
-    /// The bytes the copy holds, its terminator with them, when the call
-    /// can read them.
-    fn string<T: Target>(self, call: &mut ModelCall<'_, T>) -> Option<Vec<u8>> {
-        let source = call.pointer(self.source)?;
+    /// What the copy holds, `None` where its count overflows the address
+    /// space.
+    fn copied<T: Target>(self, call: &mut ModelCall<'_, T>, null: bool) -> Option<Copied> {
         let limit = match self.limit {
-            Some(index) => Some(usize::try_from(call.count(index)?).ok()?),
+            Some(limit) => Some((limit, usize::try_from(call.count(limit.argument())?).ok()?)),
             None => None,
         };
-        let mut bytes = match limit {
-            None => call.read_string(source, call.access.string_limit())?,
-            Some(limit) => match call.string_length(source, limit.checked_add(1)?) {
-                Some(length) => call.read(source, length)?,
-                None => call.read(source, limit)?,
-            },
+        if null && self.null_source == NullSource::Unwritten {
+            return Some(match limit {
+                Some((Limit::Exactly(_), units)) => Copied::Unwritten(units),
+                // Nothing to copy, and nothing says how many units the block
+                // holds but the terminator.
+                Some((Limit::AtMost(_), _)) | None => Copied::Unwritten(0),
+            });
+        }
+        let Some(source) = call.pointer(self.source) else {
+            return Some(match limit {
+                Some((Limit::Exactly(_), units)) => Copied::Unknown(units),
+                Some((Limit::AtMost(_), _)) | None => Copied::Unsized,
+            });
         };
-        bytes.push(0);
-        Some(bytes)
+        let bytes = match limit {
+            None => call.read_string(source, self.unit, call.access.string_limit()),
+            // At most `limit` units are read: a terminator among them ends
+            // the copy, and without one it holds all `limit` of them.
+            Some((Limit::AtMost(_), units)) => {
+                let units = call
+                    .string_length(source, self.unit, units)
+                    .unwrap_or(units);
+                call.read(source, self.unit.span(units)?)
+            }
+            Some((Limit::Exactly(_), units)) => {
+                let read = call.read(source, self.unit.span(units)?);
+                return Some(read.map_or(Copied::Unknown(units), Copied::Known));
+            }
+        };
+        Some(bytes.map_or(Copied::Unsized, Copied::Known))
     }
 }
 
@@ -741,6 +913,37 @@ pub enum FreeResult {
     /// A signed 32-bit zero, a success status (`munmap`'s `0`,
     /// `NtFreeVirtualMemory`'s `STATUS_SUCCESS`).
     Zero,
+    /// Zero at the pointer width, as a system call that succeeds returns
+    /// (`munmap` entered by its trap); a kernel that flags its failure apart
+    /// clears the flag ([`ModelCall::set_failed`]).
+    Kernel,
+}
+
+impl FreeResult {
+    /// The kind of value the routine returns.
+    #[must_use]
+    pub const fn kind(self) -> ModelValue {
+        match self {
+            Self::Nothing => ModelValue::Nothing,
+            Self::One | Self::Zero => ModelValue::Int32,
+            Self::Null => ModelValue::Pointer,
+            Self::Kernel => ModelValue::Offset,
+        }
+    }
+
+    /// Returns what the routine returns when it succeeds.
+    pub fn deliver<T: Target>(self, call: &mut ModelCall<'_, T>) {
+        match self {
+            Self::Nothing => {}
+            Self::One => call.return_value(Value::Const(ConstValue::I32(1))),
+            Self::Null => call.return_value(Value::Const(ConstValue::native(call.ptr_size(), 0))),
+            Self::Zero => call.return_value(Value::Const(ConstValue::I32(0))),
+            Self::Kernel => {
+                call.set_failed(false);
+                call.return_value(Value::Const(ConstValue::native(call.ptr_size(), 0)));
+            }
+        }
+    }
 }
 
 /// A deallocator: `free(pointer)`, `free_sized(pointer, n)`,
@@ -765,6 +968,11 @@ pub struct Deallocation {
     pub family: AllocatorFamily,
     /// Where the object is read.
     pub pointer: Operand,
+    /// How many bytes before the pointer the object begins: a `BSTR`'s
+    /// length prefix (`SysFreeString`'s 4). A null pointer still does
+    /// nothing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub header: u64,
     /// Which argument holds the object's size, when it takes one.
     pub size: Option<usize>,
     /// What it returns.
@@ -812,7 +1020,9 @@ impl Deallocation {
             call.set_control(ModelControl::Unsupported);
             return;
         }
-        let object = self.pointer.address(call);
+        let object = self.pointer.address(call).and_then(|address| {
+            address.displaced(i128::from(self.header).wrapping_neg(), call.ptr_size())
+        });
         let held = object.and_then(|address| call.object(address));
         if let Some((operand, pages)) = self.whole {
             let covers = held
@@ -834,7 +1044,7 @@ impl Deallocation {
             heap: self.heap.and_then(|heap| heap.heap(call)),
         };
         let outcome = match self.pointer {
-            Operand::Argument(index) => call.deallocate(index, allocator),
+            Operand::Argument(index) => call.deallocate(index, self.header, allocator),
             Operand::Through { .. } => match object {
                 Some(address) => call.free(address, allocator),
                 None => {
@@ -852,13 +1062,6 @@ impl Deallocation {
                 None => call.write_unknown(cell, call.ptr_size().bytes()),
             }
         }
-        match self.result {
-            FreeResult::Nothing => {}
-            FreeResult::One => call.return_value(Value::Const(ConstValue::I32(1))),
-            FreeResult::Null => {
-                call.return_value(Value::Const(ConstValue::native(call.ptr_size(), 0)))
-            }
-            FreeResult::Zero => call.return_value(Value::Const(ConstValue::I32(0))),
-        }
+        self.result.deliver(call);
     }
 }

@@ -268,24 +268,18 @@ impl<'a, T: Target> EdgeObservationPlan<'a, T> {
                 )
             };
             let definition = variable.def_site();
-            let target_phi = body.block(request.site.to).is_some_and(|block| {
-                block
-                    .phi_nodes()
-                    .iter()
-                    .any(|phi| phi.result() == request.value)
-            });
+            let target_phi = body
+                .block(request.site.to)
+                .is_some_and(|block| block.find_phi_defining(request.value).is_some());
             let entry = variable.origin().is_caller_supplied()
                 && definition.block() == 0
                 && definition.index().is_none();
             let defined = entry
                 || match definition.index() {
                     Some(_) => body.recorded_definition(request.value).is_some(),
-                    None => body.block(definition.block()).is_some_and(|block| {
-                        block
-                            .phi_nodes()
-                            .iter()
-                            .any(|phi| phi.result() == request.value)
-                    }),
+                    None => body
+                        .block(definition.block())
+                        .is_some_and(|block| block.find_phi_defining(request.value).is_some()),
                 };
             if !defined {
                 return Err(Error::new("edge value has no recorded SSA definition"));

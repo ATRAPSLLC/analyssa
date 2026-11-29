@@ -9,7 +9,7 @@ use crate::{
         context::AnalysisContext,
         execution::{
             Address, Completion, ExecutionHost, InstructionSourceId, InstructionSources,
-            MemoryRefusal, MemoryWriteGuard, Root, StaticExecution, Value,
+            MemoryRefusal, MemoryWriteGuard, Root, StaticExecution, Value, WritePath,
             frame::Frame,
             state::State,
             step::{Stepper, Stop},
@@ -42,6 +42,7 @@ struct Guard {
 impl MemoryWriteGuard for Guard {
     fn check_unresolved_write(
         &self,
+        _: &mut WritePath<'_>,
         _: Option<Address>,
         _: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
