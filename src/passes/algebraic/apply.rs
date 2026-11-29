@@ -2,7 +2,7 @@
 //! instruction, those that insert instructions from the bottom of each block
 //! up.
 
-use std::collections::BTreeSet;
+use std::{cmp::Reverse, collections::BTreeSet};
 
 use crate::{
     Error, Result,
@@ -40,12 +40,8 @@ use crate::{
 /// [`EventKind::ConstantFolded`] event carrying the candidate's identity
 /// description is pushed per rewrite.
 ///
-/// On edit failure the function returns `true` even though `changed` may be
-/// unset: the session runs under `SsaRollbackPolicy::Never`, so a failed edit
-/// or boundary repair leaves the IR mutated and possibly mid-repair. Reporting
-/// "unchanged" would make the pass-group transaction skip both verification and
-/// rollback, keeping damaged IR unchecked; reporting the change forces the
-/// transaction to verify and roll back.
+/// An edit the verifier refuses is undone and recorded declined, and the
+/// function reports no change.
 ///
 /// # Arguments
 ///
@@ -113,8 +109,7 @@ where
                     | Simplification::ShiftedPart(_)
             )
         });
-    inserting
-        .sort_by_key(|candidate| std::cmp::Reverse((candidate.block_idx, candidate.instr_idx)));
+    inserting.sort_by_key(|candidate| Reverse((candidate.block_idx, candidate.instr_idx)));
     // Which readers of a half a sum built in its place reaches. The edits
     // below insert and rewrite values but no terminator, so the tree stays
     // the function's.
@@ -130,7 +125,7 @@ where
             )
         })
         .then(|| compute_dominators(&SsaCfg::from_ssa(ssa), NodeId::new(0)));
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for candidate in candidates.into_iter().chain(inserting) {
             let description = candidate.description;
             if let Some(location) = candidate.apply(editor, dominators.as_ref())? {
@@ -143,14 +138,9 @@ where
         Ok(())
     });
 
-    if result.is_err() {
-        // The session runs under `SsaRollbackPolicy::Never`, so a failed edit or
-        // boundary repair leaves the edits applied - the function is mutated and
-        // possibly mid-repair. Reporting "unchanged" would make the pass-group
-        // transaction skip **both** verification and rollback, keeping damaged
-        // IR and keeping it unchecked. Report the change so the transaction
-        // verifies this function and rolls it back.
-        return true;
+    if let Err(error) = result {
+        env.declined("algebraic simplifications", &error);
+        return false;
     }
 
     changed

@@ -31,12 +31,12 @@ use std::collections::BTreeMap;
 use crate::{
     Result,
     analysis::cfg::SsaCfg,
-    events::EventKind,
     ir::{
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         ops::{OperandRole, SsaOp},
         variable::SsaVarId,
     },
+    passes::declines::Declines,
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -53,10 +53,13 @@ struct Arms {
 }
 
 impl Arms {
-    /// The first branch of `ssa` whose arms compute the same thing.
-    fn find<T: Target>(ssa: &SsaFunction<T>) -> Option<Self> {
+    /// The first branch of `ssa` whose arms compute the same thing, past
+    /// the tests `declined` names.
+    fn find<T: Target>(ssa: &SsaFunction<T>, declined: &Declines<usize>) -> Option<Self> {
         let cfg = SsaCfg::from_ssa(ssa);
-        (0..ssa.block_count()).find_map(|test| Self::at(ssa, &cfg, test))
+        (0..ssa.block_count())
+            .filter(|test| !declined.contains(test))
+            .find_map(|test| Self::at(ssa, &cfg, test))
     }
 
     /// The arms of the branch ending `test`, where they compute the same
@@ -284,48 +287,47 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if an edit session fails.
+    /// None: an edit the verifier refuses is undone and its branch passed
+    /// over (the pass's declines).
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let mut merged = false;
+        let mut declined = Declines::new();
         // Each merge leaves a block unreached, so there are at most as many as
-        // blocks.
-        for _ in 0..ssa.block_count() {
-            let Some(arms) = Arms::find(ssa) else {
+        // blocks; between two, each branch is declined at most once.
+        let mut merges = ssa.block_count();
+        while merges > 0 {
+            let Some(arms) = Arms::find(ssa, &declined) else {
                 break;
             };
-            ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(SsaRollbackPolicy::OnFailure),
-                |editor| {
-                    editor.replace_terminator_op(arms.test, SsaOp::Jump { target: arms.kept })?;
-                    // The kept arm's rows stand for the dropped arm's, one for one.
-                    let gone: Vec<_> = editor
-                        .function()
-                        .block(arms.dropped)
-                        .map(|block| {
-                            block
-                                .instructions()
-                                .iter()
-                                .map(|row| row.facts().clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for (row, facts) in gone.iter().enumerate() {
-                        editor.absorb_twin_facts(arms.kept, row, facts)?;
-                    }
-                    editor.remove_unreached_block(arms.dropped)?;
-                    editor.declare_repaired();
-                    Ok(())
-                },
-            )?;
-            env.record(EventKind::ControlFlowRestructured)
-                .location(arms.test)
-                .message(format!(
-                    "merged arms: B{}'s arms B{} and B{} compute the same, B{} goes",
-                    arms.test, arms.kept, arms.dropped, arms.dropped
-                ));
-            merged = true;
+            let outcome = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+                editor.replace_terminator_op(arms.test, SsaOp::Jump { target: arms.kept })?;
+                // The kept arm's rows stand for the dropped arm's, one for one.
+                let gone: Vec<_> = editor
+                    .function()
+                    .block(arms.dropped)
+                    .map(|block| {
+                        block
+                            .instructions()
+                            .iter()
+                            .map(|row| row.facts().clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (row, facts) in gone.iter().enumerate() {
+                    editor.absorb_twin_facts(arms.kept, row, facts)?;
+                }
+                editor.remove_unreached_block(arms.dropped)?;
+                editor.declare_repaired();
+                Ok(())
+            });
+            let message = format!(
+                "merged arms: B{}'s arms B{} and B{} compute the same, B{} goes",
+                arms.test, arms.kept, arms.dropped, arms.dropped
+            );
+            if declined.settle(env, outcome, Some(arms.test), arms.test, message) {
+                merged = true;
+                merges = merges.saturating_sub(1);
+            }
         }
         Ok(merged)
     }

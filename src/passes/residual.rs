@@ -11,7 +11,8 @@
 //! - A loop that leaves the same bytes and the same live-out values on every
 //!   run becomes those writes and those values, and its exit edge is taken
 //!   straight from before it: the loop is gone, and what it computed is stated
-//!   outright.
+//!   outright. A value a store of the loop left whole goes back as one store
+//!   of that value, every other byte as a store of its own.
 //!
 //! Facts describe the exact SSA snapshot execution observed. Repair can renumber
 //! dense value ids; use [`apply_static_facts`] to combine scalar and loop edits.
@@ -29,7 +30,7 @@ use crate::{
     analysis::{
         budget::{Budget, Exhaustion, WorkBudget},
         cfg::SsaCfg,
-        execution::{LoopEffect, ReadFootprint, ReplacementProof, Root, StaticFacts},
+        execution::{Address, LoopEffect, ReadFootprint, ReplacementProof, Root, StaticFacts},
         image::ImageRead,
         loopanalyzer::LoopAnalyzer,
         loops::{LoopForest, LoopInfo},
@@ -39,7 +40,7 @@ use crate::{
         algorithms::{DominatorTree, compute_dominators},
     },
     ir::{
-        function::{SsaEditOptions, SsaEditor, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaEditor, SsaFunction},
         instruction::{InstrId, SsaInstruction},
         ops::{AccessQualifiers, AtomicOrdering, Callee, SsaEffectKind, SsaOp},
         value::ConstValue,
@@ -195,9 +196,20 @@ pub struct ResidualRun {
     pub header: usize,
     /// The run's position among the loop's [`LoopEffect::writes`].
     pub run: usize,
-    /// One store per byte of the run, in address order, by identity in the
-    /// returned body.
-    pub stores: Vec<InstrId>,
+    /// The stores, in address order, which write each of the run's bytes
+    /// once: a value a store of the loop left whole as one store of it
+    /// ([`LoopEffect::values`]), every other byte as a store of its own.
+    pub stores: Vec<ResidualStore>,
+}
+
+/// One store a rewrite wrote part of a decoded run back as
+/// ([`ResidualRun::stores`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResidualStore {
+    /// The store, by identity in the returned body.
+    pub id: InstrId,
+    /// How many of the run's bytes it writes.
+    pub bytes: usize,
 }
 
 /// Owner cancellation state shared by planning and one complete edit.
@@ -291,7 +303,6 @@ pub fn rewrite_static_facts<T: Target>(
         loops.plans,
         loops.reads,
         Some(&control),
-        SsaRollbackPolicy::Never,
     );
     if !control.active() {
         return Ok(ResidualRewrite::Refused(ResidualRefusal::Cancelled));
@@ -338,15 +349,7 @@ pub fn apply_static_facts<T: Target>(
     };
     let loops = planner.loops();
     let folds = planner.constants(&loops.covered);
-    commit_static_facts(
-        ssa,
-        folds,
-        loops.plans,
-        loops.reads,
-        None,
-        SsaRollbackPolicy::OnFailure,
-    )
-    .map(|(count, _)| count)
+    commit_static_facts(ssa, folds, loops.plans, loops.reads, None).map(|(count, _)| count)
 }
 
 /// Replaces every value `facts` proves constant by that constant, where the
@@ -378,15 +381,7 @@ pub fn fold_constants<T: Target>(
         control: None,
     };
     let folds = planner.constants(&BTreeSet::new());
-    commit_static_facts(
-        ssa,
-        folds,
-        Vec::new(),
-        Vec::new(),
-        None,
-        SsaRollbackPolicy::OnFailure,
-    )
-    .map(|(count, _)| count)
+    commit_static_facts(ssa, folds, Vec::new(), Vec::new(), None).map(|(count, _)| count)
 }
 
 /// How a decoded loop's writes and live-outs are stated once the loop is
@@ -416,15 +411,19 @@ struct ByteWrites<'a, T: Target> {
     /// Supported byte storage type, resolved once before any edit begins.
     byte_type: T::Type,
     /// Consecutive write ranges established by the loop.
-    runs: Vec<Write<'a>>,
+    runs: Vec<Write<'a, T>>,
 }
 
 /// One run of bytes a decoded loop leaves written.
-struct Write<'a> {
+struct Write<'a, T: Target> {
     /// Where the run starts.
     base: Base,
     /// The bytes, from `base` up.
     bytes: &'a [u8],
+    /// The values a store left whole among the bytes, by the offset each
+    /// begins at, with the type it is stored as and the bytes it takes:
+    /// written back as the one value each was, not its bytes.
+    values: BTreeMap<usize, (&'a ConstValue<T>, T::Type, usize)>,
 }
 
 /// Where a run of bytes starts.
@@ -478,15 +477,7 @@ pub fn residualize_loops<T: Target>(
         control: None,
     };
     let plans = planner.loops();
-    commit_static_facts(
-        ssa,
-        Vec::new(),
-        plans.plans,
-        plans.reads,
-        None,
-        SsaRollbackPolicy::OnFailure,
-    )
-    .map(|(count, _)| count)
+    commit_static_facts(ssa, Vec::new(), plans.plans, plans.reads, None).map(|(count, _)| count)
 }
 
 /// The planning of one rewrite: the function planned on, what its execution
@@ -892,7 +883,47 @@ impl<'f, T: Target> Planner<'_, 'f, T> {
                     if self.cancelled() {
                         return None;
                     }
-                    Some(Write { base, bytes })
+                    // The values the run's stores left whole, where the
+                    // target names a type to store each as.
+                    // The values lie in the run's bytes; both are in address
+                    // order, so the run's own begin where its address does.
+                    let key = |at: &Address| (at.root(), at.pointer_size(), at.linear_coordinate());
+                    let first = effect
+                        .values
+                        .partition_point(|whole| key(&whole.address) < key(address));
+                    let values = effect
+                        .values
+                        .get(first..)
+                        .unwrap_or_default()
+                        .iter()
+                        .map_while(|whole| {
+                            let at = whole.address;
+                            let offset = (at.root() == address.root()
+                                && at.pointer_size() == address.pointer_size())
+                            .then(|| {
+                                at.linear_coordinate()
+                                    .checked_sub(address.linear_coordinate())
+                            })
+                            .flatten()
+                            .and_then(|offset| usize::try_from(offset).ok())
+                            .filter(|offset| *offset < bytes.len())?;
+                            Some((offset, whole))
+                        })
+                        .filter_map(|(offset, whole)| {
+                            let width = usize::try_from(whole.bytes).ok()?;
+                            let ty = match &whole.value {
+                                ConstValue::Float(bits) => T::float_type(bits.format())?,
+                                _ => T::integer_type(whole.bytes.checked_mul(8)?, false)?,
+                            };
+                            (offset.checked_add(width)? <= bytes.len())
+                                .then_some((offset, (&whole.value, ty, width)))
+                        })
+                        .collect();
+                    Some(Write {
+                        base,
+                        bytes,
+                        values,
+                    })
                 })
                 .collect::<Option<Vec<_>>>()?;
             Some(ByteWrites { byte_type, runs })
@@ -1003,7 +1034,6 @@ fn commit_static_facts<'a, T: Target>(
     residuals: Vec<LoopResidual<'a, T>>,
     mut reads: Vec<ImageRead<T>>,
     control: Option<&ResidualControl<'_>>,
-    rollback: SsaRollbackPolicy,
 ) -> Result<(usize, Vec<ResidualRun>)> {
     let count = folds.len().saturating_add(residuals.len());
     if count == 0 {
@@ -1013,63 +1043,58 @@ fn commit_static_facts<'a, T: Target>(
     if let Some(control) = control {
         control.check_edit()?;
     }
-    ssa.edit(
-        SsaEditOptions::new()
-            .with_verify(true)
-            .with_rollback(rollback),
-        |editor| {
-            // Replacements preserve instruction positions. Apply them before
-            // loop residuals insert into preheaders, while all source ids and
-            // positions still name the snapshot used by both planners. The
-            // other results of a multi-result operation follow its first
-            // once every plan is applied, found again by the instruction's
-            // identity.
-            let mut following = Vec::new();
-            for fold in folds {
-                if let Some(control) = control {
-                    control.check_edit()?;
-                }
-                if !fold.others.is_empty() {
-                    let replaced = editor
-                        .function()
-                        .block(fold.block)
-                        .and_then(|block| block.instruction(fold.instruction))
-                        .and_then(|instruction| {
-                            Some((instruction.id()?, instruction.original().clone()))
-                        })
-                        .ok_or_else(|| {
-                            Error::new(format!(
-                                "B{}:I{}: a multi-result replacement has no identity",
-                                fold.block, fold.instruction
-                            ))
-                        })?;
-                    following.push((replaced, fold.others));
-                }
-                editor.replace_instruction_op(fold.block, fold.instruction, fold.op)?;
-                reads.extend(fold.read);
-            }
-            let splits = split_entries(editor, &residuals)?;
-            for residual in residuals {
-                apply_residual(editor, &residual, &splits, control, &mut runs)?;
-            }
-            for ((id, original), others) in following {
-                let (block, at) = editor.function().locate_instruction(id).ok_or_else(|| {
-                    Error::new("a multi-result replacement's instruction was removed")
-                })?;
-                for (offset, op) in others.into_iter().enumerate() {
-                    editor.insert_instruction(
-                        block,
-                        at.saturating_add(1).saturating_add(offset),
-                        SsaInstruction::new(original.clone(), op),
-                    )?;
-                }
-            }
+    ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+        // Replacements preserve instruction positions. Apply them before
+        // loop residuals insert into preheaders, while all source ids and
+        // positions still name the snapshot used by both planners. The
+        // other results of a multi-result operation follow its first
+        // once every plan is applied, found again by the instruction's
+        // identity.
+        let mut following = Vec::new();
+        for fold in folds {
             if let Some(control) = control {
                 control.check_edit()?;
             }
-            Ok(())
-        },
-    )?;
+            if !fold.others.is_empty() {
+                let replaced = editor
+                    .function()
+                    .block(fold.block)
+                    .and_then(|block| block.instruction(fold.instruction))
+                    .and_then(|instruction| {
+                        Some((instruction.id()?, instruction.original().clone()))
+                    })
+                    .ok_or_else(|| {
+                        Error::new(format!(
+                            "B{}:I{}: a multi-result replacement has no identity",
+                            fold.block, fold.instruction
+                        ))
+                    })?;
+                following.push((replaced, fold.others));
+            }
+            editor.replace_instruction_op(fold.block, fold.instruction, fold.op)?;
+            reads.extend(fold.read);
+        }
+        let splits = split_entries(editor, &residuals)?;
+        for residual in residuals {
+            apply_residual(editor, &residual, &splits, control, &mut runs)?;
+        }
+        for ((id, original), others) in following {
+            let (block, at) = editor.function().locate_instruction(id).ok_or_else(|| {
+                Error::new("a multi-result replacement's instruction was removed")
+            })?;
+            for (offset, op) in others.into_iter().enumerate() {
+                editor.insert_instruction(
+                    block,
+                    at.saturating_add(1).saturating_add(offset),
+                    SsaInstruction::new(original.clone(), op),
+                )?;
+            }
+        }
+        if let Some(control) = control {
+            control.check_edit()?;
+        }
+        Ok(())
+    })?;
     if let Some(control) = control {
         control.check_edit()?;
     }
@@ -1077,7 +1102,7 @@ fn commit_static_facts<'a, T: Target>(
         if let Some(control) = control {
             control.check_edit()?;
         }
-        T::record_image_read(ssa.facts_mut(), read);
+        ssa.update_facts(|facts| T::record_image_read(facts, read));
     }
     if let Some(control) = control {
         control.check_edit()?;
@@ -1183,26 +1208,29 @@ fn apply_residual<T: Target>(
             }
             let mut stores = Vec::with_capacity(write.bytes.len());
             let base = materialize_base(editor, preheader, &write.base)?;
-            for (index, byte) in write.bytes.iter().enumerate() {
-                if index.is_multiple_of(32)
+            let mut index = 0;
+            while let Some(byte) = write.bytes.get(index) {
+                if stores.len().is_multiple_of(32)
                     && let Some(control) = control
                 {
                     control.check_edit()?;
                 }
+                // A value a store left whole goes back as that value, and
+                // every other byte as itself.
+                let (constant, value_type, width) = match write.values.get(&index) {
+                    Some((constant, ty, width)) => ((*constant).clone(), ty.clone(), *width),
+                    None => (ConstValue::U8(*byte), writes.byte_type.clone(), 1),
+                };
                 let offset = i64::try_from(index).unwrap_or(i64::MAX);
                 let at = ptr_add(editor, preheader, base, offset)?;
-                let value = const_var(
-                    editor,
-                    preheader,
-                    ConstValue::U8(*byte),
-                    writes.byte_type.clone(),
-                )?;
+                let value = const_var(editor, preheader, constant, value_type.clone())?;
+                index = index.saturating_add(width);
                 let index = editor.insert_before_terminator(
                     preheader,
                     SsaInstruction::synthetic(SsaOp::StoreIndirect {
                         addr: at,
                         value,
-                        value_type: writes.byte_type.clone(),
+                        value_type,
                         access: AccessQualifiers::FLAT,
                     }),
                 )?;
@@ -1212,7 +1240,10 @@ fn apply_residual<T: Target>(
                     .and_then(|block| block.instructions().get(index))
                     .and_then(SsaInstruction::id)
                     .ok_or_else(|| Error::new("residual store without an identity"))?;
-                stores.push(store);
+                stores.push(ResidualStore {
+                    id: store,
+                    bytes: width,
+                });
             }
             runs.push(ResidualRun {
                 header: residual.header,
@@ -1394,7 +1425,7 @@ mod tests {
             context::AnalysisContext,
             execution::{
                 CallModel, ExecutionHost, FindingKind, LibraryModel, RealignedExtent,
-                StaticExecution,
+                StaticExecution, StringUnit,
             },
             image::{ImageData, ImageRead, ImageRegion, Mutability},
         },
@@ -1542,11 +1573,12 @@ mod tests {
         fn handler_kind(_: &()) -> HandlerKind {
             HandlerKind::Catch
         }
-        fn record_image_read(facts: &mut MockSummary, read: ImageRead<Self>) {
+        fn record_image_read(facts: &mut MockSummary, read: ImageRead<Self>) -> bool {
             facts.image_reads.push((read.address, read.len));
             if read.entered {
                 facts.entered_reads.push(read.address);
             }
+            true
         }
     }
 
@@ -2296,7 +2328,9 @@ mod tests {
         fn model(&self, method: &u32) -> Option<&dyn CallModel<FactfulTarget>> {
             match method {
                 17 => Some(&LibraryModel::Copy),
-                18 => Some(&LibraryModel::Length),
+                18 => Some(&LibraryModel::Length {
+                    unit: StringUnit::Byte,
+                }),
                 _ => None,
             }
         }
@@ -3699,17 +3733,7 @@ mod tests {
         assert_eq!(reads.len(), 2);
         plan.header = ssa.block_count();
         let before = format!("{ssa:?}");
-        assert!(
-            commit_static_facts(
-                &mut ssa,
-                Vec::new(),
-                vec![plan],
-                reads,
-                None,
-                SsaRollbackPolicy::OnFailure,
-            )
-            .is_err()
-        );
+        assert!(commit_static_facts(&mut ssa, Vec::new(), vec![plan], reads, None,).is_err());
         assert_eq!(format!("{ssa:?}"), before);
         assert!(ssa.facts().image_reads.is_empty());
         ssa.validate().unwrap_or_else(abort);
@@ -3925,6 +3949,33 @@ mod tests {
             assert_eq!(!facts.decoded_loops().is_empty(), decoded, "{framed}");
             let replaced = residualize_loops(&mut ssa, &facts).unwrap_or_else(abort);
             assert_eq!(replaced, usize::from(decoded), "{framed}");
+            if !decoded {
+                continue;
+            }
+            // The index the loop kept in its slot goes back as the one
+            // eight-byte value it ended at, the bytes it decoded as bytes;
+            // the store of its start before the loop stays.
+            let stored: Vec<(MockType, u64)> = ssa
+                .iter_instructions()
+                .filter_map(|(_, _, instruction)| match instruction.op() {
+                    SsaOp::StoreIndirect {
+                        value, value_type, ..
+                    } => Some((
+                        *value_type,
+                        ssa.get_var_constant(*value).and_then(ConstValue::as_u64)?,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                stored,
+                [
+                    (MockType::I64, 0),
+                    (MockType::U8, 0x0f ^ 0x5a),
+                    (MockType::U8, 0xf0 ^ 0x5a),
+                    (MockType::U64, 2)
+                ]
+            );
         }
     }
 
@@ -4804,10 +4855,9 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         assert!(!reads.is_empty());
         let mut unchecked = ssa.clone();
-        unchecked.edit(
-            SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| apply_residual(editor, &plan, &BTreeMap::new(), None, &mut Vec::new()),
-        )?;
+        unchecked.edit(SsaEditOptions::new(), |editor| {
+            apply_residual(editor, &plan, &BTreeMap::new(), None, &mut Vec::new())
+        })?;
         assert!(
             !SsaVerifier::new(&unchecked)
                 .verify(VerifyLevel::Full)
@@ -4815,17 +4865,7 @@ mod tests {
             "edit succeeds; verifier must reject its missing live-out"
         );
         let before = format!("{ssa:?}");
-        assert!(
-            commit_static_facts(
-                &mut ssa,
-                Vec::new(),
-                vec![plan],
-                reads,
-                None,
-                SsaRollbackPolicy::OnFailure,
-            )
-            .is_err()
-        );
+        assert!(commit_static_facts(&mut ssa, Vec::new(), vec![plan], reads, None,).is_err());
         assert_eq!(format!("{ssa:?}"), before);
         assert!(ssa.facts().image_reads.is_empty());
         assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());

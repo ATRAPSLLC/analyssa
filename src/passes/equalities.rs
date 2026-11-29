@@ -19,10 +19,11 @@
 //! definition dominates the later one's, so it is available wherever the
 //! later one is used.
 
+use std::cmp::Ordering;
+
 use crate::{
     Result,
     analysis::cfg::SsaCfg,
-    bitset::BitSet,
     graph::{NodeId, Predecessors, algorithms::compute_dominators},
     ir::{
         function::{SsaEditOptions, SsaFunction},
@@ -91,7 +92,7 @@ where
     /// # Returns
     ///
     /// `true` when at least one use was rewritten.
-    fn run(&self, ssa: &mut SsaFunction<T>, _env: &PassEnv<'_, T>) -> Result<bool> {
+    fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let cfg = SsaCfg::from_ssa(ssa);
         let dominators = compute_dominators(&cfg, NodeId::new(0));
         let constants = ssa.find_constants();
@@ -123,9 +124,9 @@ where
             let (second_block, second_at) = defined(second)?;
             if first_block == second_block {
                 return match first_at.cmp(&second_at) {
-                    std::cmp::Ordering::Less => Some((first, second)),
-                    std::cmp::Ordering::Greater => Some((second, first)),
-                    std::cmp::Ordering::Equal => None,
+                    Ordering::Less => Some((first, second)),
+                    Ordering::Greater => Some((second, first)),
+                    Ordering::Equal => None,
                 };
             }
             if dominators.dominates(NodeId::new(first_block), NodeId::new(second_block)) {
@@ -138,7 +139,7 @@ where
         };
         // Each later value, the earlier it is equal to, and the blocks past the
         // edge.
-        let mut rewrites: Vec<(SsaVarId, SsaVarId, BitSet)> = Vec::new();
+        let mut rewrites: Vec<(SsaVarId, SsaVarId, usize)> = Vec::new();
         for (block_idx, block) in ssa.blocks().iter().enumerate() {
             let Some(SsaOp::BranchCmp {
                 left,
@@ -174,26 +175,25 @@ where
             let Some((kept, replaced)) = earlier(*left, *right) else {
                 continue;
             };
-            let mut past = BitSet::new(ssa.block_count());
-            for other in 0..ssa.block_count() {
-                if dominators.dominates(NodeId::new(equal), NodeId::new(other)) {
-                    past.insert(other);
-                }
-            }
-            rewrites.push((replaced, kept, past));
+            rewrites.push((replaced, kept, equal));
         }
         if rewrites.is_empty() {
             return Ok(false);
         }
-        let mut rewritten = false;
-        let result = ssa.edit(SsaEditOptions::new(), |editor| {
-            for (replaced, kept, past) in &rewrites {
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+            let mut rewritten = false;
+            for (replaced, kept, equal) in &rewrites {
+                // Past the edge is what the edge's block dominates: asked of
+                // each use the rewrite reaches, where a set of every block
+                // per branch was the blocks times the branches.
+                let past =
+                    |block: usize| dominators.dominates(NodeId::new(*equal), NodeId::new(block));
                 let result = editor.replace_uses_within(*replaced, *kept, past, Some(&dominators));
                 rewritten |= result.replaced > 0;
             }
-            Ok(())
+            Ok(rewritten)
         });
-        Ok(rewritten && result.is_ok())
+        Ok(env.settle(outcome, "equal values propagated", false))
     }
 }
 

@@ -35,16 +35,16 @@ use crate::{
         cfg::SsaCfg,
         loops::{LoopForest, LoopInfo, detect_loops},
     },
-    events::EventKind,
     graph::{
         NodeId, Predecessors,
         algorithms::{DominatorTree, compute_dominators},
     },
     ir::{
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         ops::SsaOp,
         variable::SsaVarId,
     },
+    passes::declines::Declines,
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -68,13 +68,15 @@ struct Split {
 }
 
 impl Split {
-    /// The first split loop of `ssa`, where there is one.
-    fn find<T: Target>(ssa: &SsaFunction<T>) -> Option<Self> {
+    /// The first split loop of `ssa`, where there is one, past the headers
+    /// `declined` names.
+    fn find<T: Target>(ssa: &SsaFunction<T>, declined: &Declines<usize>) -> Option<Self> {
         let cfg = SsaCfg::from_ssa(ssa);
         let dominators = compute_dominators(&cfg, NodeId::new(0));
         let loops = detect_loops(&cfg, &dominators);
         loops
             .iter()
+            .filter(|first| !declined.contains(&first.header.index()))
             .find_map(|first| Self::of(ssa, &cfg, &dominators, &loops, first))
     }
 
@@ -264,39 +266,38 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if an edit session fails.
+    /// None: an edit the verifier refuses is undone and its loop passed over
+    /// (the pass's declines).
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let mut rejoined = false;
+        let mut declined = Declines::new();
         // Each rejoin leaves one loop fewer, so there are at most as many as
-        // blocks.
-        for _ in 0..ssa.block_count() {
-            let Some(split) = Split::find(ssa) else {
+        // blocks; between two, each loop is declined at most once.
+        let mut rejoins = ssa.block_count();
+        while rejoins > 0 {
+            let Some(split) = Split::find(ssa, &declined) else {
                 break;
             };
-            ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(SsaRollbackPolicy::OnFailure),
-                |editor| {
-                    editor.rejoin_split_loop(
-                        split.header,
-                        split.second,
-                        &split.entering,
-                        &split.first_latches,
-                        &split.second_latches,
-                        &split.continues,
-                    )?;
-                    editor.declare_repaired();
-                    Ok(())
-                },
-            )?;
-            env.record(EventKind::ControlFlowRestructured)
-                .location(split.header)
-                .message(format!(
-                    "rejoined: B{}'s loop, split at its test, goes on in B{}'s",
-                    split.second, split.header
-                ));
-            rejoined = true;
+            let outcome = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+                editor.rejoin_split_loop(
+                    split.header,
+                    split.second,
+                    &split.entering,
+                    &split.first_latches,
+                    &split.second_latches,
+                    &split.continues,
+                )?;
+                editor.declare_repaired();
+                Ok(())
+            });
+            let message = format!(
+                "rejoined: B{}'s loop, split at its test, goes on in B{}'s",
+                split.second, split.header
+            );
+            if declined.settle(env, outcome, Some(split.header), split.header, message) {
+                rejoined = true;
+                rejoins = rejoins.saturating_sub(1);
+            }
         }
         Ok(rejoined)
     }

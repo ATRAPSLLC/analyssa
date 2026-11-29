@@ -95,9 +95,15 @@ where
 /// and `p` is typically a definition the caller is about to delete. Resolved,
 /// both map to `r`, and no right-hand side is still a key.
 ///
-/// A key given twice resolves through the pair given last. A cycle, which no
-/// substitution walking toward earlier definitions produces, stops where it
-/// would revisit a key rather than looping.
+/// A key given twice resolves through the pair given last. Every key is
+/// walked once: the end each chain reaches is kept for every key on it, so the
+/// resolution costs a step per pair however long the chains are, where
+/// walking each key's chain afresh cost the square of the longest.
+///
+/// A cycle, which no substitution walking toward earlier definitions
+/// produces, has no end: a key on one is left out, as a substitution of it
+/// would only move its value round the cycle, and a key whose chain enters
+/// one resolves to the key it enters at.
 ///
 /// # Arguments
 ///
@@ -105,16 +111,61 @@ where
 ///
 /// # Returns
 ///
-/// Each `old` with the end of its chain.
+/// Each `old` not on a cycle with the end of its chain.
 #[must_use]
 pub fn resolve_chains<K>(pairs: &[(K, K)]) -> BTreeMap<K, K>
 where
     K: Copy + Ord,
 {
+    /// How far the resolution has come with a key.
+    enum Walked<K> {
+        /// On the walk being made, at this position of it.
+        Open(usize),
+        /// Its chain ends at this, not on a cycle.
+        Ends(K),
+        /// It lies on a cycle.
+        Cycle,
+    }
     let direct: BTreeMap<K, K> = pairs.iter().copied().collect();
-    direct
-        .iter()
-        .map(|(from, to)| (*from, resolve_chain(&direct, *to)))
+    let mut walked: BTreeMap<K, Walked<K>> = BTreeMap::new();
+    let mut path: Vec<K> = Vec::new();
+    for &start in direct.keys() {
+        if walked.contains_key(&start) {
+            continue;
+        }
+        path.clear();
+        let mut at = start;
+        // Where the keys on the walk end, and from which position on the walk
+        // they lie on a cycle instead.
+        let (end, cycle_from) = loop {
+            match walked.get(&at) {
+                Some(Walked::Ends(end)) => break (*end, path.len()),
+                Some(Walked::Cycle) => break (at, path.len()),
+                Some(Walked::Open(position)) => break (at, *position),
+                None => {}
+            }
+            let Some(&next) = direct.get(&at) else {
+                break (at, path.len());
+            };
+            walked.insert(at, Walked::Open(path.len()));
+            path.push(at);
+            at = next;
+        };
+        for (position, key) in path.iter().enumerate() {
+            let state = if position < cycle_from {
+                Walked::Ends(end)
+            } else {
+                Walked::Cycle
+            };
+            walked.insert(*key, state);
+        }
+    }
+    walked
+        .into_iter()
+        .filter_map(|(key, state)| match state {
+            Walked::Ends(end) => Some((key, end)),
+            Walked::Open(_) | Walked::Cycle => None,
+        })
         .collect()
 }
 
@@ -221,6 +272,25 @@ mod tests {
             resolved.values().all(|value| !resolved.contains_key(value)),
             "no resolved value is itself still a key: {resolved:?}"
         );
+    }
+
+    #[test]
+    fn resolve_chains_leaves_a_cycle_out_and_sends_its_tails_to_its_entry() {
+        // 1 -> 2 -> 1 is a cycle; 3 -> 1 enters it at 1; 4 -> 5 ends at 5;
+        // 6 -> 6 is a cycle of one.
+        let resolved = resolve_chains(&[(1, 2), (2, 1), (3, 1), (4, 5), (6, 6)]);
+        assert_eq!(resolved, BTreeMap::from([(3, 1), (4, 5)]));
+    }
+
+    /// **A long chain resolves in one walk.** A hundred thousand pairs, each
+    /// key's chain the whole rest of the list, all end at the last value; a
+    /// walk of each key's chain afresh is the square of that.
+    #[test]
+    fn resolve_chains_resolves_a_long_chain_once() {
+        let pairs: Vec<(u32, u32)> = (0..100_000).map(|key| (key, key + 1)).collect();
+        let resolved = resolve_chains(&pairs);
+        assert_eq!(resolved.len(), 100_000);
+        assert!(resolved.values().all(|end| *end == 100_000));
     }
 
     #[test]

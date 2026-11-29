@@ -262,7 +262,7 @@ pub fn kept_mask<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidat
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(operand) = Reader::new(ssa, constants).redundant_mask(op) {
+    if let Some(operand) = Reader::new(ssa, constants, site.allowance).redundant_mask(op) {
         return Some(site.candidate(
             dest,
             Simplification::Copy(operand),
@@ -279,7 +279,7 @@ pub fn field_read_back<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(rewrite) = Reader::new(ssa, constants).demanded_field(op) {
+    if let Some(rewrite) = Reader::new(ssa, constants, site.allowance).demanded_field(op) {
         return Some(site.candidate(
             dest,
             Simplification::Rewrite(Box::new(rewrite)),
@@ -297,7 +297,7 @@ pub fn bits_moved_back<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(rewrite) = Reader::new(ssa, constants).copied_value(op) {
+    if let Some(rewrite) = Reader::new(ssa, constants, site.allowance).copied_value(op) {
         return Some(site.candidate(
             dest,
             match rewrite {
@@ -316,7 +316,7 @@ pub fn bits_moved_back<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
 pub fn select_choice<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
     let Site { ssa, op, .. } = *site;
     let dest = site.dest?;
-    if let Some(fold) = select::fold(ssa, op) {
+    if let Some(fold) = select::fold(ssa, op, site.allowance) {
         return Some(site.candidate(
             dest,
             match fold {
@@ -333,8 +333,10 @@ pub fn select_choice<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCand
 /// its width's bits: `(v == 0 ? W : (W - 1) - bsr(v)) >> log2(W)`, a lifted
 /// `clz` shifted by `lsr #5` at 32 bits, is `zext(v == 0)`.
 ///
-/// Exact: the count is `W` only for zero and at most `W - 1` otherwise, so the
-/// shift leaves one for zero and nothing for any other value. The shape is the
+/// Exact where the tested value is `W` bits wide: the count is `W` only for
+/// zero and at most `W - 1` otherwise, so the shift leaves one for zero and
+/// nothing for any other value. A wider value's scan can pass `W - 1`, and
+/// `(W - 1) - bsr(v)` then wraps to a count the shift does not clear. The shape is the
 /// lift's own, a [`SsaOp::Select`] on [`SsaOp::Ceq`] against zero between `W`
 /// and `W - 1` less [`SsaOp::BitScanReverse`] of the same value.
 fn zero_test_of<T: Target>(
@@ -393,7 +395,7 @@ fn zero_test_of<T: Target>(
         (Some(0), _) => right,
         _ => return None,
     };
-    if tested != src {
+    if tested != src || ssa.bit_width(*src) != u32::try_from(width).ok() {
         return None;
     }
     Some(SsaOp::IntConv {

@@ -504,7 +504,7 @@ fn remove_dead_phis_and_definitions<T>(
         phis_by_block.entry(block_idx).or_default().push(phi_idx);
     }
 
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for (block_idx, mut indices) in instructions_by_block {
             indices.sort_by(|a, b| b.cmp(a));
             for instr_idx in indices {
@@ -542,6 +542,7 @@ fn remove_dead_phis_and_definitions<T>(
         }
         Ok(())
     });
+    env.settle(outcome, "removing dead definitions", ());
 }
 
 /// Gives each phi operand whose value is undefined ([`SsaOp::defines_undefined`])
@@ -612,23 +613,16 @@ where
     if fills.is_empty() {
         return 0;
     }
-    let mut filled = 0usize;
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for &(block_idx, phi_idx, edge, value) in &fills {
             editor.set_phi_operand(block_idx, phi_idx, edge, value)?;
-            filled = filled.saturating_add(1);
+            env.record(EventKind::PhiSimplified)
+                .location(block_idx)
+                .message(format!("undefined operand from B{edge} given {value}"));
         }
-        Ok(())
+        Ok(fills.len())
     });
-    if result.is_err() {
-        return 0;
-    }
-    for &(block_idx, _, edge, value) in &fills {
-        env.record(EventKind::PhiSimplified)
-            .location(block_idx)
-            .message(format!("undefined operand from B{edge} given {value}"));
-    }
-    filled
+    env.settle(outcome, "filling undefined phi operands", 0)
 }
 
 /// Replace or remove trivial phi nodes.
@@ -658,8 +652,6 @@ fn simplify_trivial_phis<T>(
 where
     T: Target,
 {
-    let mut simplified: usize = 0;
-
     // A replacement can be the result of another phi this batch removes: a
     // phi trivial to a phi that is trivial in turn. Each is followed through
     // the batch to the value the chain ends at, so no use is rewritten to a
@@ -699,7 +691,8 @@ where
             .push((phi_idx, replacement));
     }
 
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut simplified = 0usize;
         for (block_idx, mut phis) in by_block {
             phis.sort_by_key(|p| Reverse(p.0));
             for (phi_idx, replacement) in phis {
@@ -721,10 +714,9 @@ where
                 }
             }
         }
-        Ok(())
+        Ok(simplified)
     });
-
-    simplified
+    env.settle(outcome, "simplifying trivial phis", 0)
 }
 
 /// Clear the contents of every block not in the reachable set.
@@ -752,13 +744,10 @@ fn clear_unreachable_blocks<T>(
 where
     T: Target,
 {
-    let mut cleared: Vec<usize> = Vec::new();
-    // A failure is recorded on the function for the pass's runner (see
-    // `SsaFunction::take_edit_failure`).
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
-        cleared = editor.clear_unreached_blocks(reachable);
-        Ok(())
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        Ok(editor.clear_unreached_blocks(reachable))
     });
+    let cleared = env.settle(outcome, "clearing unreachable blocks", Vec::new());
     for &block_idx in &cleared {
         env.record(EventKind::BlockRemoved)
             .location(block_idx)
@@ -808,15 +797,16 @@ where
         return 0;
     }
 
-    let mut removed = 0usize;
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut removed = 0usize;
         for (block_idx, instr_idx) in &nops {
             if editor.nop_instruction(*block_idx, *instr_idx).is_ok() {
                 removed = removed.saturating_add(1);
             }
         }
-        Ok(())
+        Ok(removed)
     });
+    let removed = env.settle(outcome, "removing nops", 0);
 
     if removed > 0 {
         let mut per_block: BTreeMap<usize, usize> = BTreeMap::new();
@@ -889,7 +879,7 @@ where
     /// `true` if anything was removed.
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let mut changed = false;
-        let mut rounds = env.context().budget().rounds(Budget::DeadCodeRounds);
+        let mut rounds = env.context().rounds(Budget::DeadCodeRounds);
         while rounds.next_round() {
             if self.run_iteration(ssa, env) == 0 {
                 rounds.settle();
@@ -950,11 +940,10 @@ impl DeadCodeEliminationPass {
         total_changes = total_changes.saturating_add(remove_nop_instructions(ssa, &reachable, env));
 
         // Step 4: prune phi operands from unreachable predecessors.
-        let mut pruned = 0usize;
-        let _ = ssa.edit(SsaEditOptions::new(), |editor| {
-            pruned = editor.prune_phi_operands(&reachable);
-            Ok(())
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+            Ok(editor.prune_phi_operands(&reachable))
         });
+        let pruned = env.settle(outcome, "pruning unreachable phi operands", 0);
         total_changes = total_changes.saturating_add(pruned);
         let reachable_set: BTreeSet<usize> = reachable.iter().collect();
 

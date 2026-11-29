@@ -66,7 +66,7 @@ use crate::{
         algorithms::{DominatorTree, compute_dominators},
     },
     ir::{
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         ops::{BinaryOpKind, OperandRole, SsaOp, UnaryOpKind},
         phi::PhiEdge,
         value::ConstValue,
@@ -194,6 +194,10 @@ impl<T: Target> ValueKey<T> {
         Some((Self::Generic(Box::new(normalized)), dest))
     }
 }
+
+/// What makes two phis of one block one value: what each edge brings them, and
+/// the type of their result ([`GlobalValueNumberingPass`]).
+type PhiKey<T> = (Vec<(usize, PhiEdge, SsaVarId)>, Option<<T as Target>::Type>);
 
 /// Sentinel SSA id substituted for an operation's definition when building a
 /// [`ValueKey::Generic`] key, so the destination name does not distinguish two
@@ -371,9 +375,8 @@ where
     /// against a single dominator tree built once for the batch, and nops out an
     /// instruction only once *every* definition it makes is dead - a flag-producing
     /// `Add` keys on its result alone, so its live `flags` definition must be
-    /// checked before removal. The rollback policy is build-dependent: debug
-    /// verifies and rolls back on failure, release runs under
-    /// [`SsaRollbackPolicy::Never`], which shapes what a failed edit reports.
+    /// checked before removal. The edit is verified and, refused, undone, so a
+    /// refused batch changes nothing and is recorded declined.
     ///
     /// # Arguments
     ///
@@ -383,13 +386,20 @@ where
     ///
     /// # Returns
     ///
-    /// The number of uses replaced. On a failed edit under
-    /// [`SsaRollbackPolicy::Never`], returns at least one so the pass-group
-    /// transaction verifies and rolls back the possibly-damaged function rather
-    /// than trusting an "unchanged" report; under debug rollback it returns zero,
-    /// since the function was restored.
+    /// Whether any use was replaced: none where the edit was refused, since
+    /// the function was restored.
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
-        let mut value_map: FxHashMap<ValueKey<T>, SsaVarId> = FxHashMap::default();
+        // A value is its operation over its operands *and* the type its result
+        // is declared to have, as a constant is its value and type (`firsts`
+        // below). Forwarding is refused across incompatible types, so a leader
+        // of another type leads nothing: a pointer `a + b` keyed as the integer
+        // `a + b` would leave the next integer `a + b` unmatched to the first.
+        let mut value_map: FxHashMap<(ValueKey<T>, Option<T::Type>), SsaVarId> =
+            FxHashMap::default();
+        let declared = |var: SsaVarId| {
+            ssa.variable(var)
+                .map(|variable| variable.var_type().clone())
+        };
         let mut redundant: Vec<(SsaVarId, SsaVarId, usize, usize)> = Vec::new();
         // Each phi redundant with an earlier phi of its block, with that phi.
         let mut redundant_phis: Vec<(SsaVarId, SsaVarId)> = Vec::new();
@@ -436,8 +446,7 @@ where
         // readers move to the first, and the phi left with none goes with the
         // dead code; its own readers below key as reading the first.
         for block in ssa.blocks() {
-            let mut joined: FxHashMap<Vec<(usize, PhiEdge, SsaVarId)>, SsaVarId> =
-                FxHashMap::default();
+            let mut joined: FxHashMap<PhiKey<T>, SsaVarId> = FxHashMap::default();
             for phi in block.phi_nodes() {
                 let mut operands: Vec<(usize, PhiEdge, SsaVarId)> = phi
                     .operands()
@@ -452,13 +461,14 @@ where
                     })
                     .collect();
                 operands.sort_unstable_by_key(|(predecessor, _, value)| (*predecessor, *value));
-                match joined.get(&operands).copied() {
+                let key = (operands, declared(phi.result()));
+                match joined.get(&key).copied() {
                     Some(first) => {
                         leaders.insert(phi.result(), first);
                         redundant_phis.push((phi.result(), first));
                     }
                     None => {
-                        joined.insert(operands, phi.result());
+                        joined.insert(key, phi.result());
                     }
                 }
             }
@@ -492,6 +502,7 @@ where
                     if matches!(key, ValueKey::LoadArg(index) if written_args.contains(&index)) {
                         continue;
                     }
+                    let key = (key, declared(dest));
                     match value_map.get(&key).copied() {
                         Some(original)
                             if leader_dominates(ssa, &dominators, original, block_idx) =>
@@ -511,88 +522,83 @@ where
             }
         }
 
+        // Nothing redundant is nothing to rewrite: no session, whose
+        // verification of the function as it stands no change of this pass
+        // asks for.
+        if redundant.is_empty() && redundant_phis.is_empty() {
+            return Ok(false);
+        }
         let mut total_replaced: usize = 0;
         let mut removals: Vec<(usize, usize)> = Vec::new();
-        let rollback = SsaRollbackPolicy::OnFailure;
-        let edit_result = ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(rollback),
-            |editor| {
-                // One dominator tree for the whole batch, the one the scan built.
-                // Replacing uses never rewrites a terminator, so it stays valid
-                // across every forward below; the per-site check consults it only
-                // for cross-block uses (same-block uses fall back to instruction
-                // ordering). `replace_uses_checked` would rebuild the CFG and the
-                // tree, and rescan every block, once per redundant pair.
-                let forwarded = redundant_phis.iter().copied().chain(
-                    redundant
-                        .iter()
-                        .map(|(var, original, ..)| (*var, *original)),
+        let edit_result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+            // One dominator tree for the whole batch, the one the scan built.
+            // Replacing uses never rewrites a terminator, so it stays valid
+            // across every forward below; the per-site check consults it only
+            // for cross-block uses (same-block uses fall back to instruction
+            // ordering). `replace_uses_checked` would rebuild the CFG and the
+            // tree, and rescan every block, once per redundant pair.
+            let forwarded = redundant_phis.iter().copied().chain(
+                redundant
+                    .iter()
+                    .map(|(var, original, ..)| (*var, *original)),
+            );
+            for (redundant_var, original_var) in forwarded {
+                let (redundant_var, original_var) = (&redundant_var, &original_var);
+                let result = editor.replace_uses_checked_with(
+                    *redundant_var,
+                    *original_var,
+                    Some(&dominators),
+                    Substitution::Gvn,
                 );
-                for (redundant_var, original_var) in forwarded {
-                    let (redundant_var, original_var) = (&redundant_var, &original_var);
-                    let result = editor.replace_uses_checked_with(
-                        *redundant_var,
-                        *original_var,
-                        Some(&dominators),
-                        Substitution::Gvn,
-                    );
-                    if result.replaced > 0 {
-                        env.record(EventKind::ConstantFolded).message(format!(
-                            "GVN: {redundant_var} → {original_var} ({} uses)",
-                            result.replaced
-                        ));
-                        total_replaced = total_replaced.saturating_add(result.replaced);
-                    }
+                if result.replaced > 0 {
+                    env.record(EventKind::ConstantFolded).message(format!(
+                        "GVN: {redundant_var} → {original_var} ({} uses)",
+                        result.replaced
+                    ));
+                    total_replaced = total_replaced.saturating_add(result.replaced);
                 }
+            }
 
-                // Decide removals in a single pass over the post-replacement
-                // function. Rescanning per redundant variable would be
-                // O(redundant * instructions).
-                let used = collect_used_vars(editor.function());
-                // A redundant value that is a version of a slot the function reads
-                // as storage is also a write a later read through the slot sees:
-                // its value is forwarded, but the write stays.
-                let slots = editor.function().storage_slots();
-                for (_redundant_var, _original_var, block_idx, instr_idx) in &redundant {
-                    // Check *every* definition, not just the primary result. A
-                    // flag-producing `Add` defines both `dest` and `flags`, and
-                    // `BinaryOpInfo::value_key()` does not include `flags`, so two
-                    // adds that differ only in their flags destination key
-                    // identically. Forwarding the redundant `dest` is still sound -
-                    // the arithmetic result is the same function of the same
-                    // operands - but the instruction may only be removed once every
-                    // definition it makes is dead. Removing it on the strength of a
-                    // dead `dest` alone leaves a live `flags` use dangling.
-                    let all_defs_dead = editor
-                        .function()
-                        .block(*block_idx)
-                        .and_then(|block| block.instruction(*instr_idx))
-                        .is_some_and(|instr| {
-                            instr.op().defs().all(|def| !used.contains(def))
-                                && !slots.written_by(editor.function(), instr.op())
-                        });
-                    if all_defs_dead {
-                        removals.push((*block_idx, *instr_idx));
-                    }
+            // Decide removals in a single pass over the post-replacement
+            // function. Rescanning per redundant variable would be
+            // O(redundant * instructions).
+            let used = collect_used_vars(editor.function());
+            // A redundant value that is a version of a slot the function reads
+            // as storage is also a write a later read through the slot sees:
+            // its value is forwarded, but the write stays.
+            let slots = editor.function().storage_slots();
+            for (_redundant_var, _original_var, block_idx, instr_idx) in &redundant {
+                // Check *every* definition, not just the primary result. A
+                // flag-producing `Add` defines both `dest` and `flags`, and
+                // `BinaryOpInfo::value_key()` does not include `flags`, so two
+                // adds that differ only in their flags destination key
+                // identically. Forwarding the redundant `dest` is still sound -
+                // the arithmetic result is the same function of the same
+                // operands - but the instruction may only be removed once every
+                // definition it makes is dead. Removing it on the strength of a
+                // dead `dest` alone leaves a live `flags` use dangling.
+                let all_defs_dead = editor
+                    .function()
+                    .block(*block_idx)
+                    .and_then(|block| block.instruction(*instr_idx))
+                    .is_some_and(|instr| {
+                        instr.op().defs().all(|def| !used.contains(def))
+                            && !slots.written_by(editor.function(), instr.op())
+                    });
+                if all_defs_dead {
+                    removals.push((*block_idx, *instr_idx));
                 }
+            }
 
-                for (block_idx, instr_idx) in &removals {
-                    editor.nop_instruction(*block_idx, *instr_idx)?;
-                }
-                Ok(())
-            },
-        );
+            for (block_idx, instr_idx) in &removals {
+                editor.nop_instruction(*block_idx, *instr_idx)?;
+            }
+            Ok(())
+        });
 
-        if edit_result.is_err() {
-            // The rollback policy differs by build: debug restores the function, so
-            // nothing changed and "unchanged" is the truth. Release runs under
-            // `SsaRollbackPolicy::Never`, where the edits stay applied - reporting
-            // no change there would make the pass-group transaction skip both
-            // verification and rollback, keeping damaged IR and keeping it
-            // unchecked. Report the change so the transaction handles it.
-            return Ok(!matches!(rollback, SsaRollbackPolicy::OnFailure));
+        if let Err(error) = edit_result {
+            env.declined("value numbering", &error);
+            return Ok(false);
         }
         Ok(total_replaced > 0)
     }
@@ -619,6 +625,59 @@ mod tests {
             run_mock_pass_repaired_boundary,
         },
     };
+
+    /// **A value leads only values of its own type.** `a + b` typed a pointer
+    /// (a `lea`), then `a + b` typed an integer twice: the pointer cannot stand
+    /// for an integer (forwarding is refused by type), so it must not be the
+    /// integers' leader either, or the second integer, forwarded to it and
+    /// refused, is never found to be the first. The two integers are one value
+    /// and the pointer another: two sums remain. Typed alike, the three are one.
+    #[test]
+    fn a_value_leads_only_values_of_its_own_type() {
+        let run = |first_type: MockType| {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(2, 0);
+            let arg = |ssa: &mut SsaFunction<MockTarget>, index: u16| {
+                ssa.create_variable(
+                    VariableOrigin::Argument(index),
+                    0,
+                    DefSite::entry(),
+                    MockType::I64,
+                )
+            };
+            let (a, b) = (arg(&mut ssa, 0), arg(&mut ssa, 1));
+            let sums: Vec<SsaVarId> = [first_type, MockType::I64, MockType::I64]
+                .into_iter()
+                .enumerate()
+                .map(|(at, ty)| {
+                    ssa.create_variable(VariableOrigin::Phi, 0, DefSite::instruction(0, at), ty)
+                })
+                .collect();
+            let mut block = SsaBlock::new(0);
+            for dest in &sums {
+                block.add_instruction(SsaInstruction::synthetic(SsaOp::Add {
+                    dest: *dest,
+                    left: a,
+                    right: b,
+                    flags: None,
+                }));
+            }
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::returns_with(
+                None,
+                sums.clone(),
+            )));
+            ssa.add_block(block);
+            ssa.recompute_uses();
+            let method = 0u32;
+            let log = EventLog::new();
+            let env = PassEnv::new(&method, &log, AnalysisContext::new(MACHINE));
+            let _ = GlobalValueNumberingPass.run(&mut ssa, &env);
+            ssa.iter_instructions()
+                .filter(|(_, _, instr)| matches!(instr.op(), SsaOp::Add { .. }))
+                .count()
+        };
+        assert_eq!(run(MockType::Ptr), 2, "the pointer, and one integer");
+        assert_eq!(run(MockType::I64), 1, "three integers alike are one");
+    }
 
     /// Runs the function from its entry and returns the value it returns.
     fn returned(ssa: &SsaFunction<MockTarget>) -> Option<ConstValue<MockTarget>> {
@@ -1118,7 +1177,7 @@ mod tests {
         };
         let from_two = ssa
             .block(3)
-            .and_then(|block| block.phi_nodes().iter().find(|phi| phi.result() == added))
+            .and_then(|block| block.find_phi_defining(added))
             .and_then(|phi| phi.operand_from(2))
             .map(PhiOperand::value);
         assert_eq!(from_two, Some(z), "{ssa:?}");
@@ -1684,9 +1743,10 @@ mod tests {
         let a = SsaVarId::from_index(0);
         let b = SsaVarId::from_index(1);
         let c = SsaVarId::from_index(2);
+        // Each value is defined at the instruction its index names.
         let expr1 = SsaVarId::from_index(3);
-        let expr2 = SsaVarId::from_index(4);
-        let result1 = SsaVarId::from_index(5);
+        let result1 = SsaVarId::from_index(4);
+        let expr2 = SsaVarId::from_index(5);
         let result2 = SsaVarId::from_index(6);
 
         let mut block = SsaBlock::new(0);

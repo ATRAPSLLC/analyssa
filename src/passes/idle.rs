@@ -153,11 +153,7 @@ fn ends<T: Target>(
     let reaches = |stepped: SsaVarId, bound: SsaVarId| -> Option<bool> {
         // The compared value is the header phi `cursor` displaced by `shown`.
         let (cursor, shown) = measured(stepped)?;
-        let phi = ssa
-            .block(header)?
-            .phi_nodes()
-            .iter()
-            .find(|phi| phi.result() == cursor)?;
+        let phi = ssa.block(header)?.find_phi_defining(cursor)?;
         let mut start = None;
         let mut step = None;
         for operand in phi.operands() {
@@ -273,15 +269,13 @@ where
         if folds.is_empty() {
             return Ok(false);
         }
-        let mut left = false;
-        let result = ssa.edit(SsaEditOptions::new(), |editor| {
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
             for (exiting, exit) in &folds {
                 editor.fold_terminator_pruning_phis(*exiting, SsaOp::Jump { target: *exit })?;
-                left = true;
             }
-            Ok(())
+            Ok(true)
         });
-        Ok(left && result.is_ok())
+        Ok(env.settle(outcome, "leaving idle loops", false))
     }
 }
 

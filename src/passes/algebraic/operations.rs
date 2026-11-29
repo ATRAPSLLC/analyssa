@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     analysis::{
-        algebraic::executing_nothing, bits::Reader, consts::OperandLayout,
+        algebraic::executing_nothing, bits::Reader, budget::Allowance, consts::OperandLayout,
         convert::narrow_extended_comparison, doubleword::Doubleword,
     },
     ir::{
@@ -175,8 +175,8 @@ pub fn store_pair<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandida
         ..
     } = *site;
     if let SsaOp::StoreIndirect { value, .. } = op
-        && let Some(pair) =
-            Doubleword::new(ssa, constants, machine).store_pair(block_idx, instr_idx)
+        && let Some(pair) = Doubleword::new(ssa, constants, machine, site.allowance)
+            .store_pair(block_idx, instr_idx)
     {
         return Some(site.candidate(
             *value,
@@ -220,7 +220,7 @@ pub fn never_empty<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandid
     let Site {
         ssa, op, constants, ..
     } = *site;
-    if let Some(nonempty) = nonempty_run(ssa, op, constants) {
+    if let Some(nonempty) = nonempty_run(ssa, op, constants, site.allowance) {
         return Some(site.candidate(
             op.dest()?,
             Simplification::Rewrite(Box::new(nonempty)),
@@ -242,13 +242,14 @@ fn nonempty_run<T: Target>(
     ssa: &SsaFunction<T>,
     op: &SsaOp<T>,
     constants: &BTreeMap<SsaVarId, ConstValue<T>>,
+    allowance: &Allowance,
 ) -> Option<SsaOp<T>> {
     let never_zero = |count: SsaVarId| {
         constants
             .get(&count)
             .and_then(ConstValue::as_u64_bits)
             .is_some_and(|bits| bits != 0)
-            || Reader::new(ssa, constants)
+            || Reader::new(ssa, constants, allowance)
                 .known_bits(count)
                 .is_some_and(|known| known.never_zero())
     };

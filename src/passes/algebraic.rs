@@ -16,7 +16,7 @@
 //!    wins. An op with a second definition is considered only when that
 //!    definition is a flags output nothing reads, since every replacement
 //!    either has no flags output or sets its flags differently.
-//!    1. **Constant folding** ([`Machine::evaluate`]): every value operand is
+//!    1. **Constant folding** ([`Machine::evaluate`](crate::analysis::consts::Machine::evaluate)): every value operand is
 //!       a known constant, so the op is a literal. A computation over lanes
 //!       whose restart is at or beyond its length executes no element, so
 //!       each of its results is what it leaves ([`executing_nothing`](crate::analysis::algebraic::executing_nothing)).
@@ -82,13 +82,16 @@ mod site;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use self::{apply::apply_simplifications, site::Site};
+use self::{
+    apply::apply_simplifications,
+    site::{Scan, Site},
+};
 use crate::{
     Error, Result,
     analysis::{
         address::AddressWalk,
+        budget::Allowance,
         cfg::SsaCfg,
-        consts::Machine,
         convert::{NarrowPhiOperand, NarrowValue, Readers, narrowable_phis},
         distribute::Factoring,
         doubleword::{DoublewordFold, Regrouping, StorePair, WideLoad},
@@ -204,8 +207,8 @@ where
     }
     // Every edge carries the place itself: the phi is then the trivial one
     // the phi passes collapse, by their own checks of what may read it.
-    let mut rewritten = false;
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut rewritten = false;
         for (block_idx, phi_idx, place, other) in joined {
             for predecessor in other {
                 if editor.set_phi_operand(block_idx, phi_idx, predecessor, place)? {
@@ -216,9 +219,9 @@ where
                 .location(block_idx)
                 .message("a phi of one place is that place".to_string());
         }
-        Ok(())
+        Ok(rewritten)
     });
-    rewritten && result.is_ok()
+    env.settle(outcome, "joining phis of one place", false)
 }
 
 /// Rewrites every web of phis joining one reshape of values as that reshape
@@ -238,21 +241,25 @@ where
 ///
 /// # Returns
 ///
-/// `true` if any web was rewritten, or the edit failed, leaving the function
-/// to be cleaned; else `false`.
+/// `true` if any web was rewritten; an edit the verifier refuses is undone,
+/// recorded declined, and substitutes nothing.
 fn unreshape_phis<T>(ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> bool
 where
     T: Target,
 {
     let readers = Readers::of(ssa);
-    let webs = ReshapedPhis::of(ssa, &readers);
+    let allowance = Allowance::new(*env.context().budget());
+    let webs = ReshapedPhis::of(ssa, &readers, &allowance);
+    for exhaustion in allowance.exhausted() {
+        env.exhausted(exhaustion);
+    }
     if webs.is_empty() {
         return false;
     }
     let sources = ReshapedPhis::released(&webs, &readers);
     // Each phi's result and the source phi standing for it.
     let mut unreshaped: Vec<(SsaVarId, SsaVarId)> = Vec::new();
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for web in webs {
             let mut source_phis = BTreeMap::new();
             for phi in &web.phis {
@@ -293,12 +300,7 @@ where
                 let index = editor
                     .function()
                     .block(phi.block)
-                    .and_then(|block| {
-                        block
-                            .phi_nodes()
-                            .iter()
-                            .position(|node| node.result() == phi.result)
-                    })
+                    .and_then(|block| block.phi_position(phi.result))
                     .ok_or_else(|| Error::new("a web phi is missing from its block"))?;
                 editor.remove_phi(phi.block, index)?;
                 editor.add_phi(phi.block, node)?;
@@ -331,8 +333,10 @@ where
         }
         Ok(())
     });
-    // A failed edit leaves the function mutated; see `apply_simplifications`.
-    let _ = result;
+    if let Err(error) = result {
+        env.declined("unreshaping phis", &error);
+        return false;
+    }
     // The source phi holds what the phi held, in the register the joined
     // values are in, and a reshape it no longer joins holds its source.
     for (reshaped, source) in unreshaped.into_iter().chain(sources) {
@@ -362,8 +366,8 @@ where
 ///
 /// # Returns
 ///
-/// `true` if any phi was narrowed, or the edit failed, leaving the function
-/// to be cleaned; else `false`.
+/// `true` if any phi was narrowed; an edit the verifier refuses is undone,
+/// recorded declined, and substitutes nothing.
 pub fn narrow_phis<T>(
     ssa: &mut SsaFunction<T>,
     env: &PassEnv<'_, T>,
@@ -384,12 +388,10 @@ where
     let mut sources: Vec<(SsaVarId, SsaVarId)> = Vec::new();
     let mut planned = Vec::with_capacity(plans.len());
     for plan in plans {
-        let Some(phi) = ssa.block(plan.block).and_then(|block| {
-            block
-                .phi_nodes()
-                .iter()
-                .find(|phi| phi.result() == plan.result)
-        }) else {
+        let Some(phi) = ssa
+            .block(plan.block)
+            .and_then(|block| block.find_phi_defining(plan.result))
+        else {
             continue;
         };
         for (operand, (_, narrow)) in phi.operands().iter().zip(&plan.operands) {
@@ -410,7 +412,7 @@ where
     }
     // Each wide phi's result and the narrow phi standing for it.
     let mut narrowed: Vec<(SsaVarId, SsaVarId)> = Vec::new();
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         // Every narrow phi first, as the phis of a web join each other's.
         let mut narrow_of: BTreeMap<SsaVarId, SsaVarId> = BTreeMap::new();
         for (_, _, plan) in &planned {
@@ -477,12 +479,7 @@ where
             let index = editor
                 .function()
                 .block(block_idx)
-                .and_then(|block| {
-                    block
-                        .phi_nodes()
-                        .iter()
-                        .position(|phi| phi.result() == wide)
-                })
+                .and_then(|block| block.phi_position(wide))
                 .ok_or_else(|| Error::new("a narrowed phi is missing from its block"))?;
             editor.remove_phi(block_idx, index)?;
             editor.add_phi(block_idx, node)?;
@@ -529,8 +526,10 @@ where
         }
         Ok(())
     });
-    // A failed edit leaves the function mutated; see `apply_simplifications`.
-    let _ = result;
+    if let Err(error) = result {
+        env.declined("narrowing phis", &error);
+        return false;
+    }
     // The narrow phi holds what the wide one held, at its width: the
     // registers the joined values are in, which the wide phi's extension no
     // longer is once its readers read the narrow phi.
@@ -697,9 +696,9 @@ struct SimplificationCandidate<T: Target> {
 /// * `constants` - Constant-valued variables from [`SsaFunction::find_constants`],
 ///   consulted by the identity and constant-fold checks, and extended with
 ///   each constant a candidate folds to.
-/// * `uses` - Use counts from [`SsaFunction::count_uses`], for the dead-flags
-///   checks.
-/// * `ptr_size` - Target pointer width, used when folding pointer-typed operands.
+/// * `scan` - What every site shares: the use counts from
+///   [`SsaFunction::count_uses`], for the dead-flags checks, the target, and
+///   the work each rule may do, where what it was refused is kept.
 ///
 /// # Returns
 ///
@@ -707,8 +706,7 @@ struct SimplificationCandidate<T: Target> {
 fn find_candidates<T: Target>(
     ssa: &SsaFunction<T>,
     constants: &mut BTreeMap<SsaVarId, ConstValue<T>>,
-    uses: &BTreeMap<SsaVarId, usize>,
-    machine: Machine,
+    scan: &Scan<'_>,
 ) -> Vec<SimplificationCandidate<T>> {
     let mut candidates = Vec::new();
     // The stores a store pair takes, by block and position: a store is one
@@ -718,7 +716,7 @@ fn find_candidates<T: Target>(
     for (block_idx, instr_idx, instr) in ssa.iter_instructions() {
         let op = instr.op();
         if let Some(candidate) =
-            Site::new(ssa, op, block_idx, instr_idx, constants, uses, machine).simplification()
+            Site::new(ssa, op, block_idx, instr_idx, constants, scan).simplification()
         {
             if let Simplification::StorePair(pair) = &candidate.simplification {
                 if paired.contains(&(block_idx, pair.first)) {
@@ -812,7 +810,11 @@ where
         // collected before any edit. Counting per operation would make the scan
         // quadratic in the function's size.
         let uses = ssa.count_uses();
-        let candidates = find_candidates(ssa, &mut constants, &uses, machine);
+        let scan = Scan::new(&uses, machine, *env.context().budget());
+        let candidates = find_candidates(ssa, &mut constants, &scan);
+        for exhaustion in scan.allowance.exhausted() {
+            env.exhausted(exhaustion);
+        }
         let simplified = apply_simplifications(ssa, candidates, env);
         let narrowed = narrow_phis(ssa, env, |_| false);
         let joined = join_one_place(ssa, env, machine.ptr_size);
@@ -826,7 +828,8 @@ mod tests {
     use crate::{
         Error, NullListener, Result,
         analysis::{
-            consts::{ConstEvaluator, Destination},
+            budget::WorkBudget,
+            consts::{ConstEvaluator, Destination, Machine},
             context::AnalysisContext,
             doubleword,
             execution::StaticExecution,
@@ -1168,9 +1171,16 @@ mod tests {
                     },
                     ..MACHINE
                 };
-                match Site::new(&ssa, op, 0, 0, &constants, &BTreeMap::new(), machine)
-                    .simplification()?
-                    .simplification
+                match Site::new(
+                    &ssa,
+                    op,
+                    0,
+                    0,
+                    &constants,
+                    &Scan::new(&BTreeMap::new(), machine, WorkBudget::DEFAULT),
+                )
+                .simplification()?
+                .simplification
                 {
                     Simplification::Constant(value) => value.integer_pattern(PointerSize::Bit64),
                     _ => None,
@@ -1250,9 +1260,16 @@ mod tests {
             },
         ] {
             assert!(
-                Site::new(&ssa, &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-                    .simplification()
-                    .is_none(),
+                Site::new(
+                    &ssa,
+                    &op,
+                    0,
+                    0,
+                    &constants,
+                    &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT)
+                )
+                .simplification()
+                .is_none(),
                 "{op:?} must not fold on a float operand"
             );
         }
@@ -1273,9 +1290,16 @@ mod tests {
             right: x,
             flags: None,
         };
-        let candidate = Site::new(&ssa, &sub, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("x - x folds for integers");
+        let candidate = Site::new(
+            &ssa,
+            &sub,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("x - x folds for integers");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -1297,15 +1321,94 @@ mod tests {
             right: x,
             flags: None,
         };
-        let candidate = Site::new(&ssa, &xor, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("x ^ x folds for integers");
+        let candidate = Site::new(
+            &ssa,
+            &xor,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("x ^ x folds for integers");
         assert!(
             matches!(
                 candidate.simplification,
                 Simplification::Constant(ConstValue::I64(0))
             ),
             "a 64-bit operand must yield a 64-bit zero, got {:?}",
+            candidate.simplification
+        );
+    }
+
+    /// A truth value is stored in a byte but holds only `False` or `True`:
+    /// `b ^ b` is `False`, not the byte-wide integer zero its storage width
+    /// would name.
+    #[test]
+    fn self_cancellation_of_a_truth_value_is_false() {
+        let ssa = typed_fn(&[MockType::Bool, MockType::Bool, MockType::Bool]);
+        let b = SsaVarId::from_index(0);
+        let dest = SsaVarId::from_index(2);
+        let constants: BTreeMap<SsaVarId, ConstValue<MockTarget>> = BTreeMap::new();
+
+        let xor: SsaOp<MockTarget> = SsaOp::Xor {
+            dest,
+            left: b,
+            right: b,
+            flags: None,
+        };
+        let candidate = Site::new(
+            &ssa,
+            &xor,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("b ^ b folds for a truth value");
+        assert!(
+            matches!(
+                candidate.simplification,
+                Simplification::Constant(ConstValue::False)
+            ),
+            "a truth value must yield False, got {:?}",
+            candidate.simplification
+        );
+    }
+
+    /// The zero `x - x` folds to is of `x`'s type, its sign included: an
+    /// unsigned byte's is `U8(0)`, which the destination of that type holds,
+    /// not the signed byte its width alone would name.
+    #[test]
+    fn self_cancellation_of_an_unsigned_byte_is_an_unsigned_zero() {
+        let ssa = typed_fn(&[MockType::U8, MockType::U8, MockType::U8]);
+        let x = SsaVarId::from_index(0);
+        let dest = SsaVarId::from_index(2);
+        let constants: BTreeMap<SsaVarId, ConstValue<MockTarget>> = BTreeMap::new();
+
+        let sub: SsaOp<MockTarget> = SsaOp::Sub {
+            dest,
+            left: x,
+            right: x,
+            flags: None,
+        };
+        let candidate = Site::new(
+            &ssa,
+            &sub,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("x - x folds for integers");
+        assert!(
+            matches!(
+                candidate.simplification,
+                Simplification::Constant(ConstValue::U8(0))
+            ),
+            "an unsigned byte must yield U8(0), got {:?}",
             candidate.simplification
         );
     }
@@ -1731,7 +1834,15 @@ mod tests {
         let op = and_op.expect("and op");
         let constants = ssa.find_constants();
         let check = |uses: &BTreeMap<SsaVarId, usize>| {
-            Site::new(&ssa, &op, 0, 0, &constants, uses, MACHINE).simplification()
+            Site::new(
+                &ssa,
+                &op,
+                0,
+                0,
+                &constants,
+                &Scan::new(uses, MACHINE, WorkBudget::DEFAULT),
+            )
+            .simplification()
         };
         assert!(
             check(&ssa.count_uses()).is_none(),
@@ -1812,8 +1923,7 @@ mod tests {
             0,
             0,
             &constants,
-            &ssa.count_uses(),
-            MACHINE,
+            &Scan::new(&ssa.count_uses(), MACHINE, WorkBudget::DEFAULT),
         )
         .simplification()
         .expect("an identity whose flags nothing reads must fold");
@@ -1858,8 +1968,7 @@ mod tests {
                 0,
                 0,
                 &constants,
-                &ssa.count_uses(),
-                MACHINE,
+                &Scan::new(&ssa.count_uses(), MACHINE, WorkBudget::DEFAULT),
             )
             .simplification()
             .is_none(),
@@ -2506,8 +2615,15 @@ mod tests {
             unsigned: false,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("div-by-1 should simplify");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == left));
     }
@@ -2527,9 +2643,16 @@ mod tests {
             unsigned: false,
             flags: None,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("rem-by-1 simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("rem-by-1 simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -2548,9 +2671,16 @@ mod tests {
             right: x,
             signaling: false,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("ceq(x,x) simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("ceq(x,x) simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(1))
@@ -2570,9 +2700,16 @@ mod tests {
             unsigned: false,
             signaling: false,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("clt(x,x) simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("clt(x,x) simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -2592,9 +2729,16 @@ mod tests {
             unsigned: false,
             signaling: false,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("cgt(x,x) simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("cgt(x,x) simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -2614,8 +2758,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x + 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2633,8 +2784,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x * 1 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2652,8 +2810,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x * 0 should simplify to 0");
         assert!(matches!(
             candidate.simplification,
@@ -2673,8 +2838,15 @@ mod tests {
             right: x,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x - x should simplify to 0");
         assert!(matches!(
             candidate.simplification,
@@ -2772,9 +2944,16 @@ mod tests {
                     }
                 }
             }
-            let found = Site::new(&ssa, &op, 0, 0, &constants, &ssa.count_uses(), MACHINE)
-                .simplification()
-                .map(|candidate| candidate.simplification);
+            let found = Site::new(
+                &ssa,
+                &op,
+                0,
+                0,
+                &constants,
+                &Scan::new(&ssa.count_uses(), MACHINE, WorkBudget::DEFAULT),
+            )
+            .simplification()
+            .map(|candidate| candidate.simplification);
             (x, y, found)
         };
         let (x, _, found) = candidate(Absorbing::AndOfOr);
@@ -2825,8 +3004,15 @@ mod tests {
             right: x,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x & x should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2843,8 +3029,15 @@ mod tests {
             right: x,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x | x should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2862,8 +3055,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x & -1 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2881,8 +3081,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x | 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2900,8 +3107,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x ^ 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2919,8 +3133,15 @@ mod tests {
             amount: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x << 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2928,16 +3149,27 @@ mod tests {
     /// **A leading-zero count shifted by its width's bits is the zero test.**
     /// ARM's `clz r0, r1; lsr r0, r0, #5` lifts as `(v == 0 ? 32 : 31 -
     /// bsr(v)) >> 5`, which is `zext(v == 0)`; shifted by any other amount it
-    /// is a number of leading zeros, and stays.
+    /// is a number of leading zeros, and stays. So does the same shape over a
+    /// 64-bit value: `31 - bsr(v)` of a value at or past `2^32` wraps, and the
+    /// shift leaves it nonzero.
     #[test]
     fn a_leading_zero_count_shifted_by_its_width_is_a_zero_test() {
-        let folded = |shift: i32| {
+        let folded_over = |shift: i32, wide: bool| {
             let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
             let mut ids = Vec::new();
             builder
                 .in_block(0, |block| {
-                    let value = block.load_arg(mock_i32(), 0)?;
-                    let zero = block.const_value(mock_i32(), ConstValue::I32(0))?;
+                    let (value, zero) = if wide {
+                        (
+                            block.load_arg(mock_i64(), 0)?,
+                            block.const_value(mock_i64(), ConstValue::I64(0))?,
+                        )
+                    } else {
+                        (
+                            block.load_arg(mock_i32(), 0)?,
+                            block.const_value(mock_i32(), ConstValue::I32(0))?,
+                        )
+                    };
                     let test = block.ceq(mock_i32(), value, zero)?;
                     let width = block.const_value(mock_i32(), ConstValue::I32(32))?;
                     let top = block.const_value(mock_i32(), ConstValue::I32(31))?;
@@ -2965,12 +3197,16 @@ mod tests {
                 .is_some_and(|op| matches!(op, SsaOp::IntConv { operand, unsigned: true, .. } if operand == test))
         };
         assert!(
-            folded(5),
+            folded_over(5, false),
             "shifted by five, the count of 32 bits is the zero test"
         );
         assert!(
-            !folded(4),
+            !folded_over(4, false),
             "control: shifted by four, it is a count and stays"
+        );
+        assert!(
+            !folded_over(5, true),
+            "a 64-bit value's count past 32 bits stays"
         );
     }
 
@@ -3131,8 +3367,15 @@ mod tests {
             unsigned: false,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x >> 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -3151,9 +3394,16 @@ mod tests {
             flags: None,
         };
         assert!(
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-                .simplification()
-                .is_none()
+            Site::new(
+                &int_fn(),
+                &op,
+                0,
+                0,
+                &constants,
+                &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT)
+            )
+            .simplification()
+            .is_none()
         );
     }
 
@@ -6403,6 +6653,118 @@ mod tests {
                 );
             } else {
                 assert!(!narrowed, "{ssa}");
+            }
+        }
+    }
+
+    /// **A value extended from a wider width joins a narrower web
+    /// truncated.** A byte loaded zero-extended and an `int` sign-extended,
+    /// joined where only the byte is read, are a byte phi, the `int`
+    /// truncated in its arm: an RV64 `lbu` and `addiw` stored back with
+    /// `sb`. The controls: read at the `int`'s width, the byte arm is
+    /// narrower than the `int` and the phi stays wide; read whole, it stays
+    /// wide too.
+    #[test]
+    fn a_wider_extension_joins_a_narrower_web_truncated() {
+        let spec = |ty| SsaDefSpec::<MockTarget>::tmp(ty);
+        #[derive(Clone, Copy, PartialEq)]
+        enum Read {
+            Byte,
+            Int,
+            Whole,
+        }
+        for (read, narrows) in [(Read::Byte, true), (Read::Int, false), (Read::Whole, false)] {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(3, 0);
+            builder
+                .in_block(0, |block| {
+                    let flag = block.load_arg(mock_i32(), 1)?;
+                    block.branch(flag, 1, 2)
+                })
+                .expect("entry");
+            let mut byte = None;
+            let mut byte_arm = None;
+            builder
+                .in_block(1, |block| {
+                    let loaded = block.load_arg(spec(MockType::U8), 0)?;
+                    byte = Some(loaded);
+                    byte_arm = Some(block.conv(
+                        spec(MockType::I64),
+                        loaded,
+                        MockType::I64,
+                        false,
+                        true,
+                    )?);
+                    block.jump(3)
+                })
+                .expect("byte arm");
+            let mut int_arm = None;
+            builder
+                .in_block(2, |block| {
+                    let word = block.load_arg(mock_i32(), 2)?;
+                    int_arm =
+                        Some(block.conv(spec(MockType::I64), word, MockType::I64, false, false)?);
+                    block.jump(3)
+                })
+                .expect("int arm");
+            builder
+                .in_block(3, |block| {
+                    let joined = block.phi(
+                        mock_i64(),
+                        [
+                            (1, byte_arm.expect("byte arm")),
+                            (2, int_arm.expect("int arm")),
+                        ],
+                    )?;
+                    let result = match read {
+                        Read::Byte => {
+                            block.conv(spec(MockType::U8), joined, MockType::U8, false, true)?
+                        }
+                        Read::Int => block.conv(mock_i32(), joined, MockType::I32, false, true)?,
+                        Read::Whole => joined,
+                    };
+                    block.ret(Some(result))
+                })
+                .expect("join");
+            let mut ssa = builder.finish().expect("finish");
+            run_mock_pass_boundary(&mut ssa, "wider extension phi narrowing", |ssa| {
+                AlgebraicSimplificationPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            });
+            let join = ssa.block(3).expect("join block");
+            let byte_phi = join
+                .phi_nodes()
+                .iter()
+                .find(|phi| ssa.bit_width(phi.result()) == Some(8));
+            if narrows {
+                let byte_phi = byte_phi.unwrap_or_else(|| panic!("a byte phi: {ssa}"));
+                assert!(
+                    byte_phi
+                        .operands()
+                        .iter()
+                        .any(|operand| Some(operand.value()) == byte),
+                    "the byte joins as itself: {ssa}"
+                );
+                assert!(
+                    ssa.block(2)
+                        .is_some_and(|block| block.instructions().iter().any(|instr| matches!(
+                            instr.op(),
+                            SsaOp::IntConv {
+                                target: MockType::U8,
+                                ..
+                            }
+                        ))),
+                    "the int joins truncated in its arm: {ssa}"
+                );
+            } else {
+                assert!(byte_phi.is_none(), "{ssa}");
+                assert!(
+                    join.phi_nodes()
+                        .iter()
+                        .all(|phi| ssa.bit_width(phi.result()) == Some(64)),
+                    "{ssa}"
+                );
             }
         }
     }

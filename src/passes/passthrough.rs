@@ -37,7 +37,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     Result,
     ir::{
-        function::SsaFunction,
+        function::{SsaEditOptions, SsaFunction},
         ops::{Computation, Kernel, KindedVecData, LaneControl, SsaOp, VectorInactivePolicy},
         variable::SsaVarId,
     },
@@ -457,6 +457,8 @@ impl DataRead {
             | Kernel::PointerAuth(_)
             | Kernel::ScalarCipher(_)
             | Kernel::FloatToIntModular
+            | Kernel::DecimalToFloat
+            | Kernel::FloatToDecimal
             | Kernel::MemoryTag(_)
             | Kernel::VectorShapeSupported
             | Kernel::VectorLengthChoice
@@ -531,7 +533,7 @@ where
     /// # Returns
     ///
     /// `true` when at least one operation dropped its passthrough.
-    fn run(&self, ssa: &mut SsaFunction<T>, _env: &PassEnv<'_, T>) -> Result<bool> {
+    fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let readers = Readers::of(ssa);
         if readers.executions.is_empty() {
             return Ok(false);
@@ -555,8 +557,8 @@ where
         if drops.is_empty() {
             return Ok(false);
         }
-        let mut dropped = false;
-        let report = ssa.edit(Default::default(), |editor| {
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+            let mut dropped = false;
             for &(block, instr) in &drops {
                 let Some(data) = execution_at(editor.function(), block, instr) else {
                     continue;
@@ -565,9 +567,9 @@ where
                 editor.replace_instruction_op(block, instr, op)?;
                 dropped = true;
             }
-            Ok(())
+            Ok(dropped)
         });
-        Ok(report.is_ok() && dropped)
+        Ok(env.settle(outcome, "unread passthroughs dropped", false))
     }
 }
 

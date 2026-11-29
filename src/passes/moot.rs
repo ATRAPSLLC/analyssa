@@ -13,10 +13,12 @@
 //!
 //! - **A value is what it computes**: a pure operation is its operation of
 //!   the values it reads, so two sides computing alike in another order are
-//!   alike; a load is its address read in the memory the effects so far have
-//!   left.
-//! - **Effects go in lockstep**: anything neither pure nor a load (a call, a
-//!   store, a `va_arg`, an operation that may trap) is matched with the other
+//!   alike; a load no execution of which can fault (a read of the frame, of
+//!   a bound symbol's first word, or of a cell an access before it made,
+//!   [`FaultlessReads`]) is its address read in the memory the effects so far
+//!   have left.
+//! - **Effects go in lockstep**: anything else (a call, a store, a `va_arg`,
+//!   a load that may fault, an operation that may trap) is matched with the other
 //!   side's next one, the same operation on the same values, and what each
 //!   defines is one value from there on.
 //! - **A branch pairs with a branch on the same question**, its targets with
@@ -47,10 +49,12 @@
 //! loop goes round it: kept, with the test a jump into it, the loop would
 //! never end, whether the function returns or, as a firmware's main loop,
 //! never does. An arm that leaves the loop another way (a copy of the loop
-//! with an exit of its own, chosen between) still goes on. A FIFO drain,
-//! `for (i = 0; i < n; i += 4) (void)*fifo;`, reads a word a trip and never
-//! uses it, so a trip does nothing the way out does not and its test is
-//! moot: the test jumps out, never round. Each effect, branch and return of
+//! with an exit of its own, chosen between) still goes on. A loop whose
+//! trips read a frame slot and never use it, `for (i = 0; i < n; i += 4)
+//! (void)saved;`, does nothing a trip the way out does not, so its test is
+//! moot: the test jumps out, never round. A FIFO drain, `(void)*fifo` a
+//! trip, is no such loop: its read through a pointer may fault, and drains a
+//! device, so each trip makes an effect. Each effect, branch and return of
 //! the copy that goes is one the kept arm makes in its place, and the kept
 //! one takes in its facts
 //! ([`absorb_twin`](crate::facts::InstructionFacts::absorb_twin)):
@@ -71,27 +75,30 @@ use std::{
     rc::Rc,
 };
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 
 use crate::{
     Result,
-    analysis::{budget::Budget, cfg::SsaCfg, loops::detect_loops},
+    analysis::{
+        budget::{Budget, Exhaustion},
+        cfg::SsaCfg,
+        context::AnalysisContext,
+        faultless::FaultlessReads,
+        loops::detect_loops,
+    },
     bitset::BitSet,
-    events::EventKind,
     graph::{
         NodeId, Predecessors, Successors,
         algorithms::{DominatorTree, compute_dominators},
     },
-    interrupt::{Interrupt, NeverInterrupted},
+    interrupt::{Interrupt, Probe},
     ir::{
-        function::{
-            Again, Fingerprint, Refutation, SsaEditOptions, SsaFunction, SsaRollbackPolicy,
-            Unsettled,
-        },
+        function::{Again, Fingerprint, Refutation, SsaEditOptions, SsaFunction, Unsettled},
         ops::{OperandRole, SsaOp, kinds::CmpKind},
         variable::SsaVarId,
     },
+    passes::declines::Declines,
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -134,7 +141,8 @@ enum Value<T: Target> {
     /// A pure operation: the operation with its operands as terms and its
     /// definitions blank, and which of its definitions.
     Pure(SsaOp<T>, usize),
-    /// A load, as a pure operation, in the memory a numbered state holds.
+    /// A load no execution of which can fault, as a pure operation, in the
+    /// memory a numbered state holds.
     Load(SsaOp<T>, usize),
 }
 
@@ -598,6 +606,9 @@ struct Moot<'a, T: Target> {
     test: usize,
     /// The blocks a path from the test reaches.
     ahead: BitSet,
+    /// The loads, by `(block, row)`, read as the values they are
+    /// ([`Moot::find`]); every other load is an effect.
+    values: &'a FxHashSet<(usize, usize)>,
     /// Every term met, by what it is.
     terms: FxHashMap<Value<T>, Term>,
     /// What each term is, by its number.
@@ -637,7 +648,7 @@ struct Moot<'a, T: Target> {
     /// The blocks a path from each block reaches, as asked.
     reach: RefCell<FxHashMap<usize, BitSet>>,
     /// What the search asks, before each state it runs, whether it must stop.
-    interrupt: &'a dyn Interrupt,
+    probe: Probe<'a>,
     /// The blocks the search has read: the test's, and each a side entered or
     /// ran in. What it concludes is a function of these, of the shape of the
     /// control flow, and of where each value it reads is defined
@@ -1087,6 +1098,7 @@ impl<'a, T: Target> Moot<'a, T> {
         test: usize,
         ahead: BitSet,
         steps: usize,
+        values: &'a FxHashSet<(usize, usize)>,
     ) -> Self {
         Self {
             ssa,
@@ -1094,6 +1106,7 @@ impl<'a, T: Target> Moot<'a, T> {
             merges,
             test,
             ahead,
+            values,
             terms: FxHashMap::default(),
             meanings: Vec::new(),
             invariants: Vec::new(),
@@ -1107,7 +1120,7 @@ impl<'a, T: Target> Moot<'a, T> {
             blind: Vec::new(),
             names: Names::default(),
             reach: RefCell::new(FxHashMap::default()),
-            interrupt: &NeverInterrupted,
+            probe: Probe::none(),
             read: BitSet::new(ssa.block_count()),
         }
     }
@@ -1121,13 +1134,31 @@ impl<'a, T: Target> Moot<'a, T> {
     /// same with no more steps left than it had, runs out again, and the
     /// search ends there as it would have. Each search that settles nothing
     /// and was not stopped is added to `learned`, for the caller to record.
+    /// A test whose edit was undone, in `declined`, is passed over.
     fn find(
         ssa: &'a SsaFunction<T>,
+        context: &AnalysisContext<'a>,
         steps: &mut usize,
-        interrupt: &'a dyn Interrupt,
         learned: &mut Vec<(u128, Refutation)>,
+        declined: &Declines<usize>,
     ) -> Option<(usize, usize, Pairs)> {
+        let probe = context.probe();
         let shape = shape(ssa);
+        // A load is a value where no execution of it can fault and nothing
+        // need be reported where it goes: a read of the frame, or of a bound
+        // symbol's first word ([`FaultlessReads`], asked with no image). A
+        // read of the image is reported where it goes, which the memory pass
+        // does and an arm dropped here would not; any other load may fault,
+        // and is an effect, as dead-code elimination keeps it.
+        let mut faultless = FaultlessReads::new(ssa, context.machine().ptr_size, None, *context);
+        let mut values = FxHashSet::default();
+        for (block, body) in ssa.blocks().iter().enumerate() {
+            for (row, instruction) in body.instructions().iter().enumerate() {
+                if faultless.load(instruction.op(), block, row).is_some() {
+                    values.insert((block, row));
+                }
+            }
+        }
         let cfg = SsaCfg::from_ssa(ssa);
         let merges = merges(&cfg);
         let dominators = compute_dominators(&cfg, NodeId::new(0));
@@ -1135,7 +1166,7 @@ impl<'a, T: Target> Moot<'a, T> {
             let mut seen = BitSet::new(ssa.block_count());
             let mut stack = vec![from];
             while let Some(block) = stack.pop() {
-                if seen.insert_checked(block) {
+                if seen.insert(block) {
                     stack.extend(cfg.successors(NodeId::new(block)).map(NodeId::index));
                 }
             }
@@ -1152,7 +1183,7 @@ impl<'a, T: Target> Moot<'a, T> {
             let mut seen = BitSet::new(ssa.block_count());
             let mut stack = vec![to];
             while let Some(block) = stack.pop() {
-                if block == test || !seen.insert_checked(block) {
+                if block == test || !seen.insert(block) {
                     continue;
                 }
                 if !inner.body.contains(block) {
@@ -1163,11 +1194,14 @@ impl<'a, T: Target> Moot<'a, T> {
             true
         };
         for test in 0..ssa.block_count() {
-            if interrupt.interrupted() {
+            if probe.interrupted() {
                 return None;
             }
             if *steps == 0 {
                 return None;
+            }
+            if declined.contains(&test) {
+                continue;
             }
             let Some((on_true, on_false)) = ssa
                 .block(test)
@@ -1208,13 +1242,13 @@ impl<'a, T: Target> Moot<'a, T> {
             let (first, second) = (reached(on_true), reached(on_false));
             let mut ahead = first.clone();
             ahead.union_with(&second);
-            let mut search = Moot::new(ssa, &dominators, &merges, test, ahead, *steps);
-            search.interrupt = interrupt;
+            let mut search = Moot::new(ssa, &dominators, &merges, test, ahead, *steps, &values);
+            search.probe = probe;
             let had = *steps;
             let played = search.play(on_true, on_false);
             *steps = search.steps;
             // A stopped search settled nothing it could be asked again for.
-            if played.is_none() && !interrupt.interrupted() {
+            if played.is_none() && !probe.interrupted() {
                 let read: Vec<usize> = search.read.iter().collect();
                 let content = content(ssa, &read);
                 let ended = if search.steps == 0 {
@@ -1276,7 +1310,7 @@ impl<'a, T: Target> Moot<'a, T> {
         let mut lost = vec![true, false];
         let mut open = vec![root];
         while let Some(state) = open.pop() {
-            if self.interrupt.interrupted() {
+            if self.probe.interrupted() {
                 return None;
             }
             if lost.get(root) == Some(&true) {
@@ -1347,7 +1381,7 @@ impl<'a, T: Target> Moot<'a, T> {
         let mut pending = vec![root];
         let mut pairs = Vec::new();
         while let Some(state) = pending.pop() {
-            if !chosen.insert_checked(state) {
+            if !chosen.insert(state) {
                 continue;
             }
             let node = self.nodes.get(state)?;
@@ -1446,7 +1480,7 @@ impl<'a, T: Target> Moot<'a, T> {
         joined
             || [first, second]
                 .iter()
-                .any(|side| side.at == 0 && self.merges.contains_checked(side.block))
+                .any(|side| side.at == 0 && self.merges.contains(side.block))
     }
 
     /// Runs `state` to what it goes on to, recording the rows it matches;
@@ -1736,7 +1770,7 @@ impl<'a, T: Target> Moot<'a, T> {
                 let mut seen = BitSet::new(ssa.block_count());
                 let mut stack = vec![from];
                 while let Some(block) = stack.pop() {
-                    if seen.insert_checked(block) {
+                    if seen.insert(block) {
                         stack.extend(
                             ssa.block(block)
                                 .into_iter()
@@ -1746,7 +1780,7 @@ impl<'a, T: Target> Moot<'a, T> {
                 }
                 seen
             })
-            .contains_checked(to)
+            .contains(to)
     }
 
     /// Where `first` and `second` have just entered a pair of joins: the
@@ -2042,7 +2076,7 @@ impl<'a, T: Target> Moot<'a, T> {
         // Defined on the test's way in, a value is what it was as the test
         // was reached until a side defines it again; where no path from the
         // test reaches its definition, it always is.
-        Some(if self.ahead.contains_checked(defined) {
+        Some(if self.ahead.contains(defined) {
             self.term(Value::Entered(value))
         } else {
             self.term(Value::Before(value))
@@ -2137,7 +2171,7 @@ impl<'a, T: Target> Moot<'a, T> {
                     _ => None,
                 };
             }
-            let load = matches!(op, SsaOp::LoadIndirect { .. }) && !op.is_volatile();
+            let load = self.values.contains(&(side.block, side.at));
             if !load && !op.effects().is_pure() {
                 return Some(Step::Effect(self.blank(side, op)?, op.defs().collect()));
             }
@@ -2365,71 +2399,79 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if an edit session fails.
+    /// None: an edit the verifier refuses is undone and its test passed over
+    /// (the pass's declines).
     ///
     /// [`Budget::MootSteps`]: crate::analysis::Budget::MootSteps
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let budget = env.context().budget().limit(Budget::MootSteps);
-        let interrupt = env.context().interrupt();
         if ssa.has_exception_handlers() {
             return Ok(false);
         }
         let mut steps = budget;
         let mut dropped = false;
         let mut learned = Vec::new();
-        // Each test dropped leaves one branch fewer.
-        for _ in 0..ssa.block_count() {
-            let found = Moot::find(ssa, &mut steps, interrupt, &mut learned);
+        let mut declined = Declines::new();
+        // Each test dropped leaves one branch fewer; between two, each test is
+        // declined at most once.
+        let mut drops = ssa.block_count();
+        while drops > 0 {
+            let found = Moot::find(ssa, env.context(), &mut steps, &mut learned, &declined);
             for (question, refutation) in learned.drain(..) {
                 ssa.refutations_mut().record(question, refutation);
             }
             let Some((test, kept, stands_for)) = found else {
                 break;
             };
-            ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(SsaRollbackPolicy::OnFailure),
-                |editor| {
-                    editor.fold_terminator_pruning_phis(test, SsaOp::Jump { target: kept })?;
-                    // What only the other arm reached goes.
-                    let reachable = {
-                        let ssa = editor.function();
-                        let cfg = SsaCfg::from_ssa(ssa);
-                        let mut seen = BitSet::new(ssa.block_count());
-                        let mut stack = vec![0];
-                        while let Some(block) = stack.pop() {
-                            if seen.insert_checked(block) {
-                                stack.extend(cfg.successors(NodeId::new(block)).map(NodeId::index));
-                            }
+            let outcome = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+                editor.fold_terminator_pruning_phis(test, SsaOp::Jump { target: kept })?;
+                // What only the other arm reached goes.
+                let reachable = {
+                    let ssa = editor.function();
+                    let cfg = SsaCfg::from_ssa(ssa);
+                    let mut seen = BitSet::new(ssa.block_count());
+                    let mut stack = vec![0];
+                    while let Some(block) = stack.pop() {
+                        if seen.insert(block) {
+                            stack.extend(cfg.successors(NodeId::new(block)).map(NodeId::index));
                         }
-                        seen
-                    };
-                    // The kept arm's work stands for the copy's that goes.
-                    for ((block, at), (gone_block, gone_at)) in &stands_for {
-                        if !reachable.contains(*block) || reachable.contains(*gone_block) {
-                            continue;
-                        }
-                        let Some(facts) = editor
-                            .function()
-                            .block(*gone_block)
-                            .and_then(|gone| gone.instructions().get(*gone_at))
-                            .map(|gone| gone.facts().clone())
-                        else {
-                            continue;
-                        };
-                        editor.absorb_twin_facts(*block, *at, &facts)?;
                     }
-                    editor.clear_unreached_blocks(&reachable);
-                    Ok(())
-                },
-            )?;
-            env.record(EventKind::ControlFlowRestructured)
-                .location(test)
-                .message(format!(
-                    "moot test: B{test}'s arms do the same, it goes on to B{kept}"
-                ));
-            dropped = true;
+                    seen
+                };
+                // The kept arm's work stands for the copy's that goes.
+                for ((block, at), (gone_block, gone_at)) in &stands_for {
+                    if !reachable.contains(*block) || reachable.contains(*gone_block) {
+                        continue;
+                    }
+                    let Some(facts) = editor
+                        .function()
+                        .block(*gone_block)
+                        .and_then(|gone| gone.instructions().get(*gone_at))
+                        .map(|gone| gone.facts().clone())
+                    else {
+                        continue;
+                    };
+                    editor.absorb_twin_facts(*block, *at, &facts)?;
+                }
+                editor.clear_unreached_blocks(&reachable);
+                Ok(())
+            });
+            let message = format!("moot test: B{test}'s arms do the same, it goes on to B{kept}");
+            if declined.settle(env, outcome, Some(test), test, message) {
+                dropped = true;
+                drops = drops.saturating_sub(1);
+            }
+        }
+        // Every search shares the function's steps, so one that spent the
+        // last of them left the tests after it unsearched: reported, as every
+        // bounded pass reports the budget it ran out of, so they do not read
+        // as tests that are none of them moot.
+        if steps == 0 {
+            env.exhausted(Exhaustion {
+                budget: Budget::MootSteps,
+                limit: budget,
+                demand: budget.saturating_add(1),
+            });
         }
         Ok(dropped)
     }
@@ -2483,11 +2525,7 @@ fn content<T: Target>(ssa: &SsaFunction<T>, blocks: &[usize]) -> u128 {
                 Some(row) => block
                     .and_then(|data| data.instructions().get(row))
                     .and_then(|data| data.op().defs().position(|defined| defined == value)),
-                None => block.and_then(|data| {
-                    data.phi_nodes()
-                        .iter()
-                        .position(|phi| phi.result() == value)
-                }),
+                None => block.and_then(|data| data.phi_position(value)),
             };
             if let Some(place) = place {
                 return Site::Read(def.block(), def.index(), place);
@@ -2575,7 +2613,7 @@ fn merges<T: Target>(cfg: &SsaCfg<'_, T>) -> BitSet {
             .saturating_add(entry)
             > 1
         {
-            merges.insert_checked(block);
+            merges.insert(block);
         }
     }
     merges
@@ -2593,7 +2631,7 @@ mod tests {
             value::ConstValue,
             variable::{DefSite, VariableOrigin},
         },
-        testing::{MockTarget, MockType},
+        testing::{MACHINE, MockTarget, MockType},
     };
 
     /// A test whose one arm passes through `diamonds` tests of its own, each
@@ -2812,9 +2850,9 @@ mod tests {
         ssa.add_block(out);
         ssa.recompute_uses();
         let merges = merges(&SsaCfg::from_ssa(&ssa));
-        assert!(merges.contains_checked(0), "the entry heads the loop");
-        assert!(!merges.contains_checked(1), "entered from the head alone");
-        assert!(!merges.contains_checked(2), "entered from the head alone");
+        assert!(merges.contains(0), "the entry heads the loop");
+        assert!(!merges.contains(1), "entered from the head alone");
+        assert!(!merges.contains(2), "entered from the head alone");
     }
 
     /// **A side that may go round for ever is no proof**, explored
@@ -2838,7 +2876,8 @@ mod tests {
         let merges = merges(&cfg);
         let dominators = compute_dominators(&cfg, NodeId::new(0));
         let ahead = BitSet::new(ssa.block_count());
-        let mut search = Moot::new(&ssa, &dominators, &merges, 0, ahead, usize::MAX);
+        let values = FxHashSet::default();
+        let mut search = Moot::new(&ssa, &dominators, &merges, 0, ahead, usize::MAX, &values);
         let add = |left: Term, right: Term| {
             Value::<MockTarget>::Pure(
                 SsaOp::Add {
@@ -2892,7 +2931,8 @@ mod tests {
         let merges = merges(&cfg);
         let dominators = compute_dominators(&cfg, NodeId::new(0));
         let ahead = BitSet::new(ssa.block_count());
-        let mut search = Moot::new(&ssa, &dominators, &merges, 0, ahead, usize::MAX);
+        let values = FxHashSet::default();
+        let mut search = Moot::new(&ssa, &dominators, &merges, 0, ahead, usize::MAX, &values);
         search.nodes = vec![Node::end(Moves::Lost), Node::end(Moves::Won)];
         // The sides at the heads of their first loops, block 1 and block 8,
         // each having entered its own head alone while the other stood at its.
@@ -2924,7 +2964,14 @@ mod tests {
     fn search_learning(ssa: &SsaFunction<MockTarget>) -> (usize, bool, Vec<(u128, Refutation)>) {
         let mut steps = usize::MAX;
         let mut learned = Vec::new();
-        let found = Moot::find(ssa, &mut steps, &NeverInterrupted, &mut learned).is_some();
+        let found = Moot::find(
+            ssa,
+            &AnalysisContext::new(MACHINE),
+            &mut steps,
+            &mut learned,
+            &Declines::new(),
+        )
+        .is_some();
         (usize::MAX - steps, found, learned)
     }
 
@@ -2993,7 +3040,14 @@ mod tests {
     ) -> (usize, bool, Vec<(u128, Refutation)>) {
         let mut left = steps;
         let mut learned = Vec::new();
-        let found = Moot::find(ssa, &mut left, &NeverInterrupted, &mut learned).is_some();
+        let found = Moot::find(
+            ssa,
+            &AnalysisContext::new(MACHINE),
+            &mut left,
+            &mut learned,
+            &Declines::new(),
+        )
+        .is_some();
         (left, found, learned)
     }
 
@@ -3034,7 +3088,14 @@ mod tests {
     /// The steps a search of `ssa` takes, with as many as it wants.
     fn search_steps(ssa: &SsaFunction<MockTarget>) -> (usize, bool) {
         let mut steps = usize::MAX;
-        let found = Moot::find(ssa, &mut steps, &NeverInterrupted, &mut Vec::new()).is_some();
+        let found = Moot::find(
+            ssa,
+            &AnalysisContext::new(MACHINE),
+            &mut steps,
+            &mut Vec::new(),
+            &Declines::new(),
+        )
+        .is_some();
         (usize::MAX - steps, found)
     }
 

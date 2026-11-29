@@ -62,16 +62,19 @@
 //! input at all - every demanded lane zero or undefined - is the zero
 //! vector, since nothing can tell an undefined lane from a zero one.
 
+use std::collections::BTreeMap;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Result,
-    analysis::bits::Reader,
+    analysis::{bits::Reader, budget::Allowance},
     ir::{
-        function::SsaFunction,
+        function::{SsaEditOptions, SsaFunction},
         integer::BitWidth,
         lanes::VectorConst,
         ops::{SsaOp, VectorShuffleSelector},
+        phi::PhiOperand,
         value::ConstValue,
         variable::SsaVarId,
     },
@@ -177,7 +180,8 @@ impl Demand {
         &self,
         ssa: &SsaFunction<T>,
         op: &SsaOp<T>,
-        constants: &std::collections::BTreeMap<SsaVarId, ConstValue<T>>,
+        constants: &BTreeMap<SsaVarId, ConstValue<T>>,
+        allowance: &Allowance,
     ) -> Option<SsaVarId> {
         let widths = Widths { ssa };
         let (dest, left, right, flags, and) = match op {
@@ -224,7 +228,7 @@ impl Demand {
             }
         } else {
             let silent = |term: SsaVarId| {
-                Reader::new(ssa, constants)
+                Reader::new(ssa, constants, allowance)
                     .known_bits(term)
                     .is_some_and(|known| known.possibly_set() & demanded == 0)
             };
@@ -355,7 +359,7 @@ enum Definition<'a, T: Target> {
     /// By an instruction's operation.
     Op(&'a SsaOp<T>),
     /// By a phi of these operands.
-    Phi(&'a [crate::ir::phi::PhiOperand]),
+    Phi(&'a [PhiOperand]),
 }
 
 /// What `op` demands of each of its operands, given what `demand` says its
@@ -843,14 +847,18 @@ where
     /// # Arguments
     ///
     /// * `ssa` - The function to rewrite in place.
-    /// * `_env` - The pass environment, which this pass does not read.
+    /// * `env` - The pass environment: the budget each read of an operand's
+    ///   known bits is bounded by
+    ///   ([`Budget::BitReads`](crate::analysis::budget::Budget::BitReads)), and where the reads
+    ///   that ran out of it are reported.
     ///
     /// # Returns
     ///
     /// `true` when at least one operation was rewritten.
-    fn run(&self, ssa: &mut SsaFunction<T>, _env: &PassEnv<'_, T>) -> Result<bool> {
+    fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let demand = Demand::of(ssa);
         let constants = ssa.find_constants();
+        let allowance = Allowance::new(*env.context().budget());
         let rewrites: Vec<(usize, usize, SsaOp<T>)> = ssa
             .blocks()
             .iter()
@@ -863,7 +871,7 @@ where
                     .map(move |(instr_idx, instr)| (block_idx, instr_idx, instr.op()))
             })
             .filter_map(|(block_idx, instr_idx, op)| {
-                if let Some(src) = demand.kept_operand(ssa, op, &constants) {
+                if let Some(src) = demand.kept_operand(ssa, op, &constants, &allowance) {
                     let dest = op.dest()?;
                     return Some((block_idx, instr_idx, SsaOp::Copy { dest, src }));
                 }
@@ -871,17 +879,19 @@ where
                 Some((block_idx, instr_idx, shuffle))
             })
             .collect();
+        for exhaustion in allowance.exhausted() {
+            env.exhausted(exhaustion);
+        }
         if rewrites.is_empty() {
             return Ok(false);
         }
-        Ok(ssa
-            .edit(Default::default(), |editor| {
-                for (block_idx, instr_idx, op) in rewrites {
-                    editor.replace_instruction_op(block_idx, instr_idx, op)?;
-                }
-                Ok(())
-            })
-            .is_ok())
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+            for (block_idx, instr_idx, op) in rewrites {
+                editor.replace_instruction_op(block_idx, instr_idx, op)?;
+            }
+            Ok(true)
+        });
+        Ok(env.settle(outcome, "undemanded lanes dropped", false))
     }
 }
 

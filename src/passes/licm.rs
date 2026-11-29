@@ -41,12 +41,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Result,
     analysis::{loopanalyzer::LoopAnalyzer, loops::LoopInfo},
-    bitset::BitSet,
     events::EventKind,
     facts::Derivation,
     graph::NodeId,
     ir::{
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         instruction::SsaInstruction,
         ops::SsaOp,
         variable::{DefSite, SsaVarId, VariableOrigin},
@@ -155,7 +154,7 @@ impl<T: Target> HoistPlanner<'_, T> {
         // point. `preheader_after` is that small exclusion set, collected in
         // O(preheader). Re-deriving "outside" instead would need an
         // all-variables scan per loop.
-        let mut preheader_after = VarSet::new(self.ssa.var_id_bound());
+        let mut preheader_after = VarSet::default();
         if let Some(preheader_block) = self.ssa.block(preheader_idx) {
             for (instr_idx, instr) in preheader_block.instructions().iter().enumerate() {
                 if instr_idx >= insert_base {
@@ -176,94 +175,116 @@ impl<T: Target> HoistPlanner<'_, T> {
         // `SsaEditScope::InstructionsOnly`, so the boundary only runs `repair_ssa`,
         // and it verifies at `VerifyLevel::Standard`, whose
         // `check_defined_before_use` tests existence rather than dominance.
+        //
+        // Each instruction is judged on its own once, and a rejection passes on to
+        // the instructions reading what it defines, once each: an invariant whose
+        // operands are all defined outside the loop or by another hoisted
+        // instruction is itself hoistable, so the whole dependency chain moves
+        // together, and a chain whose root is rejected falls with it. Judging the
+        // set again until it stops shrinking peeled one link of such a chain per
+        // round.
+        let mut producers: FxHashMap<SsaVarId, (usize, usize)> = FxHashMap::default();
+        for &(block_idx, instr_idx) in &hoistable {
+            if let Some(instr) = self
+                .ssa
+                .block(block_idx)
+                .and_then(|block| block.instruction(instr_idx))
+            {
+                for def in instr.op().defs() {
+                    producers.insert(def, (block_idx, instr_idx));
+                }
+            }
+        }
+        let mut readers: FxHashMap<(usize, usize), Vec<(usize, usize)>> = FxHashMap::default();
+        let mut kept: FxHashSet<(usize, usize)> = hoistable.iter().copied().collect();
+        let mut rejected: Vec<(usize, usize)> = Vec::new();
+        for &(block_idx, instr_idx) in &hoistable {
+            let Some(instr) = self
+                .ssa
+                .block(block_idx)
+                .and_then(|block| block.instruction(instr_idx))
+            else {
+                rejected.push((block_idx, instr_idx));
+                continue;
+            };
+            let def_used_before_insert = instr.op().defs().any(|def| {
+                self.ssa.variable(def).is_some_and(|var| {
+                    var.uses().iter().any(|site| {
+                        site.block() == preheader_idx
+                            && !site.is_phi_operand()
+                            && site.index() < insert_base
+                    })
+                })
+            });
+            let mut operands_are_available = true;
+            instr.op().for_each_use(|operand| {
+                if !inside_defs.contains(operand) && !preheader_after.contains(operand) {
+                    return;
+                }
+                match producers.get(&operand) {
+                    Some(producer) => readers
+                        .entry(*producer)
+                        .or_default()
+                        .push((block_idx, instr_idx)),
+                    None => operands_are_available = false,
+                }
+            });
+            if def_used_before_insert || !operands_are_available {
+                rejected.push((block_idx, instr_idx));
+            }
+        }
         loop {
-            let joint_before = hoistable.len();
-
-            loop {
-                let before = hoistable.len();
-                // Defs produced by the instructions still slated for hoisting. An
-                // invariant whose operands are all either defined outside the loop
-                // OR by another hoisted instruction is itself hoistable - the whole
-                // dependency chain moves together in one pass (ordered
-                // topologically below). Recomputed each round because dropping an
-                // instruction can make its dependents unhoistable.
-                let hoistable_defs: FxHashSet<SsaVarId> = hoistable
-                    .iter()
-                    .filter_map(|(b, i)| self.ssa.block(*b).and_then(|blk| blk.instruction(*i)))
-                    .flat_map(|instr| instr.op().defs())
-                    .collect();
-                hoistable.retain(|(block_idx, instr_idx)| {
-                    let Some(block) = self.ssa.block(*block_idx) else {
-                        return false;
-                    };
-                    let Some(instr) = block.instruction(*instr_idx) else {
-                        return false;
-                    };
-                    let def_used_before_insert = instr.op().defs().any(|def| {
-                        self.ssa.variable(def).is_some_and(|var| {
-                            var.uses().iter().any(|site| {
-                                site.block() == preheader_idx
-                                    && !site.is_phi_operand()
-                                    && site.index() < insert_base
-                            })
-                        })
-                    });
-                    if def_used_before_insert {
-                        return false;
-                    }
-                    let mut operands_are_available = true;
-                    instr.op().for_each_use(|operand| {
-                        let available_outside =
-                            !inside_defs.contains(operand) && !preheader_after.contains(operand);
-                        operands_are_available &=
-                            available_outside || hoistable_defs.contains(&operand);
-                    });
-                    operands_are_available
-                });
-                if hoistable.len() == before {
-                    break;
+            // A rejected instruction stays in the loop, and so does everything
+            // reading what it defines.
+            while let Some(position) = rejected.pop() {
+                if !kept.remove(&position) {
+                    continue;
+                }
+                if let Some(dependents) = readers.get(&position) {
+                    rejected.extend(dependents.iter().copied());
                 }
             }
 
             // Skip blocks that would become trampolines whose successor has phis.
-            {
-                let mut hoist_count_per_block: FxHashMap<usize, usize> = FxHashMap::default();
-                for (block_idx, _) in &hoistable {
-                    let entry = hoist_count_per_block.entry(*block_idx).or_insert(0);
-                    *entry = entry.saturating_add(1);
-                }
-                let mut trampoline_blocks = BitSet::new(self.ssa.block_count());
-                for (&block_idx, &hoist_count) in &hoist_count_per_block {
-                    if let Some(block) = self.ssa.block(block_idx) {
-                        let non_term = block
-                            .instructions()
-                            .iter()
-                            .filter(|i| !i.is_terminator() && !matches!(i.op(), SsaOp::Nop))
-                            .count();
-                        if hoist_count >= non_term
-                            && let Some(term) = block.control_terminator()
-                        {
-                            term.for_each_successor(|succ| {
-                                if let Some(succ_block) = self.ssa.block(succ)
-                                    && !succ_block.phi_nodes().is_empty()
-                                {
-                                    trampoline_blocks.insert(block_idx);
-                                }
-                            });
-                        }
+            let mut hoist_count_per_block: FxHashMap<usize, usize> = FxHashMap::default();
+            for (block_idx, _) in &kept {
+                let entry = hoist_count_per_block.entry(*block_idx).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+            let mut trampoline_blocks: FxHashSet<usize> = FxHashSet::default();
+            for (&block_idx, &hoist_count) in &hoist_count_per_block {
+                if let Some(block) = self.ssa.block(block_idx) {
+                    let non_term = block
+                        .instructions()
+                        .iter()
+                        .filter(|i| !i.is_terminator() && !matches!(i.op(), SsaOp::Nop))
+                        .count();
+                    if hoist_count >= non_term
+                        && let Some(term) = block.control_terminator()
+                    {
+                        term.for_each_successor(|succ| {
+                            if let Some(succ_block) = self.ssa.block(succ)
+                                && !succ_block.phi_nodes().is_empty()
+                            {
+                                trampoline_blocks.insert(block_idx);
+                            }
+                        });
                     }
                 }
-                if !trampoline_blocks.is_empty() {
-                    hoistable.retain(|(block_idx, _)| !trampoline_blocks.contains(*block_idx));
-                }
             }
-
-            // Neither filter removed anything this round, so the set is stable under
-            // both and every retained instruction's operands really are available.
-            if hoistable.len() == joint_before {
+            // A block loses hoisted instructions only, so none becomes a
+            // trampoline the last round did not find: the set is stable once
+            // no trampoline is left.
+            if trampoline_blocks.is_empty() {
                 break;
             }
+            rejected.extend(
+                kept.iter()
+                    .filter(|(block_idx, _)| trampoline_blocks.contains(block_idx))
+                    .copied(),
+            );
         }
+        hoistable.retain(|position| kept.contains(position));
 
         if hoistable.is_empty() {
             return None;
@@ -308,7 +329,7 @@ impl<T: Target> HoistPlanner<'_, T> {
     ///
     /// The set of variables defined inside `loop_info`'s body.
     fn inside_defs(&self) -> VarSet {
-        let mut inside = VarSet::new(self.ssa.var_id_bound());
+        let mut inside = VarSet::default();
         for block_idx in self.loop_info.body.iter() {
             if let Some(block) = self.ssa.block(block_idx) {
                 for phi in block.phi_nodes() {
@@ -345,9 +366,9 @@ impl<T: Target> HoistPlanner<'_, T> {
     /// The `(block, instruction)` positions of the invariant instructions.
     fn invariants(&self, inside_defs: &VarSet) -> Vec<(usize, usize)> {
         let mut invariants: FxHashSet<(usize, usize)> = FxHashSet::default();
-        let mut invariant_defs = VarSet::new(self.ssa.var_id_bound());
+        let mut invariant_defs = VarSet::default();
 
-        let mut header_phi_defs = VarSet::new(self.ssa.var_id_bound());
+        let mut header_phi_defs = VarSet::default();
         if let Some(header_block) = self.ssa.block(self.loop_info.header.index()) {
             for phi in header_block.phi_nodes() {
                 header_phi_defs.insert(phi.result());
@@ -545,7 +566,7 @@ impl<T: Target> HoistPlanner<'_, T> {
     ///
     /// The set of phi operand values incoming on an intra-loop back-edge.
     fn phi_back_edge_operands(&self) -> VarSet {
-        let mut operands = VarSet::new(self.ssa.var_id_bound());
+        let mut operands = VarSet::default();
         for phi_block_idx in self.loop_info.body.iter() {
             let Some(phi_block) = self.ssa.block(phi_block_idx) else {
                 continue;
@@ -766,6 +787,22 @@ where
         if forest.is_empty() {
             return Ok(false);
         }
+        // A forest none of whose loops has anything to hoist from the function
+        // as it stands is nothing to rewrite: in the session each loop plans
+        // against the function the loops before it left, which no hoist then
+        // changed. No session, whose verification of the function as it stands
+        // no change of this pass asks for.
+        let unedited: &SsaFunction<T> = ssa;
+        if forest.by_depth_descending().into_iter().all(|loop_info| {
+            HoistPlanner {
+                ssa: unedited,
+                loop_info,
+            }
+            .plan()
+            .is_none()
+        }) {
+            return Ok(false);
+        }
 
         // One edit scope for the whole forest, not one per loop.
         //
@@ -782,78 +819,74 @@ where
         // normalization fixpoint re-runs the pass, so the lost work is recovered on
         // the next iteration.
         let mut total_hoisted: usize = 0;
-        let result = ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                for loop_info in forest.by_depth_descending() {
-                    let planner = HoistPlanner {
-                        ssa: editor.function(),
-                        loop_info,
-                    };
-                    let Some(plan) = planner.plan() else {
-                        continue;
-                    };
+        let result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+            for loop_info in forest.by_depth_descending() {
+                let planner = HoistPlanner {
+                    ssa: editor.function(),
+                    loop_info,
+                };
+                let Some(plan) = planner.plan() else {
+                    continue;
+                };
 
-                    // Destinations moved to a fresh name, so the instructions
-                    // hoisted after them read the moved value, not the copy left
-                    // in the loop.
-                    let mut moved: BTreeMap<SsaVarId, SsaVarId> = BTreeMap::new();
+                // Destinations moved to a fresh name, so the instructions
+                // hoisted after them read the moved value, not the copy left
+                // in the loop.
+                let mut moved: BTreeMap<SsaVarId, SsaVarId> = BTreeMap::new();
 
-                    for (i, (block_idx, instr_idx, _)) in plan.to_hoist.iter().enumerate() {
-                        let position = plan.insert_base.saturating_add(i);
+                for (i, (block_idx, instr_idx, _)) in plan.to_hoist.iter().enumerate() {
+                    let position = plan.insert_base.saturating_add(i);
 
-                        // Taken out and re-inserted rather than rebuilt from the
-                        // operation: the hoisted instruction is the same
-                        // instruction in a different block, so it keeps its
-                        // identity, the host payload that names where it came from,
-                        // and its resolved result type. The placeholder left behind
-                        // keeps the plan's remaining indices valid.
-                        let mut hoisted = editor.detach_instruction(*block_idx, *instr_idx)?;
+                    // Taken out and re-inserted rather than rebuilt from the
+                    // operation: the hoisted instruction is the same
+                    // instruction in a different block, so it keeps its
+                    // identity, the host payload that names where it came from,
+                    // and its resolved result type. The placeholder left behind
+                    // keeps the plan's remaining indices valid.
+                    let mut hoisted = editor.detach_instruction(*block_idx, *instr_idx)?;
 
-                        // A definition that is a version of a storage location
-                        // stays where the program writes the location: the
-                        // computation moves under a fresh name, and a copy of it
-                        // takes the definition's place. Moved outright, the
-                        // location would be written in the preheader - where it
-                        // may already be written, and a later reconstruction
-                        // reads the last of those writes - instead of in the
-                        // loop, where the program's order puts it.
-                        let defs: Vec<SsaVarId> = hoisted.op().defs().collect();
-                        if let [dest] = defs.as_slice()
-                            && editor.function().rename_group(*dest) != u32::MAX
-                        {
-                            let fresh = editor.derive_variable_for_origin(
-                                *dest,
-                                VariableOrigin::Phi,
-                                0,
-                                DefSite::instruction(plan.preheader, position),
-                                Derivation::Rename,
-                            );
-                            editor.replace_instruction_op(
-                                *block_idx,
-                                *instr_idx,
-                                SsaOp::Copy {
-                                    dest: *dest,
-                                    src: fresh,
-                                },
-                            )?;
-                            moved.insert(*dest, fresh);
-                        }
-                        if !moved.is_empty() {
-                            let op = hoisted.op().remap_variables(|var| moved.get(&var).copied());
-                            hoisted.set_op(op);
-                        }
-                        editor.insert_instruction(plan.preheader, position, hoisted)?;
-                        total_hoisted = total_hoisted.saturating_add(1);
+                    // A definition that is a version of a storage location
+                    // stays where the program writes the location: the
+                    // computation moves under a fresh name, and a copy of it
+                    // takes the definition's place. Moved outright, the
+                    // location would be written in the preheader - where it
+                    // may already be written, and a later reconstruction
+                    // reads the last of those writes - instead of in the
+                    // loop, where the program's order puts it.
+                    let defs: Vec<SsaVarId> = hoisted.op().defs().collect();
+                    if let [dest] = defs.as_slice()
+                        && editor.function().rename_group(*dest) != u32::MAX
+                    {
+                        let fresh = editor.derive_variable_for_origin(
+                            *dest,
+                            VariableOrigin::Phi,
+                            0,
+                            DefSite::instruction(plan.preheader, position),
+                            Derivation::Rename,
+                        );
+                        editor.replace_instruction_op(
+                            *block_idx,
+                            *instr_idx,
+                            SsaOp::Copy {
+                                dest: *dest,
+                                src: fresh,
+                            },
+                        )?;
+                        moved.insert(*dest, fresh);
                     }
+                    if !moved.is_empty() {
+                        let op = hoisted.op().remap_variables(|var| moved.get(&var).copied());
+                        hoisted.set_op(op);
+                    }
+                    editor.insert_instruction(plan.preheader, position, hoisted)?;
+                    total_hoisted = total_hoisted.saturating_add(1);
                 }
+            }
 
-                Ok(())
-            },
-        );
-        if result.is_err() {
+            Ok(())
+        });
+        if let Err(error) = result {
+            env.declined("hoisting loop-invariant instructions", &error);
             total_hoisted = 0;
         }
 
@@ -902,28 +935,25 @@ mod tests {
         )
     }
 
-    /// The availability filter and the trampoline filter can each invalidate the
-    /// other's conclusion, so both must run to a joint fixpoint.
-    ///
-    /// `B2` holds the producer as its only non-terminator instruction, so
-    /// hoisting it turns `B2` into a trampoline into `B3` - which has phis, so
-    /// the trampoline filter drops `B2`'s entry. `B3`'s consumer was retained
-    /// only because that producer was being hoisted with it. Without re-running
-    /// availability, the consumer is hoisted into the preheader while its
-    /// operand stays behind in the loop: a use above its own definition.
-    ///
-    /// `VerifyLevel::Standard` cannot catch that (`check_defined_before_use`
-    /// tests existence, not dominance), so this asserts at `Full`.
-    #[test]
-    fn a_hoist_dropped_by_the_trampoline_filter_also_drops_its_dependents() {
-        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 6);
+    /// A loop whose `B2` holds a producer as its only non-terminator
+    /// instruction, so hoisting it turns `B2` into a trampoline into `B3` -
+    /// which has phis, so the trampoline filter drops `B2`'s entry. `B3` holds
+    /// `chain` consumers, the first reading the producer and each later one
+    /// the one before it, each with a value from outside the loop: invariant,
+    /// and hoistable *only* because the producer is too. Returns the function
+    /// and the consumers.
+    fn trampolined(chain: u16) -> (SsaFunction<MockTarget>, Vec<SsaVarId>) {
+        let mut ssa: SsaFunction<MockTarget> =
+            SsaFunction::new(0, 5_u16.saturating_add(chain).into());
         let base = local_at(&mut ssa, 0, 0, 0);
         let one = local_at(&mut ssa, 1, 0, 1);
         let cond = local_at(&mut ssa, 2, 0, 2);
         let producer = local_at(&mut ssa, 3, 2, 0);
-        let consumer = local_at(&mut ssa, 4, 3, 0);
         let merged =
-            ssa.create_variable(VariableOrigin::Local(5), 0, DefSite::phi(3), MockType::I32);
+            ssa.create_variable(VariableOrigin::Local(4), 0, DefSite::phi(3), MockType::I32);
+        let consumers: Vec<SsaVarId> = (0..chain)
+            .map(|link| local_at(&mut ssa, 5_u16.saturating_add(link), 3, usize::from(link)))
+            .collect();
 
         let mut b0 = SsaBlock::new(0);
         for (dest, value) in [(base, 10), (one, 1), (cond, 1)] {
@@ -956,41 +986,79 @@ mod tests {
         ssa.add_block(b2);
 
         // B3 has a phi, so emptying B2 is penalised by the trampoline filter.
+        // The consumers do not use `merged`, which is loop-variant and would
+        // make them unhoistable on their own.
         let mut b3 = SsaBlock::new(3);
-        let mut phi = PhiNode::new(merged, VariableOrigin::Local(5));
+        let mut phi = PhiNode::new(merged, VariableOrigin::Local(4));
         phi.add_operand(PhiOperand::new(base, 2));
         b3.add_phi(phi);
-        // Uses the producer and a value from outside the loop - so it is
-        // invariant, and hoistable *only* because the producer is too. It must
-        // not use `merged`, which is loop-variant and would make it unhoistable.
-        b3.add_instruction(instr(SsaOp::Add {
-            dest: consumer,
-            left: producer,
-            right: one,
-            flags: None,
-        }));
+        let mut read = producer;
+        for consumer in &consumers {
+            b3.add_instruction(instr(SsaOp::Add {
+                dest: *consumer,
+                left: read,
+                right: one,
+                flags: None,
+            }));
+            read = *consumer;
+        }
         b3.add_instruction(instr(SsaOp::Jump { target: 1 }));
         ssa.add_block(b3);
 
         let mut b4 = SsaBlock::new(4);
-        // Returns `cond`, not `consumer`: B3 is the latch and does not dominate
-        // the exit, so reading `consumer` here would be invalid input rather
-        // than a pass bug.
+        // Returns `cond`: B3 is the latch and does not dominate the exit, so
+        // reading a consumer here would be invalid input rather than a pass
+        // bug.
         b4.add_instruction(instr(SsaOp::returns(Some(cond))));
         ssa.add_block(b4);
         ssa.recompute_uses();
+        (ssa, consumers)
+    }
 
+    /// Runs LICM over `ssa`.
+    fn hoist(ssa: &mut SsaFunction<MockTarget>) {
         let log: EventLog<MockTarget> = EventLog::new();
         assert!(
             LicmPass
                 .run(
-                    &mut ssa,
+                    ssa,
                     &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE))
                 )
                 .is_ok()
         );
+    }
 
+    /// The availability filter and the trampoline filter can each invalidate the
+    /// other's conclusion, so both must run to a joint fixpoint: without
+    /// availability judged again after the trampoline filter drops the
+    /// producer, its consumer is hoisted into the preheader while its operand
+    /// stays behind in the loop, a use above its own definition.
+    ///
+    /// `VerifyLevel::Standard` cannot catch that (`check_defined_before_use`
+    /// tests existence, not dominance), so this asserts at `Full`.
+    #[test]
+    fn a_hoist_dropped_by_the_trampoline_filter_also_drops_its_dependents() {
+        let (mut ssa, _) = trampolined(1);
+        hoist(&mut ssa);
         assert_mock_valid_full(&ssa, "LICM joint filter fixpoint");
+    }
+
+    /// **A chain falls with the producer its first link reads.** Only the
+    /// first of three consumers reads the dropped producer; each later one
+    /// reads the one before it, so each stays in the loop with it.
+    #[test]
+    fn a_chain_falls_with_the_dropped_producer_its_first_link_reads() {
+        let (mut ssa, consumers) = trampolined(3);
+        hoist(&mut ssa);
+        assert_mock_valid_full(&ssa, "LICM dropped chain");
+        for consumer in consumers {
+            assert_eq!(
+                ssa.variable(consumer)
+                    .map(|variable| variable.def_site().block()),
+                Some(3),
+                "{consumer:?} stays in the loop"
+            );
+        }
     }
 
     /// Builds: preheader (B0) → header (B1: branch cond → body or exit)

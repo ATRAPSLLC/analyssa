@@ -53,6 +53,7 @@
 //! | [`MootTestPass`] | 0 | [`moot`] | CfgModifying |
 //! | [`GlobalValueNumberingPass`] | normalize | [`gvn`] | InstructionsOnly |
 //! | [`JumpThreadingPass`] | 0 | [`threading`] | CfgModifying |
+//! | [`InductionRebasePass`] | 1 | [`rebase`] | InstructionsOnly |
 //! | [`LicmPass`] | 1 | [`licm`] | CfgModifying |
 //! | [`LoopCanonicalizationPass`] | 0 | [`loopcanon`] | CfgModifying |
 //! | [`MemoryOptimizationPass`] | 1 | [`memory`] | InstructionsOnly |
@@ -76,7 +77,7 @@ pub mod calltarget;
 pub mod controlflow;
 pub mod copying;
 pub mod deadcode;
-mod decide;
+mod declines;
 pub mod demand;
 pub mod equalities;
 mod guarded;
@@ -90,6 +91,7 @@ pub mod passthrough;
 pub mod predicates;
 pub mod ranges;
 pub mod reassociate;
+pub mod rebase;
 mod redirect;
 pub mod rejoin;
 pub mod residual;
@@ -118,6 +120,7 @@ pub use passthrough::UnreadPassthroughPass;
 pub use predicates::{OpaquePredicatePass, PredicateResult};
 pub use ranges::ValueRangePropagationPass;
 pub use reassociate::ReassociationPass;
+pub use rebase::InductionRebasePass;
 pub use rejoin::LoopRejoiningPass;
 pub use strength::StrengthReductionPass;
 pub use switchbounds::SwitchBoundsPass;

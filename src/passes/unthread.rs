@@ -125,6 +125,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
+    sync::Arc,
 };
 
 use rustc_hash::FxHashMap;
@@ -132,25 +133,26 @@ use rustc_hash::FxHashMap;
 use crate::{
     Result,
     analysis::{
+        budget::{Allowance, Budget},
         cfg::SsaCfg,
         context::AnalysisContext,
         guards::{Definitions, GuardFacts, Question},
+        loops::Cycles,
         memory::{MemoryOp, MemorySsa},
     },
-    events::EventKind,
     graph::{
         GraphBase, NodeId, Predecessors, Successors,
         algorithms::{DominatorTree, compute_dominators, strongly_connected_components},
     },
     ir::{
         block::SsaBlock,
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         ops::{FlagCondition, OperandRole, SsaOp, kinds::CmpKind},
         phi::PhiOperand,
         value::ConstValue,
         variable::SsaVarId,
     },
-    passes::utils::resolve_chain,
+    passes::{declines::Declines, utils::resolve_chain},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -400,18 +402,31 @@ struct Way {
     proven: BTreeSet<SsaVarId>,
 }
 
-/// How many blocks the way from the onward test to where a copy's other
-/// answer went may run through.
-const ONWARD_BLOCKS: usize = 8;
+/// A value [`Copies::carries`] asks about whose readings it tries: one
+/// operation for one over its operands, either order where they commute.
+struct Tried {
+    /// The value the way carries.
+    carried: SsaVarId,
+    /// Whether it is a load, proven once its address is carried.
+    load: bool,
+    /// Each reading's pairs of operands, the way's and the test's.
+    readings: Vec<Vec<(SsaVarId, SsaVarId)>>,
+    /// The reading tried.
+    reading: usize,
+    /// The next pair of it to ask about.
+    pair: usize,
+    /// The way as it was when the reading began, which a reading that fails
+    /// leaves it as.
+    before: Way,
+}
 
-/// How many definitions deep a value along that way is read
-/// ([`Copies::carries`]).
-const CARRIED_DEPTH: usize = 8;
-
-/// How many ways [`Copies::matches_from`] tries of giving the original's
-/// phis that only the tests a copy jumped past read a value on the copy's
-/// way.
-const OPEN_PHI_CHOICES: usize = 16;
+/// What one step of [`Copies::carries`] answers of a value.
+enum Carried {
+    /// Whether the way carries what the test does.
+    Settled(bool),
+    /// The readings to try.
+    Open(Tried),
+}
 
 /// Tests alike that pick between the same two blocks
 /// ([`Copies::entering_tests`]).
@@ -572,24 +587,54 @@ impl<G: Successors> Successors for Without<'_, G> {
 ///
 /// Dominance, memory and guard facts are built on first use: most functions
 /// hold no pair of blocks that branch alike, and are searched without them.
+/// A candidate whose edit was undone ([`DuplicateMergingPass`]): the
+/// search passes it over until another edit changes the function.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Declined {
+    /// A copy merged into its original ([`Copies::find`]).
+    Merge {
+        /// The block ending in the copy.
+        copy: usize,
+        /// The block it copies.
+        original: usize,
+    },
+    /// Tests merged into one ([`Copies::continuing_tests`],
+    /// [`Copies::entering_tests`]).
+    Tests(Vec<usize>),
+    /// The copies of one test into a join's ways in ([`Copies::joined_copies`]).
+    Joined(usize),
+    /// A rotated loop's guard ([`Copies::rotated_guard`]).
+    Guard(usize),
+}
+
 struct Copies<'a, 'c, T: Target> {
     /// The function searched.
     ssa: &'a SsaFunction<T>,
+    /// The candidates whose edits were undone since the function last
+    /// changed, which the search passes over.
+    declined: &'a Declines<Declined>,
     /// The machine the function runs on.
     context: &'a AnalysisContext<'c>,
+    /// The pass's environment while the function stands as the pass found it,
+    /// whose kept memory SSA and definitions the view reads; `None` once the
+    /// pass edited it.
+    env: Option<&'a PassEnv<'c, T>>,
+    /// What the searches may read ([`Budget::UnthreadChoices`],
+    /// [`Budget::UnthreadWayBlocks`], [`Budget::UnthreadCarriedSteps`]), and
+    /// what each was refused.
+    allowance: &'a Allowance,
     /// Its control-flow graph.
     cfg: SsaCfg<'a, T>,
     /// Dominance from its entry.
     dominators: OnceCell<DominatorTree>,
     /// The function's memory, which says when two loads read one cell in one
     /// state.
-    memory: OnceCell<MemorySsa<T>>,
+    memory: OnceCell<Arc<MemorySsa<T>>>,
     /// What each block is entered knowing, which says where a test the
     /// compiler jumped past is answered.
     guards: OnceCell<(Definitions<T>, GuardFacts)>,
-    /// The cycle each block lies on, by the index of its strongly connected
-    /// component; `None` for a block on none.
-    cycles: OnceCell<Vec<Option<usize>>>,
+    /// The cycle each block lies on ([`Self::cycles`]).
+    cycles: OnceCell<Cycles>,
     /// The cycles of the graph without each block a copy is sought of
     /// ([`Self::loops_without`]).
     without: RefCell<FxHashMap<usize, Rc<LoopsWithout>>>,
@@ -598,11 +643,21 @@ struct Copies<'a, 'c, T: Target> {
 }
 
 impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
-    /// Builds what the search reads of `ssa`.
-    fn of(ssa: &'a SsaFunction<T>, context: &'a AnalysisContext<'c>) -> Self {
+    /// Builds what the search reads of `ssa`, reading its memory SSA and
+    /// definitions from `env` while `ssa` stands as the pass found it.
+    fn of(
+        ssa: &'a SsaFunction<T>,
+        context: &'a AnalysisContext<'c>,
+        env: Option<&'a PassEnv<'c, T>>,
+        declined: &'a Declines<Declined>,
+        allowance: &'a Allowance,
+    ) -> Self {
         Self {
             ssa,
+            declined,
             context,
+            env,
+            allowance,
             cfg: SsaCfg::from_ssa(ssa),
             dominators: OnceCell::new(),
             memory: OnceCell::new(),
@@ -669,14 +724,12 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
                     Some(source) => self.enters_loop(source, copy, original),
                     None => self
                         .cycles()
-                        .get(original)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|cycle| {
-                            self.cycles().get(copy).copied().flatten() != Some(cycle)
-                        }),
+                        .cycle(original)
+                        .is_some_and(|cycle| self.cycles().cycle(copy) != Some(cycle)),
                 };
-                if !threaded && !entered {
+                if !threaded && !entered
+                    || self.declined.contains(&Declined::Merge { copy, original })
+                {
                     continue;
                 }
                 if let Some(found) = self.matches(copy, original, &route) {
@@ -980,6 +1033,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
                 let merged = blocks;
                 if let Some((_, tests)) = alike.into_iter().find(|(_, tests)| {
                     tests.len() >= 2
+                        && !self.declined.contains(&Declined::Tests(tests.clone()))
                         && tests.iter().all(|test| {
                             self.ssa.block(*test).is_some_and(|block| {
                                 block.successors().iter().all(|next| {
@@ -1020,10 +1074,8 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
                 continue;
             };
             let looped = cycles
-                .get(on)
-                .copied()
-                .flatten()
-                .is_some_and(|cycle| cycles.get(off).copied().flatten() == Some(cycle));
+                .cycle(on)
+                .is_some_and(|cycle| cycles.cycle(off) == Some(cycle));
             if on == off
                 || !looped
                 || self
@@ -1063,6 +1115,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
                     .nearest_common_dominator(NodeId::new(on), NodeId::new(off))?
                     .index();
                 (tests.len() >= 2
+                    && !self.declined.contains(&Declined::Tests(tests.clone()))
                     && self.reaches_avoiding(on, off, meet)
                     && self.reaches_avoiding(off, on, meet)
                     && tests.iter().all(|test| {
@@ -1221,7 +1274,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         if froms.len() > 1
             && !froms
                 .iter()
-                .all(|entering| self.leaves(*entering, to, through))
+                .all(|entering| self.cycles().leaves_past(*entering, to, through))
         {
             return None;
         }
@@ -1367,9 +1420,9 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             return None;
         }
         let cycles = self.cycles();
-        let cycle = |block: usize| cycles.get(block).copied().flatten();
+        let cycle = |block: usize| cycles.cycle(block);
         let (looped, own) = (cycle(through), cycle(from));
-        let leaves = self.leaves(from, to, through);
+        let leaves = self.cycles().leaves_past(from, to, through);
         let skipped = (looped.is_none() || looped == own)
             && !leaves
             && self.decides_onward(from, through, onward)
@@ -1417,7 +1470,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     /// which only a `guard` outside the loop enters ([`Self::unrotates`]).
     fn rotated_guard(&self) -> Option<Unrotated> {
         let cycles = self.cycles();
-        let cycle = |block: usize| cycles.get(block).copied().flatten();
+        let cycle = |block: usize| cycles.cycle(block);
         for (latch, block) in self.ssa.blocks().iter().enumerate() {
             let Some(own) = cycle(latch) else {
                 continue;
@@ -1446,7 +1499,9 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             let (Some(forwarder), None) = (outside.next(), outside.next()) else {
                 continue;
             };
-            if let Some(found) = self.unrotates(latch, header, exit, forwarder) {
+            if let Some(found) = self.unrotates(latch, header, exit, forwarder)
+                && !self.declined.contains(&Declined::Guard(found.guard))
+            {
                 return Some(found);
             }
         }
@@ -1483,7 +1538,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         forwarder: usize,
     ) -> Option<Unrotated> {
         let cycles = self.cycles();
-        let cycle = |block: usize| cycles.get(block).copied().flatten();
+        let cycle = |block: usize| cycles.cycle(block);
         let own = cycle(latch)?;
         let forwarding = self.ssa.block(forwarder)?;
         let (jump, rows) = forwarding.instructions().split_last()?;
@@ -1628,7 +1683,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             let through_exit = self
                 .ssa
                 .block(exit)
-                .and_then(|block| block.phi_nodes().iter().find(|phi| phi.result() == value))
+                .and_then(|block| block.find_phi_defining(value))
                 .and_then(|phi| phi.operand_from(latch))
                 .map_or(value, PhiOperand::value);
             held.get(&through_exit).copied().unwrap_or(through_exit)
@@ -1676,15 +1731,6 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             header,
             entering,
         })
-    }
-
-    /// Whether `from`'s edge into `to` leaves a loop that neither `through`
-    /// nor `to` lies on ([`Self::cycles`]).
-    fn leaves(&self, from: usize, to: usize, through: usize) -> bool {
-        let cycles = self.cycles();
-        let cycle = |block: usize| cycles.get(block).copied().flatten();
-        let own = cycle(from);
-        own.is_some() && cycle(through) != own && cycle(to) != own
     }
 
     /// Each value `through` reads that is a version of a variable `from`
@@ -1759,12 +1805,11 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
                 let mut value = phi.result();
                 let mut at = next;
                 for &previous in way.iter().rev() {
-                    if let Some(joined) = self.ssa.block(at).and_then(|block| {
-                        block
-                            .phi_nodes()
-                            .iter()
-                            .find(|joined| joined.result() == value)
-                    }) {
+                    if let Some(joined) = self
+                        .ssa
+                        .block(at)
+                        .and_then(|block| block.find_phi_defining(value))
+                    {
                         let Some(operand) = joined.operand_from(previous) else {
                             break;
                         };
@@ -1956,7 +2001,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         let entering_through = |through: usize, value: SsaVarId| -> SsaVarId {
             self.ssa
                 .block(through)
-                .and_then(|block| block.phi_nodes().iter().find(|phi| phi.result() == value))
+                .and_then(|block| block.find_phi_defining(value))
                 .and_then(|phi| phi.operand_from(original))
                 .map_or(value, PhiOperand::value)
         };
@@ -2018,12 +2063,16 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             .filter(|(_, defined): &(SsaVarId, Vec<SsaVarId>)| !defined.is_empty())
             .collect();
         // Past so many ways, the phis stay unbound, as no test reads them.
-        let choices = open
+        let ways = open
             .iter()
             .try_fold(1usize, |count, (_, defined)| {
                 count.checked_mul(defined.len())
             })
-            .filter(|count| *count <= OPEN_PHI_CHOICES);
+            .unwrap_or(usize::MAX);
+        let choices = self
+            .allowance
+            .admits(Budget::UnthreadChoices, ways)
+            .then_some(ways);
         let open = if choices.is_some() { open } else { Vec::new() };
         let choices = choices.unwrap_or(1);
         mapping = (0..choices).find_map(|choice| {
@@ -2097,6 +2146,13 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         ) {
             return None;
         }
+        // The copy's rows from `at` on run in the original from now on: one
+        // that may throw is caught there, so the two must lie under the same
+        // clauses.
+        if suffix.iter().any(|row| row.op().may_throw()) && !self.ssa.shares_regions(copy, original)
+        {
+            return None;
+        }
         Some(Found {
             copy,
             original,
@@ -2142,7 +2198,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             else {
                 break;
             };
-            if self.cycles().get(at).copied().flatten().is_some()
+            if self.cycles().cycle(at).is_some()
                 || !self
                     .dominators()
                     .dominates(NodeId::new(at), NodeId::new(block))
@@ -2152,7 +2208,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             let Some(phi) = self
                 .ssa
                 .block(at)
-                .and_then(|joined| joined.phi_nodes().iter().find(|phi| phi.result() == value))
+                .and_then(|joined| joined.find_phi_defining(value))
             else {
                 break;
             };
@@ -2191,7 +2247,9 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     /// The first join whose ways in are copies of one test
     /// ([`Self::copies_into`]).
     fn joined_copies(&self) -> Option<JoinedCopies<T>> {
-        (0..self.ssa.block_count()).find_map(|join| self.copies_into(join))
+        (0..self.ssa.block_count())
+            .filter(|join| !self.declined.contains(&Declined::Joined(*join)))
+            .find_map(|join| self.copies_into(join))
     }
 
     /// The copies of one test `join` is entered from, where they become one.
@@ -2590,7 +2648,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     ) -> Option<Vec<SsaVarId>> {
         let (definitions, guards) = self.guards();
         let onward_block = self.ssa.block(onward)?;
-        let join_phis = self.ssa.block(join)?.phi_nodes();
+        let joining = self.ssa.block(join)?;
         // What `onward`'s phis hold on `test`'s way, where known.
         let mut way = Way {
             blocks: Vec::new(),
@@ -2601,9 +2659,8 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         };
         for phi in onward_block.phi_nodes() {
             let from_join = phi.operand_from(join)?.value();
-            let joined = join_phis
-                .iter()
-                .find(|joined| joined.result() == from_join)
+            let joined = joining
+                .find_phi_defining(from_join)
                 .and_then(|joined| joined.operand_from(test))
                 .map(PhiOperand::value);
             let above = self.ssa.variable(from_join).is_some_and(|var| {
@@ -2647,8 +2704,10 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         // each phi taking what the block before carried.
         let mut before = onward;
         while at != arm {
-            if way.blocks.len() >= ONWARD_BLOCKS
-                || at == onward
+            if !self.allowance.admits(
+                Budget::UnthreadWayBlocks,
+                way.blocks.len().saturating_add(1),
+            ) || at == onward
                 || at == join
                 || at == test
                 || way.blocks.contains(&at)
@@ -2678,7 +2737,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         for phi in self.ssa.block(arm)?.phi_nodes() {
             let expected = phi.operand_from(test)?.value();
             let carried = phi.operand_from(before)?.value();
-            if !self.carries(&mut way, carried, expected, CARRIED_DEPTH) {
+            if !self.carries(&mut way, carried, expected) {
                 return None;
             }
         }
@@ -2711,11 +2770,72 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     /// leaves the copy in ([`Self::unchanged_to`]). Only values the way
     /// itself computes are read through; every load proven so is recorded on
     /// the way.
-    fn carries(&self, way: &mut Way, carried: SsaVarId, expected: SsaVarId, depth: usize) -> bool {
+    ///
+    /// The readings are tried on a stack of the question's own, however deep
+    /// the way computes; a reading that fails leaves the way as it was. The
+    /// values one question reads are [`Budget::UnthreadCarriedSteps`]: past
+    /// them, the way is taken to carry something else.
+    fn carries(&self, way: &mut Way, carried: SsaVarId, expected: SsaVarId) -> bool {
+        let mut stack: Vec<Tried> = Vec::new();
+        let mut next = Some((carried, expected));
+        let mut steps = 0usize;
+        // The answer for the pair the top of the stack last asked about; a
+        // reading just begun has nothing against it.
+        let mut answer = true;
+        loop {
+            if let Some((carried, expected)) = next.take() {
+                steps = steps.saturating_add(1);
+                if !self.allowance.admits(Budget::UnthreadCarriedSteps, steps) {
+                    if let Some(bottom) = stack.first() {
+                        *way = bottom.before.clone();
+                    }
+                    return false;
+                }
+                match self.carried_step(way, carried, expected) {
+                    Carried::Settled(carries) => answer = carries,
+                    Carried::Open(asked) => {
+                        stack.push(asked);
+                        answer = true;
+                    }
+                }
+            }
+            let Some(top) = stack.last_mut() else {
+                return answer;
+            };
+            if answer {
+                let pairs = top.readings.get(top.reading).map_or(&[][..], Vec::as_slice);
+                if let Some(&pair) = pairs.get(top.pair) {
+                    top.pair = top.pair.saturating_add(1);
+                    next = Some(pair);
+                    continue;
+                }
+                // Every pair of the reading is carried: so is the value.
+                if top.load {
+                    way.proven.insert(top.carried);
+                }
+                stack.pop();
+                answer = true;
+            } else {
+                *way = top.before.clone();
+                top.reading = top.reading.saturating_add(1);
+                top.pair = 0;
+                if top.reading < top.readings.len() {
+                    answer = true;
+                } else {
+                    stack.pop();
+                    answer = false;
+                }
+            }
+        }
+    }
+
+    /// One step of [`Self::carries`]: whether `carried` is settled as
+    /// `expected` or not, or the readings of it to try.
+    fn carried_step(&self, way: &mut Way, carried: SsaVarId, expected: SsaVarId) -> Carried {
         let carried = resolve_chain(&way.held, carried);
         if way.pending.remove(&carried) {
             way.held.insert(carried, expected);
-            return true;
+            return Carried::Settled(true);
         }
         let on_way = self
             .ssa
@@ -2732,23 +2852,23 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             {
                 way.proven.insert(carried);
             }
-            return true;
+            return Carried::Settled(true);
         }
-        if depth == 0 || !on_way {
-            return false;
+        if !on_way {
+            return Carried::Settled(false);
         }
         let (Some(mine), Some(theirs)) = (
             self.ssa.get_definition(carried),
             self.ssa.get_definition(expected),
         ) else {
-            return false;
+            return Carried::Settled(false);
         };
         let load = matches!(mine, SsaOp::LoadIndirect { .. });
         if load && !self.unchanged_to(expected, way.test) {
-            return false;
+            return Carried::Settled(false);
         }
         if !load && !mine.is_pure() {
-            return false;
+            return Carried::Settled(false);
         }
         let pairs = |op: &SsaOp<T>| {
             let mut uses: Vec<(SsaVarId, SsaVarId)> = Vec::new();
@@ -2765,20 +2885,17 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             .flatten()
             .filter_map(|op| pairs(&op))
             .collect();
-        for uses in readings {
-            let mut tried = way.clone();
-            let all = uses.iter().all(|(own, their)| {
-                self.carries(&mut tried, *own, *their, depth.saturating_sub(1))
-            });
-            if all {
-                if load {
-                    tried.proven.insert(carried);
-                }
-                *way = tried;
-                return true;
-            }
+        if readings.is_empty() {
+            return Carried::Settled(false);
         }
-        false
+        Carried::Open(Tried {
+            carried,
+            load,
+            readings,
+            reading: 0,
+            pair: 0,
+            before: way.clone(),
+        })
     }
 
     /// Whether the load defining `value` lies above `test` and reads its
@@ -2851,7 +2968,11 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     /// What each block is entered knowing, over the function's definitions.
     fn guards(&self) -> &(Definitions<T>, GuardFacts) {
         self.guards.get_or_init(|| {
-            let definitions = Definitions::of(self.ssa).reading(self.memory());
+            let definitions = match self.env {
+                Some(env) => Definitions::over(self.ssa, env.def_use_with_ops(self.ssa)),
+                None => Definitions::of(self.ssa),
+            }
+            .reading(self.memory());
             let facts = GuardFacts::of(
                 self.ssa,
                 &self.cfg,
@@ -2864,30 +2985,9 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         })
     }
 
-    /// The cycle each block lies on, by the index of its strongly connected
-    /// component, a block that branches to itself on one of its own; `None`
-    /// for a block on none.
-    fn cycles(&self) -> &[Option<usize>] {
-        self.cycles.get_or_init(|| {
-            let mut cycles = vec![None; self.ssa.block_count()];
-            for (index, component) in strongly_connected_components(&self.cfg)
-                .into_iter()
-                .enumerate()
-            {
-                let looped = component.len() > 1
-                    || component
-                        .first()
-                        .is_some_and(|node| self.cfg.successors(*node).any(|next| next == *node));
-                if looped {
-                    for node in component {
-                        if let Some(slot) = cycles.get_mut(node.index()) {
-                            *slot = Some(index);
-                        }
-                    }
-                }
-            }
-            cycles
-        })
+    /// The cycle each block lies on ([`Cycles`]).
+    fn cycles(&self) -> &Cycles {
+        self.cycles.get_or_init(|| Cycles::of(&self.cfg))
     }
 
     /// The blocks of each cycle ([`Self::cycles`]), ascending: what a loop
@@ -2895,9 +2995,9 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     fn cycle_members(&self) -> &FxHashMap<usize, Vec<usize>> {
         self.members.get_or_init(|| {
             let mut members: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-            for (block, cycle) in self.cycles().iter().enumerate() {
+            for (block, cycle) in self.cycles().iter() {
                 if let Some(cycle) = cycle {
-                    members.entry(*cycle).or_default().push(block);
+                    members.entry(cycle).or_default().push(block);
                 }
             }
             members
@@ -2912,8 +3012,10 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
 
     /// The function's memory.
     fn memory(&self) -> &MemorySsa<T> {
-        self.memory
-            .get_or_init(|| MemorySsa::build(self.ssa, self.context))
+        self.memory.get_or_init(|| match self.env {
+            Some(env) => env.memory_ssa(self.ssa),
+            None => Arc::new(MemorySsa::build(self.ssa, self.context)),
+        })
     }
 }
 
@@ -2978,27 +3080,37 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if an edit session fails.
+    /// None: an edit the verifier refuses is undone and its candidate passed
+    /// over (the pass's declines).
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let context = env.context();
         let mut changed = false;
         let mut search = Search::of(ssa);
+        let mut declined = Declines::new();
+        let allowance = Allowance::new(*context.budget());
         // One view of the function - its memory and guard facts among what it
         // reads - serves every phase until an edit is made, and is read afresh
         // only after one.
         loop {
-            let Some(step) = search.next(&Copies::of(ssa, context)) else {
+            // Until the first edit the view reads what the passes before this
+            // one left true.
+            let Some(step) = search.next(&Copies::of(
+                ssa,
+                context,
+                (!changed).then_some(env),
+                &declined,
+                &allowance,
+            )) else {
                 break;
             };
             // Each edit sets every phi operand the new and the removed edges
             // carry, so the session is repaired once it is made; verified, so an
-            // edit that left anything out is refused rather than kept.
-            let options = SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure);
-            let (location, message) = match step {
+            // edit that left anything out is refused rather than kept, and the
+            // function is as it was before it.
+            let options = SsaEditOptions::new().with_verify(true);
+            let (outcome, key, location, message) = match step {
                 Step::Merge(found) => {
-                    ssa.edit(options, |editor| {
+                    let outcome = env.edit(ssa, options, |editor| {
                         let original = if found.split == 0 {
                             found.original
                         } else {
@@ -3007,8 +3119,13 @@ where
                         editor.merge_duplicate(found.copy, original, found.at, &found.entering)?;
                         editor.declare_repaired();
                         Ok(())
-                    })?;
+                    });
                     (
+                        outcome,
+                        Some(Declined::Merge {
+                            copy: found.copy,
+                            original: found.original,
+                        }),
                         found.copy,
                         format!(
                             "unthreaded: B{} copied B{} and now jumps to it",
@@ -3017,13 +3134,15 @@ where
                     )
                 }
                 Step::Tests(tests) => {
-                    let block = Cell::new(0usize);
-                    ssa.edit(options, |editor| {
+                    let block = Cell::new(tests.first().copied().unwrap_or(0));
+                    let outcome = env.edit(ssa, options, |editor| {
                         block.set(editor.merge_tests(&tests)?);
                         editor.declare_repaired();
                         Ok(())
-                    })?;
+                    });
                     (
+                        outcome,
+                        Some(Declined::Tests(tests.clone())),
                         block.get(),
                         format!(
                             "unthreaded: the loop tests of {tests:?} are B{}",
@@ -3032,8 +3151,8 @@ where
                     )
                 }
                 Step::Joined(found) => {
-                    let block = Cell::new(0usize);
-                    ssa.edit(options, |editor| {
+                    let block = Cell::new(found.join);
+                    let outcome = env.edit(ssa, options, |editor| {
                         for (test, terminator) in &found.rewritten {
                             editor.replace_terminator_op(*test, terminator.clone())?;
                         }
@@ -3051,8 +3170,10 @@ where
                         block.set(editor.merge_tests(&found.tests)?);
                         editor.declare_repaired();
                         Ok(())
-                    })?;
+                    });
                     (
+                        outcome,
+                        Some(Declined::Joined(found.join)),
                         block.get(),
                         format!(
                             "unthreaded: the copies {:?} of one test into B{}'s ways in are B{}",
@@ -3063,7 +3184,7 @@ where
                     )
                 }
                 Step::Unrotate(found) => {
-                    ssa.edit(options, |editor| {
+                    let outcome = env.edit(ssa, options, |editor| {
                         editor.unrotate(
                             found.guard,
                             found.forwarder,
@@ -3073,8 +3194,10 @@ where
                         )?;
                         editor.declare_repaired();
                         Ok(())
-                    })?;
+                    });
                     (
+                        outcome,
+                        Some(Declined::Guard(found.guard)),
                         found.guard,
                         format!(
                             "unthreaded: B{} copied the test B{} of its rotated loop, which it now enters",
@@ -3082,6 +3205,8 @@ where
                         ),
                     )
                 }
+                // The search moves past each threaded edge it offers, so a
+                // refused one is not offered again in this view.
                 Step::Reroute {
                     to,
                     through,
@@ -3093,12 +3218,14 @@ where
                         rejoined,
                         via,
                     } = rerouted;
-                    ssa.edit(options, |editor| {
+                    let outcome = env.edit(ssa, options, |editor| {
                         editor.route_through(&froms, to, through, via, &joined, &rejoined)?;
                         editor.declare_repaired();
                         Ok(())
-                    })?;
+                    });
                     (
+                        outcome,
+                        None,
                         froms.first().copied().unwrap_or(through),
                         format!(
                             "unthreaded: the edges of {froms:?} to B{to} go through B{through}"
@@ -3106,10 +3233,10 @@ where
                     )
                 }
             };
-            env.record(EventKind::ControlFlowRestructured)
-                .location(location)
-                .message(message);
-            changed = true;
+            changed |= declined.settle(env, outcome, key, location, message);
+        }
+        for exhaustion in allowance.exhausted() {
+            env.exhausted(exhaustion);
         }
         Ok(changed)
     }
@@ -3177,6 +3304,7 @@ fn canonical_terminator<T: Target>(
 mod tests {
     use super::*;
     use crate::{
+        analysis::budget::WorkBudget,
         graph::DirectedGraph,
         ir::{
             instruction::SsaInstruction,
@@ -3383,7 +3511,9 @@ mod tests {
     fn an_edge_into_a_join_entered_three_ways_is_judged_without_facts() {
         let ssa = three_ways_in();
         let context = AnalysisContext::new(MACHINE);
-        let copies = Copies::of(&ssa, &context);
+        let declined = Declines::new();
+        let allowance = Allowance::new(WorkBudget::DEFAULT);
+        let copies = Copies::of(&ssa, &context, None, &declined, &allowance);
         assert!(copies.threaded_edges().is_empty());
         assert!(!read_facts(&copies), "the ways into 3 decide it");
     }
@@ -3392,7 +3522,9 @@ mod tests {
     fn a_way_on_that_asks_nothing_is_judged_without_facts() {
         let ssa = loop_past_a_jump();
         let context = AnalysisContext::new(MACHINE);
-        let copies = Copies::of(&ssa, &context);
+        let declined = Declines::new();
+        let allowance = Allowance::new(WorkBudget::DEFAULT);
+        let copies = Copies::of(&ssa, &context, None, &declined, &allowance);
         assert!(copies.threaded_edges().is_empty());
         assert!(!read_facts(&copies), "3 branches on nothing");
         assert_eq!(copies.continuing_tests(), None);
@@ -3403,7 +3535,9 @@ mod tests {
     fn a_loops_one_test_round_is_judged_without_facts() {
         let ssa = one_test_round();
         let context = AnalysisContext::new(MACHINE);
-        let copies = Copies::of(&ssa, &context);
+        let declined = Declines::new();
+        let allowance = Allowance::new(WorkBudget::DEFAULT);
+        let copies = Copies::of(&ssa, &context, None, &declined, &allowance);
         assert_eq!(copies.continuing_tests(), None);
         assert!(!read_facts(&copies), "one test is no two alike");
     }

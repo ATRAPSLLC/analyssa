@@ -66,7 +66,7 @@ pub fn partly_known<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandi
         ..
     } = *site;
     let dest = site.dest?;
-    if let Some(value) = machine.fold_known_bits(ssa, op, constants) {
+    if let Some(value) = machine.fold_known_bits(ssa, op, constants, site.allowance) {
         return Some(site.candidate(dest, Simplification::Constant(value), "lane fold"));
     }
     None
@@ -80,7 +80,7 @@ pub fn every_bit_known<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(value) = Reader::new(ssa, constants).known_constant(op) {
+    if let Some(value) = Reader::new(ssa, constants, site.allowance).known_constant(op) {
         return Some(site.candidate(dest, Simplification::Constant(value), "every bit known"));
     }
     None

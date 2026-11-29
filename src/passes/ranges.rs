@@ -78,9 +78,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     Result,
     analysis::{
-        budget::{Budget, Exhaustion, WorkBudget},
+        budget::{Budget, Exhaustion, Unfinished},
         cfg::SsaCfg,
         congruence::Congruence,
+        context::AnalysisContext,
+        decide::{IntShape, Known, decide_operands, flag_holds},
         range::ValueRange,
     },
     bitset::BitSet,
@@ -89,9 +91,10 @@ use crate::{
         NodeId, RootedGraph, Successors,
         algorithms::{DominatorTree, compute_dominators},
     },
+    interrupt::Probe,
     ir::{
         block::SsaBlock,
-        function::{SsaEditOptions, SsaFunction},
+        function::{FunctionState, SsaEditOptions, SsaFunction},
         instruction::SsaInstruction,
         integer::BitWidth,
         ops::{SsaOp, SystemOpKind},
@@ -99,12 +102,8 @@ use crate::{
         value::ConstValue,
         variable::SsaVarId,
     },
-    passes::{
-        decide::{IntShape, Known, decide_operands, flag_holds},
-        guarded::{
-            ComparisonOperands, GuardRefinement, Step, comparison_operands, convert,
-            stated_relation,
-        },
+    passes::guarded::{
+        ComparisonOperands, GuardRefinement, Step, comparison_operands, convert, stated_relation,
     },
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
@@ -168,7 +167,7 @@ impl ValueRanges {
     /// * `block` - Index of the block to test.
     #[must_use]
     pub fn is_executable(&self, block: usize) -> bool {
-        self.executable.contains_checked(block)
+        self.executable.contains(block)
     }
 
     /// What the analysis proved about `var`, both domains at once.
@@ -260,7 +259,7 @@ pub trait GuardedRanges {
     }
 }
 
-impl<T: Target> GuardedRanges for RangeAnalysis<T> {
+impl<T: Target> GuardedRanges for RangeAnalysis<'_, T> {
     fn proved(&self, var: SsaVarId) -> Option<&ValueRange> {
         self.ranges.get(&var)
     }
@@ -314,22 +313,26 @@ fn predecessor_counts<G: Successors>(cfg: &G, blocks: usize) -> Vec<usize> {
 /// # Arguments
 ///
 /// * `ssa` - The SSA function to analyze.
-/// * `budget` - The work budget; [`Budget::RangeRounds`] bounds the fixpoint.
+/// * `context` - The host's context: its [`Budget::RangeRounds`] bounds the
+///   fixpoint, and its interrupt stops it.
 /// * `results` - The range a host states for the result of a call, by the
 ///   call's destination: what the called function returns, whoever calls
 ///   it. A call it states nothing of returns anything.
 ///
 /// # Errors
 ///
-/// The [`Exhaustion`] of [`Budget::RangeRounds`] when the fixpoint was not
-/// reached within it. Nothing was proved then, which is not to say that
-/// nothing is provable: a larger budget may converge.
+/// [`Unfinished::Exhausted`] with the exhaustion of [`Budget::RangeRounds`]
+/// when the fixpoint was not reached within it: nothing was proved then,
+/// which is not to say that nothing is provable, as a larger budget may
+/// converge. [`Unfinished::Interrupted`] when the host's interrupt stopped
+/// it.
 pub fn analyze<T: Target>(
     ssa: &SsaFunction<T>,
-    budget: &WorkBudget,
+    context: &AnalysisContext<'_>,
     results: &BTreeMap<SsaVarId, ValueRange>,
-) -> Result<ValueRanges, Exhaustion> {
-    let mut analysis = RangeAnalysis::new(budget.limit(Budget::RangeRounds));
+) -> Result<ValueRanges, Unfinished> {
+    let mut analysis =
+        RangeAnalysis::new(context.budget().limit(Budget::RangeRounds), context.probe());
     analysis.results = results.clone();
     analysis.analyze(ssa)
 }
@@ -343,44 +346,45 @@ pub fn analyze<T: Target>(
 /// computed. One store per function answers all of them from one computation.
 ///
 /// The store holds no reference to the function, because the passes that read
-/// it hold the function mutably. Whoever changes the function therefore says
-/// so with [`Self::invalidate`]:
-/// [`run_pass_with_repair`](crate::scheduling::run_pass_with_repair) does after
-/// every pass that changed it, and the
-/// [`FunctionPipeline`](crate::scheduling::FunctionPipeline) after every group
-/// it rolls back. A pass that changes the function and then asks again within
-/// its own run gets the facts of the function as it received it: still true of
-/// every value it did not redefine, and silent about the values it introduced.
+/// it hold the function mutably; it holds the state of the function its answer
+/// describes ([`SsaFunction::state`]), and asked about the function in another
+/// state, whatever changed it, computes the answer again.
+/// [`Self::invalidate`] forgets the answer outright.
 ///
 /// An unconverged fixpoint is stored as its [`Exhaustion`], so a store asked
-/// again answers the same without running it again.
-#[derive(Debug)]
-pub struct RangeFacts {
-    /// The budget every computation of this store runs within.
-    budget: WorkBudget,
-    /// The current answer, or `None` until asked since the last change.
-    slot: Mutex<Option<Result<Arc<ValueRanges>, Exhaustion>>>,
+/// again answers the same without running it again. A computation the
+/// host's interrupt stopped is no answer of the function's and is not
+/// stored.
+pub struct RangeFacts<'a> {
+    /// The context every computation of this store runs in: its budget and
+    /// its interrupt.
+    context: AnalysisContext<'a>,
+    /// The current answer, with the state of the function it describes, or
+    /// `None` until asked.
+    slot: Mutex<Option<(FunctionState, RangesAnswer)>>,
 }
 
-impl RangeFacts {
-    /// Builds an empty store whose computations run within `budget`.
+/// What [`RangeFacts`] answers: the ranges, or the budget the fixpoint ran
+/// out of.
+type RangesAnswer = Result<Arc<ValueRanges>, Exhaustion>;
+
+impl<'a> RangeFacts<'a> {
+    /// Builds an empty store whose computations run in `context`.
     ///
     /// # Arguments
     ///
-    /// * `budget` - The work budget; [`Budget::RangeRounds`] bounds the
-    ///   fixpoint.
+    /// * `context` - The host's context: its [`Budget::RangeRounds`] bounds
+    ///   the fixpoint, and its interrupt stops it.
     #[must_use]
-    pub const fn new(budget: WorkBudget) -> Self {
+    pub const fn new(context: AnalysisContext<'a>) -> Self {
         Self {
-            budget,
+            context,
             slot: Mutex::new(None),
         }
     }
 
-    /// Returns the ranges of `ssa`, computing them unless the store holds them.
-    ///
-    /// `ssa` must be the function the store describes, as it stands since the
-    /// last [`Self::invalidate`].
+    /// Returns the ranges of `ssa`, computing them unless the store holds
+    /// those of `ssa` as it stands.
     ///
     /// # Arguments
     ///
@@ -388,14 +392,25 @@ impl RangeFacts {
     ///
     /// # Errors
     ///
-    /// The [`Exhaustion`] [`analyze`] reports for a fixpoint the budget did not
-    /// let converge.
-    pub fn get<T: Target>(&self, ssa: &SsaFunction<T>) -> Result<Arc<ValueRanges>, Exhaustion> {
+    /// What [`analyze`] reports: the exhaustion of a fixpoint the budget did
+    /// not let converge, or the interruption.
+    pub fn get<T: Target>(&self, ssa: &SsaFunction<T>) -> Result<Arc<ValueRanges>, Unfinished> {
         // A panic inside the computation leaves the slot unwritten, so a
         // poisoned lock still guards a consistent value.
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.get_or_insert_with(|| analyze(ssa, &self.budget, &BTreeMap::new()).map(Arc::new))
-            .clone()
+        let state = ssa.state();
+        match slot.as_ref() {
+            Some((held, answer)) if *held == state => answer.clone().map_err(Unfinished::from),
+            _ => {
+                let answer = match analyze(ssa, &self.context, &BTreeMap::new()) {
+                    Ok(ranges) => Ok(Arc::new(ranges)),
+                    Err(Unfinished::Exhausted(exhaustion)) => Err(exhaustion),
+                    Err(Unfinished::Interrupted) => return Err(Unfinished::Interrupted),
+                };
+                *slot = Some((state, answer.clone()));
+                answer.map_err(Unfinished::from)
+            }
+        }
     }
 
     /// Forgets the stored answer: the function it described has changed.
@@ -458,7 +473,7 @@ fn try_simplify_comparison<T: Target>(
 ///
 /// Worklist algorithm similar to Wegman-Zadeck SCCP but tracking
 /// [`ValueRange`] intervals instead of just constants.
-struct RangeAnalysis<T: Target> {
+struct RangeAnalysis<'p, T: Target> {
     /// Per-variable computed ranges.
     ranges: FxHashMap<SsaVarId, ValueRange>,
     /// Per-variable computed congruences - the same fixpoint, the other domain.
@@ -483,6 +498,10 @@ struct RangeAnalysis<T: Target> {
     /// Rounds over the function the caller allows before giving up
     /// ([`Budget::RangeRounds`]).
     rounds: usize,
+    /// What the fixpoint asks, every so many steps, whether to stop.
+    probe: Probe<'p>,
+    /// Whether the probe stopped the fixpoint.
+    interrupted: bool,
     /// The loop invariant a run is checking: phis held to assumed intervals,
     /// and what their reads are refined by ([`Self::analyze`]).
     assumed: Option<Assumption>,
@@ -572,7 +591,7 @@ enum Cause {
 /// counted revisions that changed nothing at all.
 const WIDEN_AFTER_REVISIONS: u32 = 3;
 
-impl<T: Target> RangeAnalysis<T> {
+impl<'p, T: Target> RangeAnalysis<'p, T> {
     /// Creates an analysis with empty state and the given step budget.
     ///
     /// The worklists, range map, and executable sets all start empty; they are
@@ -583,7 +602,9 @@ impl<T: Target> RangeAnalysis<T> {
     ///
     /// * `rounds` - Rounds over the function the caller allows;
     ///   [`Self::propagate`] scales this into a concrete step budget.
-    fn new(rounds: usize) -> Self {
+    /// * `probe` - What the fixpoint asks, every so many steps, whether to
+    ///   stop.
+    fn new(rounds: usize, probe: Probe<'p>) -> Self {
         Self {
             ranges: FxHashMap::default(),
             congruences: FxHashMap::default(),
@@ -593,6 +614,8 @@ impl<T: Target> RangeAnalysis<T> {
             cfg_worklist: VecDeque::new(),
             update_counts: FxHashMap::default(),
             rounds,
+            probe,
+            interrupted: false,
             assumed: None,
             guarded: FxHashMap::default(),
             results: BTreeMap::new(),
@@ -616,21 +639,30 @@ impl<T: Target> RangeAnalysis<T> {
     ///
     /// # Errors
     ///
-    /// The [`Exhaustion`] of [`Budget::RangeRounds`] when the fixpoint was not
-    /// reached: the analysis is optimistic, so what it holds then proves things
-    /// that are not true, and none of it is returned. It needed at least one
-    /// round more than it had.
-    fn analyze(&mut self, ssa: &SsaFunction<T>) -> Result<ValueRanges, Exhaustion> {
+    /// [`Unfinished::Exhausted`] with the exhaustion of [`Budget::RangeRounds`]
+    /// when the fixpoint was not reached: the analysis is optimistic, so what
+    /// it holds then proves things that are not true, and none of it is
+    /// returned. It needed at least one round more than it had.
+    /// [`Unfinished::Interrupted`] where the probe stopped any fixpoint the
+    /// analysis ran, the loop invariants' included: what it holds then is
+    /// as unproved, and the run it is part of fails.
+    fn analyze(&mut self, ssa: &SsaFunction<T>) -> Result<ValueRanges, Unfinished> {
         let eh = SsaCfg::from_ssa(ssa);
         self.initialize(ssa, &eh);
         if !self.propagate(ssa, &eh) {
-            return Err(Exhaustion {
+            if self.interrupted {
+                return Err(Unfinished::Interrupted);
+            }
+            return Err(Unfinished::Exhausted(Exhaustion {
                 budget: Budget::RangeRounds,
                 limit: self.rounds,
                 demand: self.rounds.saturating_add(1),
-            });
+            }));
         }
         self.hold_loop_invariants(ssa, &eh);
+        if self.interrupted {
+            return Err(Unfinished::Interrupted);
+        }
         Ok(ValueRanges {
             ranges: mem::take(&mut self.ranges),
             congruences: mem::take(&mut self.congruences),
@@ -1007,22 +1039,25 @@ impl<T: Target> RangeAnalysis<T> {
         }
     }
 
-    /// What `phi`'s executable operands bring it, each as it arrives
-    /// ([`Self::arriving`]), joined and read in the phi's window. `None` while
-    /// no edge into its block is executable.
+    /// What the executable operands of `phi` that `select` names bring it,
+    /// each as it arrives ([`Self::arriving`]), joined and read in the phi's
+    /// window. `None` while no such operand's edge is executable.
     fn arriving_join(
         &self,
         ssa: &SsaFunction<T>,
         phi: &PhiNode,
         block_id: usize,
+        select: impl Fn(&PhiOperand) -> bool,
     ) -> Option<ValueRange> {
         let shape = IntShape::of_var(ssa, phi.result());
         let incoming: Vec<ValueRange> = phi
             .operands()
             .iter()
             .filter(|operand| {
-                self.executable_edges
-                    .contains(&(operand.predecessor(), block_id))
+                select(operand)
+                    && self
+                        .executable_edges
+                        .contains(&(operand.predecessor(), block_id))
             })
             .map(|operand| {
                 let range = self.arriving(ssa, operand.value(), operand.predecessor(), block_id);
@@ -1056,7 +1091,7 @@ impl<T: Target> RangeAnalysis<T> {
                         .as_ref()
                         .and_then(|assumption| assumption.held.get(&phi.result()))
                         .cloned();
-                    let Some(range) = self.arriving_join(ssa, phi, block_id) else {
+                    let Some(range) = self.arriving_join(ssa, phi, block_id, |_| true) else {
                         continue;
                     };
                     let range = held.map_or_else(|| range.clone(), |held| range.meet(&held));
@@ -1115,9 +1150,9 @@ impl<T: Target> RangeAnalysis<T> {
         }
         invariant.members.iter().all(|(block_id, member)| {
             ssa.block(*block_id)
-                .and_then(|block| block.phi_nodes().iter().find(|phi| phi.result() == *member))
+                .and_then(|block| block.find_phi_defining(*member))
                 .is_some_and(|phi| {
-                    self.arriving_join(ssa, phi, *block_id)
+                    self.arriving_join(ssa, phi, *block_id, |_| true)
                         .is_none_or(|range| invariant.range.join(&range) == invariant.range)
                 })
         })
@@ -1183,27 +1218,11 @@ impl<T: Target> RangeAnalysis<T> {
         // Recording them as `Top` states the fact directly: computed, and
         // unconstrained forever. Nothing ever calls [`Self::update_value`] on a
         // variable with no definer, so seeding exactly these changes no join.
-        let mut defined = vec![false; ssa.variable_count()];
-        for (_, block) in ssa.iter_blocks() {
-            for phi in block.phi_nodes() {
-                if let Some(slot) = defined.get_mut(phi.result().index()) {
-                    *slot = true;
-                }
-            }
-            for instr in block.instructions() {
-                for def in instr.defs() {
-                    if let Some(slot) = defined.get_mut(def.index()) {
-                        *slot = true;
-                    }
-                }
-            }
-        }
-        for (index, is_defined) in defined.into_iter().enumerate() {
-            if !is_defined {
-                let var = SsaVarId::from_index(index);
-                self.ranges.insert(var, ValueRange::top());
-                self.congruences.insert(var, Congruence::TOP);
-            }
+        let defined = ssa.body_definitions();
+        for index in (0..ssa.variable_count()).filter(|index| !defined.contains(*index)) {
+            let var = SsaVarId::from_index(index);
+            self.ranges.insert(var, ValueRange::top());
+            self.congruences.insert(var, Congruence::TOP);
         }
 
         let entry = cfg.entry().index();
@@ -1241,7 +1260,7 @@ impl<T: Target> RangeAnalysis<T> {
         loop {
             while let Some((from, to)) = self.cfg_worklist.pop_front() {
                 steps = steps.saturating_add(1);
-                if steps > budget {
+                if self.stops(steps, budget) {
                     return false;
                 }
                 if self.executable_edges.insert((from, to)) {
@@ -1252,11 +1271,22 @@ impl<T: Target> RangeAnalysis<T> {
                 return true;
             };
             steps = steps.saturating_add(1);
-            if steps > budget {
+            if self.stops(steps, budget) {
                 return false;
             }
             self.process_variable_uses(var, ssa, cfg);
         }
+    }
+
+    /// Whether the fixpoint stops at its `steps`th step of `budget`: out of
+    /// steps, or the probe tripped ([`Probe::interrupted_at`], recorded in
+    /// [`Self::interrupted`]).
+    fn stops(&mut self, steps: usize, budget: usize) -> bool {
+        if steps > budget {
+            return true;
+        }
+        self.interrupted |= self.probe.interrupted_at(steps);
+        self.interrupted
     }
 
     /// Processes a CFG edge that has just been proved executable.
@@ -1727,13 +1757,13 @@ impl<T: Target> RangeAnalysis<T> {
     /// `block_count`, so an out-of-range target is by definition unreachable:
     /// report it `false` instead of indexing past the bitset and panicking.
     fn is_block_executable(&self, block: usize) -> bool {
-        self.executable_blocks.contains_checked(block)
+        self.executable_blocks.contains(block)
     }
 
     /// Marks `block` executable, ignoring out-of-range indices (see
     /// [`Self::is_block_executable`]).
     fn mark_block_executable(&mut self, block: usize) {
-        self.executable_blocks.insert_checked(block);
+        self.executable_blocks.insert(block);
     }
 
     /// Re-evaluates `phi` in `block_id` and records its result.
@@ -1791,21 +1821,26 @@ impl<T: Target> RangeAnalysis<T> {
         let shape = IntShape::of_var(ssa, phi.result());
         // An assumed phi reads each operand as the edge it arrives on refines
         // it: a rotated loop's exit test is what bounds what its back edge
-        // carries in.
+        // carries in. Only the operands `select` names, as for any phi: the
+        // value only grows, so the others are in it already, and a guard's
+        // comparand moving under an operand that did not is what
+        // `Self::sweep_assumed` reads every operand again for.
         if self
             .assumed
             .as_ref()
             .is_some_and(|assumption| assumption.held.contains_key(&phi.result()))
         {
-            let Some(range) = self.arriving_join(ssa, phi, block_id) else {
+            let Some(range) = self.arriving_join(ssa, phi, block_id, &select) else {
                 return;
             };
             let congruence = phi
                 .operands()
                 .iter()
                 .filter(|operand| {
-                    self.executable_edges
-                        .contains(&(operand.predecessor(), block_id))
+                    select(operand)
+                        && self
+                            .executable_edges
+                            .contains(&(operand.predecessor(), block_id))
                 })
                 .fold(Congruence::BOTTOM, |congruence, operand| {
                     congruence.join(self.get_congruence(operand.value()))
@@ -2643,8 +2678,10 @@ where
         let facts = env.ranges();
         let result = match facts.get(ssa) {
             Ok(result) => result,
-            Err(exhaustion) => {
-                env.exhausted(exhaustion);
+            Err(unfinished) => {
+                if let Some(exhaustion) = unfinished.exhaustion() {
+                    env.exhausted(exhaustion);
+                }
                 return Ok(false);
             }
         };
@@ -2764,7 +2801,7 @@ where
 
         let mut changed = false;
 
-        let result = ssa.edit(SsaEditOptions::new(), |editor| {
+        let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
             for (block_idx, target, is_true) in branch_simplifications {
                 let Some(_) = editor.function().block(block_idx) else {
                     continue;
@@ -2829,14 +2866,9 @@ where
             Ok(())
         });
 
-        if result.is_err() {
-            // The session runs under `SsaRollbackPolicy::Never`, so a failed edit or
-            // boundary repair leaves the edits applied - the function is mutated and
-            // possibly mid-repair. Reporting "unchanged" would make the pass-group
-            // transaction skip **both** verification and rollback, keeping damaged
-            // IR and keeping it unchecked. Report the change so the transaction
-            // verifies this function and rolls it back.
-            return Ok(true);
+        if let Err(error) = result {
+            env.declined("range-proven rewrites", &error);
+            return Ok(false);
         }
         Ok(changed)
     }
@@ -2855,7 +2887,11 @@ fn operation_width<T: Target>(op: &SsaOp<T>, ssa: &SsaFunction<T>) -> Option<u32
 mod tests {
     use super::*;
     use crate::{
-        analysis::{context::AnalysisContext, range::IntervalRange},
+        analysis::{
+            budget::WorkBudget,
+            decide::{decide_comparison, ranges_overlap, taken_target_known},
+            range::IntervalRange,
+        },
         events::EventLog,
         ir::{
             CmpKind,
@@ -2867,10 +2903,9 @@ mod tests {
             value::ConstValue,
             variable::{DefSite, SsaVarId, VariableOrigin},
         },
-        passes::decide::{decide_comparison, ranges_overlap, taken_target_known},
         testing::{
-            MACHINE, MockTarget, MockType, mock_terminator_at, run_mock_malformed_boundary,
-            run_mock_pass_boundary,
+            MACHINE, MockTarget, MockType, TripsAt, mock_terminator_at,
+            run_mock_malformed_boundary, run_mock_pass_boundary,
         },
     };
 
@@ -2921,7 +2956,8 @@ mod tests {
 
         let ranges = analyze(
             &ssa,
-            &WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, 10),
+            &AnalysisContext::new(MACHINE)
+                .with_budget(WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, 10)),
             &BTreeMap::new(),
         )
         .expect("the analysis converges");
@@ -3162,7 +3198,7 @@ mod tests {
     fn make_result(entries: Vec<(SsaVarId, ValueRange)>) -> ValueRanges {
         let mut executable = BitSet::new(BLOCKS_IN_TEST_RESULT);
         for block in 0..BLOCKS_IN_TEST_RESULT {
-            executable.insert_checked(block);
+            executable.insert(block);
         }
         ValueRanges {
             ranges: entries.into_iter().collect(),
@@ -3173,8 +3209,11 @@ mod tests {
     }
 
     /// An empty store whose fixpoint is given `limit` rounds.
-    fn rounds(limit: usize) -> RangeFacts {
-        RangeFacts::new(WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, limit))
+    fn rounds(limit: usize) -> RangeFacts<'static> {
+        RangeFacts::new(
+            AnalysisContext::new(MACHINE)
+                .with_budget(WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, limit)),
+        )
     }
 
     /// A function declaring no variables, so every operand's width is unknown
@@ -3185,6 +3224,58 @@ mod tests {
 
     /// How many blocks [`make_result`] marks executable.
     const BLOCKS_IN_TEST_RESULT: usize = 64;
+
+    /// A function of `blocks` blocks, each jumping to the next and the last
+    /// returning: a fixpoint of a step per edge, over as many edges as asked.
+    fn jumps(blocks: usize) -> SsaFunction<MockTarget> {
+        let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
+        for index in 0..blocks {
+            let mut block = SsaBlock::new(index);
+            let next = index.saturating_add(1);
+            block.add_instruction(instr(if next < blocks {
+                SsaOp::Jump { target: next }
+            } else {
+                SsaOp::returns(None)
+            }));
+            ssa.add_block(block);
+        }
+        ssa.recompute_uses();
+        ssa
+    }
+
+    /// **An interrupt stops the fixpoint at the step it is asked at, and the
+    /// stop is neither an answer nor an exhaustion.** Over five thousand
+    /// edges the probe is asked every [`Probe::STEPS`] steps: tripping on its
+    /// third ask, the analysis stops there, asks no more, and says it was
+    /// interrupted; a store keeps no answer of it, and the pass rewrites
+    /// nothing and reports no exhaustion. Never tripping, the same probe is
+    /// asked at least as often and the fixpoint converges.
+    #[test]
+    fn an_interrupted_fixpoint_is_no_answer() {
+        let mut ssa = jumps(5000);
+        let tripping = TripsAt::new(3);
+        let context = AnalysisContext::new(MACHINE).with_interrupt(&tripping);
+        assert_eq!(
+            analyze(&ssa, &context, &BTreeMap::new()).err(),
+            Some(Unfinished::Interrupted)
+        );
+        assert_eq!(tripping.asks(), 3, "asked no more once it tripped");
+
+        let facts = RangeFacts::new(context);
+        assert_eq!(facts.get(&ssa).err(), Some(Unfinished::Interrupted));
+        assert!(!facts.is_computed(), "an interruption is not stored");
+
+        let log: EventLog<MockTarget> = EventLog::new();
+        let tripped = TripsAt::new(1);
+        let env = PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)).with_interrupt(&tripped);
+        assert_eq!(ValueRangePropagationPass.run(&mut ssa, &env), Ok(false));
+        assert_eq!(log.count_kind(EventKind::BudgetExhausted), 0);
+
+        let never = TripsAt::new(usize::MAX);
+        let context = AnalysisContext::new(MACHINE).with_interrupt(&never);
+        assert!(analyze(&ssa, &context, &BTreeMap::new()).is_ok());
+        assert!(never.asks() >= 3, "asked {} times", never.asks());
+    }
 
     /// A fixpoint the budget stops short proves nothing: no ranges are
     /// returned, the exhaustion says which budget and by how much, a store
@@ -3200,15 +3291,19 @@ mod tests {
         assert_eq!(
             analyze(
                 &ssa,
-                &WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, 0),
+                &AnalysisContext::new(MACHINE)
+                    .with_budget(WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, 0)),
                 &BTreeMap::new()
             )
             .err(),
-            Some(exhaustion)
+            Some(Unfinished::Exhausted(exhaustion))
         );
 
         let facts = rounds(0);
-        assert_eq!(facts.get(&ssa).err(), Some(exhaustion));
+        assert_eq!(
+            facts.get(&ssa).err(),
+            Some(Unfinished::Exhausted(exhaustion))
+        );
         assert!(facts.is_computed(), "the exhaustion is the stored answer");
 
         let log: EventLog<MockTarget> = EventLog::new();
@@ -3217,7 +3312,12 @@ mod tests {
         assert_eq!(ValueRangePropagationPass.run(&mut ssa, &env), Ok(false));
         assert_eq!(log.count_kind(EventKind::BudgetExhausted), 1);
         assert!(
-            analyze(&ssa, &WorkBudget::DEFAULT, &BTreeMap::new()).is_ok(),
+            analyze(
+                &ssa,
+                &AnalysisContext::new(MACHINE).with_budget(WorkBudget::DEFAULT),
+                &BTreeMap::new()
+            )
+            .is_ok(),
             "the default budget converges on the same function"
         );
     }
@@ -3880,8 +3980,12 @@ mod tests {
         ssa.add_block(exit);
         ssa.recompute_uses();
 
-        let ranges =
-            analyze(&ssa, &WorkBudget::DEFAULT, &BTreeMap::new()).expect("the analysis converges");
+        let ranges = analyze(
+            &ssa,
+            &AnalysisContext::new(MACHINE).with_budget(WorkBudget::DEFAULT),
+            &BTreeMap::new(),
+        )
+        .expect("the analysis converges");
         let distinct = ranges.get(distinct_var).expect("the phi has a range");
         for arm in 1..=ARMS {
             let value = i64::try_from(arm * 3).expect("small");
@@ -5272,7 +5376,7 @@ mod tests {
     fn a_sweep_revises_a_read_a_guard_left_stale() {
         let (ssa, counter, next) = counted_loop(Some(10));
         let cfg = SsaCfg::from_ssa(&ssa);
-        let mut analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(64);
+        let mut analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(64, Probe::none());
         analysis.assumed = Some(Assumption {
             held: [(counter, ValueRange::bounded(0, 10))]
                 .into_iter()
@@ -5389,7 +5493,7 @@ mod tests {
             let a = local_at(&mut ssa, 0, 0, 0);
             let b = local_at(&mut ssa, 1, 0, 1);
             let dest = local_at(&mut ssa, 2, 0, 2);
-            let mut analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(20);
+            let mut analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(20, Probe::none());
             analysis.ranges.insert(a, left);
             analysis.ranges.insert(b, right);
             analysis.evaluate_instruction(
@@ -5472,7 +5576,7 @@ mod tests {
             .expect("the `and`")
             .clone();
 
-        let mut analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(20);
+        let mut analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(20, Probe::none());
         analysis.ranges.insert(operand, ValueRange::constant(0));
         analysis.update_instruction_defs(&instruction, 0, &ssa, Cause::Moved);
         analysis.ssa_worklist.clear();
@@ -5683,7 +5787,7 @@ mod tests {
         let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 1);
         let value = local_at(&mut ssa, 0, 0, 0);
         drop(ssa);
-        let analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(20);
+        let analysis: RangeAnalysis<MockTarget> = RangeAnalysis::new(20, Probe::none());
         // Nothing is recorded, so both operands read as the least-informative
         // range and only the structural rule can answer.
         let self_and = analysis.evaluate_instruction(

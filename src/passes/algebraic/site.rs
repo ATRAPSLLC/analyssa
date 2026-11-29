@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    analysis::consts::Machine,
+    analysis::{
+        budget::{Allowance, WorkBudget},
+        consts::Machine,
+    },
     ir::{function::SsaFunction, ops::SsaOp, value::ConstValue, variable::SsaVarId},
     passes::algebraic::{
         Simplification, SimplificationCandidate, addresses, constants, conversions, identities,
@@ -14,6 +17,34 @@ use crate::{
 
 /// A rule: the simplification it finds of the instruction at a site, if any.
 type Rule<T> = for<'s> fn(&Site<'s, T>) -> Option<SimplificationCandidate<T>>;
+
+/// What every site of one scan shares: how many uses each value has, what
+/// the rules know of the target, and the work each rule may do.
+pub struct Scan<'a> {
+    /// How many uses each value has.
+    pub uses: &'a BTreeMap<SsaVarId, usize>,
+    /// What the rules know of the target.
+    pub machine: Machine,
+    /// The work each rule may do, and what it was refused.
+    pub allowance: Allowance,
+}
+
+impl<'a> Scan<'a> {
+    /// A scan reading `uses`, of `machine`, its rules' work bounded by
+    /// `budget`.
+    #[must_use]
+    pub const fn new(
+        uses: &'a BTreeMap<SsaVarId, usize>,
+        machine: Machine,
+        budget: WorkBudget,
+    ) -> Self {
+        Self {
+            uses,
+            machine,
+            allowance: Allowance::new(budget),
+        }
+    }
+}
 
 /// One instruction the rules are asked about, and what is known around it.
 pub struct Site<'a, T: Target> {
@@ -31,6 +62,8 @@ pub struct Site<'a, T: Target> {
     pub uses: &'a BTreeMap<SsaVarId, usize>,
     /// What the rules know of the target.
     pub machine: Machine,
+    /// The work each rule may do, and what it was refused.
+    pub allowance: &'a Allowance,
     /// The value the operation defines, where it defines one.
     pub dest: Option<SsaVarId>,
 }
@@ -101,15 +134,14 @@ impl<'a, T: Target> Site<'a, T> {
     ];
 
     /// The instruction `op` at `instr_idx` of block `block_idx` of `ssa`, with
-    /// the constants and use counts the rules read.
+    /// the constants the rules read and what the scan shares.
     pub fn new(
         ssa: &'a SsaFunction<T>,
         op: &'a SsaOp<T>,
         block_idx: usize,
         instr_idx: usize,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
-        uses: &'a BTreeMap<SsaVarId, usize>,
-        machine: Machine,
+        scan: &'a Scan<'a>,
     ) -> Self {
         Self {
             ssa,
@@ -117,8 +149,9 @@ impl<'a, T: Target> Site<'a, T> {
             block_idx,
             instr_idx,
             constants,
-            uses,
-            machine,
+            uses: scan.uses,
+            machine: scan.machine,
+            allowance: &scan.allowance,
             dest: op.dest(),
         }
     }

@@ -116,7 +116,7 @@
 //! frame with nothing after it to fault in its place; a fault there is a stack
 //! overflow, which this pass does not preserve.
 
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{cmp::Reverse, collections::BTreeSet, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -124,18 +124,18 @@ use crate::{
     BitSet, Result,
     analysis::{
         address::AddressBase,
-        budget::{Budget, Exhaustion},
+        budget::{Budget, Exhaustion, Unfinished},
         cfg::SsaCfg,
         context::AnalysisContext,
         exceptions::FunctionRoots,
+        faultless::{Faultless, FaultlessReads},
         frame::{CellKey, FrameAnchors, FrameEscape},
         image::{ImageData, ImageRead},
         memory::{IndirectLocation, MemoryDefSite, MemoryLocation, MemoryOp, MemorySsa},
-        reach::IndexBounds,
     },
     events::EventKind,
     ir::{
-        function::{SsaEditOptions, SsaEditor, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaEditor, SsaFunction},
         instruction::{InstrId, InstructionRole, SsaInstruction},
         ops::{
             AccessMode, AccessQualifiers, SsaEffectKind, SsaOp, VectorMaskMode, VectorPackKind,
@@ -244,20 +244,12 @@ enum Rewrite<T: Target> {
         /// Instruction index of the load.
         instr: usize,
     },
-    /// Remove the load at `(block, instr)`: nothing reads its result, and it
-    /// reads the function's own frame, below the stack pointer it was entered
-    /// with, or the caller's last stack word at it, which is the stack the
-    /// function runs on and cannot fault.
-    DeadFrameLoad {
-        /// Block of the load to remove.
-        block: usize,
-        /// Instruction index of the load to remove.
-        instr: usize,
-    },
-    /// Remove the load at `(block, instr)`: nothing reads its result, and it
-    /// reads the first word of a symbol the host proves the loader binds
-    /// ([`Target::symbol_bound`]), storage mapped before the function ran.
-    DeadBoundLoad {
+    /// Remove the load at `(block, instr)`: nothing reads its result, and no
+    /// execution of it can fault ([`FaultlessReads`]) where nothing need be
+    /// reported of it: it reads the function's own frame or the caller's word
+    /// at its entry, the first word of a symbol the host proves the loader
+    /// binds, or a cell an access before it already made.
+    DeadLoad {
         /// Block of the load to remove.
         block: usize,
         /// Instruction index of the load to remove.
@@ -406,39 +398,45 @@ impl MaskedRead {
     }
 }
 
-/// The results of the loads nothing reads that cannot fault, which the pass
-/// removes: a load of the function's own frame or the caller's word at its
-/// entry, of a cell the image places, or of the first word of a symbol the
-/// loader binds. Empty where Memory SSA ran out of
-/// budget.
+/// The results of the loads nothing reads that cannot fault
+/// ([`FaultlessReads`]), which the pass removes: a load of the function's own
+/// frame or the caller's word at its entry, of a cell the image places, of the
+/// first word of a symbol the loader binds, or of a cell an access before it
+/// already made.
 ///
 /// # Arguments
 ///
 /// * `ssa` - The SSA function being analyzed.
 /// * `mem_ssa` - Its memory, built under `context`.
 /// * `context` - The analysis context the pass runs under.
+///
+/// # Returns
+///
+/// The loads, and why an analysis they are judged by gave no answer, where
+/// one did not: Memory SSA, which leaves none, or the value ranges an indexed
+/// cell is placed by, which leave out the indexed loads the image places.
 #[must_use]
 pub fn unread_loads<T: Target>(
     ssa: &SsaFunction<T>,
     mem_ssa: &MemorySsa<T>,
     context: &AnalysisContext<'_>,
-) -> BTreeSet<SsaVarId> {
-    if mem_ssa.exhaustion().is_some() {
-        return BTreeSet::new();
+) -> (BTreeSet<SsaVarId>, Option<Unfinished>) {
+    if let Some(unfinished) = mem_ssa.unfinished() {
+        return (BTreeSet::new(), Some(unfinished));
     }
-    MemoryPlanner::new(ssa, mem_ssa, context)
-        .dead_image_loads(&FxHashSet::default(), &FxHashSet::default())
+    let (dead, unfinished) = MemoryPlanner::new(ssa, mem_ssa, context)
+        .dead_image_loads(&FxHashSet::default(), &FxHashSet::default());
+    let loads = dead
         .iter()
         .filter_map(|rewrite| match rewrite {
-            Rewrite::DeadFrameLoad { block, instr }
-            | Rewrite::DeadBoundLoad { block, instr }
-            | Rewrite::DeadImageLoad { block, instr, .. } => ssa
+            Rewrite::DeadLoad { block, instr } | Rewrite::DeadImageLoad { block, instr, .. } => ssa
                 .block(*block)
                 .and_then(|body| body.instructions().get(*instr))
                 .and_then(|instruction| instruction.op().dest()),
             _ => None,
         })
-        .collect()
+        .collect();
+    (loads, unfinished)
 }
 
 /// The stores into the function's own frame that nothing observes before the
@@ -458,7 +456,7 @@ pub fn dead_frame_stores<T: Target>(
     mem_ssa: &MemorySsa<T>,
     context: &AnalysisContext<'_>,
 ) -> BTreeSet<InstrId> {
-    if mem_ssa.exhaustion().is_some() {
+    if mem_ssa.unfinished().is_some() {
         return BTreeSet::new();
     }
     let graph = SsaCfg::from_ssa(ssa);
@@ -767,10 +765,10 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     /// up the branch it sat under - `uidget`'s `if (reg_4 == *(0x250b0)) { }`,
     /// whose arm read a cell of `.bss` for a result the function does not return.
     /// An indexed cell is placed where the image places every byte the index's
-    /// bounds at the load let it read ([`IndexBounds`]): the entry a dispatch
-    /// reads from its table, at the index its guard bounds, once a switch on the
-    /// index replaced the jump the entry computed. The value ranges are computed
-    /// only for such a load.
+    /// bounds at the load let it read: the entry a dispatch reads from its
+    /// table, at the index its guard bounds, once a switch on the index
+    /// replaced the jump the entry computed. Which loads cannot fault is
+    /// [`FaultlessReads`]' to say, for this pass and the moot-test pass alike.
     ///
     /// # Arguments
     ///
@@ -778,16 +776,19 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     /// * `forwarded` - Values another rewrite hands a load's readers, which are
     ///   read once it applies: a load nothing reads yet stays when a later load of
     ///   the same cell is forwarded its result.
+    ///
+    /// # Returns
+    ///
+    /// The removals, and why the value ranges an indexed cell is placed by
+    /// gave none, where they did not ([`FaultlessReads::unfinished`]): no
+    /// indexed load is then removed for the image placing it.
     fn dead_image_loads(
         &self,
         rewritten: &FxHashSet<(usize, usize)>,
         forwarded: &FxHashSet<SsaVarId>,
-    ) -> Vec<Rewrite<T>> {
+    ) -> (Vec<Rewrite<T>>, Option<Unfinished>) {
         let image = self.context.image();
-        let anchors = self
-            .ssa
-            .entry_stack_pointer()
-            .map(|pointer| FrameAnchors::of(self.ssa, pointer, self.context.machine().ptr_size));
+        let ptr_size = self.context.machine().ptr_size;
         let mut read: FxHashSet<SsaVarId> = forwarded.clone();
         for block in self.ssa.blocks() {
             for phi in block.phi_nodes() {
@@ -798,11 +799,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
             }
         }
         let mut dead = Vec::new();
-        let mut bounds = IndexBounds::new(
-            self.ssa,
-            self.context.machine().ptr_size,
-            self.context.budget(),
-        );
+        let mut faultless = FaultlessReads::new(self.ssa, ptr_size, image, *self.context);
         for op in self.mem_ssa.operations() {
             let MemoryOp::Load {
                 location,
@@ -813,34 +810,10 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
             else {
                 continue;
             };
-            let MemoryLocation::Indirect(cell) = location else {
-                continue;
-            };
             if read.contains(dest) || rewritten.contains(&(*block, *instr)) {
                 continue;
             }
-            // A load of the cell's bytes as one value, scalar or vector: what
-            // it reads is its result alone, so unread it reads nothing.
-            let Some(
-                SsaOp::LoadIndirect {
-                    access:
-                        AccessQualifiers {
-                            address_space: None,
-                            ..
-                        },
-                    value_type,
-                    ..
-                }
-                | SsaOp::VectorLoad {
-                    access:
-                        AccessQualifiers {
-                            address_space: None,
-                            ..
-                        },
-                    vector_type: value_type,
-                    ..
-                },
-            ) = self
+            let Some(load) = self
                 .ssa
                 .block(*block)
                 .and_then(|body| body.instructions().get(*instr))
@@ -848,53 +821,36 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
             else {
                 continue;
             };
-            let word_bits = i64::try_from(self.context.machine().ptr_size.bytes())
-                .unwrap_or(8)
-                .saturating_mul(8);
-            if anchors.as_ref().is_some_and(|anchors| {
-                anchors.cell(location).is_some() || anchors.in_entry_word(location, word_bits)
-            }) {
-                dead.push(Rewrite::DeadFrameLoad {
-                    block: *block,
-                    instr: *instr,
-                });
-                continue;
-            }
-            // The first word of a symbol the host proves bound: storage the
-            // loader mapped, at an address no read of a word there can fault on.
-            if cell.bound_first_word(self.ssa, word_bits) {
-                dead.push(Rewrite::DeadBoundLoad {
-                    block: *block,
-                    instr: *instr,
-                });
-                continue;
-            }
-            let Some(image) = image else {
-                continue;
-            };
-            // An indexed read is placed where every address its index may move
-            // it to is: a jump table's entry read at the dispatch's guarded
-            // index, which the switch that replaced the jump no longer reads.
-            let index = cell
-                .index
-                .filter(|_| cell.base.is_absolute())
-                .and_then(|index| bounds.at(index, *block));
-            if let Some((address, len)) = cell.placed_in_image(image, index) {
-                let pointer = (u64::try_from(self.context.machine().ptr_size.bytes()).ok()
-                    == Some(len))
-                .then(|| image.address_at(address, len))
-                .flatten()
-                .and_then(|_| T::pointer_type(u32::try_from(len).ok()?));
-                dead.push(Rewrite::DeadImageLoad {
-                    block: *block,
-                    instr: *instr,
-                    address,
-                    len,
-                    read_type: pointer.unwrap_or_else(|| value_type.clone()),
-                });
-            }
+            let (block, instr) = (*block, *instr);
+            dead.push(match faultless.located(location, load, block, instr) {
+                Some(Faultless::Frame | Faultless::Bound | Faultless::Accessed) => {
+                    Rewrite::DeadLoad { block, instr }
+                }
+                Some(Faultless::Image { address, len }) => {
+                    let value_type = match load {
+                        SsaOp::LoadIndirect { value_type, .. }
+                        | SsaOp::VectorLoad {
+                            vector_type: value_type,
+                            ..
+                        } => value_type,
+                        _ => continue,
+                    };
+                    let pointer = (u64::try_from(ptr_size.bytes()).ok() == Some(len))
+                        .then(|| image.and_then(|image| image.address_at(address, len)))
+                        .flatten()
+                        .and_then(|_| T::pointer_type(u32::try_from(len).ok()?));
+                    Rewrite::DeadImageLoad {
+                        block,
+                        instr,
+                        address,
+                        len,
+                        read_type: pointer.unwrap_or_else(|| value_type.clone()),
+                    }
+                }
+                None => continue,
+            });
         }
-        dead
+        (dead, faultless.unfinished())
     }
 
     /// Walks every block and returns the rewrites the alias model proves safe.
@@ -984,8 +940,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                 | Rewrite::Compose { .. }
                 | Rewrite::Slice { .. }
                 | Rewrite::DeadImageLoad { .. }
-                | Rewrite::DeadFrameLoad { .. }
-                | Rewrite::DeadBoundLoad { .. }
+                | Rewrite::DeadLoad { .. }
                 | Rewrite::Rejoin { .. } => None,
             })
             .collect();
@@ -1035,7 +990,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
         // cell starts at: the elements a segment store wrote.
         let mut parts: Vec<(MemoryLocation<T>, SsaVarId, u32)> = Vec::new();
         let mut pending_stores: Vec<(MemoryLocation<T>, usize)> = Vec::new();
-        let mut rejoining = Rejoining::new();
+        let mut rejoining = Rejoining::new(self.mem_ssa);
 
         self.seed_from_dominator(block_idx, &mut available);
 
@@ -1059,7 +1014,8 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                 MemoryOp::Load { location, dest, .. } => {
                     // A load reads whatever may-alias it, so any pending store it
                     // could observe is live.
-                    pending_stores.retain(|(pending, _)| !pending.may_alias(location));
+                    pending_stores
+                        .retain(|(pending, _)| !self.mem_ssa.may_alias(pending, location));
                     rejoining.load(self.ssa, &available, location, *dest);
 
                     if let Some(value) = lookup_available(&available, location)
@@ -1204,12 +1160,13 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                     }
                     // Anything this store could touch has unknown contents after
                     // it.
-                    available.retain(|(known, _)| !known.may_alias(location));
-                    parts.retain(|(known, _, _)| !known.may_alias(location));
+                    available.retain(|(known, _)| !self.mem_ssa.may_alias(known, location));
+                    parts.retain(|(known, _, _)| !self.mem_ssa.may_alias(known, location));
                     // A store this one only partially overlaps is not provably
                     // dead: part of it survives. Dropping the candidate is the
                     // conservative answer.
-                    pending_stores.retain(|(pending, _)| !pending.may_alias(location));
+                    pending_stores
+                        .retain(|(pending, _)| !self.mem_ssa.may_alias(pending, location));
 
                     set_available(&mut available, location.clone(), *value);
                     pending_stores.push((location.clone(), instr_idx));
@@ -1228,17 +1185,19 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                 // A read whose result is no value of the location: what it reads
                 // observes every pending store that may alias it.
                 MemoryOp::Read { location, .. } => {
-                    pending_stores.retain(|(pending, _)| !pending.may_alias(location));
+                    pending_stores
+                        .retain(|(pending, _)| !self.mem_ssa.may_alias(pending, location));
                     rejoining.read(location);
                 }
                 MemoryOp::ReadWrite { location, .. } | MemoryOp::Write { location, .. } => {
                     // Reads and writes an unmodelled amount of the location, or
                     // writes one; a write nothing places is kept from ending a
                     // pending store, as a read would be.
-                    pending_stores.retain(|(pending, _)| !pending.may_alias(location));
+                    pending_stores
+                        .retain(|(pending, _)| !self.mem_ssa.may_alias(pending, location));
                     rejoining.read(location);
-                    available.retain(|(known, _)| !known.may_alias(location));
-                    parts.retain(|(known, _, _)| !known.may_alias(location));
+                    available.retain(|(known, _)| !self.mem_ssa.may_alias(known, location));
+                    parts.retain(|(known, _, _)| !self.mem_ssa.may_alias(known, location));
                     // A segment store writes each element of its extent with a
                     // lane of one of its values.
                     parts.extend(segment_parts(self.ssa, instruction.op(), location));
@@ -1382,8 +1341,8 @@ struct FrameCells {
     /// starts further than this below the read's offset can reach it.
     widest_bits: i64,
     /// The positions of the cells every store to which the host declared a
-    /// save of the caller's state ([`InstructionRole::CallerStateSave`]): the
-    /// register saves, which no callee reads.
+    /// save ([`InstructionRole::Save`]): the register saves, which no callee
+    /// reads.
     saves: BTreeSet<usize>,
     /// The positions of the caller's cells ([`FrameAnchors::caller_cell`]):
     /// live wherever the function leaves, and read by every access that may
@@ -1421,9 +1380,7 @@ impl FrameCells {
                         let save = ssa
                             .block(*block)
                             .and_then(|body| body.instructions().get(*instr))
-                            .is_some_and(|store| {
-                                store.role() == Some(InstructionRole::CallerStateSave)
-                            });
+                            .is_some_and(|store| store.role() == Some(InstructionRole::Save));
                         (cell, save, false)
                     })
                     .or_else(|| {
@@ -1564,9 +1521,11 @@ impl FrameCells {
     /// anchor the bounds on the two anchors' places let it reach. A read at no
     /// fixed offset from an anchor (another base, or an index term) reads an
     /// object, and so reads what a call reads ([`Self::read_by_call`]): every
-    /// cell but the register saves. Every other read that may name the frame
-    /// may alias every cell: an unknown width or an access that wraps the
-    /// address space defeats the offset comparison.
+    /// cell but the register saves. A read of no stated width reads from its
+    /// offset up ([`FrameAnchors::reach`]), an object, and so no register
+    /// save. Every other read that may name the
+    /// frame may alias every cell: an access that wraps the address space
+    /// defeats the offset comparison.
     ///
     /// # Arguments
     ///
@@ -1615,7 +1574,7 @@ impl FrameCells {
         if access.crosses_wrap_boundary() {
             return CellEffect::ReadsAll;
         }
-        let Some((anchor, start, end)) = frame.anchors.extent(read) else {
+        let Some((anchor, start, end)) = frame.anchors.reach(read) else {
             return CellEffect::ReadsAll;
         };
         let floor = start.saturating_sub(self.widest_bits);
@@ -1648,6 +1607,12 @@ impl FrameCells {
                 })
                 .map(|(position, _)| position),
         );
+        // What a read of no stated width reaches is an object, from its
+        // address up, and a register save is none: its restore reads it at a
+        // fixed offset from an anchor.
+        if access.size_bits.is_none() {
+            read_cells.retain(|cell| !self.saves.contains(cell));
+        }
         read_cells.sort_unstable();
         if read_cells.is_empty() {
             CellEffect::None
@@ -1890,7 +1855,7 @@ impl<'a> FrameLiveness<'a> {
                         // to a call, only to a pointer the function was handed.
                         // What it does make private is the register saves: a
                         // callee reads arguments, and a save above the locals is
-                        // none (`InstructionRole::CallerStateSave`).
+                        // none (`InstructionRole::Save`).
                         //
                         // A fence is no call: it orders this thread's accesses
                         // and reads no memory itself, so a cell of the frame is
@@ -2120,12 +2085,12 @@ impl<'a> FrameLiveness<'a> {
                 CellEffect::None => {}
                 CellEffect::Reads(read) => {
                     for cell in read {
-                        live.insert_checked(*cell);
+                        live.insert(*cell);
                     }
                 }
                 CellEffect::ReadsAll => live.fill(),
                 CellEffect::Overwrites(cell) => {
-                    on_store(step.instr, live.contains_checked(*cell));
+                    on_store(step.instr, live.contains(*cell));
                     if *cell < live.len() {
                         live.remove(*cell);
                     }
@@ -2289,7 +2254,9 @@ fn narrowed_read<T: Target>(
 /// Replaces the load at `at` by the composition of `pieces`: each stored value
 /// read as an integer of the width its store wrote, widened to `bits`, shifted to the bit
 /// its lowest bit lands on, and the pieces or-ed together; the load's result is
-/// that integer read as `read_type`.
+/// that integer read as `read_type`. A load wider than a machine word (an x87
+/// extended float, a vector) is the pieces concatenated, low part first
+/// ([`concatenate_load`]).
 ///
 /// Every type is settled before anything is inserted, so a composition either
 /// happens whole or not at all.
@@ -2309,8 +2276,11 @@ fn compose_load<T: Target>(
     pieces: &[Piece],
     (block, instr): (usize, usize),
 ) -> Result<bool> {
-    let Some(wide) = T::integer_type(bits, false) else {
-        return Ok(false);
+    // Through an integer only as wide as a machine word: a wider integer is
+    // arithmetic no instruction performed on the pieces, where their
+    // concatenation states them as they are.
+    let Some(wide) = T::integer_type(bits, false).filter(|_| bits <= 64) else {
+        return concatenate_load(editor, dest, read_type, pieces, (block, instr));
     };
     let Some(amount_type) = T::integer_type(32, true) else {
         return Ok(false);
@@ -2406,6 +2376,125 @@ fn compose_load<T: Target>(
     Ok(true)
 }
 
+/// Replaces the load at `at` by `pieces` concatenated, low part first: what a
+/// load as wide as no integer reads of the stores that tile it. Each piece
+/// is its value, read as the integer its store wrote where it states no type;
+/// each running concatenation short of the whole is an integer of its width,
+/// or a vector of its bytes, and the whole is `read_type`.
+///
+/// Every type is settled before anything is inserted, so a concatenation
+/// either happens whole or not at all.
+///
+/// # Returns
+///
+/// Whether the load was replaced: not where a piece or a running
+/// concatenation has no type of its width.
+///
+/// # Errors
+///
+/// Returns an error when the editor refuses an insertion or the replacement.
+fn concatenate_load<T: Target>(
+    editor: &mut SsaEditor<'_, T>,
+    dest: SsaVarId,
+    read_type: &T::Type,
+    pieces: &[Piece],
+    (block, instr): (usize, usize),
+) -> Result<bool> {
+    let mut ordered: Vec<&Piece> = pieces.iter().collect();
+    ordered.sort_by_key(|piece| piece.shift);
+    // Each piece as the value it is, or as the integer its store wrote.
+    let mut typed = Vec::with_capacity(ordered.len());
+    for piece in ordered {
+        let Some(held) = editor
+            .function()
+            .variable(piece.value)
+            .map(|variable| variable.var_type().clone())
+        else {
+            return Ok(false);
+        };
+        let narrow = if T::is_unknown(&held) || T::bit_width(&held) != Some(piece.width) {
+            let Some(narrow) = T::integer_type(piece.width, false) else {
+                return Ok(false);
+            };
+            Some(narrow)
+        } else {
+            None
+        };
+        typed.push((piece.value, piece.width, held, narrow));
+    }
+    // The type of each running concatenation short of the whole.
+    let mut running = Vec::with_capacity(typed.len());
+    let mut width = 0u32;
+    let last = typed.len().saturating_sub(1);
+    for (at, (_, piece_width, ..)) in typed.iter().enumerate() {
+        width = width.saturating_add(*piece_width);
+        if at == 0 || at == last {
+            running.push(None);
+            continue;
+        }
+        let Some(ty) = T::integer_type(width, false).or_else(|| {
+            VectorShape::new(width / 8, VectorLaneKind::Integer, 8, width)
+                .filter(|_| width.is_multiple_of(8))
+                .and_then(T::vector_type)
+        }) else {
+            return Ok(false);
+        };
+        running.push(Some(ty));
+    }
+    let mut at = instr;
+    let mut emit = |editor: &mut SsaEditor<'_, T>,
+                    ty: T::Type,
+                    op: &dyn Fn(SsaVarId) -> SsaOp<T>|
+     -> Result<SsaVarId> {
+        let value = editor.create_fresh_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(block, at),
+            ty,
+        );
+        editor.insert_instruction(block, at, SsaInstruction::synthetic(op(value)))?;
+        at = at.saturating_add(1);
+        Ok(value)
+    };
+    let mut combined: Option<SsaVarId> = None;
+    for (index, ((value, _, held, narrow), running)) in typed.into_iter().zip(running).enumerate() {
+        let piece = match narrow {
+            Some(narrow) if !T::is_unknown(&held) => emit(editor, narrow.clone(), &|dest| {
+                SsaOp::reinterpretation(dest, value, narrow.clone(), &held)
+            })?,
+            _ => value,
+        };
+        combined = Some(match combined {
+            None => piece,
+            Some(low) if index == last => {
+                editor.replace_instruction_op(
+                    block,
+                    at,
+                    SsaOp::VectorConcat {
+                        dest,
+                        left: low,
+                        right: piece,
+                        target_type: read_type.clone(),
+                    },
+                )?;
+                return Ok(true);
+            }
+            Some(low) => {
+                let Some(ty) = running else {
+                    return Ok(false);
+                };
+                emit(editor, ty.clone(), &|dest| SsaOp::VectorConcat {
+                    dest,
+                    left: low,
+                    right: piece,
+                    target_type: ty.clone(),
+                })?
+            }
+        });
+    }
+    Ok(false)
+}
+
 /// The stored values that tile `location` exactly, each with the bit its
 /// lowest bit lands on, and the location's width: two or more available cells
 /// through the same base, contiguous, covering the load's bytes and no more,
@@ -2423,7 +2512,7 @@ fn composed_from<T: Target>(
     let MemoryLocation::Indirect(load) = location else {
         return None;
     };
-    let bits = load.size_bits.filter(|bits| *bits <= 64)?;
+    let bits = load.size_bits?;
     if load.index.is_some() || load.address_space.is_some() {
         return None;
     }
@@ -2471,7 +2560,18 @@ fn composed_from<T: Target>(
         });
         at = piece_end;
     }
-    (at == end).then_some((bits, placed))
+    // Wider than a machine word, the pieces are concatenated: what that tells
+    // the load is what stores wrote. Where every piece is a value a narrower
+    // load read of the same memory, the concatenation only reads again what
+    // the wide load reads once, and the load stays.
+    let reread = bits > 64
+        && placed.iter().all(|piece| {
+            matches!(
+                ssa.get_definition(piece.value),
+                Some(SsaOp::LoadIndirect { .. })
+            )
+        });
+    (at == end && !reread).then_some((bits, placed))
 }
 
 /// Part of one value stored whole that a load read: the bits from `from` of
@@ -2509,18 +2609,24 @@ struct Reassembly<T: Target> {
 /// A copy is rejoined only where nothing between its first store and its
 /// last reads or writes the bytes it fills, and nothing may leave the block
 /// there, so writing all of it at its last store is the same as writing it
-/// part by part.
-struct Rejoining<T: Target> {
+/// part by part. What may read or write them is what the function's memory
+/// SSA says may alias them ([`MemorySsa::may_alias`]), as for the walk the
+/// copies are found in.
+struct Rejoining<'m, T: Target> {
+    /// The function's memory SSA, which answers what may alias what.
+    memory: &'m MemorySsa<T>,
     /// Each load's result that holds part of a value stored whole.
     parts: FxHashMap<SsaVarId, HeldPart>,
     /// The copies whose parts are being stored.
     copies: Vec<Reassembly<T>>,
 }
 
-impl<T: Target> Rejoining<T> {
-    /// Starts a block with no part known and no copy under way.
-    fn new() -> Self {
+impl<'m, T: Target> Rejoining<'m, T> {
+    /// Starts a block with no part known and no copy under way, over the
+    /// function's memory SSA `memory`.
+    fn new(memory: &'m MemorySsa<T>) -> Self {
         Self {
+            memory,
             parts: FxHashMap::default(),
             copies: Vec::new(),
         }
@@ -2577,7 +2683,8 @@ impl<T: Target> Rejoining<T> {
     /// Notes a read of `location`: each copy whose bytes it may read stays in
     /// parts.
     fn read(&mut self, location: &MemoryLocation<T>) {
-        self.copies.retain(|copy| !copy.extent.may_alias(location));
+        self.copies
+            .retain(|copy| !self.memory.may_alias(&copy.extent, location));
     }
 
     /// Notes that nothing is known past this point: a barrier, or an
@@ -2623,8 +2730,9 @@ impl<T: Target> Rejoining<T> {
             return None;
         };
         let of_this = |copy: &Reassembly<T>| copy.value == part.value && copy.extent == extent;
+        let memory = self.memory;
         self.copies
-            .retain(|copy| of_this(copy) || !copy.extent.may_alias(location));
+            .retain(|copy| of_this(copy) || !memory.may_alias(&copy.extent, location));
         let index = match self.copies.iter().position(of_this) {
             Some(index) => index,
             None => {
@@ -2775,7 +2883,10 @@ fn sliced_from<T: Target>(
                     at_start,
                 })
             }
-            None if size <= 64 && T::is_integer(held) => Some(Sliced {
+            // Any other value is the bits its type states, whatever their
+            // width: an integer shifted down, or a value no integer holds (an
+            // x87 extended float) sliced.
+            None => Some(Sliced {
                 value: *value,
                 from: match order {
                     Endianness::Little => from,
@@ -2784,7 +2895,6 @@ fn sliced_from<T: Target>(
                 bits,
                 at_start,
             }),
-            None => None,
         }
     })
 }
@@ -2856,8 +2966,8 @@ fn segment_parts<T: Target>(
 
 /// Replaces the load at `at` by `bits` from bit `from` of `value`
 /// ([`sliced_from`]): the lane a reinterpretation of a vector in lanes that
-/// wide holds there, or an integer shifted down and narrowed, read as
-/// `read_type`.
+/// wide holds there, an integer shifted down and narrowed, or, for a value no
+/// integer holds, its bits sliced, read as `read_type`.
 ///
 /// # Returns
 ///
@@ -2933,7 +3043,30 @@ fn slice_load<T: Target>(
         T::integer_type(bits, false),
         T::integer_type(32, true),
     ) else {
-        return Ok(false);
+        // As wide as no integer: the bits sliced out where they stand.
+        let Some(count) = T::integer_type(32, false) else {
+            return Ok(false);
+        };
+        let offset = emit(editor, count.clone(), &|dest| SsaOp::Const {
+            dest,
+            value: ConstValue::U32(from),
+        })?;
+        let length = emit(editor, count.clone(), &|dest| SsaOp::Const {
+            dest,
+            value: ConstValue::U32(bits),
+        })?;
+        editor.replace_instruction_op(
+            block,
+            at,
+            SsaOp::VectorSlice {
+                dest,
+                vector: value,
+                offset,
+                length,
+                target_type: read_type.clone(),
+            },
+        )?;
+        return Ok(true);
     };
     let as_integer = if held == wide {
         value
@@ -3007,8 +3140,8 @@ fn set_available<T: Target>(
 /// replaced - the editor's dominance check may refuse some - otherwise the
 /// access stays and only the replaced uses benefit.
 ///
-/// Runs under [`SsaRollbackPolicy::OnFailure`], so a failed edit unwinds the
-/// whole batch and the function is reported unchanged; only fully applied
+/// An edit the verifier refuses unwinds the whole batch, is recorded declined,
+/// and the function is reported unchanged; only fully applied
 /// batches emit the [`EventKind::LoadForwarded`] / [`EventKind::DeadStoreRemoved`]
 /// summary events.
 ///
@@ -3127,189 +3260,186 @@ where
     // A load into a version of a slot the function reads as storage also
     // writes the slot: forwarded or unread, the write stays.
     let slots = ssa.storage_slots();
-    let report = ssa.edit(
-        SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-        |editor| {
-            let writes_slot = |editor: &SsaEditor<'_, T>, block: usize, instr: usize| {
-                editor
-                    .function()
-                    .block(block)
-                    .and_then(|this| this.instruction(instr))
-                    .is_some_and(|this| slots.written_by(editor.function(), this.op()))
+    let report = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let writes_slot = |editor: &SsaEditor<'_, T>, block: usize, instr: usize| {
+            editor
+                .function()
+                .block(block)
+                .and_then(|this| this.instruction(instr))
+                .is_some_and(|this| slots.written_by(editor.function(), this.op()))
+        };
+        // From the end of each block back, so a segment load's further
+        // constants, inserted after it, move no position a fold still to
+        // run names.
+        let mut folds = folds;
+        folds.sort_by_key(|fold| Reverse((fold.block, fold.instr)));
+        for fold in folds {
+            let mut values = fold.values.into_iter();
+            let Some((dest, value)) = values.next() else {
+                continue;
             };
-            // From the end of each block back, so a segment load's further
-            // constants, inserted after it, move no position a fold still to
-            // run names.
-            let mut folds = folds;
-            folds.sort_by_key(|fold| Reverse((fold.block, fold.instr)));
-            for fold in folds {
-                let mut values = fold.values.into_iter();
-                let Some((dest, value)) = values.next() else {
-                    continue;
-                };
-                let op = SsaOp::Const { dest, value };
-                match fold.dest_type {
-                    Some(dest_type) => {
-                        editor.replace_instruction_op_as(fold.block, fold.instr, op, dest_type)?;
-                    }
-                    None => editor.replace_instruction_op(fold.block, fold.instr, op)?,
+            let op = SsaOp::Const { dest, value };
+            match fold.dest_type {
+                Some(dest_type) => {
+                    editor.replace_instruction_op_as(fold.block, fold.instr, op, dest_type)?;
                 }
-                for (offset, (dest, value)) in (1usize..).zip(values) {
-                    editor.insert_instruction(
-                        fold.block,
-                        fold.instr.saturating_add(offset),
-                        SsaInstruction::synthetic(SsaOp::Const { dest, value }),
-                    )?;
-                }
-                image_folds = image_folds.saturating_add(1);
+                None => editor.replace_instruction_op(fold.block, fold.instr, op)?,
             }
-            for rewrite in rewrites {
-                match rewrite {
-                    Rewrite::Forward {
-                        redundant,
-                        read_type,
-                        available,
-                        block,
-                        instr,
-                    } => {
-                        let source = surviving(&replaced, available);
-                        if let Some(read_type) = read_type {
-                            // The load becomes the reinterpretation, and its
-                            // result keeps its readers and its type.
-                            let held = editor
-                                .function()
-                                .variable(source)
-                                .map(|variable| variable.var_type().clone())
-                                .unwrap_or_else(T::unknown_type);
-                            editor.replace_instruction_op(
-                                block,
-                                instr,
-                                SsaOp::reinterpretation(redundant, source, read_type, &held),
-                            )?;
-                            forwarded = forwarded.saturating_add(1);
-                            continue;
-                        }
-                        let result = editor.replace_uses_checked(redundant, source);
-                        if result.is_complete() {
-                            if !writes_slot(editor, block, instr) {
-                                editor.nop_instruction(block, instr)?;
-                            }
-                            replaced.insert(redundant, source);
-                            forwarded = forwarded.saturating_add(1);
-                        }
+            for (offset, (dest, value)) in (1usize..).zip(values) {
+                editor.insert_instruction(
+                    fold.block,
+                    fold.instr.saturating_add(offset),
+                    SsaInstruction::synthetic(SsaOp::Const { dest, value }),
+                )?;
+            }
+            image_folds = image_folds.saturating_add(1);
+        }
+        for rewrite in rewrites {
+            match rewrite {
+                Rewrite::Forward {
+                    redundant,
+                    read_type,
+                    available,
+                    block,
+                    instr,
+                } => {
+                    let source = surviving(&replaced, available);
+                    if let Some(read_type) = read_type {
+                        // The load becomes the reinterpretation, and its
+                        // result keeps its readers and its type.
+                        let held = editor
+                            .function()
+                            .variable(source)
+                            .map(|variable| variable.var_type().clone())
+                            .unwrap_or_else(T::unknown_type);
+                        editor.replace_instruction_op(
+                            block,
+                            instr,
+                            SsaOp::reinterpretation(redundant, source, read_type, &held),
+                        )?;
+                        forwarded = forwarded.saturating_add(1);
+                        continue;
                     }
-                    Rewrite::DeadStore { block, instr, .. } => {
-                        editor.nop_instruction(block, instr)?;
-                        dead_stores = dead_stores.saturating_add(1);
-                    }
-                    Rewrite::DeadImageLoad { block, instr, .. }
-                    | Rewrite::DeadFrameLoad { block, instr }
-                    | Rewrite::DeadBoundLoad { block, instr } => {
+                    let result = editor.replace_uses_checked(redundant, source);
+                    if result.is_complete() {
                         if !writes_slot(editor, block, instr) {
                             editor.nop_instruction(block, instr)?;
-                            dead_loads = dead_loads.saturating_add(1);
                         }
+                        replaced.insert(redundant, source);
+                        forwarded = forwarded.saturating_add(1);
                     }
-                    Rewrite::Rejoin {
-                        value,
-                        addr,
-                        access,
-                        block,
-                        stores,
-                    } => {
-                        let Some((last, parts)) = stores.split_last() else {
-                            continue;
-                        };
-                        let value = surviving(&replaced, value);
-                        let Some(value_type) = editor
-                            .function()
-                            .variable(value)
-                            .map(|variable| variable.var_type().clone())
-                        else {
-                            continue;
-                        };
-                        let op = if T::vector_shape(&value_type).is_some() {
-                            SsaOp::VectorStore {
-                                addr,
-                                value,
-                                vector_type: value_type,
-                                access,
-                            }
-                        } else {
-                            SsaOp::StoreIndirect {
-                                addr,
-                                value,
-                                value_type,
-                                access,
-                            }
-                        };
-                        for part in parts {
-                            editor.nop_instruction(block, *part)?;
-                        }
-                        editor.replace_instruction_op(block, *last, op)?;
-                        rejoined = rejoined.saturating_add(1);
-                    }
-                    Rewrite::Compose { .. } | Rewrite::Slice { .. } => {}
                 }
-            }
-            for compose in composes {
-                let done = match compose {
-                    Rewrite::Compose {
-                        dest,
-                        read_type,
-                        bits,
-                        pieces,
-                        block,
-                        instr,
-                    } => {
-                        let pieces: Vec<Piece> = pieces
-                            .into_iter()
-                            .map(|piece| Piece {
-                                value: surviving(&replaced, piece.value),
-                                ..piece
-                            })
-                            .collect();
-                        compose_load(editor, dest, &read_type, bits, &pieces, (block, instr))?
+                Rewrite::DeadStore { block, instr, .. } => {
+                    editor.nop_instruction(block, instr)?;
+                    dead_stores = dead_stores.saturating_add(1);
+                }
+                Rewrite::DeadImageLoad { block, instr, .. }
+                | Rewrite::DeadLoad { block, instr } => {
+                    if !writes_slot(editor, block, instr) {
+                        editor.nop_instruction(block, instr)?;
+                        dead_loads = dead_loads.saturating_add(1);
                     }
-                    Rewrite::Slice {
-                        dest,
-                        read_type,
-                        value,
-                        at_start,
-                        from,
-                        bits,
-                        block,
-                        instr,
-                    } => {
-                        let value = surviving(&replaced, value);
-                        let sliced = slice_load(
-                            editor,
-                            dest,
-                            &read_type,
+                }
+                Rewrite::Rejoin {
+                    value,
+                    addr,
+                    access,
+                    block,
+                    stores,
+                } => {
+                    let Some((last, parts)) = stores.split_last() else {
+                        continue;
+                    };
+                    let value = surviving(&replaced, value);
+                    let Some(value_type) = editor
+                        .function()
+                        .variable(value)
+                        .map(|variable| variable.var_type().clone())
+                    else {
+                        continue;
+                    };
+                    let op = if T::vector_shape(&value_type).is_some() {
+                        SsaOp::VectorStore {
+                            addr,
                             value,
-                            (from, bits),
-                            (block, instr),
-                        )?;
-                        if sliced && at_start {
-                            editor.note_whole(value, dest, None);
+                            vector_type: value_type,
+                            access,
                         }
-                        sliced
+                    } else {
+                        SsaOp::StoreIndirect {
+                            addr,
+                            value,
+                            value_type,
+                            access,
+                        }
+                    };
+                    for part in parts {
+                        editor.nop_instruction(block, *part)?;
                     }
-                    _ => false,
-                };
-                if done {
-                    forwarded = forwarded.saturating_add(1);
+                    editor.replace_instruction_op(block, *last, op)?;
+                    rejoined = rejoined.saturating_add(1);
                 }
+                Rewrite::Compose { .. } | Rewrite::Slice { .. } => {}
             }
-            Ok(())
-        },
-    );
+        }
+        for compose in composes {
+            let done = match compose {
+                Rewrite::Compose {
+                    dest,
+                    read_type,
+                    bits,
+                    pieces,
+                    block,
+                    instr,
+                } => {
+                    let pieces: Vec<Piece> = pieces
+                        .into_iter()
+                        .map(|piece| Piece {
+                            value: surviving(&replaced, piece.value),
+                            ..piece
+                        })
+                        .collect();
+                    compose_load(editor, dest, &read_type, bits, &pieces, (block, instr))?
+                }
+                Rewrite::Slice {
+                    dest,
+                    read_type,
+                    value,
+                    at_start,
+                    from,
+                    bits,
+                    block,
+                    instr,
+                } => {
+                    let value = surviving(&replaced, value);
+                    let sliced = slice_load(
+                        editor,
+                        dest,
+                        &read_type,
+                        value,
+                        (from, bits),
+                        (block, instr),
+                    )?;
+                    if sliced && at_start {
+                        editor.note_whole(value, dest, None);
+                    }
+                    sliced
+                }
+                _ => false,
+            };
+            if done {
+                forwarded = forwarded.saturating_add(1);
+            }
+        }
+        Ok(())
+    });
 
-    if report.is_err() {
+    if let Err(error) = report {
+        env.declined("memory rewrites", &error);
         return false;
     }
     for read in reads {
-        T::record_image_read(ssa.facts_mut(), read);
+        ssa.update_facts(|facts| T::record_image_read(facts, read));
     }
     if forwarded > 0 {
         env.record(EventKind::LoadForwarded).message(format!(
@@ -3407,11 +3537,21 @@ where
         let mut changed = false;
         // The Memory SSA of the function the last round left unfolded, which is the
         // one the rewrites are planned over: the function has not changed since.
+        // The first round reads the one the passes before this one left true.
         let mem_ssa = loop {
-            let mem_ssa = MemorySsa::build(ssa, context);
-            if let Some(exhaustion) = mem_ssa.exhaustion() {
-                env.exhausted(exhaustion);
+            let mem_ssa = if changed {
+                Arc::new(MemorySsa::build(ssa, context))
+            } else {
+                env.memory_ssa(ssa)
+            };
+            if let Some(unfinished) = mem_ssa.unfinished() {
+                if let Some(exhaustion) = unfinished.exhaustion() {
+                    env.exhausted(exhaustion);
+                }
                 return Ok(changed);
+            }
+            if let Some(exhaustion) = mem_ssa.coarsened() {
+                env.exhausted(exhaustion);
             }
             let (folds, exhaustion) = MemoryPlanner::new(ssa, &mem_ssa, context).image_folds();
             if let Some(exhaustion) = exhaustion {
@@ -3441,7 +3581,7 @@ where
                 })
                 .collect();
             for (address, len) in mapped {
-                T::record_mapped_read(ssa.facts_mut(), address, len);
+                ssa.update_facts(|facts| T::record_mapped_read(facts, address, len));
             }
         }
         let rewrites = {
@@ -3455,8 +3595,7 @@ where
                     | Rewrite::Slice { block, instr, .. }
                     | Rewrite::DeadStore { block, instr }
                     | Rewrite::DeadImageLoad { block, instr, .. }
-                    | Rewrite::DeadFrameLoad { block, instr }
-                    | Rewrite::DeadBoundLoad { block, instr } => vec![(block, instr)],
+                    | Rewrite::DeadLoad { block, instr } => vec![(block, instr)],
                     Rewrite::Rejoin {
                         block, ref stores, ..
                     } => stores.iter().map(|instr| (block, *instr)).collect(),
@@ -3473,7 +3612,15 @@ where
                     _ => Vec::new(),
                 })
                 .collect();
-            rewrites.extend(planner.dead_image_loads(&rewritten, &forwarded));
+            let (dead, unfinished) = planner.dead_image_loads(&rewritten, &forwarded);
+            match unfinished {
+                // What is left of a round the interrupt stopped is not
+                // applied: the run it was part of fails.
+                Some(Unfinished::Interrupted) => return Ok(changed),
+                Some(Unfinished::Exhausted(exhaustion)) => env.exhausted(exhaustion),
+                None => {}
+            }
+            rewrites.extend(dead);
             rewrites
         };
         if rewrites.is_empty() {

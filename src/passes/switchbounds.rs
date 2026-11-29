@@ -30,7 +30,7 @@ use crate::{
     Result,
     analysis::SsaCfg,
     graph::{RootedGraph, algorithms::compute_dominators},
-    ir::{SsaFunction, SsaOp},
+    ir::{SsaEditOptions, SsaFunction, SsaOp},
     passes::ranges::{GuardedRanges, RangeFacts},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
@@ -113,9 +113,13 @@ fn plan_prunes<T: Target>(ir: &SsaFunction<T>, facts: &RangeFacts) -> Vec<Prune>
 
 /// Rewrites each planned dispatch, pruning the phi operands of the successors
 /// that lose their edge.
-fn apply_prunes<T: Target>(ir: &mut SsaFunction<T>, plan: Vec<Prune>) -> bool {
-    let mut pruned = false;
-    let report = ir.edit(Default::default(), |editor| {
+fn apply_prunes<T: Target>(
+    ir: &mut SsaFunction<T>,
+    env: &PassEnv<'_, T>,
+    plan: Vec<Prune>,
+) -> bool {
+    let outcome = env.edit(ir, SsaEditOptions::new(), |editor| {
+        let mut pruned = false;
         for prune in plan {
             let Some(block) = editor.function().block(prune.block) else {
                 continue;
@@ -131,9 +135,9 @@ fn apply_prunes<T: Target>(ir: &mut SsaFunction<T>, plan: Vec<Prune>) -> bool {
             editor.fold_terminator_pruning_phis(prune.block, folded)?;
             pruned = true;
         }
-        Ok(())
+        Ok(pruned)
     });
-    report.is_ok() && pruned
+    env.settle(outcome, "switch cases pruned", false)
 }
 
 /// Pass that prunes switch cases a proven index bound rules out.
@@ -201,7 +205,7 @@ where
         if plan.is_empty() {
             return Ok(false);
         }
-        Ok(apply_prunes(ssa, plan))
+        Ok(apply_prunes(ssa, env, plan))
     }
 }
 

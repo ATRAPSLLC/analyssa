@@ -20,7 +20,7 @@
 
 use crate::{
     Result,
-    ir::{Callee, ConstValue, SsaFunction, SsaOp},
+    ir::{Callee, ConstValue, SsaEditOptions, SsaFunction, SsaOp},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -82,7 +82,7 @@ where
     /// # Returns
     ///
     /// `true` when at least one call was rewritten.
-    fn run(&self, ssa: &mut SsaFunction<T>, _env: &PassEnv<'_, T>) -> Result<bool> {
+    fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let constants = ssa.find_constants();
         let mut rewrites: Vec<(usize, usize, SsaOp<T>)> = Vec::new();
         for (block_idx, instr_idx, instr) in ssa.iter_instructions() {
@@ -112,13 +112,13 @@ where
         if rewrites.is_empty() {
             return Ok(false);
         }
-        let report = ssa.edit(Default::default(), |editor| {
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
             for (block_idx, instr_idx, op) in rewrites {
                 editor.replace_instruction_op(block_idx, instr_idx, op)?;
             }
-            Ok(())
+            Ok(true)
         });
-        Ok(report.is_ok())
+        Ok(env.settle(outcome, "direct calls to constant targets", false))
     }
 }
 
