@@ -298,6 +298,19 @@ impl<T: Target> OperationScan<'_, '_, T> {
     /// value type may be one whose representation is an integer (a CIL
     /// enumeration) without the target stating it.
     fn check_conversion(&mut self, block_idx: usize, instr_idx: usize, op: &SsaOp<T>) {
+        if let SsaOp::Copy { dest, src } = op
+            && let (Some(from), Some(to)) = (self.var_type(*src), self.var_type(*dest))
+            && !T::admits_copy(from, to)
+        {
+            self.found.push(
+                Check::Conversions,
+                VerifierError::InvalidConversion {
+                    block: block_idx,
+                    instr_idx,
+                    reason: format!("a copy of {from:?} into {to:?}, which this target converts"),
+                },
+            );
+        }
         if let SsaOp::IntConv {
             operand, target, ..
         } = op
@@ -671,8 +684,8 @@ impl<T: Target> OperationScan<'_, '_, T> {
         }
     }
 
-    /// Checks that all known integer widths in `vars` match, each at the
-    /// width it computes at ([`Target::operand_width`]).
+    /// Checks that all known integer widths in `vars` match, each at its
+    /// type's own width ([`Target::bit_width`]), the width it computes at.
     fn check_same_width(
         &mut self,
         block: usize,
@@ -698,7 +711,7 @@ impl<T: Target> OperationScan<'_, '_, T> {
                 self.invalid_wide(block, instr_idx, "wide arithmetic values must be integers");
                 continue;
             }
-            let Some(width) = T::operand_width(ty) else {
+            let Some(width) = T::bit_width(ty) else {
                 continue;
             };
             if let Some(expected) = expected {
@@ -724,10 +737,11 @@ impl<T: Target> OperationScan<'_, '_, T> {
     /// its floats at one width, beside the integers some of its results are. A
     /// mismatch is a lift that typed one operand wrongly (a 64-bit constant
     /// against a 32-bit register), which no fold can evaluate. Each operand
-    /// counts at the width it computes at ([`Target::operand_width`]), so a
-    /// target that widens what its operations read is held to its own rule.
-    /// Unknown, vector and non-scalar types are skipped, as is an operand
-    /// whose width is not fixed.
+    /// counts at its type's own width ([`Target::bit_width`]): a target whose
+    /// operations widen what they read states each widening as a conversion,
+    /// so an operand of another width is a lift defect. Unknown, vector and
+    /// non-scalar types are skipped, as is an operand whose width is not
+    /// fixed.
     fn check_operand_widths(&mut self, block_idx: usize, instr_idx: usize, op: &SsaOp<T>) {
         let functions;
         let mut floats_only = false;
@@ -798,7 +812,7 @@ impl<T: Target> OperationScan<'_, '_, T> {
         let mut widths = vars.iter().filter_map(|var| {
             let ty = self.var_type(*var)?;
             (T::is_floating(ty) || !floats_only && (T::is_integer(ty) || T::is_pointer(ty)))
-                .then(|| T::operand_width(ty))
+                .then(|| T::bit_width(ty))
                 .flatten()
         });
         let Some(first) = widths.next() else {

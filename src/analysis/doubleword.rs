@@ -50,15 +50,18 @@
 //! for any split of the other terms among them. The split decides only which
 //! compositions fold further.
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     analysis::{
         address::{AddressBase, AddressWalk},
         bits::Reader,
+        budget::{Allowance, Budget},
         consts::Machine,
         exceptions::FunctionRoots,
-        operands::{const_amount, peel},
+        operands::const_amount,
     },
     ir::{
         SsaFunction, VarSet,
@@ -70,22 +73,6 @@ use crate::{
     pointer::PointerSize,
     target::{Endianness, Target},
 };
-
-/// The most terms a high half is read as; a sum of more is left unmatched.
-///
-/// A chain of `n` steps adds about two terms per step, a carry and the
-/// operand's high half, and a `-O0` accumulator summing thirty calls' results
-/// is sixty of them. The bound is what stops a tree sharing its subterms
-/// (`x + x` added to itself) from being read as the exponentially many terms
-/// it sums.
-const MOST_TERMS: usize = 256;
-
-/// The most sums in halves one is read through nested: an operand of a step
-/// that is itself the low half of a sum in halves is read as that sum's chain,
-/// and its operands in turn, this deep. The bound keeps the walk off the
-/// stack of whatever thread runs it: a sum nested inside a sum as deep as the
-/// code that built it would otherwise recurse once per level.
-const MOST_NESTED: usize = 16;
 
 /// A term of a sum: a value, added or subtracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +119,7 @@ pub struct DoublewordFold {
 }
 
 /// The operands of a double-width sum in halves and the halves of each sum
-/// along the way ([`Doubleword::chain`]).
+/// along the way ([`Doubleword::chain_with`]).
 struct Chain {
     /// The operands, the value the chain began from first.
     operands: Vec<Operand>,
@@ -238,6 +225,11 @@ pub struct Halves {
 /// loads and stores a target too narrow for a value builds in two halves, and
 /// the one double-width operation each is, under one machine and with
 /// `constants` known ([`Self::fold`]).
+///
+/// A sum is read as at most [`Budget::DoublewordTerms`] terms, and a fold
+/// reads at most [`Budget::DoublewordSums`] sums in halves nested in its
+/// operands; past either it folds nothing there, and the [`Allowance`] it was
+/// handed records it.
 #[derive(Clone, Copy)]
 pub struct Doubleword<'a, T: Target> {
     /// The function.
@@ -246,21 +238,25 @@ pub struct Doubleword<'a, T: Target> {
     constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
     /// The machine the halves are computed on.
     machine: Machine,
+    /// The terms and sums each question may read, and what was refused.
+    allowance: &'a Allowance,
 }
 
 impl<'a, T: Target> Doubleword<'a, T> {
     /// Reads the double-width arithmetic of `ssa` on `machine`, with
-    /// `constants` known.
+    /// `constants` known, within `allowance`.
     #[must_use]
     pub const fn new(
         ssa: &'a SsaFunction<T>,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
         machine: Machine,
+        allowance: &'a Allowance,
     ) -> Self {
         Self {
             ssa,
             constants,
             machine,
+            allowance,
         }
     }
 
@@ -285,7 +281,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
         let Chain {
             operands,
             partial_halves,
-        } = self.chain(low, high, MOST_NESTED)?;
+        } = Fitting::new(self).chain(low, high)?;
         Some(DoublewordFold {
             operands,
             amount,
@@ -329,7 +325,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
         let mut composed: Vec<Composed> = Vec::new();
         let mut amount = None;
         let mut rest: Vec<Term> = Vec::new();
-        for term in terms(ssa, *dest, wide)? {
+        for term in terms(ssa, *dest, wide, self.allowance)? {
             let definition = ssa.get_definition(term.value);
             // A high half re-placed by another extension than the one it had
             // would change the bits above it, so only a high half a half wide,
@@ -352,7 +348,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
                     amount.get_or_insert(shift);
                     composed.push(Composed {
                         low,
-                        high: terms(ssa, high, half)?,
+                        high: terms(ssa, high, half, self.allowance)?,
                         negative: term.negative,
                     });
                 }
@@ -375,7 +371,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
                                 && split(ssa, self.constants, low, high.value, half)
                         })?;
                         composition.high.remove(at);
-                        Some(peel(ssa, *operand))
+                        Some(ssa.peeled(*operand))
                     })
                 });
             match paired {
@@ -527,7 +523,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
         };
         // Two self.constants are one value's halves where the function reads or writes
         // the cell whole as well: that access says what the cell holds.
-        let constant = |value: SsaVarId| self.constants.contains_key(&peel(self.ssa, value));
+        let constant = |value: SsaVarId| self.constants.contains_key(&self.ssa.peeled(value));
         let whole = (constant(low) && constant(high))
             && accessed_whole(self.ssa, ptr_size, lower_addr, space, half.checked_mul(2)?);
         (whole || self.reduces([low, high], half)).then_some(StorePair {
@@ -697,7 +693,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
     fn reduces(&self, [low, high]: [SsaVarId; 2], half: u32) -> bool {
         sign_fill(self.ssa, self.constants, low, high, half)
             || split(self.ssa, self.constants, low, high, half)
-            || self.chain(low, high, MOST_NESTED).is_some()
+            || Fitting::new(self).chain(low, high).is_some()
     }
 
     /// The operands of the double-width sum whose low half is `low` and high half
@@ -709,12 +705,17 @@ impl<'a, T: Target> Doubleword<'a, T> {
     /// term that is its own high half, and the value the chain began from keeps
     /// the rest (see the module documentation for why any split is exact).
     ///
-    /// `nesting` is how many sums deeper an operand may still be read through
-    /// ([`MOST_NESTED`]).
-    fn chain(&self, low: SsaVarId, high: SsaVarId, nesting: usize) -> Option<Chain> {
+    /// Whether a high half fits an operand's low half is `fits`'s to say
+    /// ([`Fitting`]).
+    fn chain_with(
+        &self,
+        low: SsaVarId,
+        high: SsaVarId,
+        fits: &dyn Fn(SsaVarId, SsaVarId) -> bool,
+    ) -> Option<Chain> {
         let half = self.ssa.bit_width(low)?;
-        let mut rest = terms(self.ssa, high, half)?;
-        let mut low = peel(self.ssa, low);
+        let mut rest = terms(self.ssa, high, half, self.allowance)?;
+        let mut low = self.ssa.peeled(low);
         let mut steps: Vec<Operand> = Vec::new();
         // Each step's own low half, the low half of the sum it ends, and the
         // carry or borrow it leaves in the high half's terms.
@@ -725,7 +726,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
             }
             let (start, operand, negative) = match self.ssa.get_definition(low) {
                 Some(SsaOp::Add { left, right, .. }) => {
-                    let addends = [peel(self.ssa, *left), peel(self.ssa, *right)];
+                    let addends = [self.ssa.peeled(*left), self.ssa.peeled(*right)];
                     let Some(at) = rest.iter().position(|term| {
                         !term.negative && is_carry(self.ssa, term.value, low, addends)
                     }) else {
@@ -742,7 +743,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
                     }
                 }
                 Some(SsaOp::Sub { left, right, .. }) => {
-                    let (minuend, subtrahend) = (peel(self.ssa, *left), peel(self.ssa, *right));
+                    let (minuend, subtrahend) = (self.ssa.peeled(*left), self.ssa.peeled(*right));
                     let Some(at) = rest.iter().position(|term| {
                         term.negative && is_borrow(self.ssa, term.value, minuend, subtrahend)
                     }) else {
@@ -766,9 +767,10 @@ impl<'a, T: Target> Doubleword<'a, T> {
         // A subtracted operand's high half is subtracted too, so it is a term of
         // the operand's own sign, and the operand holds it added.
         for step in &mut steps {
-            if let Some(at) = rest.iter().position(|term| {
-                term.negative == step.negative && self.fits(step.low, term.value, nesting)
-            }) {
+            if let Some(at) = rest
+                .iter()
+                .position(|term| term.negative == step.negative && fits(step.low, term.value))
+            {
                 let term = rest.remove(at);
                 step.high.push(Term {
                     value: term.value,
@@ -785,9 +787,9 @@ impl<'a, T: Target> Doubleword<'a, T> {
         {
             let keep = usize::from(
                 !first.negative
-                    && !self.fits(low, first.value, nesting)
+                    && !fits(low, first.value)
                     && !second.negative
-                    && self.fits(low, second.value, nesting),
+                    && fits(low, second.value),
             );
             let other = 1usize.saturating_sub(keep);
             if let (Some(kept), Some(taken)) = (rest.get(keep).copied(), rest.get(other).copied())
@@ -804,7 +806,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
         // Each partial sum's high half is the value of the high half's tree that
         // sums what the chain began from and each step so far: its carry and,
         // where it has one, its operand's high half.
-        let nodes = sum_nodes(self.ssa, high, half);
+        let nodes = sum_nodes(self.ssa, high, half, self.allowance);
         let mut summed: Vec<Term> = rest.clone();
         let mut partial_halves = Vec::with_capacity(steps.len());
         for (step, (end, carry)) in steps.iter().zip(&ends).rev() {
@@ -836,11 +838,11 @@ impl<'a, T: Target> Doubleword<'a, T> {
         })
     }
 
-    /// Whether `high` is a high half the composition with `low` reduces: `low`'s
-    /// sign fill, the other half of one wider value, the adjacent word of a load
-    /// `low` is, or the high half of a sum in halves `low` is the low half of,
-    /// read `nesting` sums deep at most.
-    fn fits(&self, low: SsaVarId, high: SsaVarId, nesting: usize) -> bool {
+    /// Whether `high` is a high half the composition with `low` reduces
+    /// without reading a sum: `low`'s sign fill, the other half of one wider
+    /// value, or the adjacent word of a load `low` is. The high half of a sum
+    /// in halves `low` is the low half of fits too ([`Fitting::fits`]).
+    fn fits_whole(&self, low: SsaVarId, high: SsaVarId) -> bool {
         self.ssa.bit_width(low).is_some_and(|half| {
             sign_fill(self.ssa, self.constants, low, high, half)
                 || split(self.ssa, self.constants, low, high, half)
@@ -849,14 +851,143 @@ impl<'a, T: Target> Doubleword<'a, T> {
                 self.ssa,
                 self.machine.ptr_size,
                 order,
-                peel(self.ssa, low),
-                peel(self.ssa, high),
+                self.ssa.peeled(low),
+                self.ssa.peeled(high),
             )
             .is_some()
-        }) || nesting
-            .checked_sub(1)
-            .and_then(|deeper| self.chain(low, high, deeper))
-            .is_some()
+        })
+    }
+}
+
+/// One question of [`Doubleword`]'s of the sums in halves a sum's operands
+/// are, with the pairs of halves found to fit or not.
+///
+/// A step's operand fits a high half where the high half is the high half of
+/// a sum in halves the operand is the low half of, so a sum nested in a sum
+/// as deep as the code built it is read nested. Each pair is answered once, on
+/// a stack of the question's own: a reading that asks of a pair not answered
+/// yet is read again once it is. One question reads at most
+/// [`Budget::DoublewordSums`] sums; past them, no pair fits that a sum would
+/// make fit.
+struct Fitting<'w, 'a, T: Target> {
+    /// The arithmetic read.
+    words: &'w Doubleword<'a, T>,
+    /// Whether each pair of halves fits, answered so far.
+    fitted: FxHashMap<(SsaVarId, SsaVarId), bool>,
+    /// The sums read so far.
+    sums: usize,
+    /// Whether every sum the question may read was read.
+    spent: bool,
+}
+
+impl<'w, 'a, T: Target> Fitting<'w, 'a, T> {
+    /// A question of `words`, nothing answered yet.
+    fn new(words: &'w Doubleword<'a, T>) -> Self {
+        Self {
+            words,
+            fitted: FxHashMap::default(),
+            sums: 0,
+            spent: false,
+        }
+    }
+
+    /// The chain of the double-width sum whose halves are `low` and `high`
+    /// ([`Doubleword::chain_with`]), each pair it asks of answered first.
+    fn chain(&mut self, low: SsaVarId, high: SsaVarId) -> Option<Chain> {
+        loop {
+            let missing = RefCell::new(Vec::new());
+            let found = self
+                .words
+                .chain_with(low, high, &|low, high| self.known(low, high, &missing));
+            let missing = missing.into_inner();
+            if missing.is_empty() {
+                return found;
+            }
+            if self.spent {
+                return None;
+            }
+            for (low, high) in missing {
+                self.fits(low, high);
+            }
+        }
+    }
+
+    /// Whether `high` fits `low` as far as is answered: whole, or answered
+    /// before; `false`, the pair added to `missing`, where it is not answered
+    /// yet.
+    fn known(
+        &self,
+        low: SsaVarId,
+        high: SsaVarId,
+        missing: &RefCell<Vec<(SsaVarId, SsaVarId)>>,
+    ) -> bool {
+        if self.words.fits_whole(low, high) {
+            return true;
+        }
+        match self.fitted.get(&(low, high)) {
+            Some(fits) => *fits,
+            None => {
+                missing.borrow_mut().push((low, high));
+                false
+            }
+        }
+    }
+
+    /// Whether `high` is a high half the composition with `low` reduces:
+    /// whole ([`Doubleword::fits_whole`]), or the high half of a sum in
+    /// halves `low` is the low half of, each pair that reading asks of
+    /// answered first. A pair asked of again while it is answered, which no
+    /// well-formed function asks, does not fit.
+    fn fits(&mut self, low: SsaVarId, high: SsaVarId) -> bool {
+        let mut open = vec![(low, high)];
+        let mut waiting: FxHashSet<(SsaVarId, SsaVarId)> = FxHashSet::default();
+        while let Some(&next) = open.last() {
+            if self.fitted.contains_key(&next) {
+                open.pop();
+                continue;
+            }
+            if self.words.fits_whole(next.0, next.1) {
+                self.fitted.insert(next, true);
+                open.pop();
+                continue;
+            }
+            if !self.take() {
+                self.fitted.insert(next, false);
+                break;
+            }
+            let missing = RefCell::new(Vec::new());
+            let chained = self
+                .words
+                .chain_with(next.0, next.1, &|low, high| self.known(low, high, &missing))
+                .is_some();
+            let missing = missing.into_inner();
+            if missing.is_empty() || missing.iter().any(|pair| waiting.contains(pair)) {
+                self.fitted.insert(next, missing.is_empty() && chained);
+                waiting.remove(&next);
+                open.pop();
+            } else {
+                waiting.insert(next);
+                open.extend(missing);
+            }
+        }
+        self.fitted.get(&(low, high)).copied().unwrap_or(false)
+    }
+
+    /// Takes one more sum of the question's [`Budget::DoublewordSums`],
+    /// returning whether one is left.
+    fn take(&mut self) -> bool {
+        if self.spent {
+            return false;
+        }
+        self.sums = self.sums.saturating_add(1);
+        if !self
+            .words
+            .allowance
+            .admits(Budget::DoublewordSums, self.sums)
+        {
+            self.spent = true;
+        }
+        !self.spent
     }
 }
 
@@ -963,11 +1094,11 @@ pub fn extension<T: Target>(
         amount,
         unsigned: false,
         ..
-    } = ssa.get_definition(peel(ssa, high))?
+    } = ssa.get_definition(ssa.peeled(high))?
     else {
         return None;
     };
-    let sign = peel(ssa, *signed) == peel(ssa, low)
+    let sign = ssa.peeled(*signed) == ssa.peeled(low)
         && const_amount(ssa, constants, *amount) == half.checked_sub(1);
     sign.then_some(())?;
     Some(SsaOp::IntConv {
@@ -1158,6 +1289,7 @@ fn sum_nodes<T: Target>(
     ssa: &SsaFunction<T>,
     var: SsaVarId,
     half: u32,
+    allowance: &Allowance,
 ) -> Vec<(SsaVarId, Vec<Term>)> {
     let mut nodes = Vec::new();
     // A value the tree reaches again is read once: a tree sharing a sum
@@ -1165,22 +1297,26 @@ fn sum_nodes<T: Target>(
     // define a sum through itself (`a = b + c; b = a + d`), which no count of
     // the nodes found would end.
     let mut visited = VarSet::new(ssa.var_id_bound());
-    let mut pending = vec![peel(ssa, var)];
+    let mut pending = vec![ssa.peeled(var)];
     while let Some(value) = pending.pop() {
-        if !visited.insert(value) || nodes.len() > MOST_TERMS || ssa.bit_width(value) != Some(half)
-        {
+        if !visited.insert(value) || ssa.bit_width(value) != Some(half) {
             continue;
+        }
+        // Past the budget the tree's further sums are not read: no partial
+        // sum is found among them, which the budget says.
+        if !allowance.admits(Budget::DoublewordTerms, nodes.len().saturating_add(1)) {
+            break;
         }
         let Some(SsaOp::Add { left, right, .. } | SsaOp::Sub { left, right, .. }) =
             ssa.get_definition(value)
         else {
             continue;
         };
-        if let Some(terms) = terms(ssa, value, half) {
+        if let Some(terms) = terms(ssa, value, half, allowance) {
             nodes.push((value, terms));
         }
-        pending.push(peel(ssa, *left));
-        pending.push(peel(ssa, *right));
+        pending.push(ssa.peeled(*left));
+        pending.push(ssa.peeled(*right));
     }
     nodes
 }
@@ -1201,13 +1337,13 @@ fn same_terms(left: &[Term], right: &[Term]) -> bool {
 fn carried<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId, terms: &[Term]) -> bool {
     match ssa.get_definition(value) {
         Some(SsaOp::Add { left, right, .. }) => {
-            let addends = [peel(ssa, *left), peel(ssa, *right)];
+            let addends = [ssa.peeled(*left), ssa.peeled(*right)];
             terms
                 .iter()
                 .any(|term| !term.negative && is_carry(ssa, term.value, value, addends))
         }
         Some(SsaOp::Sub { left, right, .. }) => {
-            let (minuend, subtrahend) = (peel(ssa, *left), peel(ssa, *right));
+            let (minuend, subtrahend) = (ssa.peeled(*left), ssa.peeled(*right));
             terms
                 .iter()
                 .any(|term| term.negative && is_borrow(ssa, term.value, minuend, subtrahend))
@@ -1217,10 +1353,20 @@ fn carried<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId, terms: &[Term]) -> 
 }
 
 /// The terms `var` adds and subtracts, through every addition and subtraction
-/// at width `half`: `None` beyond [`MOST_TERMS`].
-fn terms<T: Target>(ssa: &SsaFunction<T>, var: SsaVarId, half: u32) -> Option<Vec<Term>> {
+/// at width `half`: `None` beyond [`Budget::DoublewordTerms`], which
+/// `allowance` records. A chain of `n` steps adds about two terms per step, a
+/// carry and the operand's high half, and a `-O0` accumulator summing thirty
+/// calls' results is sixty of them; the budget is what stops a tree sharing
+/// its subterms (`x + x` added to itself) from being read as the
+/// exponentially many terms it sums.
+fn terms<T: Target>(
+    ssa: &SsaFunction<T>,
+    var: SsaVarId,
+    half: u32,
+    allowance: &Allowance,
+) -> Option<Vec<Term>> {
     let mut pending = vec![Term {
-        value: peel(ssa, var),
+        value: ssa.peeled(var),
         negative: false,
     }];
     let mut terms = Vec::new();
@@ -1229,27 +1375,30 @@ fn terms<T: Target>(ssa: &SsaFunction<T>, var: SsaVarId, half: u32) -> Option<Ve
         match ssa.get_definition(term.value) {
             Some(SsaOp::Add { left, right, .. }) if at_width => {
                 pending.push(Term {
-                    value: peel(ssa, *right),
+                    value: ssa.peeled(*right),
                     negative: term.negative,
                 });
                 pending.push(Term {
-                    value: peel(ssa, *left),
+                    value: ssa.peeled(*left),
                     negative: term.negative,
                 });
             }
             Some(SsaOp::Sub { left, right, .. }) if at_width => {
                 pending.push(Term {
-                    value: peel(ssa, *right),
+                    value: ssa.peeled(*right),
                     negative: !term.negative,
                 });
                 pending.push(Term {
-                    value: peel(ssa, *left),
+                    value: ssa.peeled(*left),
                     negative: term.negative,
                 });
             }
             _ => terms.push(term),
         }
-        if terms.len().saturating_add(pending.len()) > MOST_TERMS {
+        if !allowance.admits(
+            Budget::DoublewordTerms,
+            terms.len().saturating_add(pending.len()),
+        ) {
             return None;
         }
     }
@@ -1266,9 +1415,9 @@ fn sign_fill<T: Target>(
     half: u32,
 ) -> bool {
     matches!(
-        ssa.get_definition(peel(ssa, high)),
+        ssa.get_definition(ssa.peeled(high)),
         Some(SsaOp::Shr { value, amount, unsigned: false, .. })
-            if peel(ssa, *value) == peel(ssa, low)
+            if ssa.peeled(*value) == ssa.peeled(low)
                 && half.checked_sub(1) == const_amount(ssa, constants, *amount)
     )
 }
@@ -1292,7 +1441,7 @@ fn split<T: Target>(
     let Some(SsaOp::Shr { value, amount, .. }) = ssa.get_definition(shifted) else {
         return false;
     };
-    peel(ssa, *value) == peel(ssa, whole)
+    ssa.peeled(*value) == ssa.peeled(whole)
         && ssa.bit_width(whole) == half.checked_mul(2)
         && const_amount(ssa, constants, *amount) == Some(half)
 }
@@ -1305,7 +1454,7 @@ fn flag<T: Target>(ssa: &SsaFunction<T>, term: SsaVarId) -> SsaVarId {
             operand,
             unsigned: true,
             ..
-        }) => peel(ssa, *operand),
+        }) => ssa.peeled(*operand),
         _ => term,
     }
 }
@@ -1324,13 +1473,13 @@ fn is_carry<T: Target>(
             right,
             unsigned: true,
             ..
-        }) => peel(ssa, *left) == sum && addends.contains(&peel(ssa, *right)),
+        }) => ssa.peeled(*left) == sum && addends.contains(&ssa.peeled(*right)),
         Some(SsaOp::Cgt {
             left,
             right,
             unsigned: true,
             ..
-        }) => peel(ssa, *right) == sum && addends.contains(&peel(ssa, *left)),
+        }) => ssa.peeled(*right) == sum && addends.contains(&ssa.peeled(*left)),
         _ => false,
     }
 }
@@ -1349,13 +1498,13 @@ fn is_borrow<T: Target>(
             right,
             unsigned: true,
             ..
-        }) => peel(ssa, *left) == minuend && peel(ssa, *right) == subtrahend,
+        }) => ssa.peeled(*left) == minuend && ssa.peeled(*right) == subtrahend,
         Some(SsaOp::Cgt {
             left,
             right,
             unsigned: true,
             ..
-        }) => peel(ssa, *left) == subtrahend && peel(ssa, *right) == minuend,
+        }) => ssa.peeled(*left) == subtrahend && ssa.peeled(*right) == minuend,
         _ => false,
     }
 }
@@ -1411,6 +1560,8 @@ enum Whole {
 /// * `ssa` - The function, for the definitions and types.
 /// * `op` - The candidate: the comparison of the high halves.
 /// * `constants` - Known constant values.
+/// * `allowance` - The values reading where a half's bits come from may read
+///   ([`Reader`]), and where that ran out.
 ///
 /// # Returns
 ///
@@ -1421,6 +1572,7 @@ pub fn comparison<T: Target>(
     ssa: &SsaFunction<T>,
     op: &SsaOp<T>,
     constants: &BTreeMap<SsaVarId, ConstValue<T>>,
+    allowance: &Allowance,
 ) -> Option<WideComparison<T>> {
     let (dest, high, carried, unsigned) = match op {
         SsaOp::Clt {
@@ -1510,8 +1662,9 @@ pub fn comparison<T: Target>(
                 (u128::from(high) << half) | u128::from(low),
             )),
             (None, None) => {
-                let (value, at_high) = Reader::new(ssa, constants).copied_field(high?)?;
-                let (low_value, at_low) = Reader::new(ssa, constants).copied_field(low)?;
+                let reader = Reader::new(ssa, constants, allowance);
+                let (value, at_high) = reader.copied_field(high?)?;
+                let (low_value, at_low) = reader.copied_field(low)?;
                 (value == low_value
                     && at_high == half
                     && at_low == 0
@@ -1564,6 +1717,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        analysis::budget::WorkBudget,
         ir::{
             SsaBlock, SsaBlockBuilder, SsaDefSpec, SsaFunctionBuilder, SsaInstruction,
             variable::{DefSite, VariableOrigin},
@@ -1571,11 +1725,10 @@ mod tests {
         testing::{MACHINE, MockTarget, MockType},
     };
 
-    /// **A sum in halves is read through only while the nesting budget
-    /// lasts.** `low = al + bl` and `high = ah + bh + (low <u al)`: with a
-    /// level to spend, `high` fits `low` as the high half of their sum; with
-    /// none left it fits as nothing, so a sum nested in sums as deep as the
-    /// code that built it is read no deeper than [`MOST_NESTED`].
+    /// **A sum in halves is read through only while the budget lasts.** `low =
+    /// al + bl` and `high = ah + bh + (low <u al)`: with the sums its pairs of
+    /// halves are read as to spend, `high` fits `low` as the high half of
+    /// their sum; with none it fits as nothing, and the budget says so.
     #[test]
     fn a_sum_in_halves_is_read_through_only_while_the_budget_lasts() {
         let mut builder = SsaFunctionBuilder::<MockTarget>::new(4, 0);
@@ -1600,8 +1753,20 @@ mod tests {
         let ssa = builder.finish().expect("finish");
         let (low, high) = halves.expect("halves");
         let constants = BTreeMap::new();
-        assert!(Doubleword::new(&ssa, &constants, MACHINE).fits(low, high, 1));
-        assert!(!Doubleword::new(&ssa, &constants, MACHINE).fits(low, high, 0));
+        let fits = |sums: usize| {
+            let allowance =
+                Allowance::new(WorkBudget::DEFAULT.with_limit(Budget::DoublewordSums, sums));
+            let fits = Fitting::new(&Doubleword::new(&ssa, &constants, MACHINE, &allowance))
+                .fits(low, high);
+            (fits, allowance.exhausted())
+        };
+        assert_eq!(fits(8), (true, vec![]));
+        let (fits, exhausted) = fits(0);
+        assert!(!fits);
+        assert!(
+            matches!(exhausted.as_slice(), [refused] if refused.budget == Budget::DoublewordSums),
+            "{exhausted:?}"
+        );
     }
 
     /// **Two words are one value's halves where a composition of them
@@ -1693,7 +1858,13 @@ mod tests {
                     byte_order: Some(order),
                     ..MACHINE
                 };
-                Doubleword::new(&ssa, &BTreeMap::new(), machine).one_value(&uses, halves, 32, at)
+                Doubleword::new(
+                    &ssa,
+                    &BTreeMap::new(),
+                    machine,
+                    &Allowance::new(WorkBudget::DEFAULT),
+                )
+                .one_value(&uses, halves, 32, at)
             })
         };
         assert_eq!(
@@ -1743,7 +1914,13 @@ mod tests {
             ..MACHINE
         };
         let one = |halves| {
-            Doubleword::new(&ssa, &constants, machine).one_value(&uses, halves, 32, (0, 0))
+            Doubleword::new(
+                &ssa,
+                &constants,
+                machine,
+                &Allowance::new(WorkBudget::DEFAULT),
+            )
+            .one_value(&uses, halves, 32, (0, 0))
         };
         assert!(one(split), "the halves of one wider value");
         assert!(one(signed), "a value with its sign above it");
@@ -1788,6 +1965,6 @@ mod tests {
         ssa.add_block(block);
         ssa.recompute_uses();
 
-        assert!(sum_nodes(&ssa, a, 32).is_empty());
+        assert!(sum_nodes(&ssa, a, 32, &Allowance::new(WorkBudget::DEFAULT)).is_empty());
     }
 }

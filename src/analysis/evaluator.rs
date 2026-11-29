@@ -159,6 +159,7 @@ use std::{
 use crate::{
     PointerSize,
     analysis::{
+        budget::{Budget, Exhaustion, WorkBudget},
         cells::MemoryCells,
         constraints::Constraint,
         consts::{
@@ -551,6 +552,10 @@ pub struct SsaEvaluator<'a, T: Target> {
     /// Latched on by the first checkpoint so that evaluators which never
     /// explore alternatives pay nothing.
     journaling: bool,
+    /// The most nodes an expression may hold ([`Budget::SymbolicNodes`]).
+    most_nodes: usize,
+    /// The budget an expression ran out of, where one did.
+    exhausted: Option<Exhaustion>,
 }
 
 impl<'a, T: Target> SsaEvaluator<'a, T> {
@@ -588,7 +593,25 @@ impl<'a, T: Target> SsaEvaluator<'a, T> {
             arg_state: BTreeMap::new(),
             journal: Vec::new(),
             journaling: false,
+            most_nodes: WorkBudget::DEFAULT.limit(Budget::SymbolicNodes),
+            exhausted: None,
         }
+    }
+
+    /// Returns this evaluator bounded by `budget`: an expression is built of
+    /// at most [`Budget::SymbolicNodes`] nodes, past which a value is an
+    /// opaque variable of its own ([`Self::exhausted`]).
+    #[must_use]
+    pub const fn with_budget(mut self, budget: &WorkBudget) -> Self {
+        self.most_nodes = budget.limit(Budget::SymbolicNodes);
+        self
+    }
+
+    /// The budget an expression ran out of, where one did: the value it
+    /// would have been is an opaque variable instead.
+    #[must_use]
+    pub const fn exhausted(&self) -> Option<Exhaustion> {
+        self.exhausted
     }
 
     /// Returns this evaluator configured by `config`.
@@ -2365,10 +2388,18 @@ impl<'a, T: Target> SsaEvaluator<'a, T> {
         let second_expression = operands[1]
             .and_then(|id| self.values.get(&id))
             .or(second_leaf.as_ref());
-        let too_large = match second_expression {
-            Some(second) => SymbolicExpr::combining_reaches_limits(&[first_expression, second]),
-            None => SymbolicExpr::combining_reaches_limits(&[first_expression]),
-        };
+        let inputs: Vec<&SymbolicExpr<T>> = [Some(first_expression), second_expression]
+            .into_iter()
+            .flatten()
+            .collect();
+        let too_large = SymbolicExpr::combining_exceeds(&inputs, self.most_nodes);
+        if too_large {
+            self.exhausted = Some(Exhaustion {
+                budget: Budget::SymbolicNodes,
+                limit: self.most_nodes,
+                demand: self.most_nodes.saturating_add(1),
+            });
+        }
         if too_large {
             return self.opaque_result(dest);
         }
@@ -2890,68 +2921,66 @@ impl<'a, T: Target> SsaEvaluator<'a, T> {
         }
     }
 
-    /// Tries to resolve a variable's value by tracing back through its definition.
+    /// Resolves a variable's value by tracing back through its definitions.
     ///
-    /// This is useful when a variable's value depends on computations that have
-    /// not been evaluated yet. It recursively builds conditional value relations
-    /// without asserting CFG reachability or changing the ordered execution prefix.
+    /// Useful where a value depends on computations that have not been
+    /// evaluated yet: each operand not yet known is computed from its own
+    /// definition first, the deepest first, and then the operation reading
+    /// it, building conditional value relations without asserting CFG
+    /// reachability or changing the ordered execution prefix. The walk keeps
+    /// its own stack and visits each definition once, so a chain of any depth
+    /// resolves. A phi is unknown here: without path context there is no single
+    /// incoming value, and non-phi definitions cannot form a cycle.
     ///
     /// # Arguments
     ///
     /// * `var` - The variable to resolve.
-    /// * `max_depth` - Maximum recursion depth to prevent infinite loops.
     ///
     /// # Returns
     ///
-    /// The resolved expression, or `None` if it cannot be determined within
-    /// `max_depth`.
-    pub fn resolve_with_trace(
-        &mut self,
-        var: SsaVarId,
-        max_depth: usize,
-    ) -> Option<SymbolicExpr<T>> {
-        // Already known?
-        if let Some(v) = self.values.get(&var) {
-            return Some(v.clone());
+    /// The resolved expression, or `None` where `var` has no value: a phi, an
+    /// input, or an operation of operands with none.
+    pub fn resolve_with_trace(&mut self, var: SsaVarId) -> Option<SymbolicExpr<T>> {
+        if let Some(value) = self.values.get(&var) {
+            return Some(value.clone());
         }
-
-        if max_depth == 0 {
-            return None;
-        }
-
-        // Find the definition of this variable.
-        //
-        // Scan-free lookup, and `None` - one unresolved leaf in the symbolic
-        // tree - is the failure policy. This recurses through operands under
-        // `max_depth`, so a recovering lookup would multiply a whole-function
-        // scan by the traversal, and it bottoms out on arguments, whose entry
-        // def site has no instruction index for the scan to confirm. A phi is
-        // unknown here: without path context there is no single incoming op.
-        let op = self.ssa.recorded_definition(var)?.op();
-
-        // Recursively resolve operands first
-        for operand in op.uses() {
-            if !self.values.contains_key(&operand)
-                && let Some(resolved) =
-                    self.resolve_with_trace(operand, max_depth.saturating_sub(1))
-            {
-                self.put_value(operand, resolved);
+        // The values this walk visits, as many as it visits: the walk runs per
+        // value resolved, and a bit for every variable of the function each
+        // time is the square of a function resolved value by value.
+        let mut visited: BTreeSet<SsaVarId> = BTreeSet::new();
+        let mut pending = vec![(var, false)];
+        while let Some((current, operands_done)) = pending.pop() {
+            if self.values.contains_key(&current) {
+                continue;
+            }
+            // Scan-free lookup: a value with no recorded definition (a phi,
+            // an input) is one unresolved leaf of the relation.
+            let Some(op) = self.ssa.recorded_definition(current).map(|row| row.op()) else {
+                continue;
+            };
+            if operands_done {
+                let layout = OperationLayout::of(self.ssa, op, self.machine);
+                self.apply_normal(op, layout);
+                continue;
+            }
+            if !visited.insert(current) {
+                continue;
+            }
+            pending.push((current, true));
+            for operand in op.uses() {
+                if !self.values.contains_key(&operand) && !visited.contains(&operand) {
+                    pending.push((operand, false));
+                }
             }
         }
-
-        // Now evaluate this operation
-        let layout = OperationLayout::of(self.ssa, op, self.machine);
-        self.apply_normal(op, layout);
         self.values.get(&var).cloned()
     }
 
-    /// Tries to evaluate a variable by tracing back through its definition.
+    /// Resolves a variable through its definitions to an integer.
     ///
-    /// Alias for [`resolve_with_trace`](Self::resolve_with_trace) that returns
-    /// `Option<i64>` for API compatibility.
-    pub fn evaluate_with_trace(&mut self, var: SsaVarId, max_depth: usize) -> Option<i64> {
-        self.resolve_with_trace(var, max_depth)
-            .and_then(|e| e.as_i64())
+    /// [`resolve_with_trace`](Self::resolve_with_trace) read as an `i64`.
+    pub fn evaluate_with_trace(&mut self, var: SsaVarId) -> Option<i64> {
+        self.resolve_with_trace(var).and_then(|e| e.as_i64())
     }
 
     /// Determines the next block to execute based on the terminator of the given block.
@@ -3150,16 +3179,6 @@ impl<'a, T: Target> SsaEvaluator<'a, T> {
         unsigned: bool,
         ptr_size: PointerSize,
     ) -> Option<bool> {
-        if let (ConstValue::Float(l), ConstValue::Float(r)) = (left, right)
-            && l.format() == r.format()
-            && matches!(cmp, CmpKind::Le | CmpKind::Ge)
-        {
-            return Some(match l.compare(*r) {
-                None => unsigned,
-                Some(order) if cmp == CmpKind::Le => order != core::cmp::Ordering::Greater,
-                Some(order) => order != core::cmp::Ordering::Less,
-            });
-        }
         left.relation(right, cmp, unsigned, ptr_size)
     }
 
@@ -3468,7 +3487,7 @@ mod tests {
         ssa.add_block(unreachable);
         ssa.recompute_uses();
         let mut evaluator = SsaEvaluator::new(&ssa, MACHINE);
-        let relation = evaluator.resolve_with_trace(dead, 4).unwrap();
+        let relation = evaluator.resolve_with_trace(dead).unwrap();
         assert_eq!(
             relation.evaluate_outcome_with(PointerSize::Bit64, |_| Evaluation::Unknown),
             Evaluation::Trap(ArithmeticTrap::DivideByZero)
@@ -3486,7 +3505,7 @@ mod tests {
             evaluator.execution_outcome(),
             &Evaluation::Trap(ArithmeticTrap::DivideByZero)
         );
-        evaluator.resolve_with_trace(returned, 4);
+        evaluator.resolve_with_trace(returned);
         assert_eq!(
             evaluator.execution_outcome(),
             &Evaluation::Trap(ArithmeticTrap::DivideByZero)

@@ -18,7 +18,10 @@
 //! ([`SsaFunction::recorded_definition`]), so a pass that applies this to every
 //! conversion in a function costs O(n + C·d) overall, for `C` conversions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+};
 
 use crate::{
     PointerSize,
@@ -512,8 +515,8 @@ pub fn narrow_truncated_operation<T: Target>(
     }
     // The value a wide operand extends from `width` bits, or a constant, whose
     // low `width` bits are all the narrow operation reads.
-    let inserted = std::cell::RefCell::new(Vec::new());
-    let extended = std::cell::Cell::new(false);
+    let inserted = RefCell::new(Vec::new());
+    let extended = Cell::new(false);
     let narrow = |value: SsaVarId| -> Option<SsaVarId> {
         // A value the function is entered with - one no instruction and no
         // phi defines, a native entry register's, or an argument a bytecode
@@ -1079,10 +1082,7 @@ struct Joining<T: Target> {
     /// a conversion reinterpreted into the narrow source, with that value's
     /// type.
     peeled: Vec<Option<(SsaVarId, T::Type)>>,
-    /// The width, kind and source type of the extensions joined, where any
-    /// are.
-    narrow: Option<(u32, bool, T::Type)>,
-    /// How many extensions it joins.
+    /// How many extensions from the narrow width it joins.
     extensions: usize,
     /// How many of those nothing but the narrowed phis reads, which the
     /// narrowing leaves dead.
@@ -1101,6 +1101,7 @@ impl<T: Target> Joining<T> {
         narrowed: &BTreeSet<SsaVarId>,
         readers: &Readers<'_, T>,
         wide: u32,
+        narrow: &Narrow<T>,
     ) -> Option<Self> {
         let width_of = |value: SsaVarId| ssa.bit_width(value);
         // Whether `value` is the result of a phi of its defining block.
@@ -1109,7 +1110,6 @@ impl<T: Target> Joining<T> {
             operands: Vec::with_capacity(phi.operand_count()),
             constants: Vec::new(),
             peeled: Vec::new(),
-            narrow: None,
             extensions: 0,
             dying: 0,
             truncated: 0,
@@ -1134,18 +1134,8 @@ impl<T: Target> Joining<T> {
                     overflow_check: false,
                     unsigned,
                     ..
-                }) if width_of(*source).is_some_and(|width| width < wide) => {
-                    let width = width_of(*source)?;
-                    let ty = ssa.variable(*source)?.var_type().clone();
-                    match &joining.narrow {
-                        Some((known, kind, known_type))
-                            if *known != width || *kind != *unsigned || *known_type != ty =>
-                        {
-                            return None;
-                        }
-                        Some(_) => {}
-                        None => joining.narrow = Some((width, *unsigned, ty)),
-                    }
+                }) if Narrow::extended(ssa, *source, *unsigned, wide).as_ref() == Some(narrow) => {
+                    let width = narrow.width;
                     joining.extensions = joining.extensions.saturating_add(1);
                     if readers.read_only_by(value, narrowed) {
                         joining.dying = joining.dying.saturating_add(1);
@@ -1184,7 +1174,13 @@ impl<T: Target> Joining<T> {
                 // through are one web the lowering gives one variable, and
                 // truncating where one enters this one would split it, the
                 // copy this saves moved to the edge it enters by.
-                _ if width_of(value) == Some(wide) && !joined_by_phi(value) => {
+                // Nor an extension from a width below the narrow one, or of
+                // another kind at it: those bits are not the narrow value's.
+                _ if width_of(value) == Some(wide)
+                    && !joined_by_phi(value)
+                    && Narrow::of_extension(ssa, value, wide)
+                        .is_none_or(|from| from.width > narrow.width) =>
+                {
                     joining.truncated = joining.truncated.saturating_add(1);
                     joining.peeled.push(None);
                     joining
@@ -1301,7 +1297,54 @@ pub fn narrowable_phis<T: Target>(
     narrowings
 }
 
-/// How to narrow the phis of `web` [`narrowable_phis`] narrows.
+/// A width a web of phis may narrow to: an extension's source width, kind
+/// and type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Narrow<T: Target> {
+    /// The source's width.
+    width: u32,
+    /// Whether the extension fills with zeros rather than the sign.
+    unsigned: bool,
+    /// The source's type.
+    ty: T::Type,
+}
+
+impl<T: Target> Narrow<T> {
+    /// The extension of `source` to `wide` bits, `unsigned` or not, where
+    /// `source` is narrower.
+    fn extended(ssa: &SsaFunction<T>, source: SsaVarId, unsigned: bool, wide: u32) -> Option<Self> {
+        let width = ssa.bit_width(source).filter(|width| *width < wide)?;
+        Some(Self {
+            width,
+            unsigned,
+            ty: ssa.variable(source)?.var_type().clone(),
+        })
+    }
+
+    /// What `value` extends, where its definition extends a narrower value
+    /// to `wide` bits.
+    fn of_extension(ssa: &SsaFunction<T>, value: SsaVarId, wide: u32) -> Option<Self> {
+        match ssa
+            .recorded_definition(value)
+            .map(|definition| definition.instruction().op())
+        {
+            Some(SsaOp::IntConv {
+                operand,
+                overflow_check: false,
+                unsigned,
+                ..
+            }) => Self::extended(ssa, *operand, *unsigned, wide),
+            _ => None,
+        }
+    }
+}
+
+/// How to narrow the phis of `web` [`narrowable_phis`] narrows: to each
+/// width an extension the web joins comes from, the narrowest first, the
+/// first that narrows any phi. A value extended from a wider width joins a
+/// narrower web truncated, as a value of the wide width does: an `int`
+/// computed by `addiw` and a byte loaded by `lbu`, joined where only the
+/// byte is stored, are a byte phi.
 fn narrowed_web<T: Target>(
     ssa: &SsaFunction<T>,
     readers: &Readers<'_, T>,
@@ -1309,6 +1352,43 @@ fn narrowed_web<T: Target>(
     web: &[SsaVarId],
     ptr_size: PointerSize,
     reads_narrow: &impl Fn(&SsaOp<T>) -> bool,
+) -> Vec<PhiNarrowing<T>> {
+    let Some(wide) = web.first().and_then(|first| ssa.bit_width(*first)) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<Narrow<T>> = Vec::new();
+    for result in web
+        .iter()
+        .filter(|result| ssa.bit_width(**result) == Some(wide))
+    {
+        let Some((_, phi)) = phis.get(result) else {
+            continue;
+        };
+        for operand in phi.operands() {
+            if let Some(narrow) = Narrow::of_extension(ssa, operand.value(), wide)
+                && !candidates.contains(&narrow)
+            {
+                candidates.push(narrow);
+            }
+        }
+    }
+    candidates.sort_by_key(|narrow| narrow.width);
+    candidates
+        .iter()
+        .map(|narrow| narrowed_web_at(ssa, readers, phis, web, ptr_size, reads_narrow, narrow))
+        .find(|narrowings| !narrowings.is_empty())
+        .unwrap_or_default()
+}
+
+/// How to narrow the phis of `web` to `narrow` ([`narrowed_web`]).
+fn narrowed_web_at<T: Target>(
+    ssa: &SsaFunction<T>,
+    readers: &Readers<'_, T>,
+    phis: &BTreeMap<SsaVarId, (usize, &PhiNode)>,
+    web: &[SsaVarId],
+    ptr_size: PointerSize,
+    reads_narrow: &impl Fn(&SsaOp<T>) -> bool,
+    narrow: &Narrow<T>,
 ) -> Vec<PhiNarrowing<T>> {
     let Some(wide) = web.first().and_then(|first| ssa.bit_width(*first)) else {
         return Vec::new();
@@ -1327,7 +1407,7 @@ fn narrowed_web<T: Target>(
         for result in &narrowed {
             match phis
                 .get(result)
-                .and_then(|(_, phi)| Joining::of(ssa, phi, &narrowed, readers, wide))
+                .and_then(|(_, phi)| Joining::of(ssa, phi, &narrowed, readers, wide, narrow))
             {
                 Some(joining) => {
                     joinings.insert(*result, joining);
@@ -1342,21 +1422,16 @@ fn narrowed_web<T: Target>(
             narrowed.remove(&result);
         }
     }
-    // One extension over the set.
-    let mut narrow: Option<&(u32, bool, T::Type)> = None;
-    for found in joinings
-        .values()
-        .filter_map(|joining| joining.narrow.as_ref())
-    {
-        match narrow {
-            Some(known) if known != found => return Vec::new(),
-            Some(_) => {}
-            None => narrow = Some(found),
-        }
-    }
-    let Some((narrow_width, unsigned, source_type)) = narrow.cloned() else {
+    // A set joining no extension from the narrow width has nothing to
+    // narrow to.
+    if joinings.values().all(|joining| joining.extensions == 0) {
         return Vec::new();
-    };
+    }
+    let Narrow {
+        width: narrow_width,
+        unsigned,
+        ty: source_type,
+    } = narrow.clone();
     let extension = Extension {
         from: narrow_width,
         unsigned,

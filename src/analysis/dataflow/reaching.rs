@@ -151,19 +151,20 @@ impl<T: Target> DataFlowAnalysis<T> for ReachingDefinitions {
     type Lattice = ReachingDefsResult;
     const DIRECTION: Direction = Direction::Forward;
 
-    /// Boundary value at function entry: the version-0 definitions of arguments
-    /// and locals are already in scope.
+    /// Boundary value at function entry: every input is already defined there,
+    /// each value nothing in the body defines ([`SsaFunction::body_definitions`]):
+    /// an argument, a register live on entry, a local the entry holds. A value
+    /// an instruction or a phi defines reaches only from its definition,
+    /// whatever its version.
     fn boundary(&self, ssa: &SsaFunction<T>) -> Self::Lattice {
-        // At function entry, the initial definitions of arguments and locals reach
         let mut defs = BitSet::new(self.num_vars);
-
-        // Arguments and locals have initial definitions (version 0)
-        for (idx, var) in ssa.variables().iter().enumerate() {
-            if var.version() == 0 && (var.origin().is_argument() || var.origin().is_local()) {
-                defs.insert(idx);
+        let defined = ssa.body_definitions();
+        for var in ssa.variables() {
+            let index = var.id().index();
+            if index < self.num_vars && !defined.contains(index) {
+                defs.insert(index);
             }
         }
-
         ReachingDefsResult { defs }
     }
 
@@ -274,6 +275,52 @@ impl MeetSemiLattice for ReachingDefsResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ir::{
+            instruction::SsaInstruction,
+            ops::SsaOp,
+            value::ConstValue,
+            variable::{DefSite, VariableOrigin},
+        },
+        testing::{MockTarget, MockType},
+    };
+
+    /// **Every input reaches the entry, and nothing the body defines does.**
+    /// An argument and a register live on entry are defined there; a version-0
+    /// local an instruction defines reaches only from that instruction.
+    #[test]
+    fn every_input_reaches_the_entry_and_nothing_the_body_defines() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 1);
+        let argument = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let live = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let local = ssa.create_variable(
+            VariableOrigin::Local(0),
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: local,
+            value: ConstValue::I32(1),
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(block);
+        let entry = ReachingDefinitions::new(&ssa).boundary(&ssa);
+        assert!(entry.reaches(argument));
+        assert!(entry.reaches(live), "a register live on entry");
+        assert!(!entry.reaches(local), "a local the body defines");
+    }
 
     /// Exercises the `ReachingDefsResult` set operations: add, remove, membership, count.
     #[test]

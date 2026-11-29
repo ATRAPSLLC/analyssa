@@ -160,6 +160,8 @@ impl Machine {
             SsaOp::Or { left, right, .. } => read(*left)?.0.or(read(*right)?.0),
             SsaOp::Xor { left, right, .. } => read(*left)?.0.xor(read(*right)?.0),
             SsaOp::Not { operand, .. } => Some(read(*operand)?.0.inverted()),
+            SsaOp::Add { left, right, .. } => read(*left)?.0.added(read(*right)?.0, false),
+            SsaOp::Sub { left, right, .. } => read(*left)?.0.subtracted(read(*right)?.0),
             SsaOp::Shl { value, amount, .. } => {
                 let input = read(*value)?.0;
                 let count = shift_distance(read(*amount)?.0.value()?, input.width())?;

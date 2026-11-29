@@ -9,9 +9,9 @@
 //! form instead:
 //!
 //! - [`AddressExpr`] - the normalized `base + index*stride_bytes + offset_bits`
-//!   form, recovered by [`AddressWalk::normalize`] with one backward-recursive,
-//!   [`get_definition`](crate::ir::SsaFunction::get_definition)-based,
-//!   depth-bounded walk.
+//!   form, recovered by [`AddressWalk::normalize`] with one backward,
+//!   [`get_definition`](crate::ir::SsaFunction::get_definition)-based walk
+//!   that reads each definition once.
 //! - [`AddressBase`] - what an address is measured from: an SSA value, a slot
 //!   of the function's own frame whose address it took, or nothing at all, for
 //!   an address the program states as a number.
@@ -44,28 +44,18 @@
 
 use std::{cmp::Ordering, collections::BTreeMap};
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::{
     analysis::reach::greatest_common_step,
     ir::{
         CmpKind, ConstValue, PhiNode, SsaFunction, SsaOp, SsaVarId, VariableRole,
+        function::{FunctionState, Kept},
         ops::AddressedAccess,
     },
     pointer::PointerSize,
     target::Target,
 };
-
-/// Maximum backward-walk depth for [`AddressWalk::normalize`].
-///
-/// Bounds the steps of the walk over definition chains that attach an index.
-///
-/// The walk follows no phi, so a chain cannot cycle, and every step reads one
-/// operand further, so it is as long as the code that built the address. A
-/// step that only moves the address - a constant displacement, a
-/// value-preserving conversion or copy - is free: a stack pointer is stepped by
-/// every push, every reservation and every release before each call, and a
-/// budget on those stopped every access past a few calls short of the entry
-/// stack pointer, as though it were through an unrelated pointer.
-const MAX_ADDRESS_DEPTH: usize = 16;
 
 /// Reduces a folded displacement into the target's pointer width.
 ///
@@ -558,9 +548,12 @@ impl Walk {
 /// points, measured from the value it is built from ([`Self::normalize`]),
 /// and the questions answered from that.
 ///
-/// Walks address definitions: displacement chains iteratively, index
-/// recursion bounded by depth. Every offset is canonicalised into the pointer
-/// width.
+/// Walks address definitions back to what an address is measured from, on a
+/// stack of its own: each value an address is read through is read once, so
+/// a chain of any length the code builds costs what its definitions do. The
+/// walk follows no phi, so no chain of a well-formed function comes back to
+/// where it started; one that does, in a malformed function, is a value of its
+/// own there. Every offset is canonicalised into the pointer width.
 #[derive(Debug, Clone, Copy)]
 pub struct AddressWalk<'a, T: Target> {
     /// The body supplying definitions, variable roles and the cycle bound.
@@ -599,8 +592,8 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     /// A constant ends the walk at an absolute base with the constant as the
     /// displacement: [`AddressBase::Symbol`] for a symbol [`Target::symbol_address`]
     /// resolves, [`AddressBase::Number`] for any other constant with an integer
-    /// value. Anything else - or a depth-exhausted / overflowing chain -
-    /// terminates the walk with that value as the [`AddressExpr::base`]. The walk
+    /// value. Anything else - or an overflowing chain - terminates the walk
+    /// with that value as the [`AddressExpr::base`]. The walk
     /// never fabricates a relationship: an undecodable value normalizes to its own
     /// identity.
     ///
@@ -613,7 +606,7 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     /// The normalized `base + index*stride_bytes + offset_bits` form.
     #[must_use]
     pub fn normalize(&self, value: SsaVarId) -> AddressExpr {
-        self.inner(value, MAX_ADDRESS_DEPTH)
+        self.inner(value)
     }
 
     /// The address a pointer a loop walks starts from: [`AddressWalk::normalize`] of
@@ -934,26 +927,46 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     /// stride is the multiplier or `1 << amount`; `None` otherwise.
     #[must_use]
     pub fn scaled_index(&self, value: SsaVarId) -> Option<(SsaVarId, u64)> {
-        self.linear(value, Self::LINEAR_DEPTH)
-            .filter(|(_, factor)| *factor > 1)
+        self.ir
+            .address_forms()
+            .read(self.ir.state(), self.ptr_size, |_, linears| {
+                self.scaled_within(value, linears)
+            })
     }
 
-    /// How deep [`Self::linear`] follows a value's steps.
-    const LINEAR_DEPTH: usize = 8;
+    /// [`Self::scaled_index`], `linears` holding the terms read so far by the
+    /// walk asking, which shares them between its questions.
+    fn scaled_within(&self, value: SsaVarId, linears: &mut Linears) -> Option<(SsaVarId, u64)> {
+        Opened::run(
+            value,
+            linears,
+            |term, known| self.linear_step(term, known),
+            |term| Some((term, 1)),
+        )
+        .filter(|(_, factor)| *factor > 1)
+    }
 
-    /// `value` as one variable times a constant: through a multiply or a
-    /// shift by a constant, and a sum or difference of two such terms of the
-    /// same variable (`(i << 1) + i` is `i * 3`). Any other value is itself
-    /// times one. `None` where a difference leaves no positive factor or a
-    /// factor overflows.
-    fn linear(&self, value: SsaVarId, depth: usize) -> Option<(SsaVarId, u64)> {
-        let Some(depth) = depth.checked_sub(1) else {
-            return Some((value, 1));
-        };
-        let scaled = |term: SsaVarId, factor: u64| {
-            let (variable, inner) = self.linear(term, depth)?;
-            Some((variable, inner.checked_mul(factor)?))
-        };
+    /// `value` as one variable times a constant, where `known` holds the
+    /// terms it reads: through a multiply or a shift by a constant, and a sum
+    /// or difference of two such terms of the same variable (`(i << 1) + i`
+    /// is `i * 3`). Any other value is itself times one. `None` where a
+    /// difference leaves no positive factor or a factor overflows. Each term
+    /// is read once, on a stack of the walk's own ([`Opened`]).
+    ///
+    /// # Errors
+    ///
+    /// The terms `known` does not hold yet, which are read first.
+    fn linear_step(
+        &self,
+        value: SsaVarId,
+        known: &Linears,
+    ) -> Result<Option<(SsaVarId, u64)>, Vec<SsaVarId>> {
+        let read = |term: SsaVarId| known.get(&term).copied().ok_or_else(|| vec![term]);
+        let scaled =
+            |term: SsaVarId, factor: u64| -> Result<Option<(SsaVarId, u64)>, Vec<SsaVarId>> {
+                Ok(read(term)?
+                    .and_then(|(variable, inner)| Some((variable, inner.checked_mul(factor)?))))
+            };
         match self.ir.get_definition(value) {
             Some(SsaOp::Mul { left, right, .. }) => {
                 match (
@@ -964,7 +977,7 @@ impl<'a, T: Target> AddressWalk<'a, T> {
                 ) {
                     (Some(factor), _) => scaled(*left, factor),
                     (None, Some(factor)) => scaled(*right, factor),
-                    (None, None) => Some((value, 1)),
+                    (None, None) => Ok(Some((value, 1))),
                 }
             }
             Some(SsaOp::Shl {
@@ -976,41 +989,75 @@ impl<'a, T: Target> AddressWalk<'a, T> {
                 .const_i64(*amount)
                 .and_then(|v| u32::try_from(v).ok())
             {
-                Some(amount) => scaled(*shifted, 1_u64.checked_shl(amount)?),
-                None => Some((value, 1)),
+                Some(amount) => match 1_u64.checked_shl(amount) {
+                    Some(factor) => scaled(*shifted, factor),
+                    None => Ok(None),
+                },
+                None => Ok(Some((value, 1))),
             },
             Some(SsaOp::Add { left, right, .. } | SsaOp::Sub { left, right, .. }) => {
-                let (Some((one, first)), Some((other, second))) =
-                    (self.linear(*left, depth), self.linear(*right, depth))
+                let missing: Vec<SsaVarId> = [*left, *right]
+                    .into_iter()
+                    .filter(|term| !known.contains_key(term))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(missing);
+                }
+                let (Some((one, first)), Some((other, second))) = (read(*left)?, read(*right)?)
                 else {
-                    return Some((value, 1));
+                    return Ok(Some((value, 1)));
                 };
                 if one != other || self.ir.const_i64(one).is_some() {
-                    return Some((value, 1));
+                    return Ok(Some((value, 1)));
                 }
-                let factor = if matches!(self.ir.get_definition(value), Some(SsaOp::Sub { .. })) {
-                    first.checked_sub(second).filter(|factor| *factor > 0)?
-                } else {
-                    first.checked_add(second)?
-                };
-                Some((one, factor))
+                Ok(
+                    if matches!(self.ir.get_definition(value), Some(SsaOp::Sub { .. })) {
+                        first.checked_sub(second).filter(|factor| *factor > 0)
+                    } else {
+                        first.checked_add(second)
+                    }
+                    .map(|factor| (one, factor)),
+                )
             }
-            _ => Some((value, 1)),
+            _ => Ok(Some((value, 1))),
         }
     }
 
-    /// Walks displacement chains iteratively and bounds index recursion by depth.
-    fn inner(&self, value: SsaVarId, depth: usize) -> AddressExpr {
-        if depth == 0 {
-            return AddressExpr::identity(value);
-        }
+    /// [`Self::normalize`] of `value`, each value it is read through
+    /// normalized once, on a stack of the walk's own ([`Opened`]).
+    ///
+    /// The answers are the function's, kept with it as of its state
+    /// ([`AddressForms`]): a walk asked of every instruction of a function
+    /// reads each definition once.
+    fn inner(&self, value: SsaVarId) -> AddressExpr {
+        self.ir
+            .address_forms()
+            .read(self.ir.state(), self.ptr_size, |addresses, linears| {
+                Opened::run(
+                    value,
+                    addresses,
+                    |at, known| self.step(at, known, linears),
+                    AddressExpr::identity,
+                )
+            })
+    }
+
+    /// [`Self::normalize`] of `value`, where `known` holds the addresses of
+    /// what its definition reads past its displacement chain: the values
+    /// missing from `known` otherwise.
+    fn step(
+        &self,
+        value: SsaVarId,
+        known: &FxHashMap<SsaVarId, AddressExpr>,
+        linears: &mut Linears,
+    ) -> Result<AddressExpr, Vec<SsaVarId>> {
         let mut steps = Vec::new();
         let mut current = value;
         let mut laps = 0usize;
         let root = loop {
             laps = laps.saturating_add(1);
             if laps > self.ir.var_id_bound() {
-                return AddressExpr::identity(value);
+                return Ok(AddressExpr::identity(value));
             }
             let Some(op) = self.ir.get_definition(current) else {
                 break AddressExpr::identity(current);
@@ -1077,7 +1124,12 @@ impl<'a, T: Target> AddressWalk<'a, T> {
                     offset,
                     ..
                 } => {
-                    break self.indexed(current, (*base, *index, *stride, *offset), depth);
+                    break self.indexed(
+                        current,
+                        (*base, *index, *stride, *offset),
+                        known,
+                        linears,
+                    )?;
                 }
                 SsaOp::Add { left, right, .. } => {
                     if let Some(offset) = self.displacement(*right).and_then(|v| v.checked_mul(8)) {
@@ -1089,7 +1141,7 @@ impl<'a, T: Target> AddressWalk<'a, T> {
                         steps.push((current, offset));
                         current = *right;
                     } else {
-                        break self.add(current, *left, *right, depth);
+                        break self.add(current, *left, *right, known, linears)?;
                     }
                 }
                 SsaOp::Sub { left, right, .. } => {
@@ -1110,46 +1162,70 @@ impl<'a, T: Target> AddressWalk<'a, T> {
         for (at, offset) in steps.into_iter().rev() {
             result = fold_offset(result, offset, at, self.wrap_width(at));
         }
-        result
+        Ok(result)
     }
 
-    /// Attaches one scaled index after normalizing its base and displacement.
+    /// Attaches one scaled index to its base's address, `known` holding it,
+    /// and its displacement: the base where `known` does not hold it.
     fn indexed(
         &self,
         value: SsaVarId,
         parts: (SsaVarId, SsaVarId, u64, i64),
-        depth: usize,
-    ) -> AddressExpr {
+        known: &FxHashMap<SsaVarId, AddressExpr>,
+        linears: &mut Linears,
+    ) -> Result<AddressExpr, Vec<SsaVarId>> {
         let (base, index, stride, offset) = parts;
-        let base = self.inner(base, depth.saturating_sub(1));
+        let base = *known.get(&base).ok_or_else(|| vec![base])?;
         let Some(bits) = offset.checked_mul(8) else {
-            return AddressExpr::identity(value);
+            return Ok(AddressExpr::identity(value));
         };
         let mut result = fold_offset(base, bits, value, self.wrap_width(value));
         if result.base == AddressBase::Value(value) {
-            return result;
+            return Ok(result);
         }
         if result.index.is_some() {
-            return AddressExpr::identity(value);
+            return Ok(AddressExpr::identity(value));
         }
-        let (index, scale) = self.scaled_index(index).unwrap_or((index, 1));
+        let (index, scale) = self.scaled_within(index, linears).unwrap_or((index, 1));
         let Some(stride) = stride.checked_mul(scale) else {
-            return AddressExpr::identity(value);
+            return Ok(AddressExpr::identity(value));
         };
         result.index = Some(index);
         result.stride_bytes = stride;
-        result
+        Ok(result)
     }
 
-    /// Decodes scaled indices or a named region indexed by an unscaled byte offset.
-    fn add(&self, value: SsaVarId, left: SsaVarId, right: SsaVarId, depth: usize) -> AddressExpr {
+    /// Decodes scaled indices or a named region indexed by an unscaled byte
+    /// offset, `known` holding the addresses of both terms: the terms it does
+    /// not hold otherwise.
+    fn add(
+        &self,
+        value: SsaVarId,
+        left: SsaVarId,
+        right: SsaVarId,
+        known: &FxHashMap<SsaVarId, AddressExpr>,
+        linears: &mut Linears,
+    ) -> Result<AddressExpr, Vec<SsaVarId>> {
+        let missing: Vec<SsaVarId> = [left, right]
+            .into_iter()
+            .filter(|term| !known.contains_key(term))
+            .collect();
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+        let inner = |term: SsaVarId| {
+            known
+                .get(&term)
+                .copied()
+                .unwrap_or_else(|| AddressExpr::identity(term))
+        };
         for (base, scaled) in [(left, right), (right, left)] {
-            if let Some((index, stride)) = self.scaled_index(scaled) {
-                let mut result = self.inner(base, depth.saturating_sub(1));
+            if let Some((index, stride)) = self.scaled_within(scaled, linears) {
+                let mut result = inner(base);
                 if result.index.is_none() {
                     result.index = Some(index);
                     result.stride_bytes = stride;
-                    return result;
+                    return Ok(result);
                 }
             }
         }
@@ -1164,11 +1240,11 @@ impl<'a, T: Target> AddressWalk<'a, T> {
             | AddressBase::Argument(_) => true,
         };
         for (base, other) in [(left, right), (right, left)] {
-            let result = self.inner(base, depth.saturating_sub(1));
+            let result = inner(base);
             if result.index.is_some() || !region(&result) {
                 continue;
             }
-            let index = self.inner(other, depth.saturating_sub(1));
+            let index = inner(other);
             let AddressBase::Value(stepped) = index.base else {
                 continue;
             };
@@ -1180,13 +1256,107 @@ impl<'a, T: Target> AddressWalk<'a, T> {
                 stride_bytes: 1,
                 ..result
             };
-            return if index.offset_bits == 0 {
+            return Ok(if index.offset_bits == 0 {
                 indexed
             } else {
                 fold_offset(indexed, index.offset_bits, value, self.wrap_width(value))
-            };
+            });
         }
-        AddressExpr::identity(value)
+        Ok(AddressExpr::identity(value))
+    }
+}
+
+/// The values a walk of [`AddressWalk`] has opened and not yet answered, on a
+/// stack of their own, and what each was answered.
+///
+/// A step answers a value from the answers of the values its definition
+/// reads, or names the ones it still needs; those are answered first and the
+/// value asked again. A value that needs one already open - a definition that
+/// reads itself back, which no well-formed function holds - is answered as
+/// knowing nothing more of it.
+struct Opened;
+
+/// Each term [`AddressWalk::linear_step`] has read, as one variable times a
+/// constant.
+type Linears = FxHashMap<SsaVarId, Option<(SsaVarId, u64)>>;
+
+/// The addresses one function's values were normalized to
+/// ([`AddressWalk::normalize`]) and the terms its indices were read as
+/// ([`AddressWalk::scaled_index`]), kept with the function
+/// ([`SsaFunction::address_forms`]) as of the state and pointer width they
+/// were read in.
+///
+/// A pass asks the walk of every instruction it looks at, and each question
+/// reads the definitions behind it: kept, each definition is read once while
+/// the function stands, however many questions reach it. The answers of one
+/// state are kept, in one store a function and its copies share
+/// ([`Clone`]); a question of another state, or at another width, starts the
+/// store over.
+#[derive(Default, Clone)]
+pub struct AddressForms {
+    /// The answers kept, of one state and width.
+    kept: Kept<(FunctionState, PointerSize), Forms>,
+}
+
+/// The answers [`AddressForms`] keeps of one state of a function.
+#[derive(Default)]
+struct Forms {
+    /// Each value's normalized address.
+    addresses: FxHashMap<SsaVarId, AddressExpr>,
+    /// Each term's reading as one variable times a constant.
+    linears: Linears,
+}
+
+impl AddressForms {
+    /// `read` over the answers kept of `state` at `ptr_size`
+    /// ([`Kept::read`]).
+    fn read<R>(
+        &self,
+        state: FunctionState,
+        ptr_size: PointerSize,
+        read: impl FnOnce(&mut FxHashMap<SsaVarId, AddressExpr>, &mut Linears) -> R,
+    ) -> R {
+        self.kept.read((state, ptr_size), |forms| {
+            read(&mut forms.addresses, &mut forms.linears)
+        })
+    }
+}
+
+impl Opened {
+    /// The answer for `value`, each value `step` asks for answered once and
+    /// kept in `known`, which may hold answers of earlier questions, and
+    /// `opaque` the answer for a value that reads itself back.
+    fn run<A: Copy>(
+        value: SsaVarId,
+        known: &mut FxHashMap<SsaVarId, A>,
+        mut step: impl FnMut(SsaVarId, &FxHashMap<SsaVarId, A>) -> Result<A, Vec<SsaVarId>>,
+        opaque: impl Fn(SsaVarId) -> A,
+    ) -> A {
+        let mut open: Vec<SsaVarId> = vec![value];
+        let mut waiting: FxHashSet<SsaVarId> = FxHashSet::default();
+        while let Some(&next) = open.last() {
+            if known.contains_key(&next) {
+                open.pop();
+                continue;
+            }
+            match step(next, known) {
+                Ok(answer) => {
+                    known.insert(next, answer);
+                    waiting.remove(&next);
+                    open.pop();
+                }
+                Err(missing) => {
+                    if !waiting.insert(next) || missing.iter().any(|term| waiting.contains(term)) {
+                        known.insert(next, opaque(next));
+                        waiting.remove(&next);
+                        open.pop();
+                    } else {
+                        open.extend(missing);
+                    }
+                }
+            }
+        }
+        known.get(&value).copied().unwrap_or_else(|| opaque(value))
     }
 }
 
@@ -1351,6 +1521,8 @@ pub fn alias_key_for_value(value: SsaVarId, keys: &BTreeMap<u32, AliasKey>) -> O
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
     use crate::{
         ir::{
@@ -1402,9 +1574,8 @@ mod tests {
     ///
     /// `-O0` x86-64 saves `rbp`, `r12` and `rbx`, keeps the stack pointer in
     /// `rbp` as an integer, and restores through it: ten definitions, four of
-    /// them conversions. At a depth of eight counting every definition, the
-    /// restore's address stopped short, and the restore was a read of memory
-    /// nobody could place. A conversion moves nothing, and costs no depth.
+    /// them conversions, which move nothing. The restore reads the entry
+    /// value's frame.
     #[test]
     fn a_pushed_stack_pointer_read_back_through_integers_resolves() {
         let mut ir = function();
@@ -2271,6 +2442,189 @@ mod tests {
         assert_eq!(address.index, Some(index));
         assert_eq!(address.stride_bytes, 8);
         assert_eq!(address.offset_bits, 0);
+    }
+
+    /// The value `op` defines at `position` of block 0, of type `ty`.
+    fn defined(
+        ir: &mut SsaFunction<MockTarget>,
+        block: &mut SsaBlock<MockTarget>,
+        ty: MockType,
+        op: impl FnOnce(SsaVarId) -> SsaOp<MockTarget>,
+    ) -> SsaVarId {
+        let position = block.instructions().len();
+        let dest = ir.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(0, position),
+            ty,
+        );
+        block.add_instruction(instr(op(dest)));
+        dest
+    }
+
+    /// `i` scaled by `links` steps, each made by `link` of the last, and the
+    /// scaled index the walk reads of it, on a thread of 256 KiB.
+    fn scaled_in(
+        links: usize,
+        link: fn(&mut SsaFunction<MockTarget>, &mut SsaBlock<MockTarget>, SsaVarId) -> SsaVarId,
+    ) -> (SsaVarId, Option<(SsaVarId, u64)>) {
+        thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut ir = function();
+                let index = var(&mut ir, VariableOrigin::Argument(0));
+                let mut block = SsaBlock::new(0);
+                let mut scaled = index;
+                for _ in 0..links {
+                    scaled = link(&mut ir, &mut block, scaled);
+                }
+                ir.add_block(block);
+                let found = AddressWalk::new(&ir, PointerSize::Bit64).scaled_index(scaled);
+                (index, found)
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the walk keeps within the stack")
+    }
+
+    /// **What the walk keeps of a function is the function's as it stands.**
+    /// `p = sp + 8` is eight past the entry value, and a copy of the function
+    /// reads the same; rewritten to `sp + 16`, the function's address moves
+    /// with it, while the copy, which still holds the old definition, reads
+    /// eight.
+    #[test]
+    fn what_the_walk_keeps_is_the_function_as_it_stands() {
+        let mut ir = function();
+        let sp = var(&mut ir, VariableOrigin::EntryLiveIn);
+        let mut block = SsaBlock::new(0);
+        let at = defined(&mut ir, &mut block, MockType::Ptr, |dest| {
+            ptr_add(dest, sp, None, 1, 8)
+        });
+        ir.add_block(block);
+        let offset = |ir: &SsaFunction<MockTarget>| {
+            AddressWalk::new(ir, PointerSize::Bit64)
+                .normalize(at)
+                .offset_bits
+        };
+        assert_eq!(offset(&ir), 64);
+        let copy = ir.clone();
+        assert_eq!(offset(&copy), 64, "a copy reads the same");
+        if let Some(instruction) = ir.block_mut(0).and_then(|block| block.instruction_mut(0)) {
+            instruction.set_op(ptr_add(at, sp, None, 1, 16));
+        }
+        assert_eq!(offset(&ir), 128, "the rewritten function reads its own");
+        assert_eq!(offset(&copy), 64, "the copy reads the one it holds");
+        assert_eq!(offset(&ir), 128);
+    }
+
+    /// **A scale built in any number of steps is one scaled index.** `i`
+    /// added to itself twenty times over is `i * 2^20`; `i` multiplied by
+    /// one a hundred thousand times and shifted by two is `i * 4`, read on a
+    /// thread of 256 KiB: each step is read once, on a stack of the walk's
+    /// own.
+    #[test]
+    fn a_scale_built_in_any_number_of_steps_is_one_scaled_index() {
+        let doubled = |ir: &mut SsaFunction<MockTarget>, block: &mut SsaBlock<MockTarget>, term| {
+            defined(ir, block, MockType::I64, |dest| SsaOp::Add {
+                dest,
+                left: term,
+                right: term,
+                flags: None,
+            })
+        };
+        let (index, found) = scaled_in(20, doubled);
+        assert_eq!(found, Some((index, 1 << 20)));
+
+        let times_one =
+            |ir: &mut SsaFunction<MockTarget>, block: &mut SsaBlock<MockTarget>, term| {
+                let one = defined(ir, block, MockType::I64, |dest| SsaOp::Const {
+                    dest,
+                    value: ConstValue::I64(1),
+                });
+                defined(ir, block, MockType::I64, |dest| SsaOp::Mul {
+                    dest,
+                    left: term,
+                    right: one,
+                    flags: None,
+                })
+            };
+        let (index, found) = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut ir = function();
+                let index = var(&mut ir, VariableOrigin::Argument(0));
+                let mut block = SsaBlock::new(0);
+                let mut scaled = index;
+                for _ in 0..100_000 {
+                    scaled = times_one(&mut ir, &mut block, scaled);
+                }
+                let two = defined(&mut ir, &mut block, MockType::I64, |dest| SsaOp::Const {
+                    dest,
+                    value: ConstValue::I64(2),
+                });
+                let shifted = defined(&mut ir, &mut block, MockType::I64, |dest| SsaOp::Shl {
+                    dest,
+                    value: scaled,
+                    amount: two,
+                    flags: None,
+                });
+                ir.add_block(block);
+                (
+                    index,
+                    AddressWalk::new(&ir, PointerSize::Bit64).scaled_index(shifted),
+                )
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the walk keeps within the stack");
+        assert_eq!(found, Some((index, 4)));
+    }
+
+    /// **A sum of a value with itself is read once per value.** A hundred
+    /// thousand sums, each of the last with itself, read the last twice at
+    /// every step: normalized on a thread of 256 KiB, each sum is read once,
+    /// and the last is the one before it indexed by that one's own scaled
+    /// form, `s + s` as `s + v * 2^k` where `s` is `v * 2^k`.
+    #[test]
+    fn a_sum_of_a_value_with_itself_is_read_once_per_value() {
+        let normalized = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut ir = function();
+                let start = var(&mut ir, VariableOrigin::Argument(0));
+                let mut block = SsaBlock::new(0);
+                let mut sum = start;
+                for _ in 0..100_000 {
+                    sum = defined(&mut ir, &mut block, MockType::Ptr, |dest| SsaOp::Add {
+                        dest,
+                        left: sum,
+                        right: sum,
+                        flags: None,
+                    });
+                }
+                ir.add_block(block);
+                let walk = AddressWalk::new(&ir, PointerSize::Bit64);
+                let Some(SsaOp::Add { left, .. }) = ir.get_definition(sum).cloned() else {
+                    panic!("the last sum is a sum");
+                };
+                (left, walk.scaled_index(left), walk.normalize(sum))
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the walk keeps within the stack");
+        let (previous, scaled, address) = normalized;
+        let (index, stride) = scaled.expect("a sum of a value with itself scales it");
+        assert_eq!(
+            address,
+            AddressExpr {
+                base: AddressBase::Value(previous),
+                root: previous,
+                root_offset_bits: 0,
+                index: Some(index),
+                stride_bytes: stride,
+                offset_bits: 0,
+            }
+        );
     }
 
     /// **An index scaled in steps is one scaled index.** RISC-V forms

@@ -185,7 +185,7 @@ impl LiveVariables {
                         // defines it, and a value `pred` defines is precisely the
                         // case the USE set must exclude but live-out must not.
                         if let Some(slot) = phi_out.get_mut(pred) {
-                            slot.insert_checked(var_idx);
+                            slot.insert(var_idx);
                         }
                         let already_def = def_sets.get(pred).is_some_and(|s| s.contains(var_idx));
                         if !already_def && let Some(slot) = use_sets.get_mut(pred) {
@@ -322,6 +322,16 @@ impl LivenessResult {
     pub fn new(num_vars: usize) -> Self {
         Self {
             live: BitSet::new(num_vars),
+        }
+    }
+
+    /// Creates a result in which every one of `num_vars` variables is live:
+    /// the answer of a liveness that knows nothing, which keeps every value
+    /// apart from every other.
+    #[must_use]
+    pub fn all(num_vars: usize) -> Self {
+        Self {
+            live: BitSet::full(num_vars),
         }
     }
 

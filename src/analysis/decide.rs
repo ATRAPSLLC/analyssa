@@ -2,14 +2,17 @@
 //!
 //! The range analysis decides a branch while it propagates, to prune the edge
 //! not taken, and again when it folds the terminator; the jump threader asks
-//! the same of the values a path carries. One decision, read by all three, so
-//! they cannot disagree about which edge a value takes.
+//! the same of the values a path carries, and conditional constant
+//! propagation ([`ConstantPropagation`](crate::analysis::dataflow::ConstantPropagation))
+//! of the constants it has found. One decision, read by all of them, so they
+//! cannot disagree about which edge a value takes.
 
 use crate::{
     analysis::{congruence::Congruence, range::ValueRange},
     ir::{
         CmpKind,
         function::SsaFunction,
+        integer::IntegerBits,
         ops::{SsaOp, native::FlagCondition},
         variable::SsaVarId,
     },
@@ -115,19 +118,37 @@ pub fn taken_target_known<T: Target>(
             true_target,
             false_target,
         } => {
-            let source = ssa.flag_source(*flags)?;
-            let value = value_of(known, source)?;
-            let taken = flag_holds(ssa, source, &ValueRange::constant(value), *condition)?;
+            let taken = match ssa.flag_source(*flags) {
+                Some(source) => {
+                    let value = value_of(known, source)?;
+                    flag_holds(ssa, source, &ValueRange::constant(value), *condition)?
+                }
+                // A word the code composes of flag bits states the bit the
+                // condition tests, not a result's side of zero.
+                None if ssa.recorded_definition(*flags).is_some() => {
+                    let word = value_of(known, *flags)?;
+                    condition.holds_in_word(IntegerBits::constant(
+                        64,
+                        u128::from(word.cast_unsigned()),
+                    )?)?
+                }
+                None => return None,
+            };
             Some(if taken { *true_target } else { *false_target })
         }
+        // An index past the table takes the default, and so does a negative
+        // one: read unsigned, as a jump table's bound check and CIL's
+        // `switch` read it, it lies past every case.
         SsaOp::Switch {
             value,
             targets,
             default,
-        } => {
-            let index = usize::try_from(value_of(known, *value)?).ok()?;
-            Some(targets.get(index).copied().unwrap_or(*default))
-        }
+        } => Some(
+            usize::try_from(value_of(known, *value)?)
+                .ok()
+                .and_then(|index| targets.get(index).copied())
+                .unwrap_or(*default),
+        ),
         _ => None,
     }
 }
@@ -231,7 +252,9 @@ fn comparison_view<T: Target>(
 }
 
 /// Decides `left cmp right` from what is known of each operand, reading both
-/// as the comparison does (see [`comparison_view`]).
+/// as the comparison does: a signed ordering in the signed window, an
+/// unsigned one in the unsigned window, an equality in the signed one, both
+/// sides at the wider operand's width.
 ///
 /// The one entry point every comparison goes through - the fixpoint's pruning,
 /// its evaluation of a materialised comparison, the post-pass fold and
@@ -291,6 +314,20 @@ pub fn flag_holds<T: Target>(
     }
 }
 
+/// Decides `left cmp right` from what is proved of operands already read in
+/// one window ([`decide_operands`] reads them so): `Some` of the outcome where
+/// every value the two may hold gives it, `None` where they leave it open.
+///
+/// An equality is decided by the congruences where their residues are
+/// disjoint, else by the intervals; an ordering by the intervals alone. An
+/// unsigned ordering is decided only of operands both proved non-negative,
+/// which read alike in either window.
+///
+/// # Arguments
+///
+/// * `cmp` - The relation.
+/// * `unsigned` - Whether an ordering compares unsigned.
+/// * `left` / `right` - What is proved of each operand.
 pub fn decide_comparison(
     cmp: CmpKind,
     unsigned: bool,

@@ -338,7 +338,7 @@ impl<'a, T: Target> SsaCfg<'a, T> {
         let mut sources = BitSet::new(self.ssa.block_count().max(1));
         for block in 0..self.ssa.block_count() {
             if !self.exceptional_successors(block).is_empty() {
-                sources.insert_checked(block);
+                sources.insert(block);
             }
         }
         sources

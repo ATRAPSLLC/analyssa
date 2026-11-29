@@ -65,13 +65,14 @@
 //! let constants = evaluator.into_results();
 //! ```
 
-use std::{cell::RefCell, cmp::Ordering, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use smallvec::SmallVec;
 
 pub use self::raises::Mask as PredicateMask;
 use crate::{
     PointerSize,
+    analysis::budget::Allowance,
     ir::{
         division::DivisionRules,
         evaluation::{ArithmeticTrap, Evaluation},
@@ -109,7 +110,7 @@ pub use self::{
 };
 use self::{
     fold::{as_lanes, fold_comparison, fold_op},
-    known::{KNOWN_BITS_DEPTH, KnownBits},
+    known::KnownBits,
     layout::{integer_carrier, scalar_zero},
 };
 
@@ -527,28 +528,25 @@ impl Machine {
             _ => return None,
         };
         let (left, right) = (get_const(left_id), get_const(right_id));
+        // A carrier of the destination's width (a native one of any) is read
+        // at it. One of another width is no reading of the destination's: it
+        // goes to the kernel as it is, which combines two widths at the wider
+        // as every two-operand kernel does, and the result fits the
+        // destination or folds nothing, as any other operation's.
         let normalize = |value: ConstValue<T>| {
             if dest.integer
                 && dest.lanes.is_none()
                 && let Some(width) = dest.bits
-            {
-                if value.is_integer()
+                && !(value.is_integer()
                     && !matches!(value, ConstValue::NativeInt(_) | ConstValue::NativeUInt(_))
-                    && value.bit_width(self.ptr_size) != Some(width)
-                {
-                    return None;
-                }
-                Some(self.integer_carrier(value, width))
+                    && value.bit_width(self.ptr_size) != Some(width))
+            {
+                self.integer_carrier(value, width)
             } else {
-                Some(value)
+                value
             }
         };
-        let normalize = |value: Option<ConstValue<T>>| {
-            value.map(|value| normalize(value).ok_or(())).transpose()
-        };
-        let (Ok(left), Ok(right)) = (normalize(left), normalize(right)) else {
-            return Some(Evaluation::Unsupported);
-        };
+        let (left, right) = (left.map(normalize), right.map(normalize));
         if dest.integer
             && dest.lanes.is_none()
             && let Some(layout) = dest.integer_type
@@ -576,13 +574,20 @@ impl Machine {
             && left.scalar_integer_pattern(self.ptr_size).is_some()
             && right.scalar_integer_pattern(self.ptr_size).is_some()
         {
-            return Some(left.division_outcome(
-                &right,
-                unsigned,
-                remainder,
-                self.ptr_size,
-                self.division,
-            ));
+            return Some(
+                match left.division_outcome(
+                    &right,
+                    unsigned,
+                    remainder,
+                    self.ptr_size,
+                    self.division,
+                ) {
+                    Evaluation::Value(value) => self
+                        .normalize_result(value, dest)
+                        .map_or(Evaluation::Unsupported, Evaluation::Value),
+                    other => other,
+                },
+            );
         }
         Some(
             fold_op(
@@ -842,6 +847,14 @@ impl Machine {
     }
 
     /// Fits a computed value and applies its declared vector and register view.
+    ///
+    /// A one-lane vector of a scalar integer destination's width is the
+    /// constant of the destination's declared type
+    /// ([`IntegerType::constant`](crate::ir::integer::IntegerType::constant)):
+    /// one scalar has one representation, which value numbering keys on. A
+    /// packed vector of several lanes keeps its lanes, which a lane consumer
+    /// reads, and a scalar carrier keeps the signedness its operation gave it,
+    /// as every evaluator computes it.
     #[inline(always)]
     pub fn normalize_result<T: Target>(
         self,
@@ -858,10 +871,18 @@ impl Machine {
             (ConstValue::Float(_), _) => dest.integer,
             _ => false,
         };
-        if needs_view {
-            self.apply_result_view(value, dest)
+        let value = if needs_view {
+            self.apply_result_view(value, dest)?
         } else {
-            Some(value)
+            value
+        };
+        match (dest.scalar_integer(), &value) {
+            (Some(ty), ConstValue::Vector(vector))
+                if vector.lanes() == 1 && vector.lane_bits() == ty.bits() =>
+            {
+                Some(ty.constant(vector.lane(0), self.ptr_size).unwrap_or(value))
+            }
+            _ => Some(value),
         }
     }
 
@@ -901,21 +922,6 @@ impl Machine {
     ) -> Option<bool> {
         if !comparison_stable(left, self.float) || !comparison_stable(right, self.float) {
             return None;
-        }
-        if let (ConstValue::Float(left), ConstValue::Float(right)) = (left, right) {
-            if left.format() != right.format() {
-                return None;
-            }
-            let order = left.compare(*right);
-            return Some(match cmp {
-                CmpKind::Eq => order == Some(Ordering::Equal),
-                CmpKind::Ne => order != Some(Ordering::Equal),
-                _ if order.is_none() => unsigned,
-                CmpKind::Lt => order == Some(Ordering::Less),
-                CmpKind::Le => order != Some(Ordering::Greater),
-                CmpKind::Gt => order == Some(Ordering::Greater),
-                CmpKind::Ge => order != Some(Ordering::Less),
-            });
         }
         left.relation(right, cmp, unsigned, self.ptr_size)
     }
@@ -1302,13 +1308,17 @@ impl Machine {
     /// - a reshape or bit field takes its bits from the values it builds on
     ///   ([`reshape::known_slice`](crate::analysis::reshape::known_slice)).
     ///
-    /// The search follows a bounded depth of definitions.
+    /// The definitions are followed as far as the function builds them, each
+    /// question of a value's bits answered once, within `allowance`'s
+    /// [`Budget::KnownBitsQuestions`](crate::analysis::budget::Budget::KnownBitsQuestions).
     ///
     /// # Arguments
     ///
     /// * `ssa` - The function, for the definitions.
     /// * `op` - The candidate operation.
     /// * `constants` - Known constant values.
+    /// * `allowance` - The questions the fold may answer, and where it ran
+    ///   out of them.
     ///
     /// # Returns
     ///
@@ -1321,6 +1331,7 @@ impl Machine {
         ssa: &SsaFunction<T>,
         op: &SsaOp<T>,
         constants: &BTreeMap<SsaVarId, ConstValue<T>>,
+        allowance: &Allowance,
     ) -> Option<ConstValue<T>> {
         if matches!(op, SsaOp::Const { .. })
             || op.defs().count() != 1
@@ -1331,13 +1342,7 @@ impl Machine {
         let dest = op.dest()?;
         let dest_type = ssa.variable(dest)?.var_type();
         let width = T::bit_width(dest_type)?;
-        let computed = KnownBits {
-            machine: self,
-            ssa,
-            constants,
-            memo: RefCell::default(),
-        }
-        .defined(op, 0, width, KNOWN_BITS_DEPTH)?;
+        let computed = KnownBits::new(self, ssa, constants, allowance).defined(op, 0, width)?;
         // The bits as the destination's type reads them; a width of no
         // whole bytes is the unsigned lane of that width.
         match usize::try_from(width / 8) {
@@ -1382,10 +1387,11 @@ impl Machine {
 #[allow(clippy::option_option)] // "not a lane operation" differs from "no fold"
 #[cfg(test)]
 mod tests {
-    use std::{borrow::Cow, cell::Cell, slice};
+    use std::{borrow::Cow, cell::Cell, iter, slice, thread};
 
     use super::*;
     use crate::{
+        analysis::budget::{Budget, WorkBudget},
         ir::{
             DefaultNan, FloatBits, FloatRules, NanPropagation, VariableOrigin,
             block::SsaBlock,
@@ -1413,6 +1419,44 @@ mod tests {
     };
 
     type Cv = ConstValue<MockTarget>;
+
+    /// **A count is a literal of its destination's type.** Population, parity
+    /// and both scans of `0b1011_0000` folded into destinations of 8 to 64
+    /// bits, signed and unsigned, equal the constant of that type holding the
+    /// count, whichever count it is: no count takes a carrier of its own.
+    #[test]
+    fn a_count_is_a_literal_of_its_destinations_type() {
+        let var = SsaVarId::from_index;
+        let (dest, src) = (var(0), var(1));
+        let value = Cv::I32(0b1011_0000);
+        for bits in [8, 16, 32, 64] {
+            for signed in [false, true] {
+                let Some(integer) = IntegerType::new(bits, signed) else {
+                    continue;
+                };
+                let destination = Destination {
+                    bits: Some(bits),
+                    lanes: None,
+                    lane_format: None,
+                    integer: true,
+                    integer_type: Some(integer),
+                };
+                for (op, count) in [
+                    (SsaOp::Popcount { dest, src }, 3u128),
+                    (SsaOp::Parity { dest, src }, 1),
+                    (SsaOp::BitScanForward { dest, src }, 4),
+                    (SsaOp::BitScanReverse { dest, src }, 7),
+                ] {
+                    let folded = MACHINE.evaluate(&op, destination, |_| Some(value.clone()));
+                    assert_eq!(
+                        folded,
+                        integer.constant(count, MACHINE.ptr_size),
+                        "{op:?} into {bits} bits, signed {signed}"
+                    );
+                }
+            }
+        }
+    }
 
     fn var(index: usize) -> SsaVarId {
         SsaVarId::from_index(index)
@@ -1926,6 +1970,17 @@ mod tests {
             None,
             "a NaN"
         );
+        // `vgetexpsd` is exact: the exponent of 8 is 3, of -0.75 is -1.
+        assert_eq!(
+            fold(VectorUnaryKind::GetExponent, Cv::from(8.0f64)),
+            Some(Cv::from(3.0f64))
+        );
+        assert_eq!(
+            fold(VectorUnaryKind::GetExponent, Cv::from(-0.75f64)),
+            Some(Cv::from(-1.0f64))
+        );
+        // An estimate is no one constant.
+        assert_eq!(fold(VectorUnaryKind::Reciprocal, Cv::from(4.0f64)), None);
         // `sqrt(4)` and `rint(2)` are exact, so every mode agrees on them.
         assert_eq!(
             fold(VectorUnaryKind::Sqrt, Cv::from(4.0f64)),
@@ -2606,6 +2661,104 @@ mod tests {
             None,
             "a mask not known"
         );
+        // An operation that does not fold (a division by zero lanes) folds
+        // where the mask leaves every lane inactive: zero, or the passthrough.
+        let mut known = known.to_vec();
+        known.push(words([0, 0, 0, 0]));
+        known.push(Cv::U64(0));
+        let quotient =
+            |mode, passthrough: Option<usize>| SsaOp::<MockTarget>::VectorPredicatedBinary {
+                dest: var(9),
+                left: var(0),
+                right: var(7),
+                mask: var(8),
+                passthrough: passthrough.map(var),
+                kind: VectorBinaryKind::Div,
+                element,
+                mode,
+                environment: None,
+            };
+        assert_eq!(
+            fold_lanes(&quotient(VectorMaskMode::Zero, None), lanes, &known),
+            Some(words([0, 0, 0, 0]))
+        );
+        assert_eq!(
+            fold_lanes(&quotient(VectorMaskMode::Merge, Some(1)), lanes, &known),
+            Some(words([10, 20, 30, 40]))
+        );
+        // A divide whose zero divisors lie in the lanes the mask leaves
+        // inactive folds its active lanes, each computed alone: `[100, 200,
+        // 300, 400] / [2, 0, 5, 0]` under `0b0101`. With a zero divisor in an
+        // active lane it folds nothing.
+        known.push(words([0, 0, 0, 0]));
+        known.push(words([2, 0, 5, 0]));
+        known.push(Cv::U64(0b0101));
+        known.push(Cv::U64(0b0111));
+        let partial = |mask: usize, mode, passthrough: Option<usize>| {
+            SsaOp::<MockTarget>::VectorPredicatedBinary {
+                dest: var(9),
+                left: var(4),
+                right: var(10),
+                mask: var(mask),
+                passthrough: passthrough.map(var),
+                kind: VectorBinaryKind::Div,
+                element,
+                mode,
+                environment: None,
+            }
+        };
+        assert_eq!(
+            fold_lanes(&partial(11, VectorMaskMode::Zero, None), lanes, &known),
+            Some(words([50, 0, 60, 0]))
+        );
+        assert_eq!(
+            fold_lanes(&partial(11, VectorMaskMode::Merge, Some(1)), lanes, &known),
+            Some(words([50, 20, 60, 40]))
+        );
+        assert_eq!(
+            fold_lanes(&partial(12, VectorMaskMode::Zero, None), lanes, &known),
+            None,
+            "an active lane divides by zero"
+        );
+        // A scalar form's mask governs its lowest lane alone: the others are
+        // the first operand's whatever the mask's other bits say.
+        let scalar = |mask: usize| SsaOp::<MockTarget>::VectorPredicatedUnary {
+            dest: var(9),
+            value: var(0),
+            mask: var(mask),
+            passthrough: None,
+            kind: VectorUnaryKind::Neg,
+            element: element.as_scalar(),
+            mode: VectorMaskMode::Zero,
+            environment: None,
+        };
+        assert_eq!(
+            fold_lanes(&scalar(2), lanes, &known),
+            Some(words([negated(1), 2, 3, 4]))
+        );
+        assert_eq!(
+            fold_lanes(&scalar(8), lanes, &known),
+            Some(words([0, 2, 3, 4])),
+            "the lowest lane inactive"
+        );
+        // An operation a lane of which reads other lanes is never computed
+        // a lane at a time: a horizontal sum folds only where every lane is
+        // inactive.
+        let horizontal = |mask: usize| SsaOp::<MockTarget>::VectorPredicatedUnary {
+            dest: var(9),
+            value: var(0),
+            mask: var(mask),
+            passthrough: None,
+            kind: VectorUnaryKind::HorizontalAdd,
+            element,
+            mode: VectorMaskMode::Zero,
+            environment: None,
+        };
+        assert_eq!(fold_lanes(&horizontal(2), lanes, &known), None);
+        assert_eq!(
+            fold_lanes(&horizontal(8), lanes, &known),
+            Some(words([0, 0, 0, 0]))
+        );
     }
 
     /// **A float result in an integer destination is its bits.** The single
@@ -3128,12 +3281,14 @@ mod tests {
         assert_eq!(evaluator.into_results().get(&var(0)), Some(&Cv::I32(42)));
     }
 
-    /// A copy chain folds to its root constant, and a zero depth budget refuses
-    /// to trace it (returns `None`).
+    /// **A copy chain folds whichever end is asked first.** A constant copied
+    /// through 300 values folds at the chain's end, asked first or after the
+    /// head; and asked tail first, every link between folds too.
     #[test]
-    fn const_evaluator_traces_copy_chains_and_honors_depth_limit() {
+    fn a_copy_chain_folds_whichever_end_is_asked_first() {
+        const LINKS: u16 = 300;
         let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
-        for i in 0..3 {
+        for i in 0..LINKS {
             ssa.create_variable(
                 VariableOrigin::Local(i),
                 0,
@@ -3146,21 +3301,28 @@ mod tests {
             dest: var(0),
             value: Cv::I32(5),
         }));
-        block.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
-            dest: var(1),
-            src: var(0),
-        }));
-        block.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
-            dest: var(2),
-            src: var(1),
-        }));
+        for link in 1..usize::from(LINKS) {
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
+                dest: var(link),
+                src: var(link - 1),
+            }));
+        }
         ssa.add_block(block);
+        let last = var(usize::from(LINKS) - 1);
+        let middle = var(usize::from(LINKS) / 2);
 
-        let mut evaluator = ConstEvaluator::new(&ssa, MACHINE);
-        assert_eq!(evaluator.evaluate_var(var(2)), Some(Cv::I32(5)));
+        let mut tail_first = ConstEvaluator::new(&ssa, MACHINE);
+        assert_eq!(tail_first.evaluate_var(last), Some(Cv::I32(5)));
+        assert_eq!(tail_first.evaluate_var(middle), Some(Cv::I32(5)));
 
-        let mut shallow = ConstEvaluator::new(&ssa, MACHINE).with_max_depth(0);
-        assert_eq!(shallow.evaluate_var(var(2)), None);
+        let mut head_first = ConstEvaluator::new(&ssa, MACHINE);
+        assert_eq!(head_first.evaluate_var(middle), Some(Cv::I32(5)));
+        assert_eq!(head_first.evaluate_var(last), Some(Cv::I32(5)));
+        assert_eq!(
+            tail_first.into_results().len(),
+            usize::from(LINKS),
+            "every link folded"
+        );
     }
 
     /// [`Machine::evaluate`] folds arithmetic, bitwise, and shift ops over
@@ -3547,6 +3709,42 @@ mod tests {
             ),
             None,
             "a symbol displaced"
+        );
+    }
+
+    /// **A pointer narrower than the machine's wraps at its own width.** An
+    /// x86 address-size override addresses `[eax - 8]` in 64-bit code: with
+    /// `eax = 4` the 32-bit pointer is `0xffff_fffc`, and `0xffff_fff8 + 16`
+    /// is `8`. The control: the native pointer of the same sum is
+    /// `0xffff_ffff_ffff_fffc`. Computed at the machine's width, the narrow
+    /// sum was a 64-bit value its 32-bit destination does not hold.
+    #[test]
+    fn a_pointer_narrower_than_the_machines_wraps_at_its_width() {
+        let address = |result_type, offset| SsaOp::PtrAdd {
+            dest: var(9),
+            base: var(0),
+            index: None,
+            stride: 0,
+            offset,
+            result_type,
+        };
+        let base = |value: Cv| move |var: SsaVarId| (var.index() == 0).then(|| value.clone());
+        assert_eq!(
+            MACHINE.evaluate(&address(MockType::Ptr32, -8), None, base(Cv::U32(4))),
+            Some(Cv::U32(0xffff_fffc))
+        );
+        assert_eq!(
+            MACHINE.evaluate(
+                &address(MockType::Ptr32, 16),
+                None,
+                base(Cv::U64(0xffff_fff8))
+            ),
+            Some(Cv::U32(8))
+        );
+        assert_eq!(
+            MACHINE.evaluate(&address(MockType::Ptr, -8), None, base(Cv::U64(4))),
+            Some(Cv::NativeUInt(0xffff_ffff_ffff_fffc)),
+            "the native pointer"
         );
     }
 
@@ -4978,7 +5176,7 @@ mod tests {
         let constants: BTreeMap<SsaVarId, Cv> = BTreeMap::from([(v[1], Cv::I32(5)), (v[3], words)]);
         let fold = |var: SsaVarId| {
             let op = ssa.get_definition(var).cloned().unwrap();
-            MACHINE.fold_known_bits(&ssa, &op, &constants)
+            MACHINE.fold_known_bits(&ssa, &op, &constants, &Allowance::new(WorkBudget::DEFAULT))
         };
         assert_eq!(fold(v[5]), Some(Cv::I32(25)));
         assert_eq!(fold(v[6]), None, "lane 0 is the argument's");
@@ -5032,8 +5230,76 @@ mod tests {
         );
         let op = ssa.get_definition(v[5]).cloned().unwrap();
         assert_eq!(
-            MACHINE.fold_known_bits(&ssa, &op, &BTreeMap::new()),
+            MACHINE.fold_known_bits(
+                &ssa,
+                &op,
+                &BTreeMap::new(),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(Cv::from(6.0f64))
+        );
+    }
+
+    /// **Bits known through a chain as long as the binary likes fold, within
+    /// the fold's budget.** Each of a hundred thousand lane-wise `or`s sets
+    /// one more bit of the last's lanes, from a constant: every bit of lane 1
+    /// is known through the whole chain. Allowed a question per link, its
+    /// lane folds, followed on a thread of 256 KiB, each question asked of a
+    /// definition once; allowed the default, the fold stops past it, folds
+    /// nothing, and the budget says so.
+    #[test]
+    fn bits_known_through_a_chain_as_long_as_the_binary_likes_fold() {
+        const LINKS: usize = 100_000;
+        let folded = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut types = vec![MockType::V4I32, MockType::V4I32];
+                types.extend(iter::repeat_n(MockType::V4I32, LINKS));
+                types.push(MockType::I32);
+                let (ssa, v) = function_of(&types, |v| {
+                    let mut ops: Vec<SsaOp<MockTarget>> = (0..LINKS)
+                        .map(|link| SsaOp::VectorBinary {
+                            dest: v[link + 2],
+                            left: v[link + 1],
+                            right: v[0],
+                            kind: VectorBinaryKind::Or,
+                            element: VectorElement::integer(32, None),
+                            environment: None,
+                        })
+                        .collect();
+                    ops.push(SsaOp::VectorExtract {
+                        dest: v[LINKS + 2],
+                        vector: v[LINKS + 1],
+                        lane: 1,
+                    });
+                    ops
+                });
+                let lanes =
+                    |bits: u128| Cv::Vector(VectorConst::from_lanes(32, [bits; 4]).unwrap());
+                let constants: BTreeMap<SsaVarId, Cv> =
+                    BTreeMap::from([(v[0], lanes(0x10)), (v[1], lanes(0x7))]);
+                let op = ssa.get_definition(v[LINKS + 2]).cloned().unwrap();
+                let every = Allowance::new(
+                    WorkBudget::DEFAULT.with_limit(Budget::KnownBitsQuestions, 2 * LINKS),
+                );
+                let default = Allowance::new(WorkBudget::DEFAULT);
+                (
+                    MACHINE.fold_known_bits(&ssa, &op, &constants, &every),
+                    every.exhausted(),
+                    MACHINE.fold_known_bits(&ssa, &op, &constants, &default),
+                    default.exhausted(),
+                )
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the walk keeps within the stack");
+        let (folded, unrefused, cut, refused) = folded;
+        assert_eq!(folded, Some(Cv::I32(0x17)));
+        assert_eq!(unrefused, vec![]);
+        assert_eq!(cut, None);
+        assert!(
+            matches!(refused.as_slice(), [refused] if refused.budget == Budget::KnownBitsQuestions),
+            "{refused:?}"
         );
     }
 
@@ -5168,7 +5434,7 @@ mod tests {
             .collect();
         let fold = |var: SsaVarId| {
             let op = ssa.get_definition(var).cloned().unwrap();
-            MACHINE.fold_known_bits(&ssa, &op, &constants)
+            MACHINE.fold_known_bits(&ssa, &op, &constants, &Allowance::new(WorkBudget::DEFAULT))
         };
         let three = Some(Cv::from(3.0f64));
         assert_eq!(fold(v[5]), three, "the low quadword of the and");
@@ -5534,13 +5800,55 @@ mod tests {
         assert_eq!(OperandLayout::from_type_layout(signed), integer);
     }
 
-    /// **A width-preserving operation folds only operands of its width.** A
-    /// fixed-width carrier of another width is an ill-typed operand (the
-    /// verifier's mismatched operand widths): `int32 % int64` stays unfolded
-    /// rather than reading the `int64` at 32 bits. A width-free packed
-    /// bitvector is read at the operation width.
+    /// **A one-lane vector result is the scalar of its declared type.** Into
+    /// an `int32`, a one-lane vector holding 5 is `I32(5)`, as the scalar it
+    /// is: one representation for one scalar. The packed bytes `[1, 2, 3, 4]`
+    /// keep their lanes, which a lane consumer reads, and so does a vector
+    /// destination; a carrier keeps its signedness; a value of another width
+    /// does not fit.
     #[test]
-    fn width_preserving_operations_refuse_mismatched_integer_carriers() {
+    fn a_one_lane_result_is_the_scalar_of_its_type() {
+        let int32 = Destination {
+            bits: Some(32),
+            lanes: None,
+            lane_format: None,
+            integer: true,
+            integer_type: IntegerType::new(32, true),
+        };
+        let one_lane = Cv::Vector(VectorConst::from_lanes(32, [5]).expect("one lane"));
+        let packed = Cv::Vector(VectorConst::from_lanes(8, [1, 2, 3, 4]).expect("four lanes"));
+        assert_eq!(MACHINE.normalize_result(one_lane, int32), Some(Cv::I32(5)));
+        assert_eq!(
+            MACHINE.normalize_result(packed.clone(), int32),
+            Some(packed.clone())
+        );
+        assert_eq!(
+            MACHINE.normalize_result(Cv::U32(5), int32),
+            Some(Cv::U32(5))
+        );
+        assert_eq!(MACHINE.normalize_result(Cv::I64(5), int32), None);
+        let lanes = Destination {
+            bits: Some(32),
+            lanes: Some((8, 4)),
+            lane_format: None,
+            integer: true,
+            integer_type: None,
+        };
+        assert_eq!(
+            MACHINE.normalize_result(packed.clone(), lanes),
+            Some(packed)
+        );
+    }
+
+    /// **A width-preserving operation reads mismatched carriers as its
+    /// kernel does.** A fixed-width carrier of another width is never read at
+    /// the destination's width: the kernel combines two widths at the wider,
+    /// and the result folds only where it fits the destination, so `int32 %
+    /// int64` stays unfolded rather than reading the `int64` at 32 bits, under
+    /// a typed destination as under a bare width, division as the rest. A
+    /// width-free packed bitvector is read at the operation width.
+    #[test]
+    fn width_preserving_operations_read_mismatched_carriers_as_their_kernels() {
         let (dest, left, right) = (var(2), var(0), var(1));
         let int32 = Destination {
             bits: Some(32),

@@ -62,7 +62,12 @@
 //! walk ends. Findings are kept per check, so the report reads as if each check
 //! had made its own pass: check by check, each in the order it found them.
 
-use std::{collections::BTreeSet, error::Error, fmt, mem};
+use std::{
+    array,
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt, mem,
+};
 
 use rustc_hash::FxHashMap;
 
@@ -437,9 +442,10 @@ pub enum VerifierError {
     /// genuinely leaves: a pass asking "is `A` `B`'s only predecessor" gets
     /// `true` from an under-count exactly as it would from the truth.
     ///
-    /// An *empty* block is not this. It carries no instruction to fall off the
-    /// end of, and passes leave them behind as placeholders with no
-    /// predecessor, so no edge is lost by their having no terminator.
+    /// An *empty* block is this where control enters it (a block a terminator
+    /// transfers to, or the entry of a function with other blocks): control
+    /// arrives and goes nowhere. One nothing enters is a placeholder a pass
+    /// left behind, and a function of one empty block has no code at all.
     MissingTerminator {
         /// Index of the unterminated block.
         block: usize,
@@ -470,6 +476,20 @@ pub enum VerifierError {
         block: usize,
         /// Index of the phi node in that block's phi list.
         phi_idx: usize,
+    },
+    /// A phi takes an operand of another width than its result: one of the
+    /// two is the truth, and every width-sensitive reader would pick one.
+    PhiWidthMismatch {
+        /// Block containing the phi.
+        block: usize,
+        /// Index of the phi node in that block's phi list.
+        phi_idx: usize,
+        /// The operand of another width.
+        operand: SsaVarId,
+        /// The phi result's declared width, in bits.
+        result_bits: u32,
+        /// The operand's declared width, in bits.
+        operand_bits: u32,
     },
     /// A variable is used in a block not dominated by its definition block.
     DominanceViolation {
@@ -559,7 +579,7 @@ pub enum VerifierError {
     /// A scalar operation computes over values of different widths: an
     /// addition, logical operation, shift, comparison or select whose
     /// operands, or operands and result, are integers, pointers or floats
-    /// computing at different widths ([`Target::operand_width`]).
+    /// of different widths ([`Target::bit_width`]).
     InvalidOperandWidths {
         /// Index of the block containing the instruction.
         block: usize,
@@ -881,6 +901,16 @@ impl fmt::Display for VerifierError {
                     "Block {block}: phi {phi_idx} in a block no terminator transfers to"
                 )
             }
+            Self::PhiWidthMismatch {
+                block,
+                phi_idx,
+                operand,
+                result_bits,
+                operand_bits,
+            } => write!(
+                f,
+                "Block {block}: phi {phi_idx} of {result_bits} bits takes {operand:?} of {operand_bits} bits"
+            ),
             Self::DominanceViolation {
                 var,
                 def_block,
@@ -1195,7 +1225,7 @@ impl Findings {
     /// Creates an empty record.
     fn new() -> Self {
         Self {
-            by_check: std::array::from_fn(|_| Vec::new()),
+            by_check: array::from_fn(|_| Vec::new()),
         }
     }
 
@@ -1459,6 +1489,10 @@ struct Scan<'a, T: Target> {
     operand_pred_set: Vec<usize>,
     /// Scratch for the phi-operand check: `(predecessor, position)` pairs.
     operand_positions: Vec<(usize, usize)>,
+    /// The blocks a terminator transfers to, as the edge scan finds them.
+    entered: BitSet,
+    /// The blocks with no instruction, as the instruction scan finds them.
+    empty: Vec<usize>,
 }
 
 impl<'a, T: Target> Scan<'a, T> {
@@ -1494,6 +1528,8 @@ impl<'a, T: Target> Scan<'a, T> {
             operand_preds: Vec::new(),
             operand_pred_set: Vec::new(),
             operand_positions: Vec::new(),
+            entered: BitSet::new(ssa.block_count()),
+            empty: Vec::new(),
         }
     }
 
@@ -1555,6 +1591,7 @@ impl<'a, T: Target> Scan<'a, T> {
         let terminator_idx = block.instruction_count().saturating_sub(1);
         let mut names_entry = false;
         let found = &mut self.found;
+        let entered = &mut self.entered;
         block.for_each_successor(|target| {
             if target >= block_count {
                 found.push(
@@ -1568,6 +1605,7 @@ impl<'a, T: Target> Scan<'a, T> {
                 );
             }
             names_entry |= target == 0;
+            entered.insert(target);
         });
         if self.quick && names_entry {
             self.found.push(
@@ -1857,6 +1895,9 @@ impl<'a, T: Target> Scan<'a, T> {
             return;
         }
 
+        if instrs.is_empty() {
+            self.empty.push(block_idx);
+        }
         // Control must leave a non-empty block the way the successor models
         // read it leaving: through the last instruction.
         if block.control_terminator().is_none() && !instrs.is_empty() && !any_terminator {
@@ -2098,6 +2139,7 @@ impl<'a, T: Target> Scan<'a, T> {
             }
 
             self.check_exceptional_operands(block_idx, phi_idx, phi, throwing);
+            self.check_phi_widths(block_idx, phi_idx, phi);
 
             // Counted, not set-tested: two operands naming one predecessor
             // collapse to a single entry in a set, so a set comparison cannot
@@ -2145,6 +2187,36 @@ impl<'a, T: Target> Scan<'a, T> {
             }
         }
         self.cfg = Some(cfg);
+    }
+
+    /// Reports each operand of `phi` whose declared width differs from the
+    /// result's, where both widths are declared.
+    fn check_phi_widths(&mut self, block_idx: usize, phi_idx: usize, phi: &PhiNode) {
+        let width = |var: SsaVarId| {
+            self.ssa
+                .variable(var)
+                .and_then(|variable| T::bit_width(variable.var_type()))
+        };
+        let Some(result_bits) = width(phi.result()) else {
+            return;
+        };
+        for operand in phi.operands() {
+            let value = operand.value();
+            if let Some(operand_bits) = width(value)
+                && operand_bits != result_bits
+            {
+                self.found.push(
+                    Check::PhiOperands,
+                    VerifierError::PhiWidthMismatch {
+                        block: block_idx,
+                        phi_idx,
+                        operand: value,
+                        result_bits,
+                        operand_bits,
+                    },
+                );
+            }
+        }
     }
 
     /// Reports each predecessor `operand_preds` names more than once, at the
@@ -2425,6 +2497,7 @@ impl<'a, T: Target> Scan<'a, T> {
             return;
         }
         self.check_variable_table_density();
+        self.check_entered_blocks_are_not_empty();
         self.check_exception_table();
         self.check_reads_have_definitions();
         if !self.standard {
@@ -2435,6 +2508,23 @@ impl<'a, T: Target> Scan<'a, T> {
         self.check_use_lists();
         if self.full {
             self.check_dominance();
+        }
+    }
+
+    /// Reports each empty block control enters: a block a terminator
+    /// transfers to, or the entry of a function with other blocks. Control
+    /// arrives there and goes nowhere, which every successor model reads as
+    /// the function's end. An empty block nothing enters is the placeholder
+    /// passes leave behind, and a function of one empty block has no code at
+    /// all; neither loses an edge by having no terminator.
+    fn check_entered_blocks_are_not_empty(&mut self) {
+        for &block in &self.empty {
+            if (block == 0 && self.block_count > 1) || self.entered.contains(block) {
+                self.found.push(
+                    Check::BlockStructure,
+                    VerifierError::MissingTerminator { block },
+                );
+            }
         }
     }
 
@@ -2594,7 +2684,7 @@ impl<'a, T: Target> Scan<'a, T> {
     /// exception-aware dominator tree so that handler and filter code - which is
     /// unreachable from the entry block alone - is verified rather than silently
     /// skipped. Block indices read straight from the IR are queried with the
-    /// non-asserting `contains_checked`, since malformed IR may record a def or
+    /// non-asserting `contains`, since malformed IR may record a def or
     /// predecessor block past the block count and the verifier must report such
     /// IR rather than panic on it.
     fn check_dominance(&mut self) {
@@ -2612,9 +2702,13 @@ impl<'a, T: Target> Scan<'a, T> {
             // Reachability the tree already knows, over the exception-aware
             // view -- so a handler is checked rather than skipped.
             if tree.is_reachable(NodeId::new(block_idx)) {
-                reachable.insert_checked(block_idx);
+                reachable.insert(block_idx);
             }
         }
+
+        // Where a throw from each block reaches before the block runs again,
+        // found once per defining block that is asked about.
+        let mut raised = Raised::new(&cfg, block_count);
 
         // Check instruction uses
         let mut use_buf: Vec<SsaVarId> = Vec::new();
@@ -2634,18 +2728,34 @@ impl<'a, T: Target> Scan<'a, T> {
                         self.vars.get(used_var).and_then(VarFacts::definition_block)
                     {
                         // `def_block` is a variable's recorded `DefSite::block`,
-                        // which malformed IR can put past the block count.
-                        // `contains` asserts; an out-of-range block is by
-                        // definition unreachable, so `false` is also the correct
-                        // answer. The verifier is the net for malformed IR and
-                        // must not abort on a shape it exists to report.
-                        if !reachable.contains_checked(def_block) {
-                            continue;
-                        }
-                        // Definition must dominate use block
+                        // which malformed IR can put past the block count; the
+                        // index-bounds check reports that, and the verifier is
+                        // the net for malformed IR, so it must not abort on it.
+                        // A definition in a block no path reaches defines the
+                        // value on no path that reaches this use: the use is
+                        // undefined wherever it runs, which the dominance test
+                        // reports, an unreachable block dominating nothing.
+                        // Definition must dominate use block; and a value an
+                        // instruction defines does not reach a block a throw
+                        // from its own block reaches first where something at
+                        // or before the definition may throw: that throw left
+                        // the block without it (a handler reading a value its
+                        // protected block defines after a call).
+                        let thrown_before = self.vars.get(used_var).is_some_and(|facts| {
+                            facts.is_defined()
+                                && !facts.def_is_phi
+                                && def_block != block_idx
+                                && self.ssa.block(def_block).is_some_and(|body| {
+                                    body.instructions()
+                                        .iter()
+                                        .take(facts.def_index as usize + 1)
+                                        .any(SsaInstruction::may_throw)
+                                })
+                        });
                         if def_block < block_count
                             && block_idx < block_count
-                            && !dominance.definition_is_well_formed(def_block, block_idx)
+                            && (!dominance.definition_is_well_formed(def_block, block_idx)
+                                || (thrown_before && raised.reaches(def_block, block_idx)))
                         {
                             self.found.push(
                                 Check::Dominance,
@@ -2672,9 +2782,10 @@ impl<'a, T: Target> Scan<'a, T> {
                         // is a raw phi-operand predecessor, which
                         // `check_phi_operands` explicitly tolerates naming a
                         // non-existent block.
-                        if !reachable.contains_checked(def_block)
-                            || !reachable.contains_checked(pred_block)
-                        {
+                        // An operand from a predecessor no path reaches is
+                        // never taken; from a reachable one, its definition
+                        // must be reachable and dominate the predecessor.
+                        if !reachable.contains(pred_block) {
                             continue;
                         }
                         // Definition must dominate the predecessor block
@@ -2696,6 +2807,60 @@ impl<'a, T: Target> Scan<'a, T> {
             }
         }
         self.cfg = Some(cfg);
+    }
+}
+
+/// The blocks a throw from each block reaches without entering the block
+/// again, over the exception-aware graph, found once per block asked about.
+struct Raised<'c, 'a, T: Target> {
+    /// The function's graph and exception roots.
+    cfg: &'c SsaCfg<'a, T>,
+    /// The block count.
+    blocks: usize,
+    /// What each block asked about reaches.
+    reached: BTreeMap<usize, BitSet>,
+}
+
+impl<'c, 'a, T: Target> Raised<'c, 'a, T> {
+    /// The throws of `cfg`'s function, `blocks` blocks.
+    fn new(cfg: &'c SsaCfg<'a, T>, blocks: usize) -> Self {
+        Self {
+            cfg,
+            blocks,
+            reached: BTreeMap::new(),
+        }
+    }
+
+    /// Whether a throw raised in `block` reaches `target` without entering
+    /// `block` again.
+    fn reaches(&mut self, block: usize, target: usize) -> bool {
+        let (cfg, blocks) = (self.cfg, self.blocks);
+        if cfg.roots().exceptional_successors(block).is_empty() {
+            return false;
+        }
+        self.reached
+            .entry(block)
+            .or_insert_with(|| {
+                let roots = cfg.roots();
+                let mut seen = BitSet::new(blocks);
+                let mut work: Vec<usize> = roots
+                    .exceptional_successors(block)
+                    .iter()
+                    .copied()
+                    .filter(|&start| start != block && seen.insert(start))
+                    .collect();
+                while let Some(current) = work.pop() {
+                    let normal = cfg.block_successors(current).iter().copied();
+                    let thrown = roots.exceptional_successors(current).iter().copied();
+                    for next in normal.chain(thrown) {
+                        if next != block && seen.insert(next) {
+                            work.push(next);
+                        }
+                    }
+                }
+                seen
+            })
+            .contains(target)
     }
 }
 

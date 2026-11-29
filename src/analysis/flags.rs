@@ -25,11 +25,14 @@
 //! // v7 = readflags v6, CF             -> v5
 //! ```
 
+use std::collections::BTreeSet;
+
 use crate::{
     Result,
+    analysis::budget::{Allowance, Budget, Rounds},
     ir::{
         CmpKind, ConstValue, PhiNode, PhiOperand, SsaBlock, SsaEditOptions, SsaFunction,
-        SsaInstruction, SsaRollbackPolicy,
+        SsaInstruction,
         function::SsaEditor,
         lanes::VectorConst,
         ops::{FlagCondition, FlagsMask, SsaOp},
@@ -37,14 +40,6 @@ use crate::{
     },
     target::{Target, VectorShape},
 };
-
-/// How many composing operations a read is followed through.
-///
-/// Each step leaves one definition behind, and a function's flags values
-/// compose at most once per flag-setting instruction, so a real chain is short;
-/// the bound only keeps a malformed chain from costing more than it could be
-/// worth.
-const MOST_COMPOSITIONS_FOLLOWED: usize = 64;
 
 /// What a read of some flags resolves to once the composition is seen through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +73,8 @@ pub enum FlagSource {
 /// * `ssa` - The function holding the definitions.
 /// * `flags` - The flags value read.
 /// * `mask` - The bits read.
+/// * `allowance` - The compositions the read may be followed through
+///   ([`Budget::FlagCompositions`]), and where it ran out of them.
 ///
 /// # Returns
 ///
@@ -88,13 +85,15 @@ pub fn route<T: Target>(
     ssa: &SsaFunction<T>,
     flags: SsaVarId,
     mask: FlagsMask,
+    allowance: &Allowance,
 ) -> Option<FlagSource> {
     if mask.is_empty() {
         return None;
     }
     let mut current = flags;
-    for _ in 0..MOST_COMPOSITIONS_FOLLOWED {
-        current = match ssa.get_definition(current) {
+    let mut followed = 0usize;
+    loop {
+        let next = match ssa.get_definition(current) {
             Some(SsaOp::MergeFlags {
                 base,
                 update,
@@ -138,16 +137,17 @@ pub fn route<T: Target>(
             }
             _ => break,
         };
+        // Each composition followed is one of the read's: past its budget,
+        // the read is of the flags it has reached, the same bits, only less
+        // far resolved.
+        followed = followed.saturating_add(1);
+        if !allowance.admits(Budget::FlagCompositions, followed) {
+            break;
+        }
+        current = next;
     }
     (current != flags).then_some(FlagSource::Flags(current))
 }
-
-/// How deep a join of flags values is followed before giving up.
-///
-/// A flags phi whose operand is another flags phi is a nest of loop headers;
-/// two levels covers the shapes a compiler emits and keeps a malformed cycle
-/// from running away.
-const MAX_JOIN_DEPTH: usize = 2;
 
 /// The relation a flag-setting instruction states about its operands, as the
 /// host recorded it.
@@ -264,11 +264,16 @@ struct Fold {
 ///
 /// `true` when at least one terminator was rewritten. All or nothing: a fold
 /// that fails partway restores the function as it was.
+///
+/// # Errors
+///
+/// The verifier's refusal of the fold, which is undone: the function is as
+/// it was before it, for the caller to record.
 pub fn fold_flag_conditions<T: Target>(
     ir: &mut SsaFunction<T>,
     conditions: &[ExpandedCondition],
     relation: impl Fn(SsaVarId) -> Option<CompareRelation>,
-) -> bool {
+) -> Result<bool> {
     let mut plan = Vec::new();
     for expanded in conditions {
         let Some(block) = ir.block(expanded.block_idx) else {
@@ -280,7 +285,7 @@ pub fn fold_flag_conditions<T: Target>(
         let Some(flags) = sole_flags_read(block) else {
             continue;
         };
-        let Some(relations) = relations_of(ir, &relation, flags, 0) else {
+        let Some(relations) = relations_of(ir, &relation, flags) else {
             continue;
         };
         // The condition reads a float compare's flags as the float relation
@@ -309,10 +314,10 @@ pub fn fold_flag_conditions<T: Target>(
         });
     }
     if plan.is_empty() {
-        return false;
+        return Ok(false);
     }
     let mut folded = false;
-    let options = SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure);
+    let options = SsaEditOptions::new();
     let report = ir.edit(options, |editor| {
         for fold in plan {
             let Some((true_target, false_target)) = editor
@@ -340,7 +345,7 @@ pub fn fold_flag_conditions<T: Target>(
         }
         Ok(())
     });
-    report.is_ok() && folded
+    report.map(|_| folded)
 }
 
 /// Rewrites every read of a flag an operation sets from its operands and
@@ -384,50 +389,68 @@ pub fn fold_flag_conditions<T: Target>(
 ///
 /// * `ir` - The function whose flag reads are rewritten.
 /// * `conventions` - What the flags mean where architectures disagree.
+/// * `allowance` - The compositions each read is followed through
+///   ([`Budget::FlagCompositions`]) and the rounds of the rewrite
+///   ([`Budget::ResultFlagRounds`]), and where they ran out.
 ///
 /// # Returns
 ///
 /// `true` when at least one read was rewritten.
+///
+/// # Errors
+///
+/// The verifier's refusal of the fold, which is undone: the function is as
+/// it was before it, for the caller to record.
 pub fn fold_result_flag_reads<T: Target>(
     ir: &mut SsaFunction<T>,
     conventions: FlagConventions,
-) -> bool {
+    allowance: &Allowance,
+) -> Result<bool> {
     // A read of flags a select chooses is the select of two reads, each a read
     // to fold, so the rewrite runs again while it rewrites anything.
     let mut folded = false;
-    for _ in 0..MOST_COMPOSITIONS_FOLLOWED {
-        if !fold_result_flag_reads_once(ir, conventions) {
+    let mut rounds = Rounds::new(
+        Budget::ResultFlagRounds,
+        allowance.limit(Budget::ResultFlagRounds),
+    );
+    while rounds.next_round() {
+        if !fold_result_flag_reads_once(ir, conventions, allowance)? {
+            rounds.settle();
             break;
         }
         folded = true;
     }
-    folded
+    if let Some(exhaustion) = rounds.exhausted() {
+        allowance.refuse(exhaustion);
+    }
+    Ok(folded)
 }
 
 /// One round of [`fold_result_flag_reads`]: rewrites the reads there are now.
 fn fold_result_flag_reads_once<T: Target>(
     ir: &mut SsaFunction<T>,
     conventions: FlagConventions,
-) -> bool {
+    allowance: &Allowance,
+) -> Result<bool> {
     let mut plan: Vec<(usize, usize, SsaVarId, ResultFlag)> = Vec::new();
     for (block_idx, block) in ir.iter_blocks() {
         for (instr_idx, instruction) in block.instructions().iter().enumerate() {
             let SsaOp::ReadFlags { dest, flags, mask } = instruction.op() else {
                 continue;
             };
-            if let Some(read) = ResultFlag::read(ir, *flags, *mask, conventions) {
+            if let Some(read) = ResultFlag::read(ir, *flags, *mask, conventions, allowance) {
                 plan.push((block_idx, instr_idx, *dest, read));
             }
         }
     }
     if plan.is_empty() {
-        return false;
+        return Ok(false);
     }
     // Last first within a block, so an insertion leaves the planned indices
     // before it where they were.
     plan.sort_by(|a, b| (a.0, b.1).cmp(&(b.0, a.1)));
     let mut folded = false;
-    let options = SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure);
+    let options = SsaEditOptions::new();
     let report = ir.edit(options, |editor| {
         for (block_idx, instr_idx, dest, read) in plan {
             let mut lowering = FlagLowering {
@@ -442,7 +465,7 @@ fn fold_result_flag_reads_once<T: Target>(
         }
         Ok(())
     });
-    report.is_ok() && folded
+    report.map(|_| folded)
 }
 
 /// Rewrites every branch on one flag an operation sets from its operands and
@@ -466,14 +489,22 @@ fn fold_result_flag_reads_once<T: Target>(
 ///
 /// * `ir` - The function whose flag branches are rewritten.
 /// * `conventions` - What the flags mean where architectures disagree.
+/// * `allowance` - The compositions each read is followed through
+///   ([`Budget::FlagCompositions`]), and where they ran out.
 ///
 /// # Returns
 ///
 /// `true` when at least one branch was rewritten.
+///
+/// # Errors
+///
+/// The verifier's refusal of the fold, which is undone: the function is as
+/// it was before it, for the caller to record.
 pub fn fold_result_flag_branches<T: Target>(
     ir: &mut SsaFunction<T>,
     conventions: FlagConventions,
-) -> bool {
+    allowance: &Allowance,
+) -> Result<bool> {
     let mut plan: Vec<(usize, SsaVarId, FlagsMask, ResultFlag, bool, usize, usize)> = Vec::new();
     // Branches on a flag set from a boolean: the block, the boolean, and the
     // targets where it holds and where it does not.
@@ -501,7 +532,7 @@ pub fn fold_result_flag_branches<T: Target>(
             FlagCondition::ParityOdd => (FlagsMask::PARITY, false),
         };
         // A flag set from a boolean is the boolean.
-        if let Some(FlagSource::Bit(bit)) = route(ir, *flags, mask) {
+        if let Some(FlagSource::Bit(bit)) = route(ir, *flags, mask, allowance) {
             let (holds, fails) = if when_set {
                 (*true_target, *false_target)
             } else {
@@ -514,7 +545,7 @@ pub fn fold_result_flag_branches<T: Target>(
         // keeps the first compare's flags where `r0` is 61): the branch is on
         // the select of the two flags' values, each a read the read fold
         // states in turn.
-        let read = ResultFlag::read(ir, *flags, mask, conventions);
+        let read = ResultFlag::read(ir, *flags, mask, conventions, allowance);
         if let Some(read) = read {
             plan.push((
                 block_idx,
@@ -528,12 +559,12 @@ pub fn fold_result_flag_branches<T: Target>(
         }
     }
     if plan.is_empty() && on_bits.is_empty() {
-        return false;
+        return Ok(false);
     }
     // One session for the whole plan: a session's repair compacts the
     // variables, and the plan names them by the ids they had when it was made.
     let mut folded = false;
-    let options = SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure);
+    let options = SsaEditOptions::new();
     let report = ir.edit(options, |editor| {
         for (block_idx, bit, holds, fails) in on_bits {
             editor.replace_terminator_op(
@@ -598,7 +629,7 @@ pub fn fold_result_flag_branches<T: Target>(
         }
         Ok(())
     });
-    report.is_ok() && folded
+    report.map(|_| folded)
 }
 
 /// What an architecture's flags mean where architectures disagree, which
@@ -1105,21 +1136,27 @@ impl ResultFlag {
         flags: SsaVarId,
         mask: FlagsMask,
         conventions: FlagConventions,
+        allowance: &Allowance,
     ) -> Option<Self> {
-        let states = |flags: SsaVarId, depth: usize| -> bool {
-            let mut pending = vec![(flags, depth)];
-            while let Some((flags, depth)) = pending.pop() {
-                match route(ir, flags, mask) {
+        // Whether every flags value the choices from `flags` reach states the
+        // read: each value once, however many choices share it.
+        let states = |flags: SsaVarId| -> bool {
+            let mut pending = vec![flags];
+            let mut seen: BTreeSet<SsaVarId> = BTreeSet::new();
+            while let Some(flags) = pending.pop() {
+                if !seen.insert(flags) {
+                    continue;
+                }
+                match route(ir, flags, mask, allowance) {
                     Some(FlagSource::Bit(_)) => {}
                     Some(FlagSource::Chosen {
                         true_flags,
                         false_flags,
                         ..
-                    }) if depth < MOST_COMPOSITIONS_FOLLOWED => {
-                        pending.push((true_flags, depth.saturating_add(1)));
-                        pending.push((false_flags, depth.saturating_add(1)));
+                    }) => {
+                        pending.push(true_flags);
+                        pending.push(false_flags);
                     }
-                    Some(FlagSource::Chosen { .. }) => return false,
                     Some(FlagSource::Flags(source)) => {
                         let stated = ir
                             .get_definition(source)
@@ -1140,13 +1177,13 @@ impl ResultFlag {
             }
             true
         };
-        match route(ir, flags, mask) {
+        match route(ir, flags, mask, allowance) {
             Some(FlagSource::Bit(_)) => None,
             Some(FlagSource::Chosen {
                 condition,
                 true_flags,
                 false_flags,
-            }) => (states(true_flags, 1) || states(false_flags, 1)).then_some(Self::Chosen {
+            }) => (states(true_flags) || states(false_flags)).then_some(Self::Chosen {
                 condition,
                 true_flags,
                 false_flags,
@@ -1289,38 +1326,54 @@ fn result_stating_flags<T: Target>(op: &SsaOp<T>, flags: SsaVarId) -> Option<Ssa
 /// The relation each edge into `flags` states, one entry per edge.
 ///
 /// A flags value with a recorded relation answers directly, with no edge to
-/// name. A flags value that is a phi answers for each of its operands,
-/// resolved the same way, within [`MAX_JOIN_DEPTH`]. `None` where any operand
-/// states nothing, or states a guarded relation.
+/// name. A flags value that is a phi answers for each of its operands the
+/// one relation the operand states ([`single_relation`]). `None` where any
+/// operand states nothing, or states a guarded relation.
 fn relations_of<T: Target>(
     ir: &SsaFunction<T>,
     relation: &impl Fn(SsaVarId) -> Option<CompareRelation>,
     flags: SsaVarId,
-    depth: usize,
 ) -> Option<Vec<(Option<usize>, CompareRelation)>> {
     if let Some(recorded) = relation(flags) {
         return (!recorded.conditional).then(|| vec![(None, recorded)]);
     }
-    if depth >= MAX_JOIN_DEPTH {
-        return None;
-    }
-    let phi = ir
-        .iter_blocks()
-        .flat_map(|(_, block)| block.phi_nodes())
-        .find(|phi| phi.result() == flags)?;
-
+    let (_, phi) = ir.find_phi_defining(flags)?;
     let mut resolved = Vec::new();
     for operand in phi.operands() {
-        let nested = relations_of(ir, relation, operand.value(), depth.saturating_add(1))?;
-        // A nested join contributes its own edges only where this one has none
-        // to give it: an operand that is itself a phi is resolved in *its*
-        // block, and the value it yields arrives here on this edge.
-        let [(_, nested)] = nested.as_slice() else {
-            return None;
-        };
-        resolved.push((Some(operand.predecessor()), *nested));
+        let stated = single_relation(ir, relation, operand.value(), flags)?;
+        resolved.push((Some(operand.predecessor()), stated));
     }
     (!resolved.is_empty()).then_some(resolved)
+}
+
+/// The one relation `value`, an operand of the flags phi `join`, brings it:
+/// its recorded relation, or that of the one operand of each phi it is
+/// through, a nest of loop headers each entered from one way. A join of
+/// several ways contributes its own edges only where the phi it feeds has
+/// none to give it, so it is none here; so is a guarded relation, and a
+/// chain that comes back to a value it passed, which no well-formed function
+/// holds.
+fn single_relation<T: Target>(
+    ir: &SsaFunction<T>,
+    relation: &impl Fn(SsaVarId) -> Option<CompareRelation>,
+    value: SsaVarId,
+    join: SsaVarId,
+) -> Option<CompareRelation> {
+    let mut passed = BTreeSet::from([join]);
+    let mut current = value;
+    loop {
+        if let Some(recorded) = relation(current) {
+            return (!recorded.conditional).then_some(recorded);
+        }
+        if !passed.insert(current) {
+            return None;
+        }
+        let (_, phi) = ir.find_phi_defining(current)?;
+        let [operand] = phi.operands() else {
+            return None;
+        };
+        current = operand.value();
+    }
 }
 
 /// How each side of the comparison is materialised, given the per-edge
@@ -1396,7 +1449,10 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::testing::{MACHINE, MockTarget, MockType};
+    use crate::{
+        analysis::budget::WorkBudget,
+        testing::{MACHINE, MockTarget, MockType},
+    };
 
     /// A function with one block holding `ops`, over `count` variables.
     fn function(count: usize, ops: Vec<SsaOp<MockTarget>>) -> SsaFunction<MockTarget> {
@@ -1433,15 +1489,30 @@ mod tests {
             }],
         );
         assert_eq!(
-            route(&ssa, v(2), FlagsMask::ZERO),
+            route(
+                &ssa,
+                v(2),
+                FlagsMask::ZERO,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(FlagSource::Flags(v(1)))
         );
         assert_eq!(
-            route(&ssa, v(2), FlagsMask::CARRY),
+            route(
+                &ssa,
+                v(2),
+                FlagsMask::CARRY,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(FlagSource::Flags(v(0)))
         );
         assert_eq!(
-            route(&ssa, v(2), FlagsMask::ZERO.union(FlagsMask::CARRY)),
+            route(
+                &ssa,
+                v(2),
+                FlagsMask::ZERO.union(FlagsMask::CARRY),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             None
         );
     }
@@ -1469,11 +1540,21 @@ mod tests {
             ],
         );
         assert_eq!(
-            route(&ssa, v(4), FlagsMask::CARRY),
+            route(
+                &ssa,
+                v(4),
+                FlagsMask::CARRY,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(FlagSource::Bit(v(3)))
         );
         assert_eq!(
-            route(&ssa, v(4), FlagsMask::ZERO),
+            route(
+                &ssa,
+                v(4),
+                FlagsMask::ZERO,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(FlagSource::Flags(v(1)))
         );
     }
@@ -1482,7 +1563,15 @@ mod tests {
     #[test]
     fn uncomposed_flags_resolve_to_nothing() {
         let ssa = function(2, vec![]);
-        assert_eq!(route(&ssa, v(1), FlagsMask::ZERO), None);
+        assert_eq!(
+            route(
+                &ssa,
+                v(1),
+                FlagsMask::ZERO,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            None
+        );
     }
 
     /// The constant the read of `mask` folds to, after `fold_result_flag_reads`
@@ -1558,7 +1647,7 @@ mod tests {
         ops.push(SsaOp::returns(Some(read)));
         add_block(&mut ir, 0, ops);
         ir.recompute_uses();
-        fold_result_flag_reads(&mut ir, conventions);
+        fold_result_flag_reads(&mut ir, conventions, &Allowance::new(WorkBudget::DEFAULT)).ok()?;
         let mut known: HashMap<SsaVarId, ConstValue<MockTarget>> = HashMap::new();
         for instruction in ir.block(0)?.instructions() {
             let op = instruction.op();
@@ -1815,10 +1904,13 @@ mod tests {
     #[test]
     fn a_recorded_comparison_folds_into_a_branch_cmp() {
         let (mut ir, left, right, flags) = expanded_branch(false);
-        assert!(fold_flag_conditions(
-            &mut ir,
-            &greater_at_entry(),
-            recorded(flags, left, right, false)
+        assert!(matches!(
+            fold_flag_conditions(
+                &mut ir,
+                &greater_at_entry(),
+                recorded(flags, left, right, false)
+            ),
+            Ok(true)
         ));
         let terminator = ir.block(0).and_then(SsaBlock::control_terminator);
         assert!(
@@ -1860,10 +1952,9 @@ mod tests {
             unsigned: false,
             float: Some((CmpKind::Lt, true)),
         }];
-        assert!(fold_flag_conditions(
-            &mut ir,
-            &unordered,
-            float(flags, left, right)
+        assert!(matches!(
+            fold_flag_conditions(&mut ir, &unordered, float(flags, left, right)),
+            Ok(true)
         ));
         let terminator = ir.block(0).and_then(SsaBlock::control_terminator);
         assert!(
@@ -1882,10 +1973,9 @@ mod tests {
             float: None,
             ..greater_at_entry()[0]
         }];
-        assert!(!fold_flag_conditions(
-            &mut ir,
-            &no_reading,
-            float(flags, left, right)
+        assert!(matches!(
+            fold_flag_conditions(&mut ir, &no_reading, float(flags, left, right)),
+            Ok(false)
         ));
     }
 
@@ -1894,10 +1984,13 @@ mod tests {
     #[test]
     fn a_guarded_relation_is_never_folded() {
         let (mut ir, left, right, flags) = expanded_branch(false);
-        assert!(!fold_flag_conditions(
-            &mut ir,
-            &greater_at_entry(),
-            recorded(flags, left, right, true)
+        assert!(matches!(
+            fold_flag_conditions(
+                &mut ir,
+                &greater_at_entry(),
+                recorded(flags, left, right, true)
+            ),
+            Ok(false)
         ));
         assert!(matches!(
             ir.block(0).and_then(SsaBlock::control_terminator),
@@ -1910,10 +2003,13 @@ mod tests {
     #[test]
     fn two_flags_values_in_a_block_are_ambiguous() {
         let (mut ir, left, right, flags) = expanded_branch(true);
-        assert!(!fold_flag_conditions(
-            &mut ir,
-            &greater_at_entry(),
-            recorded(flags, left, right, false)
+        assert!(matches!(
+            fold_flag_conditions(
+                &mut ir,
+                &greater_at_entry(),
+                recorded(flags, left, right, false)
+            ),
+            Ok(false)
         ));
         assert!(matches!(
             ir.block(0).and_then(SsaBlock::control_terminator),
@@ -1926,9 +2022,10 @@ mod tests {
     #[test]
     fn an_unrecorded_flags_value_does_not_fold() {
         let (mut ir, _, _, _) = expanded_branch(false);
-        assert!(!fold_flag_conditions(&mut ir, &greater_at_entry(), |_| {
-            None
-        }));
+        assert!(matches!(
+            fold_flag_conditions(&mut ir, &greater_at_entry(), |_| { None }),
+            Ok(false)
+        ));
         assert!(matches!(
             ir.block(0).and_then(SsaBlock::control_terminator),
             Some(SsaOp::Branch { .. })
@@ -2009,16 +2106,17 @@ mod tests {
             unsigned: false,
             float: None,
         }];
-        assert!(fold_flag_conditions(&mut ir, &conditions, relation));
+        assert!(matches!(
+            fold_flag_conditions(&mut ir, &conditions, relation),
+            Ok(true)
+        ));
         let header = ir.block(3).unwrap();
         let Some(SsaOp::BranchCmp { left, right, .. }) = header.control_terminator() else {
             panic!("expected a comparison branch in the header");
         };
         assert_eq!(*right, k, "the right side is the same on every edge");
         let joined = header
-            .phi_nodes()
-            .iter()
-            .find(|phi| phi.result() == *left)
+            .find_phi_defining(*left)
             .expect("the left side is a phi in the header");
         let mut operands: Vec<(usize, SsaVarId)> = joined
             .operands()
@@ -2078,12 +2176,16 @@ mod tests {
                 ],
             );
             ir.recompute_uses();
-            assert!(fold_result_flag_reads(
-                &mut ir,
-                FlagConventions {
-                    subtraction,
-                    ..FlagConventions::UNSTATED
-                }
+            assert!(matches!(
+                fold_result_flag_reads(
+                    &mut ir,
+                    FlagConventions {
+                        subtraction,
+                        ..FlagConventions::UNSTATED
+                    },
+                    &Allowance::new(WorkBudget::DEFAULT),
+                ),
+                Ok(true)
             ));
             let ops: Vec<SsaOp<MockTarget>> = ir
                 .block(0)
@@ -2174,7 +2276,14 @@ mod tests {
         );
         ir.recompute_uses();
 
-        assert!(fold_result_flag_reads(&mut ir, FlagConventions::UNSTATED));
+        assert!(matches!(
+            fold_result_flag_reads(
+                &mut ir,
+                FlagConventions::UNSTATED,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(true)
+        ));
         let ops: Vec<&SsaOp<MockTarget>> = ir
             .block(0)
             .unwrap()
@@ -2243,7 +2352,14 @@ mod tests {
         );
         ir.recompute_uses();
 
-        assert!(fold_result_flag_reads(&mut ir, FlagConventions::UNSTATED));
+        assert!(matches!(
+            fold_result_flag_reads(
+                &mut ir,
+                FlagConventions::UNSTATED,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(true)
+        ));
         let ops: Vec<&SsaOp<MockTarget>> = ir
             .block(0)
             .unwrap()
@@ -2268,6 +2384,88 @@ mod tests {
         assert!(
             !ops.iter().any(|op| matches!(op, SsaOp::ReadFlags { .. })),
             "{ops:?}"
+        );
+    }
+
+    /// **Flags a tree of selects chooses are read once each.** Forty
+    /// selects, each choosing the last whichever way its condition falls, are
+    /// two ways to each flags value below them: read once per value, the
+    /// read is the subtraction's zero flag, chosen, where reading every way
+    /// would read 2^40 of them.
+    #[test]
+    fn flags_a_tree_of_selects_chooses_are_read_once_each() {
+        let mut ir = SsaFunction::<MockTarget>::new(0, 0);
+        let x = live_in(&mut ir);
+        let condition = live_in(&mut ir);
+        let constant = defined_at(&mut ir, 0, 0);
+        let difference = defined_at(&mut ir, 0, 1);
+        let mut chosen = defined_at(&mut ir, 0, 1);
+        let mut ops = vec![
+            SsaOp::Const {
+                dest: constant,
+                value: ConstValue::I32(61),
+            },
+            SsaOp::Sub {
+                dest: difference,
+                left: x,
+                right: constant,
+                flags: Some(chosen),
+            },
+        ];
+        for at in 2..42 {
+            let dest = defined_at(&mut ir, 0, at);
+            ops.push(SsaOp::Select {
+                dest,
+                condition,
+                true_val: chosen,
+                false_val: chosen,
+            });
+            chosen = dest;
+        }
+        ops.push(SsaOp::returns(None));
+        add_block(&mut ir, 0, ops);
+        ir.recompute_uses();
+        let read = ResultFlag::read(
+            &ir,
+            chosen,
+            FlagsMask::ZERO,
+            FlagConventions::ARM,
+            &Allowance::new(WorkBudget::DEFAULT),
+        );
+        assert!(matches!(read, Some(ResultFlag::Chosen { .. })), "{read:?}");
+    }
+
+    /// **A read past its budget of compositions is of the flags it reached,
+    /// and says so.** Seventy merges each leave the carry where it was: a
+    /// carry read follows them to the first flags within a budget of a
+    /// hundred, and to the seventieth from the end of the chain within the
+    /// default sixty-four, which the budget reports.
+    #[test]
+    fn a_read_past_its_budget_of_compositions_says_so() {
+        let mut ops = Vec::new();
+        for link in 0..70 {
+            ops.push(SsaOp::MergeFlags {
+                dest: v(link + 2),
+                base: v(link + if link == 0 { 0 } else { 1 }),
+                update: v(1),
+                mask: FlagsMask::ZERO,
+            });
+        }
+        let ssa = function(72, ops);
+        let read = |limit: usize| {
+            let allowance =
+                Allowance::new(WorkBudget::DEFAULT.with_limit(Budget::FlagCompositions, limit));
+            (
+                route(&ssa, v(71), FlagsMask::CARRY, &allowance),
+                allowance.exhausted(),
+            )
+        };
+        assert_eq!(read(100), (Some(FlagSource::Flags(v(0))), vec![]));
+        let (reached, exhausted) = read(64);
+        assert_eq!(reached, Some(FlagSource::Flags(v(7))));
+        assert!(
+            matches!(exhausted.as_slice(), [refused] if refused.budget == Budget::FlagCompositions),
+            "{exhausted:?}"
         );
     }
 
@@ -2342,8 +2540,22 @@ mod tests {
         };
 
         let mut ir = chosen(false);
-        assert!(fold_result_flag_branches(&mut ir, FlagConventions::ARM));
-        assert!(fold_result_flag_reads(&mut ir, FlagConventions::ARM));
+        assert!(matches!(
+            fold_result_flag_branches(
+                &mut ir,
+                FlagConventions::ARM,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            fold_result_flag_reads(
+                &mut ir,
+                FlagConventions::ARM,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(true)
+        ));
         let ops: Vec<&SsaOp<MockTarget>> = ir
             .block(0)
             .into_iter()
@@ -2379,7 +2591,14 @@ mod tests {
         );
 
         let mut ir = chosen(true);
-        assert!(!fold_result_flag_branches(&mut ir, FlagConventions::ARM));
+        assert!(matches!(
+            fold_result_flag_branches(
+                &mut ir,
+                FlagConventions::ARM,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(false)
+        ));
     }
 
     /// **A branch on a flag set from a boolean branches on the boolean.**
@@ -2427,7 +2646,14 @@ mod tests {
             add_block(&mut ir, 2, vec![SsaOp::returns(None)]);
             ir.recompute_uses();
 
-            assert!(fold_result_flag_branches(&mut ir, FlagConventions::ARM));
+            assert!(matches!(
+                fold_result_flag_branches(
+                    &mut ir,
+                    FlagConventions::ARM,
+                    &Allowance::new(WorkBudget::DEFAULT)
+                ),
+                Ok(true)
+            ));
             assert!(
                 matches!(
                     ir.block(0).and_then(SsaBlock::control_terminator),
@@ -2475,7 +2701,14 @@ mod tests {
         add_block(&mut ir, 2, vec![SsaOp::returns(None)]);
         ir.recompute_uses();
 
-        assert!(fold_result_flag_branches(&mut ir, FlagConventions::X86));
+        assert!(matches!(
+            fold_result_flag_branches(
+                &mut ir,
+                FlagConventions::X86,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(true)
+        ));
         let ops: Vec<&SsaOp<MockTarget>> = ir
             .block(0)
             .unwrap()
@@ -2525,7 +2758,14 @@ mod tests {
         add_block(&mut ir, 1, vec![SsaOp::returns(None)]);
         add_block(&mut ir, 2, vec![SsaOp::returns(None)]);
         ir.recompute_uses();
-        assert!(!fold_result_flag_branches(&mut ir, FlagConventions::X86));
+        assert!(matches!(
+            fold_result_flag_branches(
+                &mut ir,
+                FlagConventions::X86,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(false)
+        ));
 
         // Nor does a branch on the sign of a result of no integer width,
         // which no comparison with zero can state: it is left as it was.
@@ -2564,7 +2804,14 @@ mod tests {
         add_block(&mut ir, 1, vec![SsaOp::returns(None)]);
         add_block(&mut ir, 2, vec![SsaOp::returns(None)]);
         ir.recompute_uses();
-        assert!(!fold_result_flag_branches(&mut ir, FlagConventions::X86));
+        assert!(matches!(
+            fold_result_flag_branches(
+                &mut ir,
+                FlagConventions::X86,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(false)
+        ));
         assert!(
             matches!(
                 ir.block(0).and_then(|block| block.control_terminator()),
@@ -2634,7 +2881,14 @@ mod tests {
         ir.block_mut(2).expect("the join").add_phi(phi);
         ir.recompute_uses();
 
-        assert!(fold_result_flag_branches(&mut ir, FlagConventions::X86));
+        assert!(matches!(
+            fold_result_flag_branches(
+                &mut ir,
+                FlagConventions::X86,
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Ok(true)
+        ));
         assert_eq!(ir.validate(), Ok(()));
         for block_idx in [0, 1] {
             let block = ir.block(block_idx).expect("the block");

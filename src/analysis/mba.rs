@@ -34,7 +34,6 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    analysis::operands::peel,
     ir::{SsaFunction, ops::SsaOp, value::ConstValue, variable::SsaVarId},
     pointer::PointerSize,
     target::Target,
@@ -112,7 +111,7 @@ fn term<T: Target>(
     var: SsaVarId,
     constants: &BTreeMap<SsaVarId, ConstValue<T>>,
 ) -> Option<Term> {
-    let var = peel(ssa, var);
+    let var = ssa.peeled(var);
     match ssa.get_definition(var)? {
         SsaOp::Xor { left, right, .. } => Some(Term::Xor(*left, *right)),
         SsaOp::And { left, right, .. } => Some(Term::And(*left, *right)),
@@ -121,13 +120,13 @@ fn term<T: Target>(
         // `-O0` where other targets shift or multiply. Checked before the
         // general `Add` below, which would otherwise swallow it.
         SsaOp::Add { left, right, .. }
-            if peel(ssa, *left) == peel(ssa, *right)
+            if ssa.peeled(*left) == ssa.peeled(*right)
                 && matches!(
-                    ssa.get_definition(peel(ssa, *left)),
+                    ssa.get_definition(ssa.peeled(*left)),
                     Some(SsaOp::And { .. })
                 ) =>
         {
-            match ssa.get_definition(peel(ssa, *left))? {
+            match ssa.get_definition(ssa.peeled(*left))? {
                 SsaOp::And { left, right, .. } => Some(Term::TwiceAnd(*left, *right)),
                 _ => None,
             }
@@ -138,7 +137,7 @@ fn term<T: Target>(
         SsaOp::Shl { value, amount, .. }
             if constants.get(amount).is_some_and(ConstValue::is_one) =>
         {
-            match ssa.get_definition(peel(ssa, *value))? {
+            match ssa.get_definition(ssa.peeled(*value))? {
                 SsaOp::And { left, right, .. } => Some(Term::TwiceAnd(*left, *right)),
                 _ => None,
             }
@@ -155,7 +154,7 @@ fn term<T: Target>(
             if !two {
                 return None;
             }
-            match ssa.get_definition(peel(ssa, anded))? {
+            match ssa.get_definition(ssa.peeled(anded))? {
                 SsaOp::And { left, right, .. } => Some(Term::TwiceAnd(*left, *right)),
                 _ => None,
             }
@@ -253,14 +252,14 @@ fn widened_carry_sum<T: Target>(
             left: p, right: q, ..
         }),
     ) = (
-        ssa.get_definition(peel(ssa, sum)),
-        ssa.get_definition(peel(ssa, carry)),
+        ssa.get_definition(ssa.peeled(sum)),
+        ssa.get_definition(ssa.peeled(carry)),
     )
     else {
         return None;
     };
-    let (x, y) = (peel(ssa, *x), peel(ssa, *y));
-    let (p, q) = (peel(ssa, *p), peel(ssa, *q));
+    let (x, y) = (ssa.peeled(*x), ssa.peeled(*y));
+    let (p, q) = (ssa.peeled(*p), ssa.peeled(*q));
     if (x, y) != (p, q) && (x, y) != (q, p) {
         return None;
     }
@@ -312,7 +311,7 @@ fn narrowed_term<T: Target>(
     constants: &BTreeMap<SsaVarId, ConstValue<T>>,
 ) -> Option<(Term, SsaVarId, SsaVarId)> {
     let narrowing = |var: SsaVarId| -> Option<(SsaVarId, SsaVarId)> {
-        let var = peel(ssa, var);
+        let var = ssa.peeled(var);
         match ssa.get_definition(var)? {
             SsaOp::IntConv {
                 operand,
@@ -322,7 +321,7 @@ fn narrowed_term<T: Target>(
             _ => None,
         }
     };
-    let var = peel(ssa, var);
+    let var = ssa.peeled(var);
     if let Some(SsaOp::Shl { value, amount, .. }) = ssa.get_definition(var)
         && constants.get(amount).is_some_and(ConstValue::is_one)
     {
@@ -492,7 +491,7 @@ pub fn fold<T: Target>(
                     left: inner_left,
                     right: inner_right,
                     ..
-                }) = ssa.get_definition(peel(ssa, *left))
+                }) = ssa.get_definition(ssa.peeled(*left))
             {
                 let complement = match (
                     term(ssa, *inner_left, constants),

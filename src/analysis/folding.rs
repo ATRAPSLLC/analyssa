@@ -23,8 +23,10 @@
 //!   load may be crossed where one of the two cannot fault, reading storage the
 //!   loader mapped ([`IndirectLocation::reads_mapped`]): only one of them can
 //!   trap then, and a load that does not has no effect to be seen before or
-//!   after it. It is never folded into a phi operand: the copy site is not
-//!   where the read stood.
+//!   after it. It folds into a phi operand only where the host renders the
+//!   copy in the operand's predecessor, ahead of its terminator
+//!   ([`FoldPolicy::renders_copies_in_predecessors`]): the span then runs to
+//!   the copy. Elsewhere the copy site is not where the read stood.
 //! - Anything else - a call, a store, a trapping division - moves only when the
 //!   host allows it ([`FoldPolicy::moves_effects`]), and then only forward
 //!   within its block across operations that are pure and cannot trap, which
@@ -60,7 +62,7 @@ use crate::{
     analysis::{
         DefUseIndex,
         image::ImageData,
-        memory::{IndirectLocation, MemoryLocation, MemoryLocator},
+        memory::{IndirectLocation, MemoryLocation, MemoryLocator, MemoryOp},
     },
     ir::{
         function::SsaFunction,
@@ -109,6 +111,16 @@ pub trait FoldPolicy<T: Target> {
         true
     }
 
+    /// Whether the host renders the copy feeding each phi operand in the
+    /// operand's predecessor, after the predecessor's other rows and ahead of
+    /// its terminator. A value whose one use is such a copy is then taken
+    /// there, so one that moves only within its block (a load, a value the
+    /// machine supplies) folds into the copy as into any row it reaches;
+    /// otherwise only a pure computation folds into a copy.
+    fn renders_copies_in_predecessors(&self) -> bool {
+        false
+    }
+
     /// The deepest a fold tree may nest, or `None` for no bound.
     fn max_depth(&self) -> Option<u32> {
         None
@@ -137,6 +149,10 @@ pub struct FoldForest {
     defined: BTreeMap<(usize, usize), SsaVarId>,
     /// By value index: the single use of a value read exactly once.
     use_site: Vec<Option<UseSite>>,
+    /// By value index: where the copy feeding the phi operand that is a
+    /// value's one use is rendered, as `(block, instruction)`, where the host
+    /// states it ([`FoldPolicy::renders_copies_in_predecessors`]).
+    copy_site: Vec<Option<(usize, usize)>>,
 }
 
 /// How a candidate's move is constrained.
@@ -186,6 +202,7 @@ impl FoldForest {
             def_site: vec![None; count],
             defined: BTreeMap::new(),
             use_site: vec![None; count],
+            copy_site: vec![None; count],
         };
 
         // Candidates by shape, with how each may move.
@@ -206,6 +223,12 @@ impl FoldForest {
                 };
                 if let Some(slot) = forest.use_site.get_mut(dest.index()) {
                     *slot = Some(*site);
+                }
+                if site.is_phi_operand()
+                    && policy.renders_copies_in_predecessors()
+                    && let Some(slot) = forest.copy_site.get_mut(dest.index())
+                {
+                    *slot = copy_site(ssa, site, dest);
                 }
                 if op.is_terminator()
                     || policy.pinned(dest)
@@ -333,8 +356,12 @@ impl FoldForest {
 
     /// Where the tree a folded `value` belongs to is rendered, as
     /// `(block, instruction)`: the first user up the chain of folds that keeps
-    /// its row. `None` when `value` is not folded, or when the chain ends in a
-    /// phi operand, which is rendered as a copy at the end of the predecessor.
+    /// its row, or the copy feeding a phi operand the chain ends in, where the
+    /// host renders it in the predecessor
+    /// ([`FoldPolicy::renders_copies_in_predecessors`]): the position of the
+    /// predecessor's terminator, or one past its last row. `None` when
+    /// `value` is not folded, or when the chain ends in a phi operand whose
+    /// copy the host places nowhere it states.
     #[must_use]
     pub fn render_site(&self, value: SsaVarId) -> Option<(usize, usize)> {
         if !self.is_folded(value) {
@@ -351,7 +378,7 @@ impl FoldForest {
         for _ in 0..self.folded.len() {
             let site = self.use_site.get(current.index()).copied().flatten()?;
             if site.is_phi_operand() {
-                return None;
+                return self.copy_site.get(current.index()).copied().flatten();
             }
             let user = self.defined_at(site.block(), site.index());
             match user {
@@ -419,6 +446,23 @@ impl FoldForest {
             self.set_folded(value, false);
         }
     }
+}
+
+/// Where the copy feeding the phi operand `site`, a use of `value`, is
+/// rendered by a host that renders it in the predecessor: the predecessor's
+/// terminator, or one past its last row where it has none.
+fn copy_site<T: Target>(
+    ssa: &SsaFunction<T>,
+    site: &UseSite,
+    value: SsaVarId,
+) -> Option<(usize, usize)> {
+    let predecessor = use_block(ssa, site, value)?;
+    let instructions = ssa.block(predecessor)?.instructions();
+    let end = match instructions.last() {
+        Some(last) if last.op().is_terminator() => instructions.len().saturating_sub(1),
+        _ => instructions.len(),
+    };
+    Some((predecessor, end))
 }
 
 /// The block a use of `value` is rendered in: the using instruction's block, or
@@ -509,7 +553,7 @@ impl<T: Target> Span<'_, T> {
     }
 
     /// The memory access of the operation at `at`, where it makes one.
-    fn access(&self, at: usize) -> Option<crate::analysis::memory::MemoryOp<T>> {
+    fn access(&self, at: usize) -> Option<MemoryOp<T>> {
         let instr = self.ssa.block(self.block)?.instructions().get(at)?;
         MemoryLocator::new(self.ssa, self.ptr_size).classify(instr.op(), self.block, at)
     }
@@ -605,6 +649,7 @@ mod tests {
         moves_effects: bool,
         pinned: Vec<SsaVarId>,
         max_depth: Option<u32>,
+        copies_in_predecessors: bool,
     }
 
     impl Host {
@@ -613,6 +658,16 @@ mod tests {
                 moves_effects: false,
                 pinned: Vec::new(),
                 max_depth: None,
+                copies_in_predecessors: false,
+            }
+        }
+
+        /// A host rendering each phi operand's copy ahead of its predecessor's
+        /// terminator.
+        fn copying() -> Self {
+            Self {
+                copies_in_predecessors: true,
+                ..Self::text()
             }
         }
 
@@ -636,6 +691,93 @@ mod tests {
         fn max_depth(&self) -> Option<u32> {
             self.max_depth
         }
+
+        fn renders_copies_in_predecessors(&self) -> bool {
+            self.copies_in_predecessors
+        }
+    }
+
+    /// `first`, then a jump to a join whose phi `v1` takes `operand` from it
+    /// and `v2 = 0` from a second predecessor; the join returns `v1`. Values
+    /// `v0..vars`.
+    fn joined(
+        vars: usize,
+        first: Vec<SsaOp<MockTarget>>,
+        operand: usize,
+    ) -> SsaFunction<MockTarget> {
+        let mut ssa = SsaFunction::new(0, 0);
+        for _ in 0..vars {
+            let _ = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::I32);
+        }
+        let mut start = SsaBlock::new(0);
+        for op in first {
+            start.add_instruction(SsaInstruction::synthetic(op));
+        }
+        start.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
+        let mut other = SsaBlock::new(1);
+        other.add_instruction(SsaInstruction::synthetic(konst(2, 0)));
+        other.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
+        let mut join = SsaBlock::new(2);
+        let mut phi = PhiNode::new(v(1), VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(v(operand), 0));
+        phi.add_operand(PhiOperand::new(v(2), 1));
+        join.add_phi(phi);
+        join.add_instruction(SsaInstruction::synthetic(ret(1)));
+        ssa.add_block(start);
+        ssa.add_block(other);
+        ssa.add_block(join);
+        ssa.recompute_uses();
+        ssa
+    }
+
+    /// **A load whose one use is a phi operand folds into the copy** where
+    /// the host renders it ahead of the predecessor's terminator, and keeps
+    /// its row where the host states no such place.
+    #[test]
+    fn a_load_folds_into_the_copy_its_host_renders_in_the_predecessor() {
+        // b0: v0 = F1; jump b2. b1: v2 = 0; jump b2. b2: v1 = phi(v0, v2).
+        let ssa = joined(3, vec![load(0, 1)], 0);
+        let copying = forest(&ssa, &Host::copying());
+        assert!(copying.is_folded(v(0)));
+        assert_eq!(copying.render_site(v(0)), Some((0, 1)));
+        assert!(!forest(&ssa, &Host::text()).is_folded(v(0)));
+    }
+
+    /// **A load does not fold into a copy past a store to what it reads**:
+    /// the span to the copy is checked as the span to any row.
+    #[test]
+    fn a_load_does_not_fold_into_a_copy_past_a_store_to_its_field() {
+        // b0: v0 = F1; v3 = 5; F1 = v3; jump b2.
+        let ssa = joined(4, vec![load(0, 1), konst(3, 5), store(1, 3)], 0);
+        assert!(!forest(&ssa, &Host::copying()).is_folded(v(0)));
+    }
+
+    /// **A load folds into a copy past a row its block keeps**: the span is
+    /// checked as the span to any row, and what the move does to the
+    /// variables of the host's lowering is the host's to weigh.
+    #[test]
+    fn a_load_folds_into_a_copy_past_a_kept_row() {
+        // b0: v0 = F1; v3 = 5; v4 = v3 + v3 (kept: read twice); v5 = v4 + v4;
+        // jump b2.
+        let ssa = joined(
+            6,
+            vec![load(0, 1), konst(3, 5), add(4, 3, 3), add(5, 4, 4)],
+            0,
+        );
+        assert!(forest(&ssa, &Host::copying()).is_folded(v(0)));
+    }
+
+    /// **A load read by a pure computation the copy takes folds into the
+    /// copy with it**: the chain ends in the phi operand, and the load's span
+    /// runs to the copy.
+    #[test]
+    fn a_load_feeding_a_copied_computation_folds_with_it() {
+        // b0: v0 = F1; v3 = 1; v4 = v0 + v3; jump b2. b2: v1 = phi(v4, v2).
+        let ssa = joined(5, vec![load(0, 1), konst(3, 1), add(4, 0, 3)], 4);
+        let copying = forest(&ssa, &Host::copying());
+        assert!(copying.is_folded(v(4)));
+        assert!(copying.is_folded(v(0)));
+        assert_eq!(copying.render_site(v(0)), Some((0, 3)));
     }
 
     /// Builds a function whose blocks hold `blocks`, over values `v0..vars`.

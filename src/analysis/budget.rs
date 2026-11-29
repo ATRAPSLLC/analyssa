@@ -1,14 +1,16 @@
 //! Work budgets: how much an analysis may do, and what it reports when that is
 //! not enough.
 //!
-//! Two kinds of limit live in this crate and they are kept apart on purpose.
-//! A **termination guard** - the depth of an address walk, the size of a
-//! symbolic expression - is part of an algorithm's definition: it bounds a
-//! recursion that would otherwise be unbounded on a malformed input, and it
-//! stays a constant beside the algorithm it guards. A **work budget** bounds
-//! how much an analysis may spend on an input that is merely large, which is a
-//! policy a host may want to set, so every one of them lives here, in one
-//! [`WorkBudget`].
+//! A **work budget** bounds how much an analysis may spend on an input that
+//! is merely large - the rounds of a fixpoint, the size of a structure it
+//! builds, the values one question reads behind the value it asks about -
+//! which is a policy a host may want to set, so each lives here, in one
+//! [`WorkBudget`]. A walk whose depth the analysed code decides keeps a stack
+//! of its own and reads each value once, so how deep it goes is work it does,
+//! not a hazard to the thread's stack, and it needs no depth of its own. A
+//! threshold that shapes an answer rather than bounding the work - where a
+//! fixpoint widens, the cost a structuring weighs a goto at - is a parameter
+//! of its algorithm, not a budget.
 //!
 //! A work budget is also required to be **observable**. An analysis that stops
 //! early and returns what it had produced a quiet wrong answer - the failure
@@ -17,10 +19,12 @@
 //! back to its least informative answer and records an [`Exhaustion`] a caller
 //! can read, and the passes built on them report it through their event sink.
 
-use std::fmt;
+use std::{cell::RefCell, fmt};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+
+use crate::interrupt::{Interrupt, Probe};
 
 /// One budget [`WorkBudget`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,6 +104,45 @@ pub enum Budget {
     /// thousand tables are handed to holds each of them at every value it
     /// passes them on to.
     HeldAddresses,
+    /// Whole recoveries one [structuring](mod@crate::analysis::structure) of a
+    /// function may make: each orientation and setting it tries, each route,
+    /// join and split it tries on the way, a recovery of the whole graph.
+    /// The search keeps the best recovery made once these run out, which is
+    /// as total as any, only further from the best the search would find.
+    StructureRecoveries,
+    /// Links of one [jump-threading](crate::passes::threading) path: the
+    /// transfers a predecessor's constants decide, one comparison of a
+    /// lowered dispatcher each, followed before the walk stops. A path cut
+    /// short reroutes the prefix it proved, and the next round goes on from
+    /// there.
+    ThreadPathLinks,
+    /// Visits a [sparse/dense fixpoint](crate::analysis::dataflow::solve_sparse_dense)
+    /// may make per block of its function, and one block's worth more: a
+    /// dense lane that is gen/kill rather than monotone need not settle, and
+    /// a run that does not settle within these has no answer.
+    SparseDenseVisits,
+    /// Visits a [dense dataflow fixpoint](crate::analysis::dataflow::DataFlowSolver)
+    /// may make per block of its function, and one block's worth more: a
+    /// lattice of finite height settles well within them, and one of
+    /// unbounded height that does not widen has no answer past them.
+    DataflowVisits,
+    /// Discovery rounds over one image: each runs every discovery pass (the
+    /// data scan, the sweeps, the deferred jumps, the dispatch tables) over
+    /// what is decoded and offers the callees and handlers it names. An image
+    /// whose code keeps naming fresh callees past them leaves the last ones
+    /// undiscovered.
+    DiscoveryRounds,
+    /// Rounds of an interprocedural proof over one sample's call graph (the
+    /// ranges calls return, the address origins parameters are handed): each
+    /// carries what it proved one call further. A chain longer than these
+    /// leaves its deepest calls unproved.
+    BindingRounds,
+    /// Rounds of a fixpoint settling the interfaces of one sample's calls
+    /// (the parts of a register an argument or a result is, the variadic
+    /// lists passed and confined, the results returned whole or joined): each
+    /// carries what it settled one call further. Past them, what the rounds
+    /// have not reached keeps the interface it has.
+    InterfaceRounds,
     /// Rounds of a [scheduler](crate::scheduling::PassScheduler) pipeline over
     /// every method, each running every layer once.
     PipelineRounds,
@@ -158,11 +201,96 @@ pub enum Budget {
     CodeTotalBytes,
     /// Distinct recovered code versions retained across one invocation.
     CodeVersions,
-    /// Code resolution requests, refused and cached ones included.
+    /// Code resolution requests that capture code, refused and cached ones
+    /// included; a repeat the host answers with a version it recovered,
+    /// whose every instruction memory still holds, captures nothing and is
+    /// none.
     CodeRequests,
     /// Native instructions decoded in one recovered block: a longer block splits
     /// and decodes on, and zero establishes no entry.
     CodeBlockInstructions,
+    /// Constants an index may be for the addresses it moves an
+    /// [access's reach](crate::analysis::reach) to to be told apart, each one
+    /// a displacement of its own: past them the index moves the address
+    /// anywhere.
+    ReachChoices,
+    /// Read-only cells a load's address may be at for the addresses they
+    /// hold to be read one by one ([`reach`](crate::analysis::reach)): past
+    /// them what the load reads is not followed.
+    ReachSealedCells,
+    /// Places - a constant address and the displacements from it - one
+    /// value's [reach](crate::analysis::reach) may resolve to: each index of
+    /// a few constants and each table of addresses multiplies them, and a
+    /// value past them may point anywhere.
+    ReachOrigins,
+    /// Resolutions one question of where an address may point
+    /// ([`reach`](crate::analysis::reach)) may make, per value of its
+    /// function and one value's worth more: each value is resolved once
+    /// where nothing it reads loops back to it, and again for each way into
+    /// a loop of values that is no walk, which these end.
+    ReachSteps,
+    /// Negations, nested selects and levels of operands one
+    /// [select's fold](crate::analysis::select::fold) looks through: a lift
+    /// writes one negation per complemented guard and one select per guarded
+    /// write, a handful to one register in a block of guarded writes.
+    SelectDepth,
+    /// Questions - the bits of a value, from a first bit, so many wide - one
+    /// [fold of partly known bits](crate::analysis::consts::Machine::fold_known_bits)
+    /// may answer of the definitions behind the operation it folds: each is
+    /// answered once, and past these the rest are unknown.
+    KnownBitsQuestions,
+    /// Values one [read of known bits or of bit origins](crate::analysis::bits::Reader)
+    /// may read through the definitions behind the value it asks about: each
+    /// is read once, and past these the rest are unknown.
+    BitReads,
+    /// Compositions one [read of flags](crate::analysis::flags::route) is
+    /// followed through to the flags that set its bits: each leaves one
+    /// definition behind, and past these the read is of the flags reached,
+    /// the same bits, less far resolved.
+    FlagCompositions,
+    /// Rounds of the [rewrite of flag reads](crate::analysis::flags::fold_result_flag_reads)
+    /// to the expressions that state them, each folding the reads the round
+    /// before left as selects of reads.
+    ResultFlagRounds,
+    /// Terms one sum computed in halves is read as, and sums one tree of them
+    /// is read through ([`Doubleword`](crate::analysis::doubleword::Doubleword)):
+    /// a tree sharing its subterms would otherwise be read as the
+    /// exponentially many terms it sums.
+    DoublewordTerms,
+    /// Sums in halves one [fold of double-width arithmetic](crate::analysis::doubleword::Doubleword)
+    /// reads nested in its operands, each once: past them, an operand no sum
+    /// read yet makes whole stays two halves.
+    DoublewordSums,
+    /// Values one [trace of reshapes](crate::analysis::reshape) follows back
+    /// to where their bits originate, each once: a shuffle has two inputs, so
+    /// a trace fans out, and past these a value is its own bits' origin.
+    ReshapeTraces,
+    /// Nodes one [symbolic expression](crate::analysis::symbolic::SymbolicExpr)
+    /// an evaluator builds may hold: `v = x op x` holds its operand twice, so
+    /// a straight run of such instructions doubles the nodes every walk
+    /// visits, and past these a value is an opaque variable of its own.
+    SymbolicNodes,
+    /// Bytes of one object the [points-to](crate::analysis::pointsto) cells
+    /// name apart: past these, the object is one cell, every byte of it
+    /// holding what the others do, which is sound and coarser.
+    ObjectCells,
+    /// Ways [unthreading](crate::passes::unthread) tries of binding the
+    /// phis of an original only the tests a copy jumped past read: their
+    /// product grows with each phi, and past these the phis stay unbound.
+    UnthreadChoices,
+    /// Blocks the way from an onward test to where a copy's other answer
+    /// went may run through, for [unthreading](crate::passes::unthread) to
+    /// read it: past these, the copy is left as it is.
+    UnthreadWayBlocks,
+    /// Values one question of [unthreading](crate::passes::unthread) reads
+    /// to tell whether what a way carries is what the test carried, each
+    /// operation over operands read in turn and, where they commute, in
+    /// either order: past these, the way is taken to carry something else.
+    UnthreadCarriedSteps,
+    /// Events an [`EventLog`](crate::events::EventLog) keeps: past these it
+    /// still counts every event by kind, and the methods they name, but
+    /// keeps no more of them.
+    RetainedEvents,
 }
 
 impl fmt::Display for Budget {
@@ -190,6 +318,13 @@ impl fmt::Display for Budget {
             Self::CanonicalizationRounds => "loop canonicalization rounds",
             Self::MootSteps => "moot test search events",
             Self::HeldAddresses => "addresses held across one sample's values",
+            Self::StructureRecoveries => "whole recoveries one structuring makes",
+            Self::ThreadPathLinks => "links of one jump-threading path",
+            Self::SparseDenseVisits => "sparse/dense fixpoint visits per block",
+            Self::DataflowVisits => "dataflow fixpoint visits per block",
+            Self::DiscoveryRounds => "discovery rounds over one image",
+            Self::BindingRounds => "interprocedural proof rounds over one sample",
+            Self::InterfaceRounds => "call interface rounds over one sample",
             Self::PipelineRounds => "pipeline rounds",
             Self::StableRounds => "stable pipeline rounds",
             Self::PhaseRounds => "phase rounds",
@@ -211,6 +346,28 @@ impl fmt::Display for Budget {
             Self::CodeVersions => "recovered code versions",
             Self::CodeRequests => "code resolution requests",
             Self::CodeBlockInstructions => "decoded instructions per recovered block",
+            Self::ReachChoices => "constants an index may be for its addresses to be told apart",
+            Self::ReachSealedCells => "read-only cells one load's addresses are read from",
+            Self::ReachOrigins => "places one address may resolve to",
+            Self::ReachSteps => "resolutions per value of one address question",
+            Self::SelectDepth => {
+                "negations, selects and operand levels one select's fold looks through"
+            }
+            Self::KnownBitsQuestions => {
+                "questions one known-bits fold answers of the definitions behind it"
+            }
+            Self::BitReads => "values one read of known bits or bit origins reads",
+            Self::FlagCompositions => "compositions one flag read is followed through",
+            Self::ResultFlagRounds => "rounds of the result-flag read rewrite",
+            Self::DoublewordTerms => "terms one sum in halves is read as",
+            Self::DoublewordSums => "sums in halves one fold reads nested in its operands",
+            Self::ReshapeTraces => "values one trace of reshapes follows",
+            Self::SymbolicNodes => "nodes one symbolic expression holds",
+            Self::ObjectCells => "bytes of one object the points-to cells name",
+            Self::UnthreadChoices => "ways one unthreading match binds the phis no test reads",
+            Self::UnthreadWayBlocks => "blocks one unthreading way runs through",
+            Self::UnthreadCarriedSteps => "values one unthreading question reads along its way",
+            Self::RetainedEvents => "events an event log keeps",
         })
     }
 }
@@ -260,6 +417,20 @@ pub struct WorkBudget {
     moot_steps: usize,
     /// See [`Budget::HeldAddresses`].
     held_addresses: usize,
+    /// See [`Budget::StructureRecoveries`].
+    structure_recoveries: usize,
+    /// See [`Budget::ThreadPathLinks`].
+    thread_path_links: usize,
+    /// See [`Budget::SparseDenseVisits`].
+    sparse_dense_visits: usize,
+    /// See [`Budget::DataflowVisits`].
+    dataflow_visits: usize,
+    /// See [`Budget::DiscoveryRounds`].
+    discovery_rounds: usize,
+    /// See [`Budget::BindingRounds`].
+    binding_rounds: usize,
+    /// See [`Budget::InterfaceRounds`].
+    interface_rounds: usize,
     /// See [`Budget::PipelineRounds`].
     pipeline_rounds: usize,
     /// See [`Budget::StableRounds`].
@@ -302,6 +473,42 @@ pub struct WorkBudget {
     code_requests: usize,
     /// See [`Budget::CodeBlockInstructions`].
     code_block_instructions: usize,
+    /// See [`Budget::ReachChoices`].
+    reach_choices: usize,
+    /// See [`Budget::ReachSealedCells`].
+    reach_sealed_cells: usize,
+    /// See [`Budget::ReachOrigins`].
+    reach_origins: usize,
+    /// See [`Budget::ReachSteps`].
+    reach_steps: usize,
+    /// See [`Budget::SelectDepth`].
+    select_depth: usize,
+    /// See [`Budget::KnownBitsQuestions`].
+    known_bits_questions: usize,
+    /// See [`Budget::BitReads`].
+    bit_reads: usize,
+    /// See [`Budget::FlagCompositions`].
+    flag_compositions: usize,
+    /// See [`Budget::ResultFlagRounds`].
+    result_flag_rounds: usize,
+    /// See [`Budget::DoublewordTerms`].
+    doubleword_terms: usize,
+    /// See [`Budget::DoublewordSums`].
+    doubleword_sums: usize,
+    /// See [`Budget::ReshapeTraces`].
+    reshape_traces: usize,
+    /// See [`Budget::SymbolicNodes`].
+    symbolic_nodes: usize,
+    /// See [`Budget::ObjectCells`].
+    object_cells: usize,
+    /// See [`Budget::UnthreadChoices`].
+    unthread_choices: usize,
+    /// See [`Budget::UnthreadWayBlocks`].
+    unthread_way_blocks: usize,
+    /// See [`Budget::UnthreadCarriedSteps`].
+    unthread_carried_steps: usize,
+    /// See [`Budget::RetainedEvents`].
+    retained_events: usize,
 }
 
 impl WorkBudget {
@@ -328,7 +535,13 @@ impl WorkBudget {
     /// 16M steps and 1 MiB of retained decoded bytes, and no submitted edge
     /// requests. A residual body: 64K operations and variables, 16K blocks and
     /// 256K phi operands. Recovered code: 64 KiB per version, 1 MiB in all,
-    /// 128 versions, 512 requests and 10,000 instructions a block.
+    /// 128 versions, 512 requests and 10,000 instructions a block. An
+    /// address's reach: 16 constants an index may be, 256 sealed cells, 4096
+    /// places, 8 resolutions per value. A select's fold: 8 links. A fold of
+    /// partly known bits: 1024 questions; a read of known bits: 1024 values.
+    /// A flag read: 64 compositions; the rewrite of flag reads: 64 rounds.
+    /// Double-width arithmetic: 256 terms a sum, 64 nested sums a fold. A
+    /// trace of reshapes: 48 values. A symbolic expression: 4096 nodes. The bytes of one object the points-to cells name: 4096. Unthreading: 16 ways of binding unread phis, 8 blocks of a way, 64 values one question reads.
     pub const DEFAULT: Self = Self {
         memory_ssa_cells: 4_000_000,
         points_to_steps_per_constraint: 64,
@@ -348,6 +561,13 @@ impl WorkBudget {
         canonicalization_rounds: 16,
         moot_steps: 1 << 14,
         held_addresses: 1 << 22,
+        structure_recoveries: 1 << 12,
+        thread_path_links: 32,
+        sparse_dense_visits: 64,
+        dataflow_visits: 1 << 12,
+        discovery_rounds: 8,
+        binding_rounds: 8,
+        interface_rounds: 1 << 8,
         pipeline_rounds: 10,
         stable_rounds: 1,
         phase_rounds: 10,
@@ -369,6 +589,24 @@ impl WorkBudget {
         code_versions: 128,
         code_requests: 512,
         code_block_instructions: 10_000,
+        reach_choices: 16,
+        reach_sealed_cells: 256,
+        reach_origins: 1 << 12,
+        reach_steps: 8,
+        select_depth: 8,
+        known_bits_questions: 1 << 10,
+        bit_reads: 1 << 10,
+        flag_compositions: 64,
+        result_flag_rounds: 64,
+        doubleword_terms: 256,
+        doubleword_sums: 64,
+        reshape_traces: 48,
+        symbolic_nodes: 4096,
+        object_cells: 4096,
+        unthread_choices: 16,
+        unthread_way_blocks: 8,
+        unthread_carried_steps: 64,
+        retained_events: 1 << 18,
     };
 
     /// Iterates every configured limit without serialization or allocation.
@@ -395,6 +633,13 @@ impl WorkBudget {
             canonicalization_rounds,
             moot_steps,
             held_addresses,
+            structure_recoveries,
+            thread_path_links,
+            sparse_dense_visits,
+            dataflow_visits,
+            discovery_rounds,
+            binding_rounds,
+            interface_rounds,
             pipeline_rounds,
             stable_rounds,
             phase_rounds,
@@ -416,6 +661,24 @@ impl WorkBudget {
             code_versions,
             code_requests,
             code_block_instructions,
+            reach_choices,
+            reach_sealed_cells,
+            reach_origins,
+            reach_steps,
+            select_depth,
+            known_bits_questions,
+            bit_reads,
+            flag_compositions,
+            result_flag_rounds,
+            doubleword_terms,
+            doubleword_sums,
+            reshape_traces,
+            symbolic_nodes,
+            object_cells,
+            unthread_choices,
+            unthread_way_blocks,
+            unthread_carried_steps,
+            retained_events,
         } = *self;
         [
             (Budget::MemorySsaCells, memory_ssa_cells),
@@ -439,6 +702,13 @@ impl WorkBudget {
             (Budget::CanonicalizationRounds, canonicalization_rounds),
             (Budget::MootSteps, moot_steps),
             (Budget::HeldAddresses, held_addresses),
+            (Budget::StructureRecoveries, structure_recoveries),
+            (Budget::ThreadPathLinks, thread_path_links),
+            (Budget::SparseDenseVisits, sparse_dense_visits),
+            (Budget::DataflowVisits, dataflow_visits),
+            (Budget::DiscoveryRounds, discovery_rounds),
+            (Budget::BindingRounds, binding_rounds),
+            (Budget::InterfaceRounds, interface_rounds),
             (Budget::PipelineRounds, pipeline_rounds),
             (Budget::StableRounds, stable_rounds),
             (Budget::PhaseRounds, phase_rounds),
@@ -460,13 +730,31 @@ impl WorkBudget {
             (Budget::CodeVersions, code_versions),
             (Budget::CodeRequests, code_requests),
             (Budget::CodeBlockInstructions, code_block_instructions),
+            (Budget::ReachChoices, reach_choices),
+            (Budget::ReachSealedCells, reach_sealed_cells),
+            (Budget::ReachOrigins, reach_origins),
+            (Budget::ReachSteps, reach_steps),
+            (Budget::SelectDepth, select_depth),
+            (Budget::KnownBitsQuestions, known_bits_questions),
+            (Budget::BitReads, bit_reads),
+            (Budget::FlagCompositions, flag_compositions),
+            (Budget::ResultFlagRounds, result_flag_rounds),
+            (Budget::DoublewordTerms, doubleword_terms),
+            (Budget::DoublewordSums, doubleword_sums),
+            (Budget::ReshapeTraces, reshape_traces),
+            (Budget::SymbolicNodes, symbolic_nodes),
+            (Budget::ObjectCells, object_cells),
+            (Budget::UnthreadChoices, unthread_choices),
+            (Budget::UnthreadWayBlocks, unthread_way_blocks),
+            (Budget::UnthreadCarriedSteps, unthread_carried_steps),
+            (Budget::RetainedEvents, retained_events),
         ]
         .into_iter()
     }
 
     /// Returns the rounds a fixpoint loop may run under `budget`'s limit.
     #[must_use]
-    pub const fn rounds(&self, budget: Budget) -> Rounds {
+    pub const fn rounds(&self, budget: Budget) -> Rounds<'static> {
         Rounds::new(budget, self.limit(budget))
     }
 
@@ -492,6 +780,13 @@ impl WorkBudget {
             Budget::CanonicalizationRounds => self.canonicalization_rounds,
             Budget::MootSteps => self.moot_steps,
             Budget::HeldAddresses => self.held_addresses,
+            Budget::StructureRecoveries => self.structure_recoveries,
+            Budget::ThreadPathLinks => self.thread_path_links,
+            Budget::SparseDenseVisits => self.sparse_dense_visits,
+            Budget::DataflowVisits => self.dataflow_visits,
+            Budget::DiscoveryRounds => self.discovery_rounds,
+            Budget::BindingRounds => self.binding_rounds,
+            Budget::InterfaceRounds => self.interface_rounds,
             Budget::PipelineRounds => self.pipeline_rounds,
             Budget::StableRounds => self.stable_rounds,
             Budget::PhaseRounds => self.phase_rounds,
@@ -513,6 +808,24 @@ impl WorkBudget {
             Budget::CodeVersions => self.code_versions,
             Budget::CodeRequests => self.code_requests,
             Budget::CodeBlockInstructions => self.code_block_instructions,
+            Budget::ReachChoices => self.reach_choices,
+            Budget::ReachSealedCells => self.reach_sealed_cells,
+            Budget::ReachOrigins => self.reach_origins,
+            Budget::ReachSteps => self.reach_steps,
+            Budget::SelectDepth => self.select_depth,
+            Budget::KnownBitsQuestions => self.known_bits_questions,
+            Budget::BitReads => self.bit_reads,
+            Budget::FlagCompositions => self.flag_compositions,
+            Budget::ResultFlagRounds => self.result_flag_rounds,
+            Budget::DoublewordTerms => self.doubleword_terms,
+            Budget::DoublewordSums => self.doubleword_sums,
+            Budget::ReshapeTraces => self.reshape_traces,
+            Budget::SymbolicNodes => self.symbolic_nodes,
+            Budget::ObjectCells => self.object_cells,
+            Budget::UnthreadChoices => self.unthread_choices,
+            Budget::UnthreadWayBlocks => self.unthread_way_blocks,
+            Budget::UnthreadCarriedSteps => self.unthread_carried_steps,
+            Budget::RetainedEvents => self.retained_events,
         }
     }
 
@@ -543,6 +856,13 @@ impl WorkBudget {
             Budget::CanonicalizationRounds => self.canonicalization_rounds = limit,
             Budget::MootSteps => self.moot_steps = limit,
             Budget::HeldAddresses => self.held_addresses = limit,
+            Budget::StructureRecoveries => self.structure_recoveries = limit,
+            Budget::ThreadPathLinks => self.thread_path_links = limit,
+            Budget::SparseDenseVisits => self.sparse_dense_visits = limit,
+            Budget::DataflowVisits => self.dataflow_visits = limit,
+            Budget::DiscoveryRounds => self.discovery_rounds = limit,
+            Budget::BindingRounds => self.binding_rounds = limit,
+            Budget::InterfaceRounds => self.interface_rounds = limit,
             Budget::PipelineRounds => self.pipeline_rounds = limit,
             Budget::StableRounds => self.stable_rounds = limit,
             Budget::PhaseRounds => self.phase_rounds = limit,
@@ -564,6 +884,24 @@ impl WorkBudget {
             Budget::CodeVersions => self.code_versions = limit,
             Budget::CodeRequests => self.code_requests = limit,
             Budget::CodeBlockInstructions => self.code_block_instructions = limit,
+            Budget::ReachChoices => self.reach_choices = limit,
+            Budget::ReachSealedCells => self.reach_sealed_cells = limit,
+            Budget::ReachOrigins => self.reach_origins = limit,
+            Budget::ReachSteps => self.reach_steps = limit,
+            Budget::SelectDepth => self.select_depth = limit,
+            Budget::KnownBitsQuestions => self.known_bits_questions = limit,
+            Budget::BitReads => self.bit_reads = limit,
+            Budget::FlagCompositions => self.flag_compositions = limit,
+            Budget::ResultFlagRounds => self.result_flag_rounds = limit,
+            Budget::DoublewordTerms => self.doubleword_terms = limit,
+            Budget::DoublewordSums => self.doubleword_sums = limit,
+            Budget::ReshapeTraces => self.reshape_traces = limit,
+            Budget::SymbolicNodes => self.symbolic_nodes = limit,
+            Budget::ObjectCells => self.object_cells = limit,
+            Budget::UnthreadChoices => self.unthread_choices = limit,
+            Budget::UnthreadWayBlocks => self.unthread_way_blocks = limit,
+            Budget::UnthreadCarriedSteps => self.unthread_carried_steps = limit,
+            Budget::RetainedEvents => self.retained_events = limit,
         }
         self
     }
@@ -629,6 +967,134 @@ impl fmt::Display for Exhaustion {
     }
 }
 
+/// Why a bounded analysis gave no answer: the budget it ran out of, or the
+/// host's interrupt, which stopped it.
+///
+/// The two say different things. An exhaustion is a fact of the function
+/// under that budget, which a caller records ([`Exhaustion`]) and may keep,
+/// as a cache keeps the answer of an unchanged function; an interruption is
+/// the host's, says nothing of the function, and fails the run the analysis
+/// was part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfinished {
+    /// The budget ran out before the analysis was done.
+    Exhausted(Exhaustion),
+    /// The host's interrupt stopped the analysis.
+    Interrupted,
+}
+
+impl Unfinished {
+    /// The budget run out of, where the analysis was not interrupted.
+    #[must_use]
+    pub const fn exhaustion(self) -> Option<Exhaustion> {
+        match self {
+            Self::Exhausted(exhaustion) => Some(exhaustion),
+            Self::Interrupted => None,
+        }
+    }
+}
+
+impl From<Exhaustion> for Unfinished {
+    fn from(exhaustion: Exhaustion) -> Self {
+        Self::Exhausted(exhaustion)
+    }
+}
+
+impl fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exhausted(exhaustion) => exhaustion.fmt(f),
+            Self::Interrupted => f.write_str("interrupted before the analysis was done"),
+        }
+    }
+}
+
+/// What one run of an analysis may spend of each budget, and the demands
+/// it turned away.
+///
+/// An analysis whose walks each take a share of a budget - the constants an
+/// index may be, the links of a chain - asks [`Self::admits`] before it takes
+/// more. A demand past the limit is turned away: the walk answers as it would
+/// knowing nothing, and the greatest demand turned away is kept, once per
+/// budget, for [`Self::exhausted`], which the caller reports. A walk that only
+/// reads its function records a refusal all the same.
+///
+/// # Examples
+///
+/// ```
+/// use analyssa::analysis::budget::{Allowance, Budget, WorkBudget};
+///
+/// let allowance = Allowance::new(WorkBudget::DEFAULT.with_limit(Budget::ReachChoices, 4));
+/// assert!(allowance.admits(Budget::ReachChoices, 4));
+/// assert!(!allowance.admits(Budget::ReachChoices, 6));
+/// assert!(!allowance.admits(Budget::ReachChoices, 5));
+/// let exhausted = allowance.exhausted();
+/// assert_eq!(exhausted.len(), 1);
+/// assert_eq!((exhausted[0].limit, exhausted[0].demand), (4, 6));
+/// ```
+#[derive(Debug)]
+pub struct Allowance {
+    /// The limits the demands are measured against.
+    budget: WorkBudget,
+    /// The greatest demand turned away of each budget, in the order each was
+    /// first turned away.
+    refused: RefCell<Vec<Exhaustion>>,
+}
+
+impl Allowance {
+    /// What a run may spend under `budget`, nothing turned away yet.
+    #[must_use]
+    pub const fn new(budget: WorkBudget) -> Self {
+        Self {
+            budget,
+            refused: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The limit set for `kind`.
+    #[must_use]
+    pub const fn limit(&self, kind: Budget) -> usize {
+        self.budget.limit(kind)
+    }
+
+    /// Whether `demand` of `kind` fits its limit; one past it is turned away
+    /// and recorded ([`Self::exhausted`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The budget the demand is measured against.
+    /// * `demand` - What the walk would need.
+    pub fn admits(&self, kind: Budget, demand: usize) -> bool {
+        match self.budget.check(kind, demand) {
+            None => true,
+            Some(exhaustion) => {
+                self.refuse(exhaustion);
+                false
+            }
+        }
+    }
+
+    /// Records `exhaustion`, measured by the walk itself, keeping the greater
+    /// demand where its budget was turned away before.
+    pub fn refuse(&self, exhaustion: Exhaustion) {
+        let mut refused = self.refused.borrow_mut();
+        match refused
+            .iter_mut()
+            .find(|known| known.budget == exhaustion.budget)
+        {
+            Some(known) => known.demand = known.demand.max(exhaustion.demand),
+            None => refused.push(exhaustion),
+        }
+    }
+
+    /// The budgets demands were turned away of, each once at the greatest
+    /// demand, in the order each was first turned away.
+    #[must_use]
+    pub fn exhausted(&self) -> Vec<Exhaustion> {
+        self.refused.borrow().clone()
+    }
+}
+
 /// The rounds a rewriting loop takes out of one of its budgets.
 ///
 /// A loop that rewrites until a round changes nothing ends on its own when the
@@ -638,6 +1104,11 @@ impl fmt::Display for Exhaustion {
 /// was allowed without settling is [`Rounds::exhausted`]. What it produced is
 /// still sound, only less simplified than its fixpoint, and the exhaustion is
 /// what says so.
+///
+/// Rounds a context hands out ([`AnalysisContext::rounds`](crate::analysis::AnalysisContext::rounds))
+/// ask its interrupt before each round, and one that trips stops the loop
+/// there: [`Rounds::interrupted`], apart from exhaustion, says what the
+/// loop left is to be discarded with the run it was part of.
 ///
 /// # Examples
 ///
@@ -657,7 +1128,7 @@ impl fmt::Display for Exhaustion {
 /// assert_eq!((exhausted.limit, exhausted.demand), (2, 3));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rounds {
+pub struct Rounds<'a> {
     /// The budget the rounds are counted against.
     budget: Budget,
     /// The rounds allowed.
@@ -666,9 +1137,13 @@ pub struct Rounds {
     taken: usize,
     /// Whether a round changed nothing, which ends the loop.
     settled: bool,
+    /// What is asked before each round whether the loop must stop.
+    probe: Probe<'a>,
+    /// Whether the probe stopped the loop.
+    interrupted: bool,
 }
 
-impl Rounds {
+impl Rounds<'static> {
     /// Starts counting the rounds of a loop `budget` allows `limit` of.
     ///
     /// # Arguments
@@ -682,17 +1157,46 @@ impl Rounds {
             limit,
             taken: 0,
             settled: false,
+            probe: Probe::none(),
+            interrupted: false,
+        }
+    }
+}
+
+impl<'a> Rounds<'a> {
+    /// These rounds, each asking `probe` first whether the loop must stop.
+    #[must_use]
+    pub const fn asking<'p>(self, probe: Probe<'p>) -> Rounds<'p> {
+        Rounds {
+            budget: self.budget,
+            limit: self.limit,
+            taken: self.taken,
+            settled: self.settled,
+            probe,
+            interrupted: self.interrupted,
         }
     }
 
     /// Takes the next round, returning whether one may run: `false` once a
-    /// round settled or every allowed round ran.
-    pub const fn next_round(&mut self) -> bool {
-        if self.settled || self.taken >= self.limit {
+    /// round settled, every allowed round ran, or the probe says the loop
+    /// must stop ([`Self::interrupted`]).
+    pub fn next_round(&mut self) -> bool {
+        if self.settled || self.interrupted || self.taken >= self.limit {
+            return false;
+        }
+        if self.probe.interrupted() {
+            self.interrupted = true;
             return false;
         }
         self.taken = self.taken.saturating_add(1);
         true
+    }
+
+    /// Whether the probe stopped the loop before it settled or ran out: what
+    /// the loop left is to be discarded with the run it was part of.
+    #[must_use]
+    pub const fn interrupted(&self) -> bool {
+        self.interrupted
     }
 
     /// Records that the round just taken changed nothing: the loop reached its
@@ -719,6 +1223,35 @@ impl Rounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TripsAt;
+
+    /// **The probe stops a loop between its rounds, and the stop is no
+    /// exhaustion.** A probe tripping on its third ask lets two rounds run,
+    /// stops the third, and is asked no more; a loop asking none runs every
+    /// round it is allowed.
+    #[test]
+    fn rounds_stop_at_the_ask_the_probe_trips_on() {
+        let interrupt = TripsAt::new(3);
+        let mut rounds = Rounds::new(Budget::DeadCodeRounds, 10).asking(Probe::of(&interrupt));
+        let mut ran = 0usize;
+        while rounds.next_round() {
+            ran = ran.saturating_add(1);
+        }
+        assert_eq!(ran, 2);
+        assert!(rounds.interrupted());
+        assert_eq!(rounds.exhausted(), None, "an interruption is no exhaustion");
+        assert!(!rounds.next_round());
+        assert_eq!(interrupt.asks(), 3, "asked no more once it tripped");
+
+        let mut unasked = Rounds::new(Budget::DeadCodeRounds, 10);
+        let mut ran = 0usize;
+        while unasked.next_round() {
+            ran = ran.saturating_add(1);
+        }
+        assert_eq!(ran, 10);
+        assert!(!unasked.interrupted());
+        assert!(unasked.exhausted().is_some());
+    }
 
     /// A loop that settles inside its rounds is not exhausted, even on its
     /// last allowed round; one whose every round changed something is, by one

@@ -13,6 +13,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
+    sync::Arc,
 };
 
 use rustc_hash::FxHashSet;
@@ -62,8 +63,9 @@ pub struct JoinSelect {
 /// function's memory is read ([`Self::reading`]), which loads read one cell in
 /// one state.
 pub struct Definitions<T: Target> {
-    /// Index mapping variables to their defining block, instruction, and op.
-    pub index: DefUseIndex<T>,
+    /// Index mapping variables to their defining block, instruction, and op,
+    /// shared with the readers of the same function ([`Self::over`]).
+    pub index: Arc<DefUseIndex<T>>,
     /// Variables whose declared type is floating point, or unknown.
     ///
     /// Self-cancelling identities do not hold for floats: `x == x` is *false*
@@ -84,6 +86,8 @@ pub struct Definitions<T: Target> {
     reads: VarMap<(usize, u32)>,
     /// Each phi's operands, the values it joins.
     joins: VarMap<Vec<SsaVarId>>,
+    /// How many values the function numbers ([`Self::values`]).
+    values: usize,
 }
 
 impl<T: Target> Definitions<T> {
@@ -92,7 +96,7 @@ impl<T: Target> Definitions<T> {
     /// integer a guard tested may be `5`, which `true` is not.
     pub fn is_boolean(&self, value: SsaVarId) -> bool {
         let mut current = value;
-        for _ in 0..Question::DEPTH {
+        for _ in 0..self.values {
             match self.get_definition(current) {
                 Some(SsaOp::Copy { src, .. }) => current = *src,
                 Some(
@@ -142,6 +146,15 @@ impl<T: Target> Definitions<T> {
     /// Reads the definitions of `ssa`'s values.
     #[must_use]
     pub fn of(ssa: &SsaFunction<T>) -> Self {
+        Self::over(ssa, Arc::new(DefUseIndex::build_with_ops(ssa)))
+    }
+
+    /// Reads the definitions of `ssa`'s values from `index`, `ssa`'s
+    /// definitions and uses with each value's defining operation
+    /// ([`DefUseIndex::build_with_ops`]), which another reader of the same
+    /// function built or will read too.
+    #[must_use]
+    pub fn over(ssa: &SsaFunction<T>, index: Arc<DefUseIndex<T>>) -> Self {
         let bound = ssa.var_id_bound();
         let mut maybe_float = VarSet::new(bound);
         let mut widths = VarMap::new(bound);
@@ -164,12 +177,23 @@ impl<T: Target> Definitions<T> {
             }
         }
         Self {
-            index: DefUseIndex::build_with_ops(ssa),
+            index,
             maybe_float,
             widths,
             reads: VarMap::new(bound),
             joins,
+            values: bound,
         }
+    }
+
+    /// How many values the function numbers: the most steps a walk from a
+    /// value through definitions other than phis takes. Each step reaches the
+    /// value an operation was computed from, which in a well-formed function
+    /// is defined before it, so a walk never meets a value twice and a chain
+    /// is never cut short; in a malformed one the walk still ends.
+    #[must_use]
+    pub const fn values(&self) -> usize {
+        self.values
     }
 
     /// Reads what each load of `memory`, the function's memory, reads: the
@@ -344,9 +368,6 @@ impl Compared {
 }
 
 impl Question {
-    /// How many definitions [`Self::of_value`] reads through.
-    const DEPTH: usize = 16;
-
     /// The question asked of `value(v)` for each value `v` it asks of: the
     /// same question where a path holds another value in each one's place.
     #[must_use]
@@ -410,7 +431,7 @@ impl Question {
     pub fn of_value<T: Target>(value: SsaVarId, cache: &Definitions<T>) -> (Self, bool) {
         let mut current = value;
         let mut holds = true;
-        for _ in 0..Self::DEPTH {
+        for _ in 0..cache.values() {
             match cache.get_definition(current) {
                 Some(SsaOp::Copy { src, .. }) => current = *src,
                 Some(SsaOp::BoolNot { value, .. }) => {
@@ -601,7 +622,7 @@ impl Question {
             let fits = bits.checked_shr(narrow).unwrap_or(0) == 0;
             (narrow < wide && fits && !cache.maybe_float(*operand)).then_some((*operand, narrow))
         };
-        for _ in 0..Self::DEPTH {
+        for _ in 0..cache.values() {
             match (one, other) {
                 (Compared::Value(var), Compared::Literal(bits, _)) => {
                     let Some((inner, width)) = narrowed(var, bits) else {
@@ -739,9 +760,6 @@ impl Equality {
         self.bits == 0
     }
 
-    /// How many definitions [`Self::implied`] follows.
-    const DEPTH: usize = 16;
-
     /// This equality and those it implies through the value's definition: a
     /// value proved equal to a number proves what it was computed from
     /// equal to one wherever the computation can be undone exactly.
@@ -757,7 +775,7 @@ impl Equality {
     pub fn implied<T: Target>(self, cache: &Definitions<T>, ptr_size: PointerSize) -> Vec<Self> {
         let mut implied = Vec::new();
         let mut current = self;
-        for _ in 0..Self::DEPTH {
+        for _ in 0..cache.values() {
             if cache.literal(current.value, ptr_size).is_some() || cache.maybe_float(current.value)
             {
                 break;
@@ -870,7 +888,7 @@ impl Equality {
         let mut chain = Vec::new();
         let mut current = value;
         let source = loop {
-            if chain.len() >= Self::DEPTH {
+            if chain.len() >= cache.values() {
                 return None;
             }
             let operand = match cache.get_definition(current)? {
@@ -1828,7 +1846,7 @@ impl GuardFacts {
                         return matches!(cache.get_definition(chosen), Some(SsaOp::Const { .. }))
                             .then_some(chosen);
                     }
-                    let joined = block.phi_nodes().iter().find(|phi| phi.result() == chosen);
+                    let joined = block.find_phi_defining(chosen);
                     match joined {
                         Some(phi) => {
                             let mut brought = phi
@@ -2002,7 +2020,9 @@ impl GuardFacts {
     /// it alone, and only through operations without effect: a value another
     /// reader uses is computed for both, and knows nothing, and a load or a
     /// division runs whatever the condition is. A decided select is followed
-    /// on into the arm it chooses.
+    /// on into the arm it chooses. Each value followed is read by one reader
+    /// alone, so the walk reaches it once, and it ends within as many steps
+    /// as the function holds values, round a malformed cycle of copies too.
     fn decide_alone<T: Target>(
         start: SsaVarId,
         known: impl Fn(Question) -> Option<bool>,
@@ -2010,14 +2030,17 @@ impl GuardFacts {
         seen: &mut BTreeSet<(usize, usize)>,
         decided: &mut Vec<(usize, usize, SsaVarId, SsaVarId)>,
     ) {
-        /// How many values a computation is followed through.
-        const WALK: usize = 64;
         let mut pending = vec![start];
+        // The values followed, not those met: a value with other readers is
+        // met once for each of them, and followed by none.
         let mut walked = 0usize;
         while let Some(value) = pending.pop() {
-            walked = walked.saturating_add(1);
-            if walked > WALK || cache.index.use_count(value) != 1 {
+            if cache.index.use_count(value) != 1 {
                 continue;
+            }
+            walked = walked.saturating_add(1);
+            if walked > cache.values() {
+                break;
             }
             let Some((at_block, at_instr, op)) = cache.index.full_definition(value) else {
                 continue;
@@ -2063,6 +2086,41 @@ mod tests {
         },
         testing::{MockTarget, MockType},
     };
+
+    /// **A walk through definitions ends in a malformed function too.** Two
+    /// copies of each other, which no well-formed function holds, ask no
+    /// question and are no boolean, and asking says so rather than walking
+    /// round them for ever.
+    #[test]
+    fn a_walk_round_a_cycle_of_copies_ends() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 2);
+        let [one, other] = [0u16, 1].map(|index| {
+            ssa.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, usize::from(index)),
+                MockType::Bool,
+            )
+        });
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
+            dest: one,
+            src: other,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
+            dest: other,
+            src: one,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        let cache = Definitions::of(&ssa);
+        assert!(!cache.is_boolean(one));
+        assert!(matches!(
+            Question::of_value(one, &cache),
+            (Question::Value(_), _)
+        ));
+    }
 
     /// **A value zero-extended and compared with a literal asks what the
     /// value itself does.** `c == 0` on a byte and `zext(c) != 0` on the

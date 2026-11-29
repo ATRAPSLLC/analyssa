@@ -9,7 +9,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    analysis::{address::AddressWalk, memory::MemoryLocation},
+    analysis::{address::AddressWalk, defuse::DefUseIndex, memory::MemoryLocation},
     ir::{
         function::SsaFunction,
         integer::BitWidth,
@@ -18,53 +18,10 @@ use crate::{
     },
     pointer::PointerSize,
     target::Target,
-    vartables::VarBuckets,
 };
 
-/// Where a value is used: an instruction operand, or a phi operand.
-#[derive(Debug, Clone, Copy)]
-enum UseSite {
-    /// An operand of the instruction at `(block, instr)`.
-    Instruction {
-        /// Block of the using instruction.
-        block: usize,
-        /// Position of the using instruction in its block.
-        instr: usize,
-    },
-    /// An operand of the phi at `(block, phi)`.
-    Phi {
-        /// Block of the using phi.
-        block: usize,
-        /// Position of the phi in its block.
-        phi: usize,
-    },
-}
-
-/// Every use of every value, grouped by value.
-///
-/// The placeholder is not a value and has no uses; an id past the function's
-/// variable count is grouped in a map rather than sizing the index.
-struct UseIndex {
-    /// The use sites, grouped by value.
-    sites: VarBuckets<UseSite>,
-}
-
-impl UseIndex {
-    /// Indexes every instruction and phi operand of `ssa`.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The function to index.
-    fn build<T: Target>(ssa: &SsaFunction<T>) -> Self {
-        let pad = UseSite::Instruction { block: 0, instr: 0 };
-        Self {
-            sites: VarBuckets::build(ssa.variable_count(), pad, |emit| visit_uses(ssa, emit)),
-        }
-    }
-}
-
 /// What an operation does with a frame-derived operand.
-enum FrameUse {
+enum OperandFate {
     /// Accesses memory through it, or branches on it: nothing learns the
     /// address.
     Contained,
@@ -74,7 +31,7 @@ enum FrameUse {
     Leaves,
 }
 
-impl FrameUse {
+impl OperandFate {
     /// Classifies how `op` uses the frame-derived `value`.
     ///
     /// An allow-list: only a memory access's own address operand, a branch
@@ -238,43 +195,41 @@ impl FrameEscape {
     /// * `entry_stack_pointer` - The value the host declared the entry stack pointer.
     #[must_use]
     pub fn of<T: Target>(ssa: &SsaFunction<T>, entry_stack_pointer: SsaVarId) -> Self {
-        let uses = UseIndex::build(ssa);
+        let uses = DefUseIndex::build(ssa);
         let mut derived: FxHashSet<SsaVarId> = FxHashSet::default();
         let mut escapes = false;
         derived.insert(entry_stack_pointer);
         let mut worklist = vec![entry_stack_pointer];
         while let Some(value) = worklist.pop() {
-            for site in uses.sites.get(value) {
-                match *site {
-                    UseSite::Phi { block, phi } => {
-                        let Some(node) =
-                            ssa.block(block).and_then(|body| body.phi_nodes().get(phi))
-                        else {
-                            continue;
-                        };
-                        if derived.insert(node.result()) {
-                            worklist.push(node.result());
-                        }
+            for site in uses.uses_of(value).unwrap_or_default() {
+                if site.is_phi_operand() {
+                    let Some(node) = ssa
+                        .block(site.block())
+                        .and_then(|body| body.phi_nodes().get(site.index()))
+                    else {
+                        continue;
+                    };
+                    if derived.insert(node.result()) {
+                        worklist.push(node.result());
                     }
-                    UseSite::Instruction { block, instr } => {
-                        let Some(instruction) = ssa
-                            .block(block)
-                            .and_then(|body| body.instructions().get(instr))
-                        else {
-                            continue;
-                        };
-                        match FrameUse::of(instruction.op(), value) {
-                            FrameUse::Contained => {}
-                            FrameUse::Carries => {
-                                for def in instruction.defs() {
-                                    if derived.insert(def) {
-                                        worklist.push(def);
-                                    }
-                                }
+                    continue;
+                }
+                let Some(instruction) = ssa
+                    .block(site.block())
+                    .and_then(|body| body.instructions().get(site.index()))
+                else {
+                    continue;
+                };
+                match OperandFate::of(instruction.op(), value) {
+                    OperandFate::Contained => {}
+                    OperandFate::Carries => {
+                        for def in instruction.defs() {
+                            if derived.insert(def) {
+                                worklist.push(def);
                             }
-                            FrameUse::Leaves => escapes = true,
                         }
                     }
+                    OperandFate::Leaves => escapes = true,
                 }
             }
         }
@@ -590,6 +545,25 @@ impl FrameAnchors {
         Some((anchor, start, end))
     }
 
+    /// The bytes an access to `location` may touch in the frame - its anchor
+    /// and the extent in bits from it, as [`Self::extent`] measures - when it
+    /// is an access at a fixed offset from an anchor: one of no stated width
+    /// reaches from its offset up without end, never below it.
+    pub fn reach<T: Target>(&self, location: &MemoryLocation<T>) -> Option<(SsaVarId, i64, i64)> {
+        let MemoryLocation::Indirect(access) = location else {
+            return None;
+        };
+        if access.size_bits.is_some() {
+            return self.extent(location);
+        }
+        let anchor = access
+            .base
+            .value()
+            .filter(|base| self.contains(*base) && access.index.is_none())?;
+        let (anchor, start) = self.canonical(anchor, access.offset_bits)?;
+        Some((anchor, start, i64::MAX))
+    }
+
     /// Whether `value` is one of the anchors.
     pub fn contains(&self, value: SsaVarId) -> bool {
         self.anchors.contains_key(&value)
@@ -722,25 +696,4 @@ fn merged_anchors<T: Target>(
         .into_iter()
         .filter_map(|(phi, place)| Some((phi, place?)))
         .collect()
-}
-
-/// Calls `f` with every used value and the site using it.
-///
-/// # Arguments
-///
-/// * `ssa` - The function to walk.
-/// * `f` - Visitor receiving `(value, site)` per operand.
-fn visit_uses<T: Target>(ssa: &SsaFunction<T>, mut f: impl FnMut(SsaVarId, UseSite)) {
-    for (block, body) in ssa.iter_blocks() {
-        for (phi, node) in body.phi_nodes().iter().enumerate() {
-            for operand in node.operands() {
-                f(operand.value(), UseSite::Phi { block, phi });
-            }
-        }
-        for (instr, instruction) in body.instructions().iter().enumerate() {
-            instruction
-                .op()
-                .for_each_use(|value| f(value, UseSite::Instruction { block, instr }));
-        }
-    }
 }

@@ -50,6 +50,8 @@ use smallvec::SmallVec;
 use crate::{
     analysis::{
         DefUseIndex, SsaCfg,
+        budget::Unfinished,
+        context::AnalysisContext,
         dataflow::{AnalysisResults, DataFlowSolver, LiveVariables, LivenessResult},
     },
     bitset::BitSet,
@@ -84,6 +86,13 @@ struct Webs {
     /// Whether a class holds a value that is a variable of its own
     /// ([`Gathering::anchored`]), stored at its root.
     anchored: Vec<bool>,
+    /// What probing each class costs, stored at its root: its members and
+    /// their neighbours ([`Interference::neighbours`]) together.
+    weights: Vec<usize>,
+    /// The neighbours the joins have looked at, counted for the tests: the
+    /// work a gathering does, which the machine's load does not change.
+    #[cfg(test)]
+    looked_at: usize,
 }
 
 impl Webs {
@@ -113,6 +122,17 @@ impl Webs {
                 .map(|index| interference.universal.get(index).copied().unwrap_or(false))
                 .collect(),
             anchored: held,
+            weights: (0..count)
+                .map(|index| {
+                    interference
+                        .neighbours
+                        .get(index)
+                        .map_or(0, Vec::len)
+                        .saturating_add(1)
+                })
+                .collect(),
+            #[cfg(test)]
+            looked_at: 0,
         }
     }
 
@@ -152,10 +172,14 @@ impl Webs {
     /// three others is checked against all three, not only the one it was
     /// offered. Two webs interfere where a kind of one conflicts with a kind
     /// of the other, where either holds a value that interferes with every
-    /// other, or where a member of the smaller has a neighbour in the larger
-    /// ([`Interference::neighbours`]): each value is on the smaller side of a
-    /// merge at most logarithmically often, so the merges cost the
-    /// interference's size, not the square of the webs'.
+    /// other, or where a member of the lighter has a neighbour in the heavier
+    /// ([`Interference::neighbours`]), a web's weight being its members and
+    /// their neighbours together ([`Self::weights`]). Each member and
+    /// neighbour is on the lighter side of a merge at most logarithmically
+    /// often, so the merges cost the interference's size, not the square of
+    /// the webs'; and a join refused costs no more than the lighter web, so a
+    /// value offered to a web that interferes with thousands of others asks
+    /// its own few neighbours, not the web's thousands.
     ///
     /// # Arguments
     ///
@@ -190,20 +214,30 @@ impl Webs {
         }) {
             return false;
         }
-        let size = |root: usize| self.members.get(root).map_or(0, SmallVec::len);
-        let (smaller, larger) = if size(left) <= size(right) {
+        let weight = |root: usize| self.weights.get(root).copied().unwrap_or(0);
+        let (lighter, heavier) = if weight(left) <= weight(right) {
             (left, right)
         } else {
             (right, left)
         };
-        let probed = self.members.get(smaller).cloned().unwrap_or_default();
-        for member in probed {
+        let Self {
+            classes,
+            members,
+            #[cfg(test)]
+            looked_at,
+            ..
+        } = self;
+        for member in members.get(lighter).into_iter().flatten() {
             let neighbours = interference
                 .neighbours
                 .get(member.index())
                 .map_or(&[][..], Vec::as_slice);
             for &neighbour in neighbours {
-                if self.classes.find(neighbour as usize) == larger {
+                #[cfg(test)]
+                {
+                    *looked_at = looked_at.saturating_add(1);
+                }
+                if classes.find(neighbour as usize) == heavier {
                     return false;
                 }
             }
@@ -257,6 +291,10 @@ impl Webs {
         {
             *flag = true;
         }
+        let moved = self.weights.get_mut(right).map(mem::take).unwrap_or(0);
+        if let Some(into) = self.weights.get_mut(left) {
+            *into = into.saturating_add(moved);
+        }
     }
 }
 
@@ -280,8 +318,9 @@ struct Listing {
     /// For each block, the index of the terminator its copies are placed
     /// before; `None` for a block that falls through, whose copies close it.
     terminators: Vec<Option<usize>>,
-    /// Every instruction that may write memory, as `(block, instruction)`:
-    /// each may change what a slot kept in memory holds.
+    /// Every instruction that may write memory, as `(block, instruction)`
+    /// in block and instruction order: each may change what a slot kept in
+    /// memory holds.
     memory_writes: Vec<(usize, usize)>,
 }
 
@@ -392,6 +431,57 @@ impl Listing {
     }
 }
 
+/// A write of a value's local that [`Interference::decide`] asks about.
+#[derive(Clone, Copy)]
+enum Write {
+    /// The value's definition; `at_top` for one at the top of its block, a
+    /// phi result or an entry value.
+    Definition {
+        /// The value, by index.
+        value: usize,
+        /// Whether it is defined at the block's top.
+        at_top: bool,
+    },
+    /// A phi result's copy of `operand`, before the block's terminator.
+    Copy {
+        /// The phi result, by index.
+        value: usize,
+        /// The operand copied on this edge.
+        operand: SsaVarId,
+    },
+}
+
+impl Write {
+    /// The value whose local is written, by index.
+    fn value(self) -> usize {
+        match self {
+            Self::Definition { value, .. } | Self::Copy { value, .. } => value,
+        }
+    }
+}
+
+/// One component's candidates in one block ([`Interference::decide`]): the
+/// values that may be still to be read where a write of the component's
+/// locals there happens, each with where in the block it can be.
+#[derive(Default)]
+struct Candidates {
+    /// Values no instruction of the block defines, live past it or read in
+    /// it, each with the last instruction that reads it there (`usize::MAX`
+    /// for one live past the block).
+    top: Vec<(SsaVarId, usize)>,
+    /// Values live into the block, neither read in it nor live past it:
+    /// asked by a write at its top alone.
+    into: Vec<SsaVarId>,
+    /// Values an instruction of the block defines, as `(defining
+    /// instruction, value, last read)`, sorted by definition before a
+    /// component's writes ask them.
+    born: Vec<(usize, SsaVarId, usize)>,
+    /// Values still read where the copies before the block's terminator run.
+    late: Vec<SsaVarId>,
+    /// The copies the block holds, as `(phi result, operand)`.
+    copied: Vec<(SsaVarId, SsaVarId)>,
+}
+
 /// The interference test, decided once for every pair a gathering can ask.
 ///
 /// Chaitin's condition, asked of the listing: two values interfere when either
@@ -433,6 +523,15 @@ struct Interference<'a, T: Target> {
 
     /// Answers to whether two kinds conflict, keyed by the pair in order.
     kind_conflicts: FxHashMap<(u32, u32), bool>,
+
+    /// For each value, whether it is still to be read after an instruction
+    /// that may write memory ([`Self::outlives_a_memory_write`]), found the
+    /// first time a value is asked.
+    outlasting: Option<Vec<bool>>,
+
+    /// The candidates asked about, counted for the tests.
+    #[cfg(test)]
+    asked: usize,
 }
 
 impl<'a, T: Target> Interference<'a, T> {
@@ -464,6 +563,9 @@ impl<'a, T: Target> Interference<'a, T> {
             neighbours: vec![Vec::new(); component.len()],
             universal: vec![false; component.len()],
             kind_conflicts: FxHashMap::default(),
+            outlasting: None,
+            #[cfg(test)]
+            asked: 0,
         };
         interference.decide(component);
         interference
@@ -479,6 +581,17 @@ impl<'a, T: Target> Interference<'a, T> {
     /// live out of the writing block, read by a successor's phi on its
     /// outgoing edge, live into it or read in it can be: those are the
     /// candidates each write is asked about.
+    ///
+    /// A write asks only the candidates of its own component that can be live
+    /// where it happens. The writes are taken block by block, and each
+    /// block's candidates are filed once by the components its writes are in
+    /// ([`Candidates`]), from whichever is smaller: the values live there, or
+    /// the members of those components and the folds that stand in for them.
+    /// A component's writes in the block are then taken in order, and each
+    /// asks the candidates defined before it and read after it: a loop
+    /// header's thousands of phis, each a component of its own, each ask the
+    /// few values of theirs, and a register's thousands of values in one
+    /// block each ask what is live where it is written.
     fn decide(&mut self, component: &[usize]) {
         let count = component.len();
         // How many values each component holds: one alone is never asked.
@@ -502,6 +615,34 @@ impl<'a, T: Target> Interference<'a, T> {
                 {
                     slot.push(who);
                 }
+            }
+        }
+        // The components a candidate is asked for: its own, and those of the
+        // values it stands in for.
+        let roots_of = |reader: SsaVarId| -> SmallVec<[usize; 2]> {
+            let stood = stands_for
+                .get(reader.index())
+                .map_or(&[][..], |values| values.as_slice());
+            let mut roots: SmallVec<[usize; 2]> = once(reader.index())
+                .chain(stood.iter().map(|&who| who as usize))
+                .filter_map(|value| component.get(value).copied())
+                .collect();
+            roots.sort_unstable();
+            roots.dedup();
+            roots
+        };
+        // Each shared component's members, and what reading them with the
+        // folds that stand in for them costs.
+        let mut members: FxHashMap<usize, Vec<SsaVarId>> = FxHashMap::default();
+        let mut weights: FxHashMap<usize, usize> = FxHashMap::default();
+        for value in (0..count).filter(|&value| shared(value)) {
+            if let Some(&root) = component.get(value) {
+                let at = SsaVarId::from_index(value);
+                members.entry(root).or_default().push(at);
+                let weight = weights.entry(root).or_insert(0);
+                *weight = weight
+                    .saturating_add(1)
+                    .saturating_add(self.listing.readers(at).len());
             }
         }
         // Each block's readers: every value an instruction there reads, a phi
@@ -535,13 +676,10 @@ impl<'a, T: Target> Interference<'a, T> {
                 }
             }
         }
-        let mut seen = vec![usize::MAX; count];
-        let mut stamp = 0usize;
-        let mut edges: Vec<(u32, u32)> = Vec::new();
-        for value in 0..count {
-            if !shared(value) {
-                continue;
-            }
+        // The writes of each shared value's local, by the block they are in:
+        // its definition, and for a phi result the copy in each predecessor.
+        let mut writes: Vec<Vec<Write>> = vec![Vec::new(); blocks];
+        for value in (0..count).filter(|&value| shared(value)) {
             let at = SsaVarId::from_index(value);
             let Some(def) = self.defuse.def_site(at) else {
                 if let Some(flag) = self.universal.get_mut(value) {
@@ -549,58 +687,258 @@ impl<'a, T: Target> Interference<'a, T> {
                 }
                 continue;
             };
-            let Ok(at_index) = u32::try_from(value) else {
-                continue;
-            };
-            // The writes of `at`'s local: its definition, and for a phi
-            // result the copy in each predecessor.
-            let copies = self.listing.copies.get(&at).cloned().unwrap_or_default();
-            let record = |reader: SsaVarId, edges: &mut Vec<(u32, u32)>| {
-                let Ok(reader_index) = u32::try_from(reader.index()) else {
-                    return;
-                };
-                let stood = stands_for
-                    .get(reader.index())
-                    .map_or(&[][..], |values| values.as_slice());
-                for &who in once(&reader_index).chain(stood) {
-                    if who != at_index && component.get(who as usize) == component.get(value) {
-                        edges.push((who.min(at_index), who.max(at_index)));
-                    }
-                }
-            };
-            stamp = stamp.wrapping_add(1);
-            for reader in self.candidates(def.block(), def.index().is_none(), &read_in) {
-                if let Some(mark) = seen.get_mut(reader.index()) {
-                    if *mark == stamp {
-                        continue;
-                    }
-                    *mark = stamp;
-                }
-                if self.live_at_definition(reader, at) {
-                    record(reader, &mut edges);
+            if let Some(held) = writes.get_mut(def.block()) {
+                held.push(Write::Definition {
+                    value,
+                    at_top: def.index().is_none(),
+                });
+            }
+            for &(predecessor, operand) in self.listing.copies.get(&at).into_iter().flatten() {
+                if let Some(held) = writes.get_mut(predecessor) {
+                    held.push(Write::Copy { value, operand });
                 }
             }
-            for &(predecessor, operand) in &copies {
-                stamp = stamp.wrapping_add(1);
-                for reader in self.candidates(predecessor, false, &read_in) {
-                    if let Some(mark) = seen.get_mut(reader.index()) {
-                        if *mark == stamp {
-                            continue;
-                        }
-                        *mark = stamp;
-                    }
-                    if reader != operand && self.read_after_copies(reader, predecessor) {
-                        record(reader, &mut edges);
+        }
+        let mut seen = vec![usize::MAX; count];
+        let mut stamp = 0usize;
+        // Which block filed each candidate last, so a value reached from two
+        // sources is filed once.
+        let mut filed = vec![usize::MAX; count];
+        // Which block last wanted each component, so whether a write of the
+        // block is in a component is a lookup, however many the block holds.
+        let mut wanted_in = vec![usize::MAX; count];
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut asked: FxHashMap<usize, Candidates> = FxHashMap::default();
+        for (block, held) in writes.iter_mut().enumerate() {
+            if held.is_empty() {
+                continue;
+            }
+            // The block's writes, component by component, each component's
+            // in the order they happen: its top, its instructions, its copies.
+            let order = |write: &Write| match *write {
+                Write::Definition { value, .. } => {
+                    let at = self.defuse.def_site(SsaVarId::from_index(value));
+                    (
+                        component.get(value).copied(),
+                        at.and_then(|site| site.index())
+                            .map_or(0, |index| index.saturating_add(1)),
+                    )
+                }
+                Write::Copy { value, .. } => (component.get(value).copied(), usize::MAX),
+            };
+            held.sort_by_key(order);
+            let mut wanted: SmallVec<[usize; 4]> = held
+                .iter()
+                .filter_map(|write| component.get(write.value()).copied())
+                .collect();
+            wanted.dedup();
+            for &root in &wanted {
+                if let Some(mark) = wanted_in.get_mut(root) {
+                    *mark = block;
+                }
+            }
+            let is_wanted = |root: usize| wanted_in.get(root) == Some(&block);
+            let at_top = held
+                .iter()
+                .any(|write| matches!(write, Write::Definition { at_top: true, .. }));
+            asked.clear();
+            let readers = read_in.get(block).map_or(&[][..], Vec::as_slice);
+            let live_out = self.live.out_state(block);
+            let phi_out = self.analysis.phi_out_set(block);
+            let live_in = self.live.in_state(block).filter(|_| at_top);
+            // Where the copies run: before the terminator, or closing a block
+            // that falls through, where only what is live past it is read.
+            let copies_at = self
+                .listing
+                .terminators
+                .get(block)
+                .copied()
+                .flatten()
+                .unwrap_or(usize::MAX);
+            let live_cost = live_out
+                .map_or(0, LivenessResult::count)
+                .saturating_add(phi_out.map_or(0, BitSet::count))
+                .saturating_add(live_in.map_or(0, LivenessResult::count))
+                .saturating_add(readers.len());
+            let member_cost = wanted
+                .iter()
+                .map(|root| weights.get(root).copied().unwrap_or(0))
+                .fold(0usize, usize::saturating_add);
+            let mut found: Vec<SsaVarId> = Vec::new();
+            if member_cost <= live_cost {
+                // The members and their folds.
+                for &root in &wanted {
+                    for &member in members.get(&root).into_iter().flatten() {
+                        found.push(member);
+                        found.extend_from_slice(self.listing.readers(member));
                     }
                 }
-                // Another phi result copied in the same block is written at
-                // the same point, and its local must hold its own operand on
-                // its edge while this one holds this operand on this one: one
-                // local for both holds whichever copy ran last on every edge,
-                // unless both copy one value.
-                for &(other, other_operand) in copied_in.get(predecessor).into_iter().flatten() {
-                    if other != at && other_operand != operand {
-                        record(other, &mut edges);
+            } else {
+                // The values live there.
+                found.extend(live_out.into_iter().flat_map(LivenessResult::variables));
+                found.extend(
+                    phi_out
+                        .into_iter()
+                        .flat_map(BitSet::iter)
+                        .map(SsaVarId::from_index),
+                );
+                found.extend(
+                    readers
+                        .iter()
+                        .map(|&value| SsaVarId::from_index(value as usize)),
+                );
+                found.extend(live_in.into_iter().flat_map(LivenessResult::variables));
+            }
+            for reader in found {
+                self.count_asked();
+                let Some(mark) = filed.get_mut(reader.index()) else {
+                    continue;
+                };
+                if *mark == block {
+                    continue;
+                }
+                *mark = block;
+                let last = if live_out.is_some_and(|state| state.is_live(reader))
+                    || phi_out.is_some_and(|set| set.contains(reader.index()))
+                {
+                    Some(usize::MAX)
+                } else {
+                    self.defuse.last_read_in_block(reader, block)
+                };
+                let into = last.is_none() && live_in.is_some_and(|state| state.is_live(reader));
+                if last.is_none() && !into {
+                    continue;
+                }
+                let born = self
+                    .defuse
+                    .def_site(reader)
+                    .filter(|site| site.block() == block)
+                    .and_then(|site| site.index());
+                for root in roots_of(reader) {
+                    if !is_wanted(root) {
+                        continue;
+                    }
+                    let candidates = asked.entry(root).or_default();
+                    match (last, born) {
+                        (None, _) => candidates.into.push(reader),
+                        (Some(last), None) => candidates.top.push((reader, last)),
+                        (Some(last), Some(born)) => candidates.born.push((born, reader, last)),
+                    }
+                    if last.is_some_and(|last| last >= copies_at) {
+                        candidates.late.push(reader);
+                    }
+                }
+            }
+            for &(other, operand) in copied_in.get(block).into_iter().flatten() {
+                self.count_asked();
+                for root in roots_of(other) {
+                    if is_wanted(root) {
+                        asked.entry(root).or_default().copied.push((other, operand));
+                    }
+                }
+            }
+            let mut empty = Candidates::default();
+            let mut written = 0usize;
+            while let Some(first) = held.get(written) {
+                let root = component.get(first.value()).copied();
+                let end = held
+                    .get(written..)
+                    .map_or(0, |rest| {
+                        rest.partition_point(|write| component.get(write.value()).copied() == root)
+                    })
+                    .saturating_add(written);
+                let writes_of = held.get(written..end).unwrap_or_default();
+                written = end;
+                let Some(root) = root else {
+                    continue;
+                };
+                let candidates = asked.get_mut(&root).unwrap_or(&mut empty);
+                // Filed as they were found; swept in the order they are
+                // defined.
+                candidates.born.sort_unstable();
+                let candidates = &*candidates;
+                // What is live at the instruction being written, as the
+                // writes go down the block: the values from above, and each
+                // defined in the block once its definition is passed, each
+                // until its last read is.
+                let mut live: Vec<(SsaVarId, usize)> = candidates.top.clone();
+                let mut born = candidates.born.iter().peekable();
+                for write in writes_of {
+                    let value = write.value();
+                    let at = SsaVarId::from_index(value);
+                    let Ok(at_index) = u32::try_from(value) else {
+                        continue;
+                    };
+                    let record = |reader: SsaVarId, edges: &mut Vec<(u32, u32)>| {
+                        let Ok(reader_index) = u32::try_from(reader.index()) else {
+                            return;
+                        };
+                        let stood = stands_for
+                            .get(reader.index())
+                            .map_or(&[][..], |values| values.as_slice());
+                        for &who in once(&reader_index).chain(stood) {
+                            if who != at_index && component.get(who as usize) == Some(&root) {
+                                edges.push((who.min(at_index), who.max(at_index)));
+                            }
+                        }
+                    };
+                    stamp = stamp.wrapping_add(1);
+                    let asks: SmallVec<[SsaVarId; 8]> = match *write {
+                        Write::Definition { at_top: true, .. } => candidates
+                            .top
+                            .iter()
+                            .map(|&(reader, _)| reader)
+                            .chain(candidates.into.iter().copied())
+                            .collect(),
+                        Write::Definition { .. } => {
+                            let position = self
+                                .defuse
+                                .def_site(at)
+                                .and_then(|site| site.index())
+                                .unwrap_or(0);
+                            while let Some(&&(defined, reader, last)) = born.peek() {
+                                if defined > position {
+                                    break;
+                                }
+                                live.push((reader, last));
+                                born.next();
+                            }
+                            live.retain(|&(_, last)| last > position);
+                            live.iter().map(|&(reader, _)| reader).collect()
+                        }
+                        Write::Copy { .. } => candidates.late.iter().copied().collect(),
+                    };
+                    for reader in asks {
+                        self.count_asked();
+                        if let Some(mark) = seen.get_mut(reader.index()) {
+                            if *mark == stamp {
+                                continue;
+                            }
+                            *mark = stamp;
+                        }
+                        let still_read = match *write {
+                            Write::Definition { .. } => self.live_at_definition(reader, at),
+                            Write::Copy { operand, .. } => {
+                                reader != operand && self.read_after_copies(reader, block)
+                            }
+                        };
+                        if still_read {
+                            record(reader, &mut edges);
+                        }
+                    }
+                    if let Write::Copy { operand, .. } = *write {
+                        // Another phi result copied in the same block is
+                        // written at the same point, and its local must hold
+                        // its own operand on its edge while this one holds
+                        // this operand on this one: one local for both holds
+                        // whichever copy ran last on every edge, unless both
+                        // copy one value.
+                        for &(other, other_operand) in &candidates.copied {
+                            self.count_asked();
+                            if other != at && other_operand != operand {
+                                record(other, &mut edges);
+                            }
+                        }
                     }
                 }
             }
@@ -620,39 +958,13 @@ impl<'a, T: Target> Interference<'a, T> {
         }
     }
 
-    /// The values that can be still to be read where a local is written in
-    /// `block`: those live out of it, read by a successor's phi on its
-    /// outgoing edge or read in it, and for a write at its top those live
-    /// into it.
-    fn candidates<'r>(
-        &'r self,
-        block: usize,
-        at_top: bool,
-        read_in: &'r [Vec<u32>],
-    ) -> impl Iterator<Item = SsaVarId> + 'r {
-        let out = self
-            .live
-            .out_state(block)
-            .into_iter()
-            .flat_map(LivenessResult::variables);
-        let phi_out = self
-            .analysis
-            .phi_out_set(block)
-            .into_iter()
-            .flat_map(BitSet::iter)
-            .map(SsaVarId::from_index);
-        let into = self
-            .live
-            .in_state(block)
-            .filter(|_| at_top)
-            .into_iter()
-            .flat_map(LivenessResult::variables);
-        let read = read_in
-            .get(block)
-            .into_iter()
-            .flatten()
-            .map(|value| SsaVarId::from_index(*value as usize));
-        out.chain(phi_out).chain(into).chain(read)
+    /// Counts one candidate asked about, for the tests: the work deciding
+    /// the interference does, which the machine's load does not change.
+    fn count_asked(&mut self) {
+        #[cfg(test)]
+        {
+            self.asked = self.asked.saturating_add(1);
+        }
     }
 
     /// Returns whether `a` and `b` may not be one variable.
@@ -736,18 +1048,6 @@ impl<'a, T: Target> Interference<'a, T> {
         // A phi operand is recorded at the *join*, because that is where the
         // operand syntactically sits, but it is read on the incoming edge - so
         // only instruction uses count as reads inside the block.
-        let read_after = |after: Option<usize>| {
-            self.defuse.uses_of(who).is_some_and(|uses| {
-                uses.iter().any(|site| {
-                    site.block() == block
-                        && !site.is_phi_operand()
-                        && match after {
-                            Some(position) => site.index() > position,
-                            None => true,
-                        }
-                })
-            })
-        };
         match def.index() {
             // Defined at the top of the block: live there when it enters live
             // or anything in the block reads it.
@@ -755,9 +1055,12 @@ impl<'a, T: Target> Interference<'a, T> {
                 self.live
                     .in_state(block)
                     .is_some_and(|state| state.is_live(who))
-                    || read_after(None)
+                    || self.defuse.last_read_in_block(who, block).is_some()
             }
-            Some(position) => read_after(Some(position)),
+            Some(position) => self
+                .defuse
+                .last_read_in_block(who, block)
+                .is_some_and(|last| last > position),
         }
     }
 
@@ -767,21 +1070,101 @@ impl<'a, T: Target> Interference<'a, T> {
     ///
     /// A folded computation that reads `who` stands in for it, as it does for
     /// the pairwise test. An instruction that defines `who` is not one it
-    /// outlives: a call's result is what the call leaves.
-    fn outlives_a_memory_write(&self, who: SsaVarId) -> bool {
+    /// outlives: a call's result is what the call leaves. Decided for every
+    /// value the first time one is asked ([`Self::outlasting`]).
+    fn outlives_a_memory_write(&mut self, who: SsaVarId) -> bool {
+        if self.outlasting.is_none() {
+            self.outlasting = Some(self.find_outlasting());
+        }
+        let outlasting = self.outlasting.as_deref().unwrap_or_default();
         once(who)
             .chain(self.listing.readers(who).iter().copied())
-            .any(|reader| {
-                self.listing
-                    .memory_writes
-                    .iter()
-                    .any(|&(block, index)| self.live_after(reader, block, index))
-            })
+            .any(|reader| outlasting.get(reader.index()).copied().unwrap_or(false))
+    }
+
+    /// Finds, for each value, whether it is live just after some instruction
+    /// that may write memory: defined before it, and read after it in its
+    /// block or live out of the block.
+    ///
+    /// Each block's writes are asked once of what is live out of it, and each
+    /// value's reads once of the writes before them in their block, where
+    /// each value asking every write is the product of the two.
+    fn find_outlasting(&mut self) -> Vec<bool> {
+        let (listing, live, analysis, defuse) =
+            (self.listing, self.live, self.analysis, self.defuse);
+        let writes = listing.memory_writes.as_slice();
+        let mut outlasting = vec![false; self.universal.len()];
+        // Live past a block that writes, it outlasts the block's last write
+        // unless it is defined there at or after it.
+        let mut first = 0usize;
+        while let Some(&(block, _)) = writes.get(first) {
+            let end = writes
+                .get(first..)
+                .map_or(0, |rest| rest.partition_point(|&(at, _)| at == block))
+                .saturating_add(first);
+            let last = writes
+                .get(end.saturating_sub(1))
+                .map_or(0, |&(_, index)| index);
+            let past = live
+                .out_state(block)
+                .into_iter()
+                .flat_map(LivenessResult::variables)
+                .chain(
+                    analysis
+                        .phi_out_set(block)
+                        .into_iter()
+                        .flat_map(BitSet::iter)
+                        .map(SsaVarId::from_index),
+                );
+            for who in past {
+                self.count_asked();
+                let born_late = defuse.def_site(who).is_some_and(|site| {
+                    site.block() == block && site.index().is_some_and(|defined| defined >= last)
+                });
+                if !born_late && let Some(flag) = outlasting.get_mut(who.index()) {
+                    *flag = true;
+                }
+            }
+            first = end;
+        }
+        // Read in a block after a write there that follows its definition.
+        for (value, flag) in outlasting.iter_mut().enumerate() {
+            if *flag {
+                continue;
+            }
+            let who = SsaVarId::from_index(value);
+            let defined = defuse.def_site(who);
+            for site in defuse
+                .uses_of(who)
+                .unwrap_or_default()
+                .iter()
+                .filter(|site| !site.is_phi_operand())
+            {
+                self.count_asked();
+                let block = site.block();
+                // The first write the read could follow: past the definition
+                // when the value is defined in the block.
+                let from = defined
+                    .filter(|def| def.block() == block)
+                    .and_then(|def| def.index())
+                    .map_or(0, |index| index.saturating_add(1));
+                let at = writes.partition_point(|&write| write < (block, from));
+                if writes.get(at).is_some_and(|&(write_block, index)| {
+                    write_block == block && index < site.index()
+                }) {
+                    *flag = true;
+                    break;
+                }
+            }
+        }
+        outlasting
     }
 
     /// Returns whether `who` is live just after instruction `index` of
     /// `block`: defined before it, and read after it in the block or live out
-    /// of the block.
+    /// of the block. The question [`Self::find_outlasting`] answers for every
+    /// value at once, asked of one value and one instruction, for the tests.
+    #[cfg(test)]
     fn live_after(&self, who: SsaVarId, block: usize, index: usize) -> bool {
         let born_there_or_later = self.defuse.def_site(who).is_some_and(|site| {
             site.block() == block && site.index().is_some_and(|defined| defined >= index)
@@ -796,11 +1179,10 @@ impl<'a, T: Target> Interference<'a, T> {
                 .analysis
                 .phi_out_set(block)
                 .is_some_and(|phi_uses| phi_uses.contains(who.index()))
-            || self.defuse.uses_of(who).is_some_and(|uses| {
-                uses.iter().any(|site| {
-                    site.block() == block && !site.is_phi_operand() && site.index() > index
-                })
-            })
+            || self
+                .defuse
+                .last_read_in_block(who, block)
+                .is_some_and(|last| last > index)
     }
 
     /// Returns whether `who` is still read after the copies placed in
@@ -817,13 +1199,9 @@ impl<'a, T: Target> Interference<'a, T> {
                 .copied()
                 .flatten()
                 .is_some_and(|terminator| {
-                    self.defuse.uses_of(who).is_some_and(|uses| {
-                        uses.iter().any(|site| {
-                            site.block() == predecessor
-                                && !site.is_phi_operand()
-                                && site.index() >= terminator
-                        })
-                    })
+                    self.defuse
+                        .last_read_in_block(who, predecessor)
+                        .is_some_and(|last| last >= terminator)
                 })
     }
 
@@ -863,6 +1241,39 @@ impl<'a, T: Target> Interference<'a, T> {
         }
         staged
     }
+}
+
+/// The values each phi a throw reaches must share with its result, for
+/// [`Gathering::must_share`]: the phi's result and every value an exceptional
+/// operand names ([`PhiOperand::exceptional`](crate::ir::PhiOperand::exceptional)),
+/// one set per such phi, as value indices.
+///
+/// No copy runs on an exceptional edge: a throw leaves the protected block
+/// wherever it happens, holding whatever the merged storage holds there, so
+/// the handler reads the place the protected code wrote, and a copy placed at
+/// the block's end would run on the normal path alone. A constant among them
+/// is written into that place where it is defined.
+#[must_use]
+pub fn exceptional_shares<T: Target>(ssa: &SsaFunction<T>) -> Vec<Vec<usize>> {
+    ssa.blocks()
+        .iter()
+        .flat_map(|block| block.phi_nodes())
+        .filter_map(|phi| {
+            let mut set: Vec<usize> = phi
+                .operands()
+                .iter()
+                .filter(|operand| operand.is_exceptional())
+                .map(|operand| operand.value().index())
+                .collect();
+            if set.is_empty() {
+                return None;
+            }
+            set.push(phi.result().index());
+            set.sort_unstable();
+            set.dedup();
+            (set.len() > 1).then_some(set)
+        })
+        .collect()
 }
 
 /// One gathering of values into webs: what is offered, and where it is read.
@@ -960,6 +1371,16 @@ pub struct Gathered {
     /// group, or conflicting physical groups withhold the name. Sharing an
     /// abstract local does not authorize writes to addressable storage.
     pub detached: Vec<bool>,
+    /// Why liveness gave no answer, where it did not: the webs were then
+    /// gathered as though every value were live everywhere, which shares
+    /// what the host requires and nothing more.
+    pub unfinished: Option<Unfinished>,
+    /// The neighbours the gathering's joins looked at, for the tests.
+    #[cfg(test)]
+    looked_at: usize,
+    /// The candidates deciding the interference asked about, for the tests.
+    #[cfg(test)]
+    asked: usize,
 }
 
 impl Gathered {
@@ -1037,6 +1458,9 @@ impl Gathering<'_> {
     ///
     /// * `ssa` - The function whose values are gathered.
     /// * `defuse` - Its definitions and uses.
+    /// * `context` - The host's context the liveness solve runs in: its
+    ///   budget bounds it and its interrupt stops it
+    ///   ([`Gathered::unfinished`]).
     /// * `joins_phi` - Given a phi result's index, an operand and the operand's
     ///   index, whether the operand is offered to the result's web.
     #[must_use]
@@ -1044,6 +1468,7 @@ impl Gathering<'_> {
         &self,
         ssa: &SsaFunction<T>,
         defuse: &DefUseIndex<T>,
+        context: &AnalysisContext<'_>,
         joins_phi: impl Fn(usize, SsaVarId, usize) -> bool,
     ) -> Gathered {
         let count = ssa.variable_count();
@@ -1068,6 +1493,11 @@ impl Gathering<'_> {
                 representative: (0..count).collect(),
                 staged: vec![false; count],
                 detached: vec![false; count],
+                unfinished: None,
+                #[cfg(test)]
+                looked_at: 0,
+                #[cfg(test)]
+                asked: 0,
             };
         }
 
@@ -1082,7 +1512,20 @@ impl Gathering<'_> {
         // the values a join must see, so `phi_out_set` is consulted alongside
         // them; see `Interference::live_at_definition`.
         let analysis = LiveVariables::new(ssa);
-        let live = DataFlowSolver::new(LiveVariables::new(ssa)).solve(ssa, &graph);
+        // A liveness that gives no answer is every value live everywhere: every
+        // pair interferes, and only what the host requires shares.
+        let (live, unfinished) =
+            match DataFlowSolver::new(LiveVariables::new(ssa)).solve(ssa, &graph, context) {
+                Ok(live) => (live, None),
+                Err(unfinished) => {
+                    let all = LivenessResult::all(count);
+                    let blocks = ssa.block_count();
+                    (
+                        AnalysisResults::new(vec![all.clone(); blocks], vec![all; blocks]),
+                        Some(unfinished),
+                    )
+                }
+            };
         let listing = Listing::of(ssa, defuse, self.rowless);
         // What could come to share a web: values a must-share set, an offered
         // phi operand or a storage group links, directly or through others.
@@ -1234,6 +1677,11 @@ impl Gathering<'_> {
             representative,
             staged,
             detached,
+            unfinished,
+            #[cfg(test)]
+            looked_at: webs.looked_at,
+            #[cfg(test)]
+            asked: interference.asked,
         }
     }
 
@@ -1348,8 +1796,14 @@ pub fn first_fit_partition<K: Copy + PartialEq>(
 mod tests {
     use super::*;
     use crate::{
-        ir::{SsaDefSpec, SsaFunctionBuilder, SsaOp},
-        testing::{self, MockTarget, MockType},
+        ir::{
+            SsaDefSpec, SsaFunctionBuilder, SsaOp,
+            block::SsaBlock,
+            instruction::SsaInstruction,
+            value::ConstValue,
+            variable::{DefSite, VariableOrigin},
+        },
+        testing::{self, MACHINE, MockTarget, MockType},
     };
 
     /// A folded value is rendered at every use it has, and a use folded in
@@ -1430,7 +1884,9 @@ mod tests {
         let ssa = testing::loop_counter_fixture();
         let graph = SsaCfg::from_ssa(&ssa);
         let analysis = LiveVariables::new(&ssa);
-        let live = DataFlowSolver::new(LiveVariables::new(&ssa)).solve(&ssa, &graph);
+        let live = DataFlowSolver::new(LiveVariables::new(&ssa))
+            .solve(&ssa, &graph, &AnalysisContext::new(MACHINE))
+            .expect("converges");
         let defuse = DefUseIndex::build_with_ops(&ssa);
 
         let (counter, back_edge) = ssa
@@ -1525,7 +1981,9 @@ mod tests {
             let (ssa, p, r) = fixture(exit_takes_next);
             let graph = SsaCfg::from_ssa(&ssa);
             let analysis = LiveVariables::new(&ssa);
-            let live = DataFlowSolver::new(LiveVariables::new(&ssa)).solve(&ssa, &graph);
+            let live = DataFlowSolver::new(LiveVariables::new(&ssa))
+                .solve(&ssa, &graph, &AnalysisContext::new(MACHINE))
+                .expect("converges");
             let defuse = DefUseIndex::build_with_ops(&ssa);
             assert_eq!(
                 Interference::new(
@@ -1636,7 +2094,9 @@ mod tests {
                 must_share: &[],
                 anchored: &[],
             }
-            .run(&ssa, &defuse, |_, _, _| true);
+            .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+                true
+            });
             let web = |value: SsaVarId| {
                 ssa.var_index(value)
                     .and_then(|index| gathered.representative.get(index).copied())
@@ -1698,7 +2158,9 @@ mod tests {
                 must_share: &[],
                 anchored: if anchoring { &anchored } else { &[] },
             }
-            .run(&ssa, &defuse, |_, _, _| true);
+            .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+                true
+            });
             let web = |value: SsaVarId| {
                 gathered
                     .representative
@@ -1719,13 +2181,13 @@ mod tests {
         }
     }
 
-    /// **A register's thousands of values gather in time linear in what
+    /// **A register's thousands of values gather in work linear in what
     /// interferes.** Every value of a chain of 3,000 diamonds offered as one
     /// storage group, the shape of a register reused across a large function:
     /// each value joins the first web it interferes with nothing in, which
     /// holds nearly every value before it, so asking pair by pair is quadratic
-    /// in the group (tens of millions of probes here, minutes), and asking the
-    /// smaller web's neighbours is not. The webs are the ones liveness says:
+    /// in the group (tens of millions of probes here), and asking the smaller
+    /// web's neighbours is not: the neighbours the joins look at are counted. The webs are the ones liveness says:
     /// each diamond's arms join its phi, and no two values live at once share
     /// one.
     #[test]
@@ -1733,7 +2195,6 @@ mod tests {
         let ssa = testing::diamond_chain_fixture(3_000);
         let defuse = DefUseIndex::build_with_ops(&ssa);
         let values: Vec<usize> = (0..ssa.variable_count()).collect();
-        let started = std::time::Instant::now();
         let gathered = Gathering {
             rowless: &[],
             groups: vec![Group {
@@ -1744,12 +2205,16 @@ mod tests {
             must_share: &[],
             anchored: &[],
         }
-        .run(&ssa, &defuse, |_, _, _| true);
-        let elapsed = started.elapsed();
+        .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+            true
+        });
+        // Each value is on the smaller side of a merge at most log2 of the
+        // values times: sixteen covers the 18,000 values here.
+        let count = ssa.variable_count();
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "{elapsed:?} for {} values",
-            ssa.variable_count()
+            gathered.looked_at <= count.saturating_mul(16),
+            "{} neighbours looked at for {count} values",
+            gathered.looked_at
         );
         for block in ssa.blocks() {
             for phi in block.phi_nodes() {
@@ -1799,7 +2264,9 @@ mod tests {
             anchored: &[],
         };
 
-        let apart = gathering.run(&ssa, &defuse, |_, _, _| true);
+        let apart = gathering.run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+            true
+        });
         assert_ne!(
             apart.representative(counter.index()),
             apart.representative(back_edge.index()),
@@ -1812,10 +2279,74 @@ mod tests {
             anchored: &[],
             ..gathering
         }
-        .run(&ssa, &defuse, |_, _, _| true);
+        .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+            true
+        });
         assert_eq!(
             forced.representative(counter.index()),
             forced.representative(back_edge.index())
+        );
+    }
+
+    /// A phi a throw reaches shares its result with each value the throw
+    /// hands it, and only those: ordinary operands are copied at their
+    /// edge's end, and a throw handing the phi its own result adds nothing.
+    /// Handed to the gathering, the set is one web though its values
+    /// interfere.
+    #[test]
+    fn a_throw_hands_its_value_to_the_phi_it_reaches() {
+        let mut ssa = testing::loop_counter_fixture();
+        assert!(
+            exceptional_shares(&ssa).is_empty(),
+            "control: ordinary operands share nothing"
+        );
+        let (counter, next) = ssa
+            .blocks()
+            .iter()
+            .find_map(|block| {
+                let phi = block.phi_nodes().first()?;
+                let operand = phi
+                    .operands()
+                    .iter()
+                    .find(|operand| operand.predecessor() == block.id())?;
+                Some((phi.result(), operand.value()))
+            })
+            .expect("the fixture carries a self-referencing phi");
+        let phi = ssa
+            .block_mut(1)
+            .and_then(|block| block.phi_nodes_mut().first_mut())
+            .expect("the loop header's phi");
+        assert!(phi.add_exceptional_operand(1, counter));
+        assert_eq!(
+            exceptional_shares(&ssa),
+            Vec::<Vec<usize>>::new(),
+            "a throw handing the phi its own result shares nothing more"
+        );
+        let phi = ssa
+            .block_mut(1)
+            .and_then(|block| block.phi_nodes_mut().first_mut())
+            .expect("the loop header's phi");
+        assert!(phi.add_exceptional_operand(1, next));
+        let mut expected = vec![counter.index(), next.index()];
+        expected.sort_unstable();
+        let shares = exceptional_shares(&ssa);
+        assert_eq!(shares, vec![expected]);
+
+        let defuse = DefUseIndex::build_with_ops(&ssa);
+        let gathered = Gathering {
+            rowless: &[],
+            groups: Vec::new(),
+            conflicts: None,
+            must_share: &shares,
+            anchored: &[],
+        }
+        .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+            true
+        });
+        assert_eq!(
+            gathered.representative(counter.index()),
+            gathered.representative(next.index()),
+            "the handed value and the phi are one web"
         );
     }
 
@@ -1838,7 +2369,9 @@ mod tests {
         let ssa = testing::loop_counter_fixture();
         let graph = SsaCfg::from_ssa(&ssa);
         let analysis = LiveVariables::new(&ssa);
-        let live = DataFlowSolver::new(LiveVariables::new(&ssa)).solve(&ssa, &graph);
+        let live = DataFlowSolver::new(LiveVariables::new(&ssa))
+            .solve(&ssa, &graph, &AnalysisContext::new(MACHINE))
+            .expect("converges");
         let defuse = DefUseIndex::build_with_ops(&ssa);
 
         // B0's only definition: the phi's entry operand.
@@ -1907,7 +2440,9 @@ mod tests {
             must_share: &[],
             anchored: &[],
         }
-        .run(&ssa, &defuse, |_, _, _| true);
+        .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+            true
+        });
         assert_eq!(
             gathered.representative(left),
             gathered.representative(right)
@@ -1943,7 +2478,9 @@ mod tests {
             must_share: &[],
             anchored: &[],
         }
-        .run(&ssa, &defuse, |_, _, _| true);
+        .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+            true
+        });
         for value in values {
             assert_eq!(
                 gathered.representative(value),
@@ -1988,7 +2525,9 @@ mod tests {
                     must_share: &[],
                     anchored: &[],
                 }
-                .run(&ssa, &defuse, |_, _, _| true);
+                .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+                    true
+                });
                 for value in [left, right, result] {
                     assert!(
                         gathered.is_detached(value),
@@ -2031,12 +2570,610 @@ mod tests {
             must_share: &[],
             anchored: &[],
         }
-        .run(&ssa, &defuse, |_, _, _| true);
+        .run(&ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| {
+            true
+        });
         assert_eq!(
             gathered.representative(value.index()),
             gathered.representative(result.index())
         );
         assert!(gathered.is_detached(value.index()));
         assert!(gathered.is_detached(result.index()));
+    }
+
+    /// A loop whose header merges `phis` values, each its own local: the
+    /// entry seeds them, the latch reads every one and defines its next value,
+    /// so each phi result is live beside its latch value across the loop.
+    fn header_of(phis: usize) -> SsaFunction<MockTarget> {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, phis);
+        builder.ensure_block(3);
+        let local =
+            |at: usize| SsaDefSpec::local(u16::try_from(at).expect("a local"), MockType::I32);
+        let seeds = builder
+            .in_block(0, |block| {
+                let seeds = (0..phis)
+                    .map(|at| block.const_i32(local(at), 0))
+                    .collect::<Result<Vec<_>, _>>()?;
+                block.jump(1)?;
+                Ok(seeds)
+            })
+            .expect("the entry builds");
+        let results = builder
+            .in_block(1, |block| {
+                let results = (0..phis)
+                    .map(|at| block.empty_phi(local(at)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let limit = block.const_i32(SsaDefSpec::tmp(MockType::I32), 9)?;
+                let first = *results.first().expect("a phi");
+                let keep = block.clt(SsaDefSpec::tmp(MockType::I32), first, limit, false)?;
+                block.branch(keep, 2, 3)?;
+                Ok(results)
+            })
+            .expect("the header builds");
+        let nexts = builder
+            .in_block(2, |block| {
+                let one = block.const_i32(SsaDefSpec::tmp(MockType::I32), 1)?;
+                let nexts = results
+                    .iter()
+                    .enumerate()
+                    .map(|(at, &result)| block.add(local(at), result, one))
+                    .collect::<Result<Vec<_>, _>>()?;
+                block.jump(1)?;
+                Ok(nexts)
+            })
+            .expect("the latch builds");
+        for ((&result, &seed), &next) in results.iter().zip(&seeds).zip(&nexts) {
+            builder
+                .add_phi_operand(1, result, 0, seed)
+                .expect("the seed");
+            builder
+                .add_phi_operand(1, result, 2, next)
+                .expect("the next value");
+        }
+        builder
+            .in_block(3, |block| block.ret(results.first().copied()))
+            .expect("the exit builds");
+        builder.finish().expect("the function builds")
+    }
+
+    /// Gathers `ssa` offering `groups`, every phi operand joining its result.
+    fn gather(ssa: &SsaFunction<MockTarget>, groups: Vec<Group>) -> Gathered {
+        let defuse = DefUseIndex::build_with_ops(ssa);
+        Gathering {
+            rowless: &[],
+            groups,
+            conflicts: None,
+            must_share: &[],
+            anchored: &[],
+        }
+        .run(ssa, &defuse, &AnalysisContext::new(MACHINE), |_, _, _| true)
+    }
+
+    /// **A loop header's phis each ask only the values they could share a
+    /// local with.** A header of 1,000 phis, each its own local: the values
+    /// live at each phi's definition and copies are thousands, of which a
+    /// phi could share a web with two, its seed and its next value. Asking
+    /// every live value at every write was quadratic in the phis; the
+    /// candidates asked are counted. Each phi joins its seed and its next
+    /// value, and no two phis share a web.
+    #[test]
+    fn a_loop_headers_phis_ask_only_the_values_they_could_share_with() {
+        let phis = 1_000;
+        let ssa = header_of(phis);
+        let gathered = gather(&ssa, Vec::new());
+        let count = ssa.variable_count();
+        assert!(
+            gathered.asked <= count.saturating_mul(8),
+            "{} candidates asked for {count} values",
+            gathered.asked
+        );
+        let header = ssa.blocks().get(1).expect("the header");
+        let mut webs = Vec::new();
+        for phi in header.phi_nodes() {
+            let web = gathered.representative(phi.result().index());
+            for operand in phi.operands() {
+                assert_eq!(
+                    gathered.representative(operand.value().index()),
+                    web,
+                    "{} joins {}",
+                    operand.value(),
+                    phi.result()
+                );
+            }
+            webs.push(web);
+        }
+        webs.sort_unstable();
+        webs.dedup();
+        assert_eq!(webs.len(), phis, "no two phis share a web");
+    }
+
+    /// `values` reloads of one slot kept in memory, each stored back through
+    /// the pointer before the next: every reload is offered to the slot.
+    fn reloads_of(values: usize) -> (SsaFunction<MockTarget>, Vec<usize>) {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+        let loads = builder
+            .in_block(0, |block| {
+                let pointer = block.load_arg(SsaDefSpec::argument(0, MockType::Ptr), 0)?;
+                let mut loads = Vec::new();
+                for _ in 0..values {
+                    let load = block.load_indirect(
+                        SsaDefSpec::tmp(MockType::I32),
+                        pointer,
+                        MockType::I32,
+                    )?;
+                    block.store_indirect(pointer, load, MockType::I32)?;
+                    loads.push(load);
+                }
+                let first = *loads.first().expect("a load");
+                let last = *loads.last().expect("a load");
+                let total = block.add(SsaDefSpec::tmp(MockType::I32), first, last)?;
+                block.ret(Some(total))?;
+                Ok(loads)
+            })
+            .expect("the block builds");
+        let ssa = builder.finish().expect("the function builds");
+        let loads = loads
+            .iter()
+            .map(|load| ssa.var_index(*load).expect("a value"))
+            .collect();
+        (ssa, loads)
+    }
+
+    /// **Which reloads of a slot outlive a memory write is decided once, not
+    /// asked of every write.** 1,000 reloads of one slot kept in memory, each
+    /// stored back: asking every store of every reload was quadratic in
+    /// them; the candidates asked are counted. The first and the last reload
+    /// are read after a later store, so they are not the slot there, and are
+    /// detached; every other reload is read only by its own store.
+    #[test]
+    fn a_slots_reloads_are_detached_where_read_after_a_later_write() {
+        let (ssa, values) = reloads_of(1_000);
+        let gathered = gather(
+            &ssa,
+            vec![Group {
+                values: values.clone(),
+                in_memory: true,
+            }],
+        );
+        let count = ssa.variable_count();
+        assert!(
+            gathered.asked <= count.saturating_mul(8),
+            "{} candidates asked for {count} values",
+            gathered.asked
+        );
+        let last = values.len().saturating_sub(1);
+        for (at, &value) in values.iter().enumerate() {
+            assert_eq!(
+                gathered.is_detached(value),
+                at == 0 || at == last,
+                "reload {at}"
+            );
+        }
+    }
+
+    /// Values read on both sides of stores in two blocks: `a` and `b` are
+    /// loaded and `a` stored in the first, `b` stored in the second, and
+    /// their sum read after.
+    fn stores_across_blocks() -> SsaFunction<MockTarget> {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+        builder.ensure_block(1);
+        let (pointer, a, b) = builder
+            .in_block(0, |block| {
+                let pointer = block.load_arg(SsaDefSpec::argument(0, MockType::Ptr), 0)?;
+                let a =
+                    block.load_indirect(SsaDefSpec::tmp(MockType::I32), pointer, MockType::I32)?;
+                let b =
+                    block.load_indirect(SsaDefSpec::tmp(MockType::I32), pointer, MockType::I32)?;
+                block.store_indirect(pointer, a, MockType::I32)?;
+                block.jump(1)?;
+                Ok((pointer, a, b))
+            })
+            .expect("the first block builds");
+        builder
+            .in_block(1, |block| {
+                block.store_indirect(pointer, b, MockType::I32)?;
+                let sum = block.add(SsaDefSpec::tmp(MockType::I32), a, b)?;
+                let after =
+                    block.load_indirect(SsaDefSpec::tmp(MockType::I32), pointer, MockType::I32)?;
+                let total = block.add(SsaDefSpec::tmp(MockType::I32), sum, after)?;
+                block.ret(Some(total))
+            })
+            .expect("the second block builds");
+        builder.finish().expect("the function builds")
+    }
+
+    /// **Whether a value outlives a memory write, decided for every value at
+    /// once, is what asking each write of it answers.** Over reloads of one
+    /// slot and over values live across stores in two blocks, every value's
+    /// answer agrees with [`Interference::live_after`] asked of every write.
+    #[test]
+    fn outliving_a_memory_write_agrees_with_asking_each_write() {
+        for ssa in [reloads_of(12).0, stores_across_blocks()] {
+            let graph = SsaCfg::from_ssa(&ssa);
+            let analysis = LiveVariables::new(&ssa);
+            let live = DataFlowSolver::new(LiveVariables::new(&ssa))
+                .solve(&ssa, &graph, &AnalysisContext::new(MACHINE))
+                .expect("converges");
+            let defuse = DefUseIndex::build_with_ops(&ssa);
+            let listing = Listing::of(&ssa, &defuse, &[]);
+            let component = vec![0; ssa.variable_count()];
+            let mut interference =
+                Interference::new(&analysis, &live, &defuse, &listing, None, &component);
+            let mut outlasting = 0usize;
+            for index in 0..ssa.variable_count() {
+                let who = SsaVarId::from_index(index);
+                let asked = listing
+                    .memory_writes
+                    .iter()
+                    .any(|&(block, at)| interference.live_after(who, block, at));
+                assert_eq!(interference.outlives_a_memory_write(who), asked, "{who}");
+                outlasting = outlasting.saturating_add(usize::from(asked));
+            }
+            assert!(outlasting > 0, "some value outlives a write");
+        }
+    }
+
+    /// One register holding `late`, numbered first but defined third,
+    /// `early`, defined first and read last, and `dead`, defined between them
+    /// and never read: the function, the register's values in the order
+    /// `early`, `dead`, `late`, and those three values.
+    fn numbered_out_of_order() -> (SsaFunction<MockTarget>, Vec<usize>, [SsaVarId; 3]) {
+        let mut ssa = SsaFunction::<MockTarget>::new(0, 4);
+        let local = |ssa: &mut SsaFunction<MockTarget>, index: u16, at: usize| {
+            ssa.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, at),
+                MockType::I32,
+            )
+        };
+        let late = local(&mut ssa, 0, 2);
+        let early = local(&mut ssa, 1, 0);
+        let dead = local(&mut ssa, 2, 1);
+        let sum = local(&mut ssa, 3, 3);
+        let mut block = SsaBlock::new(0);
+        for (dest, value) in [(early, 1), (dead, 2), (late, 3)] {
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                dest,
+                value: ConstValue::I32(value),
+            }));
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Add {
+            dest: sum,
+            left: early,
+            right: late,
+            flags: None,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(sum))));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        let index = |value: SsaVarId| ssa.var_index(value).expect("a value of the function");
+        let group = [early, dead, late].into_iter().map(index).collect();
+        (ssa, group, [early, dead, late])
+    }
+
+    /// The interference by its definition, for the tests: at every write of
+    /// a shared value's local, every value live out of the block, read by a
+    /// successor's phi on its edge, read in it or, for a write at its top,
+    /// live into it, is asked whether it is still to be read there.
+    fn edges_by_every_candidate(
+        interference: &Interference<'_, MockTarget>,
+        component: &[usize],
+    ) -> Vec<(u32, u32)> {
+        let count = component.len();
+        // How many values each component holds: one alone is never asked.
+        let mut sizes: FxHashMap<usize, usize> = FxHashMap::default();
+        for &root in component {
+            let size = sizes.entry(root).or_insert(0usize);
+            *size = size.saturating_add(1);
+        }
+        let shared = |value: usize| {
+            component
+                .get(value)
+                .is_some_and(|root| sizes.get(root).copied().unwrap_or(0) > 1)
+        };
+        // The values each fold stands in for: `who` is read wherever a fold
+        // that reads it is.
+        let mut stands_for: Vec<SmallVec<[u32; 2]>> = vec![SmallVec::new(); count];
+        for who in 0..count {
+            for reader in interference.listing.readers(SsaVarId::from_index(who)) {
+                if let (Some(slot), Ok(who)) =
+                    (stands_for.get_mut(reader.index()), u32::try_from(who))
+                {
+                    slot.push(who);
+                }
+            }
+        }
+        // Each block's readers: every value an instruction there reads, a phi
+        // operand aside, read on its incoming edge.
+        let blocks = interference.listing.terminators.len();
+        let mut read_in: Vec<Vec<u32>> = vec![Vec::new(); blocks];
+        for value in 0..count {
+            let Ok(index) = u32::try_from(value) else {
+                continue;
+            };
+            for site in interference
+                .defuse
+                .uses_of(SsaVarId::from_index(value))
+                .unwrap_or_default()
+            {
+                if !site.is_phi_operand()
+                    && let Some(readers) = read_in.get_mut(site.block())
+                    && readers.last() != Some(&index)
+                {
+                    readers.push(index);
+                }
+            }
+        }
+        // The copies each block holds, of every successor's phis: they run
+        // together before its terminator, whichever edge it takes.
+        let mut copied_in: Vec<Vec<(SsaVarId, SsaVarId)>> = vec![Vec::new(); blocks];
+        for (&result, copies) in &interference.listing.copies {
+            for &(predecessor, operand) in copies {
+                if let Some(held) = copied_in.get_mut(predecessor) {
+                    held.push((result, operand));
+                }
+            }
+        }
+        let mut seen = vec![usize::MAX; count];
+        let mut stamp = 0usize;
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        for value in 0..count {
+            if !shared(value) {
+                continue;
+            }
+            let at = SsaVarId::from_index(value);
+            let Some(def) = interference.defuse.def_site(at) else {
+                continue;
+            };
+            let Ok(at_index) = u32::try_from(value) else {
+                continue;
+            };
+            // The writes of `at`'s local: its definition, and for a phi
+            // result the copy in each predecessor.
+            let copies = interference
+                .listing
+                .copies
+                .get(&at)
+                .cloned()
+                .unwrap_or_default();
+            let record = |reader: SsaVarId, edges: &mut Vec<(u32, u32)>| {
+                let Ok(reader_index) = u32::try_from(reader.index()) else {
+                    return;
+                };
+                let stood = stands_for
+                    .get(reader.index())
+                    .map_or(&[][..], |values| values.as_slice());
+                for &who in once(&reader_index).chain(stood) {
+                    if who != at_index && component.get(who as usize) == component.get(value) {
+                        edges.push((who.min(at_index), who.max(at_index)));
+                    }
+                }
+            };
+            stamp = stamp.wrapping_add(1);
+            for reader in candidates(interference, def.block(), def.index().is_none(), &read_in) {
+                if let Some(mark) = seen.get_mut(reader.index()) {
+                    if *mark == stamp {
+                        continue;
+                    }
+                    *mark = stamp;
+                }
+                if interference.live_at_definition(reader, at) {
+                    record(reader, &mut edges);
+                }
+            }
+            for &(predecessor, operand) in &copies {
+                stamp = stamp.wrapping_add(1);
+                for reader in candidates(interference, predecessor, false, &read_in) {
+                    if let Some(mark) = seen.get_mut(reader.index()) {
+                        if *mark == stamp {
+                            continue;
+                        }
+                        *mark = stamp;
+                    }
+                    if reader != operand && interference.read_after_copies(reader, predecessor) {
+                        record(reader, &mut edges);
+                    }
+                }
+                // Another phi result copied in the same block is written at
+                // the same point, and its local must hold its own operand on
+                // its edge while this one holds this operand on this one: one
+                // local for both holds whichever copy ran last on every edge,
+                // unless both copy one value.
+                for &(other, other_operand) in copied_in.get(predecessor).into_iter().flatten() {
+                    if other != at && other_operand != operand {
+                        record(other, &mut edges);
+                    }
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
+    /// The values that can be still to be read where a local is written in
+    /// `block`, for [`edges_by_every_candidate`].
+    fn candidates<'r>(
+        interference: &'r Interference<'_, MockTarget>,
+        block: usize,
+        at_top: bool,
+        read_in: &'r [Vec<u32>],
+    ) -> impl Iterator<Item = SsaVarId> + 'r {
+        let out = interference
+            .live
+            .out_state(block)
+            .into_iter()
+            .flat_map(LivenessResult::variables);
+        let phi_out = interference
+            .analysis
+            .phi_out_set(block)
+            .into_iter()
+            .flat_map(BitSet::iter)
+            .map(SsaVarId::from_index);
+        let into = interference
+            .live
+            .in_state(block)
+            .filter(|_| at_top)
+            .into_iter()
+            .flat_map(LivenessResult::variables);
+        let read = read_in
+            .get(block)
+            .into_iter()
+            .flatten()
+            .map(|value| SsaVarId::from_index(*value as usize));
+        out.chain(phi_out).chain(into).chain(read)
+    }
+
+    /// **The candidates each write asks are the ones its definition names.**
+    /// Over a loop header, a loop, values live across stores, a register
+    /// numbered out of the order its values are defined, a slot's reloads, a
+    /// register read at each of its definitions and a chain of diamonds
+    /// offered as one register, the interference the writes decide, filed by
+    /// component and swept down each block, is the one asking every value
+    /// live at every write decides.
+    #[test]
+    fn interference_is_what_asking_every_candidate_decides() {
+        let (numbered, numbered_group, _) = numbered_out_of_order();
+        let every = |ssa: SsaFunction<MockTarget>| {
+            let values: Vec<usize> = (0..ssa.variable_count()).collect();
+            (ssa, values)
+        };
+        let functions = [
+            every(header_of(40)),
+            (testing::loop_counter_fixture(), Vec::new()),
+            every(stores_across_blocks()),
+            (numbered, numbered_group),
+            reloads_of(30),
+            sums_of(30),
+            every(testing::diamond_chain_fixture(30)),
+        ];
+        for (ssa, group) in functions {
+            let graph = SsaCfg::from_ssa(&ssa);
+            let analysis = LiveVariables::new(&ssa);
+            let live = DataFlowSolver::new(LiveVariables::new(&ssa))
+                .solve(&ssa, &graph, &AnalysisContext::new(MACHINE))
+                .expect("converges");
+            let defuse = DefUseIndex::build_with_ops(&ssa);
+            let listing = Listing::of(&ssa, &defuse, &[]);
+            // The components as a gathering links them: each phi with its
+            // operands, and the group's values together.
+            let count = ssa.variable_count();
+            let mut classes = Classes::new(count);
+            for phi in ssa.blocks().iter().flat_map(|block| block.phi_nodes()) {
+                for operand in phi.operands() {
+                    classes.union(phi.result().index(), operand.value().index());
+                }
+            }
+            for pair in group.windows(2) {
+                if let [a, b] = pair {
+                    classes.union(*a, *b);
+                }
+            }
+            let component: Vec<usize> = (0..count).map(|value| classes.find(value)).collect();
+            let interference =
+                Interference::new(&analysis, &live, &defuse, &listing, None, &component);
+            let mut decided: Vec<(u32, u32)> = Vec::new();
+            for (value, list) in interference.neighbours.iter().enumerate() {
+                let value = u32::try_from(value).expect("an index");
+                decided.extend(
+                    list.iter()
+                        .filter(|&&other| value < other)
+                        .map(|&other| (value, other)),
+                );
+            }
+            decided.sort_unstable();
+            let expected = edges_by_every_candidate(&interference, &component);
+            assert!(
+                !expected.is_empty(),
+                "some pair interferes in {} blocks",
+                ssa.block_count()
+            );
+            assert_eq!(decided, expected);
+        }
+    }
+
+    /// **A value written while another is still to be read is kept apart
+    /// from it, whatever order the two were numbered in.** In a register
+    /// numbered out of the order its values are defined
+    /// ([`numbered_out_of_order`]), `dead` is written while `early` is still
+    /// to be read, so the two may not share a local, though `late`, defined
+    /// after `dead`, may.
+    #[test]
+    fn a_write_is_kept_apart_from_what_is_live_whatever_their_numbering() {
+        let (ssa, group, [early, dead, late]) = numbered_out_of_order();
+        let gathered = gather(
+            &ssa,
+            vec![Group {
+                values: group,
+                in_memory: false,
+            }],
+        );
+        let web = |value: SsaVarId| {
+            gathered.representative(ssa.var_index(value).expect("a value of the function"))
+        };
+        assert_ne!(web(early), web(dead), "dead is written while early is live");
+        assert_eq!(web(dead), web(late), "late is defined after dead's write");
+    }
+
+    /// A register that holds `x` and then, one after another, `values` sums
+    /// each of which reads `x`: `x` is asked about at every sum's definition.
+    fn sums_of(values: usize) -> (SsaFunction<MockTarget>, Vec<usize>) {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+        let (x, sums) = builder
+            .in_block(0, |block| {
+                let x = block.load_arg(SsaDefSpec::argument(0, MockType::I32), 0)?;
+                let one = block.const_i32(SsaDefSpec::tmp(MockType::I32), 1)?;
+                let sums = (0..values)
+                    .map(|_| block.add(SsaDefSpec::tmp(MockType::I32), x, one))
+                    .collect::<Result<Vec<_>, _>>()?;
+                block.ret(sums.last().copied())?;
+                Ok((x, sums))
+            })
+            .expect("the block builds");
+        let ssa = builder.finish().expect("the function builds");
+        let group = once(x)
+            .chain(sums)
+            .map(|value| ssa.var_index(value).expect("a value"))
+            .collect();
+        (ssa, group)
+    }
+
+    /// **A value read at every one of a register's definitions is asked
+    /// about each without walking its reads, and offered to each without
+    /// walking its neighbours.** `x` and 1,000 sums each reading it, offered
+    /// as one register: each sum's definition asks whether `x` is read later
+    /// in the block, a search of its reads, and each sum, refused by `x`'s
+    /// web, asks its own one neighbour rather than `x`'s thousand; the
+    /// neighbours looked at are counted. `x` dies
+    /// at the last sum, which reads it as it is written, so the two share a
+    /// web; every sum before is written while `x` is still to be read, and
+    /// those, each dead where it is written, share another.
+    #[test]
+    fn a_register_value_read_by_each_of_its_successors_is_kept_apart() {
+        let (ssa, values) = sums_of(1_000);
+        let gathered = gather(
+            &ssa,
+            vec![Group {
+                values: values.clone(),
+                in_memory: false,
+            }],
+        );
+        let count = ssa.variable_count();
+        assert!(
+            gathered.looked_at <= count.saturating_mul(16),
+            "{} neighbours looked at for {count} values",
+            gathered.looked_at
+        );
+        let (&x, sums) = values.split_first().expect("x and the sums");
+        let (&last, before) = sums.split_last().expect("the sums");
+        assert_eq!(gathered.representative(last), gathered.representative(x));
+        let web = gathered.representative(*before.first().expect("a sum"));
+        assert!(
+            before
+                .iter()
+                .all(|&sum| gathered.representative(sum) == web)
+        );
+        assert_ne!(web, gathered.representative(x));
     }
 }

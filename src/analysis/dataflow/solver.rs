@@ -41,6 +41,8 @@ use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData};
 
 use crate::{
     analysis::{
+        budget::{Budget, Exhaustion, Unfinished},
+        context::AnalysisContext,
         dataflow::{
             framework::{AnalysisResults, DataFlowAnalysis, DataFlowCfg, Direction},
             lattice::MeetSemiLattice,
@@ -152,10 +154,12 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
     ///
     /// Seeds every block with the analysis's initial value, stamps the boundary
     /// value onto the entry (forward) or exit blocks (backward), then drains a
-    /// priority worklist until no block's state changes. There is no iteration
-    /// cap: termination rests on the lattice having finite height, or on
-    /// [`DataFlowAnalysis::widen`] forcing convergence for an unbounded one. A
-    /// function with no blocks short-circuits to empty results, since the state
+    /// priority worklist until no block's state changes. Termination rests on
+    /// the lattice having finite height, or on [`DataFlowAnalysis::widen`]
+    /// forcing convergence for an unbounded one; `context`'s
+    /// [`Budget::DataflowVisits`] bound the visits all the same, so a lattice
+    /// that does neither stops, and its interrupt stops the run. A function
+    /// with no blocks short-circuits to empty results, since the state
     /// vectors would otherwise be indexed by a block that does not exist.
     ///
     /// # Arguments
@@ -163,34 +167,43 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
     /// * `ssa` - The SSA function whose blocks and variables the analysis reads.
     /// * `cfg` - The control flow graph supplying entry, exits, traversal order,
     ///   and the predecessor/successor edges the fixpoint propagates along.
+    /// * `context` - The host's context: its budget bounds the visits and its
+    ///   interrupt stops them.
     ///
     /// # Returns
     ///
     /// Per-block input and output states at the fixpoint.
+    ///
+    /// # Errors
+    ///
+    /// [`Unfinished::Exhausted`] when the visits ran out before the fixpoint,
+    /// [`Unfinished::Interrupted`] when the interrupt stopped them: no state
+    /// is a fixpoint then, and none is returned.
     pub fn solve<C: DataFlowCfg>(
         mut self,
         ssa: &SsaFunction<T>,
         cfg: &C,
-    ) -> AnalysisResults<A::Lattice>
+        context: &AnalysisContext<'_>,
+    ) -> Result<AnalysisResults<A::Lattice>, Unfinished>
     where
         A::Lattice: Clone,
     {
         let num_blocks = ssa.block_count();
         if num_blocks == 0 {
-            return AnalysisResults::new(Vec::new(), Vec::new());
+            return Ok(AnalysisResults::new(Vec::new(), Vec::new()));
         }
 
         // Initialize states
         self.initialize(ssa, cfg);
 
         // Main iteration loop
-        self.iterate(ssa, cfg);
+        self.iterate(ssa, cfg, context)?;
 
         // Finalize
         self.analysis
             .finalize(&self.in_states, &self.out_states, ssa);
 
-        AnalysisResults::new(self.in_states, self.out_states)
+        Ok(AnalysisResults::new(self.in_states, self.out_states))
     }
 
     /// Returns the number of iterations performed.
@@ -308,15 +321,38 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
     ///
     /// * `ssa` - The SSA function passed through to the transfer function.
     /// * `cfg` - The control flow graph supplying the edges to propagate along.
-    fn iterate<C: DataFlowCfg>(&mut self, ssa: &SsaFunction<T>, cfg: &C)
+    /// * `context` - What bounds the visits and stops them ([`Self::solve`]).
+    ///
+    /// # Errors
+    ///
+    /// Why the fixpoint was not reached ([`Self::solve`]).
+    fn iterate<C: DataFlowCfg>(
+        &mut self,
+        ssa: &SsaFunction<T>,
+        cfg: &C,
+        context: &AnalysisContext<'_>,
+    ) -> Result<(), Unfinished>
     where
         A::Lattice: Clone,
     {
+        let per_block = context.budget().limit(Budget::DataflowVisits);
+        let bound = per_block.saturating_mul(ssa.block_count().saturating_add(1));
+        let probe = context.probe();
         while let Some(Reverse((_, block_idx))) = self.worklist.pop() {
             if let Some(slot) = self.in_worklist.get_mut(block_idx) {
                 *slot = false;
             }
             self.iterations = self.iterations.saturating_add(1);
+            if probe.interrupted_at(self.iterations) {
+                return Err(Unfinished::Interrupted);
+            }
+            if self.iterations > bound {
+                return Err(Unfinished::Exhausted(Exhaustion {
+                    budget: Budget::DataflowVisits,
+                    limit: per_block,
+                    demand: per_block.saturating_add(1),
+                }));
+            }
 
             let changed = match A::DIRECTION {
                 Direction::Forward => self.process_forward(block_idx, ssa, cfg),
@@ -328,6 +364,7 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
                 self.add_affected_to_worklist(block_idx, cfg);
             }
         }
+        Ok(())
     }
 
     /// Processes a block in the forward direction.
@@ -457,7 +494,7 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
         // An exit starts from the boundary; any other block from its first
         // successor. The rest are folded in place, so the whole meet costs one
         // clone rather than one per edge.
-        let mut result: Option<A::Lattice> = if self.exit_blocks.contains_checked(block_idx) {
+        let mut result: Option<A::Lattice> = if self.exit_blocks.contains(block_idx) {
             self.boundary.clone()
         } else {
             None

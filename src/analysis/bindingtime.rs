@@ -46,7 +46,8 @@
 //! Memory comes into it through Memory SSA ([`MemorySsa`](crate::analysis::memory::MemorySsa)), built with the
 //! same [`AnalysisContext`]. Its budget is this analysis's: an exhausted build
 //! classifies no load, so every load is dynamic, and [`BindingTimes::exhaustion`]
-//! says so.
+//! says so. Its interrupt is too: an interrupted build classifies no load
+//! either, which [`BindingTimes::interrupted`] says.
 //!
 //! # What a host adds
 //!
@@ -67,7 +68,7 @@
 
 use crate::{
     analysis::{
-        budget::Exhaustion,
+        budget::{Exhaustion, Unfinished},
         context::AnalysisContext,
         dataflow::lattice::{JoinSemiLattice, Lattice, MeetSemiLattice},
         demand::Dependencies,
@@ -218,8 +219,9 @@ pub struct BindingTimes {
     /// Each value's binding time, indexed by its id. An id past the end is a
     /// value this function does not define, which is dynamic.
     times: Vec<BindingTime>,
-    /// The budget Memory SSA ran out of, when it did.
-    exhaustion: Option<Exhaustion>,
+    /// Why Memory SSA stopped short, when it did: the budget it ran out of,
+    /// or the host's interrupt.
+    unfinished: Option<Unfinished>,
 }
 
 impl BindingTimes {
@@ -239,10 +241,10 @@ impl BindingTimes {
         oracle: &dyn BindingOracle<T>,
     ) -> Self {
         let dependencies = Dependencies::analyze(ssa, context, oracle);
-        let exhaustion = dependencies.exhaustion();
+        let unfinished = dependencies.unfinished();
         Self {
             times: dependencies.binding_times(),
-            exhaustion,
+            unfinished,
         }
     }
 
@@ -277,7 +279,18 @@ impl BindingTimes {
     /// Every load is then dynamic: nothing established which store it reads.
     #[must_use]
     pub const fn exhaustion(&self) -> Option<Exhaustion> {
-        self.exhaustion
+        match self.unfinished {
+            Some(unfinished) => unfinished.exhaustion(),
+            None => None,
+        }
+    }
+
+    /// Whether the host's interrupt stopped Memory SSA. Every load is then
+    /// dynamic as well, the times say nothing of the function, and the run
+    /// they are part of fails.
+    #[must_use]
+    pub const fn interrupted(&self) -> bool {
+        matches!(self.unfinished, Some(Unfinished::Interrupted))
     }
 }
 

@@ -21,9 +21,9 @@
 //!
 //! # Complexity
 //!
-//! Resolution is O(d) where d is the definition chain depth (bounded by
-//! ConstEvaluator's max_depth). Results are cached, so repeated resolution of
-//! the same variable is O(1).
+//! Resolution visits each definition the value is computed from once, however
+//! deep the chain: neither tier recurses or cuts a chain short. Results are
+//! cached, so repeated resolution of the same variable is O(1).
 //!
 //! # Example
 //!
@@ -152,7 +152,7 @@ impl<'a, T: Target> ValueResolver<'a, T> {
         //    that ConstEvaluator couldn't fold, e.g. XOR with a Call operand)
         if self.path_aware_fallback && self.ssa.get_definition(var).is_some() {
             let mut eval = SsaEvaluator::new(self.ssa, self.machine);
-            if let Some(resolved) = eval.resolve_with_trace(var, 15)
+            if let Some(resolved) = eval.resolve_with_trace(var)
                 && let Some(c) = resolved.as_constant()
             {
                 self.evaluator.set_known(var, c.clone());

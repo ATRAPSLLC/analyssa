@@ -15,11 +15,19 @@
 //! [`Target`]: crate::target::Target
 //! [`Machine`]: crate::analysis::Machine
 
-use std::{fmt, ops::Range};
+use std::{
+    fmt,
+    ops::{Range, RangeInclusive},
+};
 
 use crate::{
-    analysis::{budget::WorkBudget, consts::Machine, execution::LibraryModel, image::ImageData},
-    interrupt::{Interrupt, NeverInterrupted},
+    analysis::{
+        budget::{Budget, Rounds, WorkBudget},
+        consts::Machine,
+        execution::LibraryModel,
+        image::ImageData,
+    },
+    interrupt::{Interrupt, Probe},
 };
 
 /// What a host knows the functions its code calls do ([`LibraryModel`]), by
@@ -45,11 +53,14 @@ pub struct AnalysisContext<'a> {
     budget: WorkBudget,
     /// Attested disjoint numeric ranges of the current execution root.
     disjoint_numeric: &'a [Range<u64>],
+    /// Numeric addresses no mapping of the program ever holds, as the host
+    /// states them ([`Self::with_reserved`]).
+    reserved: &'a [RangeInclusive<u64>],
     /// What the functions the analysed code calls do, when the host can say.
     models: Option<&'a dyn CallModels>,
     /// What the analysis asks whether it must stop, when the host can be
     /// stopped ([`Self::with_interrupt`]).
-    interrupt: Option<&'a dyn Interrupt>,
+    interrupt: Probe<'a>,
 }
 
 impl<'a> AnalysisContext<'a> {
@@ -61,8 +72,9 @@ impl<'a> AnalysisContext<'a> {
             image: None,
             budget: WorkBudget::DEFAULT,
             disjoint_numeric: &[],
+            reserved: &[],
             models: None,
-            interrupt: None,
+            interrupt: Probe::none(),
         }
     }
 
@@ -85,22 +97,30 @@ impl<'a> AnalysisContext<'a> {
     /// ([`PipelineReport::interrupted`](crate::scheduling::PipelineReport::interrupted)).
     #[must_use]
     pub const fn with_interrupt(mut self, interrupt: &'a dyn Interrupt) -> Self {
-        self.interrupt = Some(interrupt);
+        self.interrupt = Probe::of(interrupt);
         self
     }
 
     /// What the analysis asks whether it must stop:
-    /// [`NeverInterrupted`] where the host gave no interrupt.
+    /// [`NeverInterrupted`](crate::interrupt::NeverInterrupted) where the host gave no interrupt.
     #[must_use]
     pub fn interrupt(&self) -> &'a dyn Interrupt {
-        self.interrupt.unwrap_or(&NeverInterrupted)
+        self.interrupt.interrupt()
+    }
+
+    /// What the analysis asks whether it must stop, as an analysis holds it:
+    /// what a recovery's options and a fixpoint's rounds ask
+    /// ([`Self::rounds`]).
+    #[must_use]
+    pub const fn probe(&self) -> Probe<'a> {
+        self.interrupt
     }
 
     /// Whether the host wants the analysis to stop now; never where it gave
     /// no interrupt.
     #[must_use]
     pub fn interrupted(&self) -> bool {
-        self.interrupt.is_some_and(Interrupt::interrupted)
+        self.interrupt.interrupted()
     }
 
     /// Returns this context with `image` as its image oracle.
@@ -123,6 +143,7 @@ impl<'a> AnalysisContext<'a> {
             image: self.image,
             budget: self.budget,
             disjoint_numeric: ranges,
+            reserved: self.reserved,
             models: self.models,
             interrupt: self.interrupt,
         }
@@ -131,6 +152,25 @@ impl<'a> AnalysisContext<'a> {
     /// Borrows this execution's disjoint numeric ranges.
     pub const fn disjoint_numeric(&self) -> &[Range<u64>] {
         self.disjoint_numeric
+    }
+
+    /// Returns this context with `reserved` as the numeric addresses no
+    /// mapping of the program ever holds: what its kernel keeps for itself
+    /// (Linux keeps the last page of the address space for the error values
+    /// its calls return). A store the program makes that can land only there
+    /// faults its path, found as
+    /// [`FindingKind::UnmappedWrite`](crate::analysis::execution::FindingKind::UnmappedWrite).
+    #[must_use]
+    pub const fn with_reserved(mut self, reserved: &'a [RangeInclusive<u64>]) -> Self {
+        self.reserved = reserved;
+        self
+    }
+
+    /// The numeric addresses no mapping of the program ever holds
+    /// ([`Self::with_reserved`]).
+    #[must_use]
+    pub const fn reserved(&self) -> &'a [RangeInclusive<u64>] {
+        self.reserved
     }
 
     /// Returns this context with `budget` as its work budget.
@@ -169,6 +209,14 @@ impl<'a> AnalysisContext<'a> {
     pub const fn budget(&self) -> &WorkBudget {
         &self.budget
     }
+
+    /// The rounds a fixpoint loop may take under `budget`'s limit, each
+    /// asking first whether the host wants the analysis to stop
+    /// ([`Rounds::next_round`]).
+    #[must_use]
+    pub fn rounds(&self, budget: Budget) -> Rounds<'a> {
+        self.budget.rounds(budget).asking(self.interrupt)
+    }
 }
 
 impl fmt::Debug for AnalysisContext<'_> {
@@ -177,6 +225,7 @@ impl fmt::Debug for AnalysisContext<'_> {
             .field("machine", &self.machine)
             .field("has_image", &self.image.is_some())
             .field("has_models", &self.models.is_some())
+            .field("reserved", &self.reserved)
             .field("budget", &self.budget)
             .finish()
     }

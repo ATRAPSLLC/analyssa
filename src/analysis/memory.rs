@@ -171,7 +171,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     analysis::{
         address::{AddressBase, AddressWalk},
-        budget::{Budget, Exhaustion},
+        budget::{Budget, Exhaustion, Unfinished},
         cells::MemoryCells,
         cfg::SsaCfg,
         context::AnalysisContext,
@@ -184,6 +184,7 @@ use crate::{
         GraphBase, NodeId, RootedGraph, Successors,
         algorithms::{DominatorTree, compute_dominance_frontiers, compute_dominators},
     },
+    interrupt::{Interrupted, Probe},
     ir::{
         function::SsaFunction,
         ops::{
@@ -910,24 +911,34 @@ impl IndirectLocation {
     }
 
     /// Returns `true` when the half-open bit extents `[offset, offset + size)`
-    /// intersect. An unknown width on either side overlaps anything.
+    /// intersect. An unknown width reaches from the offset up without end,
+    /// never below it: what an access of no stated width touches begins at
+    /// its address, as a pointee reached from where it points on, a block
+    /// copy of unknown length or a load of a width no type states does.
     fn extents_overlap(&self, other: &Self) -> bool {
-        let (Some(self_size), Some(other_size)) = (self.size_bits, other.size_bits) else {
-            return true;
-        };
         // An access that wraps off the top of the address space reappears at the
         // bottom, where the linear comparison below cannot see it. Refuse to
         // prove disjointness rather than prove it wrongly.
         if self.crosses_wrap_boundary() || other.crosses_wrap_boundary() {
             return true;
         }
-        let (Some(self_end), Some(other_end)) = (
-            self.offset_bits.checked_add(i64::from(self_size)),
-            other.offset_bits.checked_add(i64::from(other_size)),
-        ) else {
-            return true;
+        // One past the last bit, `None` for no end.
+        let end = |location: &Self| {
+            location
+                .size_bits
+                .map(|size| location.offset_bits.checked_add(i64::from(size)))
         };
-        self.offset_bits < other_end && other.offset_bits < self_end
+        match (end(self), end(other)) {
+            (Some(None), _) | (_, Some(None)) => true,
+            (self_end, other_end) => {
+                other_end
+                    .flatten()
+                    .is_none_or(|other_end| self.offset_bits < other_end)
+                    && self_end
+                        .flatten()
+                        .is_none_or(|self_end| other.offset_bits < self_end)
+            }
+        }
     }
 }
 
@@ -1556,11 +1567,19 @@ pub struct MemorySsa<T: Target> {
     /// not in hand there.
     regions: Vec<MemoryRegion>,
 
-    /// The anchors of the function's own frame, when no address of it leaves
-    /// the function ([`FrameEscape`]) and some operation touches escaped
-    /// memory: its cells are then none of the memory the program let escape
-    /// ([`Self::may_alias`]).
-    private_frame: Option<FrameAnchors>,
+    /// The anchors of the function's own frame, where some operation touches
+    /// escaped memory or a static field: no static field is a cell of it,
+    /// and none of its cells is memory the program let escape while the
+    /// frame is [private](Self::private_frame) ([`Self::may_alias`]).
+    frame: Option<FrameAnchors>,
+
+    /// Whether no address of the frame leaves the function ([`FrameEscape`]).
+    private_frame: bool,
+
+    /// The values derived from the entry stack pointer, where no address of
+    /// the frame leaves the function ([`FrameEscape::derived`]): an access
+    /// through any other value names none of the frame's cells.
+    frame_derived: FxHashSet<SsaVarId>,
 
     /// The memory each interned location may touch
     /// ([`MemoryLocation::footprint`]), by id; empty where no footprint can
@@ -1568,8 +1587,13 @@ pub struct MemorySsa<T: Target> {
     /// places nothing apart.
     footprints: Vec<Footprint>,
 
-    /// The budget the build ran out of, when it did. Such a structure is empty.
-    exhaustion: Option<Exhaustion>,
+    /// Why the build stopped short, when it did: the budget it ran out of,
+    /// or the host's interrupt. Such a structure is empty.
+    unfinished: Option<Unfinished>,
+
+    /// The object the points-to relation its footprints read made one cell
+    /// ([`PointsTo::coarsened`]), where it did.
+    coarsened: Option<Exhaustion>,
 }
 
 /// Where the memory operations of one function at one pointer width read and
@@ -1890,10 +1914,9 @@ impl<'a, T: Target> MemoryLocator<'a, T> {
                 // A cache operation on one line reads the line its address names,
                 // or writes it where it zeroes or discards the line: the bytes at
                 // and around the address, in a size the implementation fixes and
-                // no operand states. A width left unknown overlaps every access
-                // through the same base, below the address as well as above it.
-                // Read as memory nothing can place, `clflush [rdi+32]` kept every
-                // register save of its function alive.
+                // no operand states ([`Self::line_extent`]). Read as memory
+                // nothing can place, `clflush [rdi+32]` kept every register save
+                // of its function alive.
                 SsaOp::SystemOp(data)
                     if matches!(
                         data.kind,
@@ -1902,7 +1925,7 @@ impl<'a, T: Target> MemoryLocator<'a, T> {
                 {
                     let effects = op.effects();
                     let address = data.inputs.first().copied()?;
-                    let location = self.indirect_extent(address, None, None);
+                    let location = self.line_extent(address);
                     Some(match effects.kind {
                         SsaEffectKind::Read => MemoryOp::Read {
                             location,
@@ -2083,10 +2106,10 @@ impl<'a, T: Target> MemoryLocator<'a, T> {
             _ => {}
         }
         let size_bits = match extent {
-            PointeeExtent::Bytes(bytes) => bytes
+            PointeeExtent::Bytes(bytes) | PointeeExtent::Object { bytes } => bytes
                 .checked_mul(8)
                 .and_then(|bits| u32::try_from(bits).ok()),
-            PointeeExtent::InArgument(_) | PointeeExtent::Unbounded => None,
+            PointeeExtent::InArgument { .. } | PointeeExtent::Unbounded => None,
         };
         let address = AddressWalk::new(self.ssa, self.ptr_size).normalize(addr);
         MemoryLocation::Indirect(IndirectLocation::new(
@@ -2144,6 +2167,35 @@ impl<'a, T: Target> MemoryLocator<'a, T> {
         ))
     }
 
+    /// The cache line `addr` lies in: the bytes around it a line holds, in a
+    /// size the implementation fixes, up to a page on every architecture
+    /// (AArch64's `dc zva` block reaches 2 KiB, a RISC-V cache block a
+    /// page). So the line lies within a page below the address and a page
+    /// above it, which a width of its own states: one of no stated width
+    /// reaches only from the address up. Unknown memory where the page below
+    /// does not fit the offset.
+    fn line_extent(&self, addr: SsaVarId) -> MemoryLocation<T> {
+        /// The most a cache line reaches past either side of an address in it,
+        /// in bits: a page.
+        const PAGE_BITS: i64 = 4096 * 8;
+        let address = AddressWalk::new(self.ssa, self.ptr_size).normalize(addr);
+        let (Some(offset), Ok(bits)) = (
+            address.offset_bits.checked_sub(PAGE_BITS - 8),
+            u32::try_from(2 * PAGE_BITS - 8),
+        ) else {
+            return MemoryLocation::Unknown;
+        };
+        MemoryLocation::Indirect(IndirectLocation::new(
+            address.base,
+            address.index,
+            address.stride_bytes,
+            offset,
+            Some(bits),
+            None,
+            self.ptr_size,
+        ))
+    }
+
     /// Resolves an array index to an [`ArrayIndex`] abstraction, folding a
     /// constant index so that distinct constant elements stop may-aliasing.
     fn resolve_array_index(&self, index_var: SsaVarId) -> ArrayIndex {
@@ -2172,9 +2224,12 @@ impl<T: Target> MemorySsa<T> {
             ordered_locations: Vec::new(),
             immutable: BitSet::new(0),
             regions: Vec::new(),
-            private_frame: None,
+            frame: None,
+            private_frame: false,
+            frame_derived: FxHashSet::default(),
             footprints: Vec::new(),
-            exhaustion: None,
+            unfinished: None,
+            coarsened: None,
         }
     }
 
@@ -2196,12 +2251,14 @@ impl<T: Target> MemorySsa<T> {
     /// [`MemorySsaCells`](Budget::MemorySsaCells) budget for block/location cells
     /// plus may-alias instruction definitions, the structure is empty
     /// and records the [`Exhaustion`]: every alias query then falls back to the
-    /// conservative answer and a consumer finds nothing to do.
+    /// conservative answer and a consumer finds nothing to do. So it is, and
+    /// records that, where the host's interrupt stops the build
+    /// ([`Self::interrupted`]).
     ///
     /// # Arguments
     ///
     /// * `ssa` - The SSA function to analyze.
-    /// * `context` - The host's machine, image and budget.
+    /// * `context` - The host's machine, image, budget and interrupt.
     ///
     /// # Returns
     ///
@@ -2210,7 +2267,7 @@ impl<T: Target> MemorySsa<T> {
     pub fn build(ssa: &SsaFunction<T>, context: &AnalysisContext<'_>) -> Self {
         let eh = SsaCfg::from_ssa(ssa);
         Self::build_with_cfg(&eh, context, None, || {
-            pointsto::analyze_function(ssa, context.budget(), context.models())
+            pointsto::analyze_function(ssa, context)
         })
     }
 
@@ -2256,7 +2313,7 @@ impl<T: Target> MemorySsa<T> {
                 mem_ssa.ordered_locations.len(),
                 ssa.block_count(),
             );
-            return Self::refused(exhaustion);
+            return Self::refused(exhaustion.into());
         }
 
         // No location needs versioning or a dominance frontier.
@@ -2271,7 +2328,7 @@ impl<T: Target> MemorySsa<T> {
         for (id, location) in mem_ssa.ordered_locations.iter().enumerate() {
             let region = location.region(context, entry_stack_pointer);
             if region == MemoryRegion::ImageReadOnly {
-                immutable.insert_checked(id);
+                immutable.insert(id);
             }
             regions.push(region);
         }
@@ -2282,6 +2339,12 @@ impl<T: Target> MemorySsa<T> {
         // what escapes, with the host's call models.
         if mem_ssa.footprints_may_separate() {
             let relation = points_to();
+            // A relation the interrupt stopped sets nothing apart, and the run
+            // it is part of fails: the build stops with it.
+            if relation.borrow().interrupted() {
+                return Self::refused(Unfinished::Interrupted);
+            }
+            mem_ssa.coarsened = relation.borrow().coarsened();
             mem_ssa.footprints = mem_ssa
                 .ordered_locations
                 .iter()
@@ -2289,16 +2352,29 @@ impl<T: Target> MemorySsa<T> {
                 .collect();
         }
         // Escaped memory leaves out the frame's own cells while no address of
-        // the frame leaves; worked out only where something touches it.
-        let touches_escaped = mem_ssa.operations.iter().any(|operation| {
-            operation
-                .defined_locations()
-                .chain(operation.read_locations())
-                .any(|location| matches!(location, MemoryLocation::Escaped))
-        });
-        mem_ssa.private_frame = entry_stack_pointer
-            .filter(|_| touches_escaped)
-            .filter(|&pointer| !FrameEscape::of(ssa, pointer).escapes())
+        // the frame leaves, and a static field is no cell of it; worked out
+        // only where something touches either.
+        let touches = |wanted: fn(&MemoryLocation<T>) -> bool| {
+            mem_ssa.operations.iter().any(|operation| {
+                operation
+                    .defined_locations()
+                    .chain(operation.read_locations())
+                    .any(wanted)
+            })
+        };
+        let touches_escaped = touches(|location| matches!(location, MemoryLocation::Escaped));
+        let touches_field = touches(|location| matches!(location, MemoryLocation::StaticField(_)));
+        let touches_indirect = touches(|location| matches!(location, MemoryLocation::Indirect(_)));
+        let escape = entry_stack_pointer
+            .filter(|_| touches_escaped || touches_indirect)
+            .map(|pointer| FrameEscape::of(ssa, pointer))
+            .filter(|escape| !escape.escapes());
+        mem_ssa.private_frame = escape.is_some();
+        mem_ssa.frame_derived = escape
+            .map(|escape| escape.derived().clone())
+            .unwrap_or_default();
+        mem_ssa.frame = entry_stack_pointer
+            .filter(|_| touches_escaped || touches_field || mem_ssa.private_frame)
             .map(|pointer| FrameAnchors::of(ssa, pointer, ptr_size));
 
         // Both phases walk the same dominator tree, and both version what each
@@ -2339,43 +2415,58 @@ impl<T: Target> MemorySsa<T> {
                 }
             };
             let Some(next) = demand.checked_add(row.len()) else {
-                return Self::refused(Exhaustion {
+                return Self::refused(Unfinished::Exhausted(Exhaustion {
                     budget: Budget::MemorySsaCells,
                     limit: context.budget().limit(Budget::MemorySsaCells),
                     demand: usize::MAX,
-                });
+                }));
             };
             if let Some(exhaustion) = context.budget().check(Budget::MemorySsaCells, next) {
                 warn!(
                     "memory SSA exceeded its definition budget; {exhaustion}; skipping memory analysis for this function"
                 );
-                return Self::refused(exhaustion);
+                return Self::refused(exhaustion.into());
             }
             demand = next;
             clobbers.push(row);
         }
 
         // Phase 2: Place memory phi nodes
-        mem_ssa.place_memory_phis(eh, dom_tree, &clobbers);
+        let probe = context.probe();
+        if mem_ssa
+            .place_memory_phis(eh, dom_tree, &clobbers, probe)
+            .is_err()
+        {
+            return Self::refused(Unfinished::Interrupted);
+        }
 
         // Phase 3: Rename memory versions
-        mem_ssa.rename_memory_versions(eh, dom_tree, &clobbers);
+        if mem_ssa
+            .rename_memory_versions(eh, dom_tree, &clobbers, probe)
+            .is_err()
+        {
+            return Self::refused(Unfinished::Interrupted);
+        }
 
         mem_ssa
     }
 
-    /// Withholds partial structures when the configured cell limit or index range is exceeded.
-    fn refused(exhaustion: Exhaustion) -> Self {
+    /// Withholds a partial structure: the configured cell limit or index
+    /// range was exceeded, or the host's interrupt stopped the build.
+    fn refused(unfinished: Unfinished) -> Self {
         let mut empty = Self::new();
-        empty.exhaustion = Some(exhaustion);
+        empty.unfinished = Some(unfinished);
         empty
     }
 
     /// Returns whether an access to `one` may touch `other`: whether the two
-    /// may alias ([`MemoryLocation::may_alias`]), except that escaped memory
-    /// is no cell of the function's own frame ([`FrameAnchors::cell`]) where
-    /// no address of that frame leaves the function ([`FrameEscape`]), and
-    /// that two locations whose footprints do not overlap
+    /// may alias ([`MemoryLocation::may_alias`]), except that escaped memory,
+    /// and an access through a value no address of the frame derives, is no
+    /// cell of the function's own frame ([`FrameAnchors::cell`]) where no
+    /// address of that frame leaves the function ([`FrameEscape`]), that a
+    /// static field - the runtime's own state, a program's static variable -
+    /// is no cell of the frame at all, and that two locations whose
+    /// footprints do not overlap
     /// ([`Footprint::overlaps`]) touch no byte in common: a pointer into one
     /// object against one into another, or memory the function lets go of
     /// against a frame cell below its least escaped local.
@@ -2408,15 +2499,45 @@ impl<T: Target> MemorySsa<T> {
         other: &MemoryLocation<T>,
         other_id: Option<usize>,
     ) -> bool {
-        let own = |location: &MemoryLocation<T>| {
-            self.private_frame
+        let in_frame = |location: &MemoryLocation<T>| {
+            self.frame
                 .as_ref()
                 .is_some_and(|anchors| anchors.cell(location).is_some())
         };
+        let own = |location: &MemoryLocation<T>| self.private_frame && in_frame(location);
+        // An access through a value no address of a private frame derives:
+        // an argument the caller formed before the frame existed, a value
+        // loaded from memory (a frame address stored there would have left),
+        // a call's result (one handed a frame address keeps nothing of it),
+        // an image address, a number. Only an address the frame derives
+        // names a cell of it, and none leaves while the frame is private:
+        // a number names the stack the frame lies in, not a cell of it.
+        let outside = |location: &MemoryLocation<T>| match location {
+            MemoryLocation::Indirect(indirect) => {
+                self.private_frame
+                    && indirect
+                        .index
+                        .is_none_or(|index| !self.frame_derived.contains(&index))
+                    && match indirect.base {
+                        AddressBase::Value(base) => !self.frame_derived.contains(&base),
+                        AddressBase::Symbol | AddressBase::Number => true,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
         let placed = |id: Option<usize>| id.and_then(|id| self.footprints.get(id));
+        let field =
+            |location: &MemoryLocation<T>| matches!(location, MemoryLocation::StaticField(_));
         one.may_alias(other)
             && !(matches!(one, MemoryLocation::Escaped) && own(other))
             && !(matches!(other, MemoryLocation::Escaped) && own(one))
+            && !(outside(one) && own(other))
+            && !(outside(other) && own(one))
+            // A static field - the runtime's own state, a program's static
+            // variable - is no cell of the frame, escaped or not.
+            && !(field(one) && in_frame(other))
+            && !(field(other) && in_frame(one))
             && placed(one_id)
                 .zip(placed(other_id))
                 .is_none_or(|(one, other)| one.overlaps(other))
@@ -2433,13 +2554,43 @@ impl<T: Target> MemorySsa<T> {
 
     /// Tests a canonical interned cell without hashing host metadata again.
     pub fn is_immutable_id(&self, id: usize) -> bool {
-        self.immutable.contains_checked(id)
+        self.immutable.contains(id)
     }
 
     /// Returns the budget the build ran out of, when it did.
     #[must_use]
     pub const fn exhaustion(&self) -> Option<Exhaustion> {
-        self.exhaustion
+        match self.unfinished {
+            Some(unfinished) => unfinished.exhaustion(),
+            None => None,
+        }
+    }
+
+    /// The object the points-to relation the footprints read made one cell
+    /// for being named in more bytes than [`Budget::ObjectCells`], where it
+    /// did ([`PointsTo::coarsened`]): the locations in it are told apart no
+    /// further.
+    ///
+    /// [`Budget::ObjectCells`]: crate::analysis::budget::Budget::ObjectCells
+    #[must_use]
+    pub const fn coarsened(&self) -> Option<Exhaustion> {
+        self.coarsened
+    }
+
+    /// Why the build stopped short, when it did: the budget it ran out of, or
+    /// the host's interrupt. Such a structure is empty, and a consumer finds
+    /// nothing in it to do.
+    #[must_use]
+    pub const fn unfinished(&self) -> Option<Unfinished> {
+        self.unfinished
+    }
+
+    /// Whether the host's interrupt stopped the build. Such a structure is
+    /// empty as one past its budget is, says nothing of the function, and the
+    /// run it is part of fails.
+    #[must_use]
+    pub const fn interrupted(&self) -> bool {
+        matches!(self.unfinished, Some(Unfinished::Interrupted))
     }
 
     /// Returns the memory phi nodes at a block.
@@ -2764,7 +2915,7 @@ impl<T: Target> MemorySsa<T> {
             .iter()
             .enumerate()
             .filter(move |&(id, candidate)| {
-                !self.immutable.contains_checked(id)
+                !self.immutable.contains(id)
                     && defined.iter().any(|&(location, defined_id, region)| {
                         !self.regions_are_disjoint(id, region)
                             && self.may_alias_interned(candidate, Some(id), location, defined_id)
@@ -2876,15 +3027,23 @@ impl<T: Target> MemorySsa<T> {
     ///
     /// * `eh` - Exception-aware CFG, source of the dominance frontiers.
     /// * `dom_tree` - The dominator tree of `eh`.
+    /// * `clobbers` - The locations each operation defines, by operation.
+    /// * `probe` - What the placement asks, every so many blocks, whether to
+    ///   stop.
+    ///
+    /// # Errors
+    ///
+    /// [`Interrupted`] where the probe stopped the placement.
     fn place_memory_phis(
         &mut self,
         eh: &SsaCfg<'_, T>,
         dom_tree: &DominatorTree,
         clobbers: &[Rc<[usize]>],
-    ) {
+        probe: Probe<'_>,
+    ) -> Result<(), Interrupted> {
         let block_count = eh.node_count();
         if block_count == 0 {
-            return;
+            return Ok(());
         }
 
         let frontiers = compute_dominance_frontiers(eh, dom_tree);
@@ -2914,6 +3073,7 @@ impl<T: Target> MemorySsa<T> {
         // per location.
         let mut phi_at = vec![usize::MAX; block_count];
         let mut processed_at = vec![usize::MAX; block_count];
+        let mut steps = 0usize;
         for (id, defs) in def_blocks.iter_mut().enumerate() {
             if defs.is_empty() {
                 continue;
@@ -2926,15 +3086,16 @@ impl<T: Target> MemorySsa<T> {
             let mut worklist: VecDeque<usize> = defs.iter().copied().collect();
 
             while let Some(block) = worklist.pop_front() {
+                steps = steps.saturating_add(1);
+                if probe.interrupted_at(steps) {
+                    return Err(Interrupted);
+                }
                 match processed_at.get_mut(block) {
                     Some(stamp) if *stamp != id => *stamp = id,
                     _ => continue,
                 }
 
-                let Some(frontier_set) = frontiers.get(block) else {
-                    continue;
-                };
-                for frontier_block in frontier_set.iter() {
+                for &frontier_block in frontiers.of(block) {
                     let fresh = match phi_at.get_mut(frontier_block) {
                         Some(stamp) if *stamp != id => {
                             *stamp = id;
@@ -2962,6 +3123,7 @@ impl<T: Target> MemorySsa<T> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Phase 3: Rename memory versions using dominator tree traversal.
@@ -2986,15 +3148,23 @@ impl<T: Target> MemorySsa<T> {
     /// * `eh` - Exception-aware CFG the walk follows.
     /// * `dom_tree` - The dominator tree of `eh`, in whose preorder blocks are
     ///   renamed.
+    /// * `clobbers` - The locations each operation defines, by operation.
+    /// * `probe` - What the renaming asks, every so many steps, whether to
+    ///   stop.
+    ///
+    /// # Errors
+    ///
+    /// [`Interrupted`] where the probe stopped the renaming.
     fn rename_memory_versions(
         &mut self,
         eh: &SsaCfg<'_, T>,
         dom_tree: &DominatorTree,
         clobbers: &[Rc<[usize]>],
-    ) {
+        probe: Probe<'_>,
+    ) -> Result<(), Interrupted> {
         let block_count = eh.node_count();
         if block_count == 0 {
-            return;
+            return Ok(());
         }
 
         let locations = self.ordered_locations.len();
@@ -3007,7 +3177,7 @@ impl<T: Target> MemorySsa<T> {
         // write.
         let mut live = VersionStacks::new(locations);
         for id in 0..locations {
-            let site = if self.immutable.contains_checked(id) {
+            let site = if self.immutable.contains(id) {
                 MemoryDefSite::Image
             } else {
                 MemoryDefSite::Entry
@@ -3019,8 +3189,13 @@ impl<T: Target> MemorySsa<T> {
         // Rename in dominator-tree preorder, restoring scope on the way out.
         let mut visited = vec![false; block_count];
         let mut worklist = vec![RenameStep::Enter(eh.entry().index())];
+        let mut steps = 0usize;
 
         while let Some(step) = worklist.pop() {
+            steps = steps.saturating_add(1);
+            if probe.interrupted_at(steps) {
+                return Err(Interrupted);
+            }
             match step {
                 RenameStep::Enter(block_idx) => {
                     match visited.get(block_idx) {
@@ -3049,6 +3224,7 @@ impl<T: Target> MemorySsa<T> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Gives every location the protected region may have written a fresh
@@ -3077,7 +3253,7 @@ impl<T: Target> MemorySsa<T> {
         for id in 0..self.ordered_locations.len() {
             // Nothing the region did can have written the image's read-only
             // bytes, interrupted or not.
-            if self.immutable.contains_checked(id) {
+            if self.immutable.contains(id) {
                 continue;
             }
             let Some(current) = live.live(id) else {
@@ -3449,18 +3625,20 @@ pub fn analyze_alias<T: Target>(loc1: &MemoryLocation<T>, loc2: &MemoryLocation<
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
+    use std::{ptr, sync::Arc};
 
     use crate::{
         analysis::{
+            budget::Unfinished,
+            cache::KeptAnalyses,
             context::AnalysisContext,
             memory::{MemoryDefSite, MemorySsa},
         },
         ir::{
-            function::{SsaDefSpec, SsaFunctionBuilder},
+            function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
             variable::{DefSite, VariableOrigin},
         },
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{MACHINE, MockTarget, MockType, TripsAt},
     };
 
     /// Builds actual ordered writes to one mutable cell, followed by return.
@@ -3483,6 +3661,78 @@ mod tests {
             .unwrap();
         let ssa = builder.finish().unwrap();
         MemorySsa::build(&ssa, &AnalysisContext::new(MACHINE))
+    }
+
+    /// A function storing through its argument and then jumping through
+    /// `blocks` blocks to its return: a renaming of two steps a block.
+    fn stored_then_jumps(blocks: usize) -> SsaFunction<MockTarget> {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+        let pointer = builder.function_mut().create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        builder
+            .in_block(0, |block| {
+                let value = block.const_i32(SsaDefSpec::tmp(MockType::I32), 42)?;
+                block.store_indirect(pointer, value, MockType::I32)?;
+                block.jump(1)
+            })
+            .unwrap();
+        for at in 1..blocks {
+            builder
+                .in_block(at, |block| {
+                    if at + 1 < blocks {
+                        block.jump(at + 1)
+                    } else {
+                        block.ret(None)
+                    }
+                })
+                .unwrap();
+        }
+        builder.finish().unwrap()
+    }
+
+    /// **An interrupt stops the build, which keeps nothing of it.** Six
+    /// hundred blocks rename in twelve hundred steps, so the probe is asked
+    /// once, at the step [`Probe::STEPS`]: tripped, the build is empty,
+    /// interrupted and no exhaustion, and a function's kept analyses do not
+    /// keep it; not tripped, the same build is whole and kept.
+    #[test]
+    fn an_interrupted_build_is_empty_and_not_kept() {
+        let ssa = stored_then_jumps(600);
+        let tripped = TripsAt::new(1);
+        let stopping = AnalysisContext::new(MACHINE).with_interrupt(&tripped);
+        let stopped = MemorySsa::build(&ssa, &stopping);
+        assert_eq!(tripped.asks(), 1);
+        assert!(stopped.interrupted());
+        assert_eq!(stopped.unfinished(), Some(Unfinished::Interrupted));
+        assert_eq!(
+            stopped.exhaustion(),
+            None,
+            "an interruption is no exhaustion"
+        );
+        assert!(stopped.operations().is_empty(), "nothing partial is kept");
+
+        let kept = KeptAnalyses::new();
+        let first = kept.memory_ssa(&ssa, &stopping);
+        assert!(first.interrupted());
+        assert!(
+            !Arc::ptr_eq(&first, &kept.memory_ssa(&ssa, &stopping)),
+            "not kept"
+        );
+
+        let never = TripsAt::new(usize::MAX);
+        let running = AnalysisContext::new(MACHINE).with_interrupt(&never);
+        let built = kept.memory_ssa(&ssa, &running);
+        assert_eq!(never.asks(), 1);
+        assert_eq!(built.unfinished(), None);
+        assert!(!built.operations().is_empty());
+        assert!(
+            Arc::ptr_eq(&built, &kept.memory_ssa(&ssa, &running)),
+            "kept"
+        );
     }
 
     /// Interior queries initialize the write index once and reuse the exact versions.

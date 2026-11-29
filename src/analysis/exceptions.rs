@@ -68,6 +68,8 @@ use std::{
     ops::Range,
 };
 
+use rustc_hash::FxHashSet;
+
 use crate::{
     BitSet,
     analysis::cfg::SsaCfg,
@@ -142,6 +144,8 @@ pub struct FunctionRoots {
     protected: BitSet,
     /// The protected region of each flow root, indexed as `flow_roots`.
     regions: Vec<Option<Range<usize>>>,
+    /// The first flow root at each block, by its index in `flow_roots`.
+    root_at: BTreeMap<usize, usize>,
     /// Per block, the flow roots a throw from inside it can reach.
     covering: Vec<Vec<usize>>,
 
@@ -178,7 +182,7 @@ impl FunctionRoots {
                 .map(|range| range.start()..range.end().min(block_count));
             if let Some(region) = region.clone() {
                 for block in region {
-                    protected.insert_checked(block);
+                    protected.insert(block);
                 }
             }
             let guard = handler
@@ -186,7 +190,7 @@ impl FunctionRoots {
                 .map(|range| range.start())
                 .filter(|block| *block < block_count);
             if let Some(block) = guard {
-                guards.insert_checked(block);
+                guards.insert(block);
             }
             for (part, range) in handler.parts() {
                 let kind = match part {
@@ -198,7 +202,7 @@ impl FunctionRoots {
                 if block >= block_count {
                     continue;
                 }
-                if !flow_root_blocks.insert_checked(block) {
+                if !flow_root_blocks.insert(block) {
                     for root in &mut flow_roots {
                         if root.block == block {
                             if root.region != region {
@@ -221,7 +225,14 @@ impl FunctionRoots {
         let regions = (0..flow_roots.len())
             .map(|index| flow_roots.get(index).and_then(|root| root.region.clone()))
             .collect::<Vec<_>>();
+        let mut root_at: BTreeMap<usize, usize> = BTreeMap::new();
+        for (index, root) in flow_roots.iter().enumerate() {
+            root_at.entry(root.block).or_insert(index);
+        }
         let mut covering = vec![Vec::new(); block_count];
+        // The `(block, root)` pairs already in `covering`, so a row keeps the
+        // order its roots were found in without searching itself for each.
+        let mut placed: FxHashSet<(usize, usize)> = FxHashSet::default();
         for handler in ssa.exception_handlers() {
             let blocks = handler
                 .protected_range
@@ -232,7 +243,7 @@ impl FunctionRoots {
             for root in handler.entry_blocks().filter(|root| *root < block_count) {
                 for block in blocks.clone() {
                     if let Some(slot) = covering.get_mut(block)
-                        && !slot.contains(&root)
+                        && placed.insert((block, root))
                     {
                         slot.push(root);
                     }
@@ -256,7 +267,7 @@ impl FunctionRoots {
             };
             for block in filter {
                 if let Some(slot) = covering.get_mut(block)
-                    && !slot.contains(&root)
+                    && placed.insert((block, root))
                 {
                     slot.push(root);
                 }
@@ -272,7 +283,7 @@ impl FunctionRoots {
         }
         let mut preservation_roots = Vec::new();
         for (index, block) in ssa.iter_blocks() {
-            if !flow_root_blocks.contains_checked(index)
+            if !flow_root_blocks.contains(index)
                 && block.instructions().first().is_some_and(|instruction| {
                     matches!(instruction.op(), SsaOp::EndFinally | SsaOp::Rethrow)
                 })
@@ -304,6 +315,7 @@ impl FunctionRoots {
             guards,
             protected,
             regions,
+            root_at,
             covering,
             covered_by,
         }
@@ -401,7 +413,7 @@ impl FunctionRoots {
                 .iter()
                 .zip(&self.preservation_owners)
             {
-                if owner.is_some_and(|owner| live.contains_checked(owner)) {
+                if owner.is_some_and(|owner| live.contains(owner)) {
                     grew |= walk(root, &mut live, &mut worklist);
                 }
             }
@@ -415,26 +427,26 @@ impl FunctionRoots {
     /// Whether control can enter `block` without a terminator naming it.
     #[must_use]
     pub fn is_flow_root(&self, block: usize) -> bool {
-        self.flow_root_blocks.contains_checked(block)
+        self.flow_root_blocks.contains(block)
     }
 
     /// Whether `block` guards some flow root.
     #[must_use]
     pub fn is_guard(&self, block: usize) -> bool {
-        self.guards.contains_checked(block)
+        self.guards.contains(block)
     }
 
     /// Whether `block` lies inside some protected region.
     #[must_use]
     pub fn is_protected(&self, block: usize) -> bool {
-        self.protected.contains_checked(block)
+        self.protected.contains(block)
     }
 
     /// The protected region whose throw reaches `block`, when `block` is a flow
     /// root of a clause with a known region.
     #[must_use]
     pub fn region_of(&self, block: usize) -> Option<Range<usize>> {
-        let index = self.flow_roots.iter().position(|r| r.block == block)?;
+        let index = *self.root_at.get(&block)?;
         self.regions.get(index).cloned().flatten()
     }
 
@@ -497,7 +509,7 @@ impl FunctionRoots {
         let mut seen = BitSet::new(ssa.block_count().max(1));
         let mut work: Vec<usize> = Vec::new();
         for &start in starts {
-            if start != block && seen.insert_checked(start) {
+            if start != block && seen.insert(start) {
                 work.push(start);
             }
         }
@@ -508,7 +520,7 @@ impl FunctionRoots {
             let normal = cfg.block_successors(current).iter().copied();
             let raised = self.exceptional_successors(current).iter().copied();
             for next in normal.chain(raised) {
-                if next != block && seen.insert_checked(next) {
+                if next != block && seen.insert(next) {
                     work.push(next);
                 }
             }
@@ -807,7 +819,7 @@ impl EhDominance {
                 let node = NodeId::new(block);
                 // Reachable now, but not without the synthesized edges.
                 if tree.is_reachable(node) && !normal_tree.is_reachable(node) {
-                    exception_reachable.insert_checked(block);
+                    exception_reachable.insert(block);
                 }
             }
         }
@@ -1125,11 +1137,11 @@ mod tests {
         let plain = compute_dominators(&eh.terminator_view(), NodeId::new(0));
 
         for block in 0..eh.node_count() {
-            if dominance.exception_reachable().contains_checked(block) {
+            if dominance.exception_reachable().contains(block) {
                 continue;
             }
             for other in 0..eh.node_count() {
-                if dominance.exception_reachable().contains_checked(other) {
+                if dominance.exception_reachable().contains(other) {
                     continue;
                 }
                 let (a, b) = (NodeId::new(block), NodeId::new(other));
@@ -1153,9 +1165,8 @@ mod tests {
         // matters for phi placement is the frontier of the block holding the
         // definition, which for a store in a handler is the handler.
         let frontiers = compute_dominance_frontiers(&eh, dominance.tree());
-        let handler_frontier = frontiers.get(2).expect("the handler has a frontier row");
         assert!(
-            handler_frontier.contains_checked(3),
+            frontiers.contains(2, 3),
             "the try/catch join must enter the handler's frontier"
         );
         assert!(
@@ -1227,7 +1238,7 @@ mod tests {
             "listed once: the complete relation gains no parallel edge"
         );
         assert!(
-            eh.edge_sources().contains_checked(0),
+            eh.edge_sources().contains(0),
             "B0 can still throw part-way through, so its definitions are not \
              guaranteed to have run"
         );
@@ -1280,8 +1291,8 @@ mod tests {
         let roots = FunctionRoots::of(&ssa);
 
         // B1 guards the handler, so it is the tail of the synthesized edge.
-        assert!(eh.edge_sources().contains_checked(1));
-        assert!(dominance.exception_reachable().contains_checked(2));
+        assert!(eh.edge_sources().contains(1));
+        assert!(dominance.exception_reachable().contains(2));
 
         let mid_guard = DefSite::instruction(1, 0);
         assert!(
@@ -1315,9 +1326,9 @@ mod tests {
 
         let eh = SsaCfg::from_ssa(&ssa);
         assert!(eh.is_exception_edge(0, 2), "the fallback edge leaves B0");
-        assert!(eh.edge_sources().contains_checked(0));
+        assert!(eh.edge_sources().contains(0));
         assert!(
-            eh.edge_sources().contains_checked(1),
+            eh.edge_sources().contains(1),
             "an unknown region means a throw may be anywhere, B1 included"
         );
         assert!(EhDominance::of(&eh).tree().is_reachable(NodeId::new(2)));

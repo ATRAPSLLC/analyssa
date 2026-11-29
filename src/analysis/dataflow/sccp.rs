@@ -77,12 +77,15 @@ use std::{
 
 use crate::{
     analysis::{
+        congruence::Congruence,
         consts::{Destination, Machine, OperandLayout},
         dataflow::lattice::MeetSemiLattice,
+        decide::taken_target_known,
         exceptions::FunctionRoots,
+        range::ValueRange,
     },
     bitset::BitSet,
-    graph::{NodeId, RootedGraph, Successors, algorithms::compute_dominators},
+    graph::{NodeId, RootedGraph, Successors},
     ir::{
         block::SsaBlock, function::SsaFunction, instruction::SsaInstruction, ops::SsaOp,
         phi::PhiNode, value::ConstValue, variable::SsaVarId,
@@ -132,13 +135,6 @@ pub struct ConstantPropagation<T: Target> {
     ssa_worklist: VecDeque<SsaVarId>,
     /// CFG worklist: edges that have become executable.
     cfg_worklist: VecDeque<(usize, usize)>,
-    /// Loop back edges: `(u, v)` where `v` dominates `u`. Their phi operands are
-    /// treated as unknown, because they carry a value from a previous iteration.
-    ///
-    /// Determined structurally from the dominator tree, not from the order edges
-    /// happen to become executable - the latter also matches the second incoming
-    /// edge of every ordinary join, which would collapse all merge precision.
-    back_edges: BTreeSet<(usize, usize)>,
     /// The analyzed function's exception entry points, read once per run.
     ///
     /// Every executable block inside a protected region makes the region's
@@ -164,7 +160,6 @@ impl<T: Target> ConstantPropagation<T> {
             executable_blocks: BitSet::new(0),
             ssa_worklist: VecDeque::new(),
             cfg_worklist: VecDeque::new(),
-            back_edges: BTreeSet::new(),
             roots: None,
             machine,
         }
@@ -229,27 +224,20 @@ impl<T: Target> ConstantPropagation<T> {
         self.executable_blocks = BitSet::new(ssa.block_count());
         self.ssa_worklist.clear();
         self.cfg_worklist.clear();
-        self.back_edges.clear();
         self.roots = Some(FunctionRoots::of(ssa)).filter(FunctionRoots::has_flow_roots);
 
-        // Initialize variable values:
-        // - Argument variables (version 0, defined at entry) start as Bottom (unknown input)
-        // - All other variables start as Top (no information yet)
-        //
-        // This distinction is critical: arguments are external inputs that could be anything,
-        // while other variables are defined by instructions that SCCP will evaluate.
-        // Without this, branch conditions depending on arguments stay at Top forever
-        // (since no instruction defines them), causing the branch to never add edges.
+        // A value nothing in the body defines (an argument, a register live on
+        // entry, a local the entry holds) is an input: computed, and unknown
+        // forever, so it starts at `Bottom`. Every other value starts at `Top`
+        // until its definition is evaluated. Starting an input at `Top` would
+        // stall a branch on it: `propagate_outgoing_edges` defers a branch on
+        // an uncomputed condition, and an input is never computed.
+        let defined = ssa.body_definitions();
         for var in ssa.variables() {
-            let initial_value = if var.origin().is_argument()
-                && var.version() == 0
-                && var.def_site().index().is_none()
-            {
-                // This is the initial definition of an argument - it's an unknown input
-                ScalarValue::Bottom
-            } else {
-                // Regular variable - will be evaluated by instructions
+            let initial_value = if defined.contains(var.id().index()) {
                 ScalarValue::Top
+            } else {
+                ScalarValue::Bottom
             };
             self.values.insert(var.id(), initial_value);
         }
@@ -267,7 +255,7 @@ impl<T: Target> ConstantPropagation<T> {
         // puts it first.
         if let Some(block) = ssa.block(entry) {
             self.process_block_definitions(block, ssa);
-            self.propagate_outgoing_edges(entry, block, cfg);
+            self.propagate_outgoing_edges(entry, block, ssa, cfg);
         } else {
             for succ in cfg.successors(cfg.entry()) {
                 self.cfg_worklist.push_back((entry, succ.index()));
@@ -290,30 +278,16 @@ impl<T: Target> ConstantPropagation<T> {
     /// # Arguments
     ///
     /// * `ssa` - The SSA function whose instructions and phis are evaluated.
-    /// * `cfg` - The control flow graph, used for dominators and successor edges.
+    /// * `cfg` - The control flow graph, used for successor edges.
     fn propagate<G>(&mut self, ssa: &SsaFunction<T>, cfg: &G)
     where
         G: RootedGraph + Successors,
     {
-        // Back edges are a *structural* property of the CFG: `(u, v)` is one iff
-        // `v` dominates `u`. Deciding it by arrival order instead - "the target
-        // was already executable when this edge arrived" - is true of the second
-        // and every later incoming edge of *any* join block, not just of loops.
-        // Since `evaluate_phi` substitutes Bottom for back-edge operands, that
-        // collapsed every merge with two executable predecessors, which is the
-        // opposite of what SCCP's phi handling exists to do.
-        let dominators = compute_dominators(cfg, cfg.entry());
-
         // Process until both worklists are empty
         loop {
             // Process CFG worklist first (to discover new blocks)
             while let Some((from, to)) = self.cfg_worklist.pop_front() {
                 if self.executable_edges.insert((from, to)) {
-                    // PHI operands from back edges represent values that change
-                    // across loop iterations and should be treated as unknown.
-                    if dominators.dominates(NodeId::new(to), NodeId::new(from)) {
-                        self.back_edges.insert((from, to));
-                    }
                     // This edge became executable
                     self.process_edge(from, to, ssa, cfg);
                 }
@@ -373,7 +347,7 @@ impl<T: Target> ConstantPropagation<T> {
 
         // If first visit, propagate outgoing edges based on terminator
         if first_visit && let Some(block) = ssa.block(to) {
-            self.propagate_outgoing_edges(to, block, cfg);
+            self.propagate_outgoing_edges(to, block, ssa, cfg);
         }
     }
 
@@ -433,7 +407,7 @@ impl<T: Target> ConstantPropagation<T> {
 
                         // Check if this is a branch instruction
                         if instr.is_terminator() {
-                            self.propagate_outgoing_edges(block_id, block, cfg);
+                            self.propagate_outgoing_edges(block_id, block, ssa, cfg);
                         }
                     }
                 }
@@ -443,92 +417,60 @@ impl<T: Target> ConstantPropagation<T> {
 
     /// Marks a block's outgoing edges executable according to its terminator.
     ///
-    /// This is where conditional propagation prunes dead paths. A `Branch` whose
-    /// condition is a known `Constant` adds only the taken edge; a `Top` condition
-    /// adds nothing yet (the direction may still be resolved); a `Bottom` condition
-    /// conservatively adds both. A `Switch` on a constant selects the matching arm
-    /// (or the default), while an unknown or varying selector adds every arm - the
-    /// safe choice for a dynamically computed selector, which is the norm under
-    /// control flow obfuscation. A constant that has no truth value (for a
-    /// `Branch`) or is not an integer (for a `Switch`) decides nothing and adds
-    /// every edge. Returns and other no-successor terminators add nothing;
-    /// anything unrecognized falls back to every CFG successor. Whatever the
-    /// terminator, a block inside a protected region also adds an edge to each
-    /// handler a throw from it can reach.
+    /// This is where conditional propagation prunes dead paths. A conditional
+    /// terminator (`Branch`, `BranchCmp`, `BranchFlags`, `Switch`) is decided
+    /// by [`taken_target_known`], the one decider the range fixpoint and jump
+    /// threading ask too, of what is proved: a `Constant` is that value, a
+    /// `Bottom` nothing. While an operand the terminator reads is still `Top`
+    /// the terminator adds nothing yet: that operand's definition has not run,
+    /// and its change revisits the terminator. Decided, it adds the taken edge;
+    /// undecided (an operand varies, or is no integer), every edge. Returns and
+    /// other no-successor terminators add nothing; anything unrecognized falls
+    /// back to every CFG successor. Whatever the terminator, a block inside a
+    /// protected region also adds an edge to each handler a throw from it can
+    /// reach.
     ///
     /// # Arguments
     ///
     /// * `block_id` - The block whose outgoing edges are being decided.
     /// * `block` - That block, providing its control terminator.
+    /// * `ssa` - The function, for what set a flags value.
     /// * `cfg` - The control flow graph, used for the fallback successor set.
-    fn propagate_outgoing_edges<G>(&mut self, block_id: usize, block: &SsaBlock<T>, cfg: &G)
-    where
+    fn propagate_outgoing_edges<G>(
+        &mut self,
+        block_id: usize,
+        block: &SsaBlock<T>,
+        ssa: &SsaFunction<T>,
+        cfg: &G,
+    ) where
         G: RootedGraph + Successors,
     {
-        // Find the terminator instruction
         match block.control_terminator() {
-            Some(SsaOp::Branch {
-                condition,
-                true_target,
-                false_target,
-            }) => {
-                // Conditional branch - check if condition is constant
-                match self.get_value(*condition) {
-                    ScalarValue::Constant(c) => match c.as_bool() {
-                        Some(true) => self.add_cfg_edge(block_id, *true_target),
-                        Some(false) => self.add_cfg_edge(block_id, *false_target),
-                        // A constant with no truth value (a float, a string)
-                        // decides nothing.
-                        None => {
-                            self.add_cfg_edge(block_id, *true_target);
-                            self.add_cfg_edge(block_id, *false_target);
-                        }
-                    },
-                    ScalarValue::Top => {
-                        // Unknown - don't add edges yet
-                    }
-                    ScalarValue::Bottom => {
-                        // Could go either way - add both edges
-                        self.add_cfg_edge(block_id, *true_target);
-                        self.add_cfg_edge(block_id, *false_target);
-                    }
+            Some(
+                op @ (SsaOp::Branch { .. }
+                | SsaOp::BranchCmp { .. }
+                | SsaOp::BranchFlags { .. }
+                | SsaOp::Switch { .. }),
+            ) => {
+                if op
+                    .uses()
+                    .iter()
+                    .any(|var| matches!(self.get_value(*var), ScalarValue::Top))
+                {
+                    return;
                 }
-            }
-            Some(SsaOp::Switch {
-                value,
-                targets,
-                default,
-            }) => {
-                // Switch statement
-                match self.get_value(*value) {
-                    ScalarValue::Constant(c) => {
-                        // Any integer selects: a non-negative one indexes the
-                        // table, and one past it or negative (a huge index,
-                        // read unsigned) takes the default. A non-integer
-                        // selector decides nothing.
-                        if let Some(index) = c.as_u64() {
-                            let target = usize::try_from(index)
-                                .ok()
-                                .and_then(|idx| targets.get(idx))
-                                .unwrap_or(default);
-                            self.add_cfg_edge(block_id, *target);
-                        } else if c.as_i64().is_some() {
-                            self.add_cfg_edge(block_id, *default);
-                        } else {
-                            for &target in targets {
-                                self.add_cfg_edge(block_id, target);
-                            }
-                            self.add_cfg_edge(block_id, *default);
-                        }
-                    }
-                    ScalarValue::Top | ScalarValue::Bottom => {
-                        // Unknown or could be anything - conservatively add all edges.
-                        // This is critical for control flow obfuscation where the switch
-                        // value is computed dynamically and cannot be statically determined.
-                        for &target in targets {
+                let taken = taken_target_known(op, ssa, &mut |var| match self.get_value(var) {
+                    ScalarValue::Constant(constant) => constant
+                        .as_i64()
+                        .map(|value| (ValueRange::constant(value), Congruence::exact(value))),
+                    ScalarValue::Top | ScalarValue::Bottom => None,
+                });
+                match taken {
+                    Some(target) => self.add_cfg_edge(block_id, target),
+                    None => {
+                        for target in op.successors() {
                             self.add_cfg_edge(block_id, target);
                         }
-                        self.add_cfg_edge(block_id, *default);
                     }
                 }
             }
@@ -594,13 +536,13 @@ impl<T: Target> ConstantPropagation<T> {
     /// `block_count`, so an out-of-range target is by definition unreachable:
     /// report it `false` instead of indexing past the bitset and panicking.
     fn is_block_executable(&self, block: usize) -> bool {
-        self.executable_blocks.contains_checked(block)
+        self.executable_blocks.contains(block)
     }
 
     /// Marks `block` executable, ignoring out-of-range indices (see
     /// [`Self::is_block_executable`]).
     fn mark_block_executable(&mut self, block: usize) {
-        self.executable_blocks.insert_checked(block);
+        self.executable_blocks.insert(block);
     }
 
     /// Evaluates a phi node to get its current value.
@@ -638,21 +580,13 @@ impl<T: Target> ConstantPropagation<T> {
 
             has_executable_operand = true;
 
-            // For back edges (loop edges), treat the operand value as Bottom.
-            // Back edge values represent loop-carried dependencies that change
-            // across iterations. Using the first-iteration value would incorrectly
-            // mark the PHI as constant when it's actually varying.
-            //
-            // Example: Fibonacci loop where b = phi(1, temp)
-            // - First iteration: temp = 0 + 1 = 1, so b = phi(1, 1) looks constant
-            // - But iteration 2: temp = 1 + 1 = 2, so b should be 2
-            // Without this check, SCCP would incorrectly conclude b is always 1.
-            let op_value = if self.back_edges.contains(&(pred, block_id)) {
-                ScalarValue::Bottom
-            } else {
-                self.get_value(operand.value())
-            };
-            result = result.meet(&op_value);
+            // A loop's back edge is an edge like any other. What it carries is
+            // the value its operand holds over every trip at once: the lattice
+            // only falls, and each fall revisits the phi, so a value that
+            // differs on a later trip (a Fibonacci loop's `b = phi(1, a + b)`)
+            // is `Bottom` by the fixpoint, and one the loop carries unchanged
+            // (`x = phi(c, x)`) stays `c`.
+            result = result.meet(&self.get_value(operand.value()));
 
             // Early exit if already bottom
             if result.is_bottom() {
@@ -988,8 +922,9 @@ mod tests {
             instruction::SsaInstruction,
             lanes::VectorConst,
             ops::{
-                Computation, Kernel, LaneControl, SsaOp, VectorBinaryKind, VectorElement,
-                VectorPredicateLayout, VectorRounding, VectorStatus,
+                CmpKind, Computation, FlagCondition, FlagsMask, Kernel, LaneControl, SsaOp,
+                VectorBinaryKind, VectorElement, VectorPredicateLayout, VectorRounding,
+                VectorStatus,
             },
             phi::{PhiNode, PhiOperand},
             value::ConstValue,
@@ -1196,6 +1131,39 @@ mod tests {
     }
     type Cv = ConstValue<MockTarget>;
 
+    /// **A branch on an input runs both arms.** A register live on entry and
+    /// a version-0 local the entry holds are defined by nothing in the body:
+    /// inputs, unknown from the start. A branch on either may go either way,
+    /// so both of its arms are executable; an input left as "not yet
+    /// computed" would stall the branch and leave neither.
+    #[test]
+    fn a_branch_on_an_input_runs_both_arms() {
+        for origin in [VariableOrigin::EntryLiveIn, VariableOrigin::Local(0)] {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 1);
+            let input = ssa.create_variable(origin, 0, DefSite::entry(), MockType::Bool);
+            let mut b0 = SsaBlock::new(0);
+            b0.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+                condition: input,
+                true_target: 1,
+                false_target: 2,
+            }));
+            ssa.add_block(b0);
+            for arm in [1, 2] {
+                let mut block = SsaBlock::new(arm);
+                block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+                ssa.add_block(block);
+            }
+            ssa.recompute_uses();
+
+            let cfg = SsaCfg::from_ssa(&ssa);
+            let result = ConstantPropagation::<MockTarget>::new(MACHINE).analyze(&ssa, &cfg);
+            assert!(
+                result.is_block_executable(1) && result.is_block_executable(2),
+                "{origin:?}: both arms run"
+            );
+        }
+    }
+
     /// A merge whose arms produce the *same* constant must fold to that
     /// constant. This is the whole point of SCCP's phi handling.
     ///
@@ -1260,10 +1228,10 @@ mod tests {
         );
     }
 
-    /// The counterpart the back-edge substitution was written for: a genuine
-    /// loop-carried value must *not* be folded to its first-iteration value.
-    ///
-    /// `B0: c = 1; jump B1` / `B1: p = phi(c@B0, t@B1); t = p + c; jump B1`.
+    /// **A value a loop changes each trip is not its first trip's.** `B0: c =
+    /// 1; jump B1` / `B1: p = phi(c@B0, t@B1); t = p + c; jump B1`: the back
+    /// edge brings `t`, which falls to `Bottom` once it is computed of `p`, and
+    /// takes `p` with it.
     #[test]
     fn a_loop_carried_phi_is_not_constant() {
         let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 3);
@@ -1312,6 +1280,124 @@ mod tests {
             None,
             "p takes 1 then 2 then 3 ... and must not be folded to its first value"
         );
+    }
+
+    /// **A value a loop carries unchanged keeps its constant.** `B0: c = 7;
+    /// jump B1` / `B1: x = phi(c@B0, x@B2); branch n, B2, B3` / `B2: jump B1` /
+    /// `B3: return x`, `n` an argument: `x` is 7 on every trip, which taking
+    /// the back edge's operand as unknown would have lost.
+    #[test]
+    fn a_value_a_loop_carries_unchanged_keeps_its_constant() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 2);
+        let n = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let c = ssa.create_variable(
+            VariableOrigin::Local(0),
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let x = ssa.create_variable(VariableOrigin::Local(1), 0, DefSite::phi(1), MockType::I32);
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: c,
+            value: ConstValue::I32(7),
+        }));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+        let mut b1 = SsaBlock::new(1);
+        let mut phi = PhiNode::new(x, VariableOrigin::Local(1));
+        phi.add_operand(PhiOperand::new(c, 0));
+        phi.add_operand(PhiOperand::new(x, 2));
+        b1.add_phi(phi);
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+            condition: n,
+            true_target: 2,
+            false_target: 3,
+        }));
+        ssa.add_block(b1);
+        let mut b2 = SsaBlock::new(2);
+        b2.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b2);
+        let mut b3 = SsaBlock::new(3);
+        b3.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(x))));
+        ssa.add_block(b3);
+        ssa.recompute_uses();
+        let cfg = SsaCfg::from_ssa(&ssa);
+        let result = ConstantPropagation::<MockTarget>::new(MACHINE).analyze(&ssa, &cfg);
+        assert_eq!(result.constant_value(x), Some(&ConstValue::I32(7)));
+        assert!(result.is_block_executable(2) && result.is_block_executable(3));
+    }
+
+    /// **Every conditional terminator is decided as the range fixpoint decides
+    /// it.** `B0: a = 3; b = 5; if (a < b) goto B1 else B2`: only `B1` runs.
+    /// `switch (s)` with `s = -1` takes its default, a negative selector read
+    /// unsigned lying past every case; with `s = 1`, its second case.
+    #[test]
+    fn every_conditional_terminator_is_decided_by_the_one_decider() {
+        let build = |terminator: &dyn Fn(SsaVarId, SsaVarId) -> SsaOp<MockTarget>| {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 2);
+            let (a, b) = (
+                ssa.create_variable(
+                    VariableOrigin::Local(0),
+                    0,
+                    DefSite::instruction(0, 0),
+                    MockType::I32,
+                ),
+                ssa.create_variable(
+                    VariableOrigin::Local(1),
+                    0,
+                    DefSite::instruction(0, 1),
+                    MockType::I32,
+                ),
+            );
+            (ssa, a, b, terminator(a, b))
+        };
+        let run = |terminator: &dyn Fn(SsaVarId, SsaVarId) -> SsaOp<MockTarget>,
+                   values: [i32; 2]| {
+            let (mut ssa, a, b, terminator) = build(terminator);
+            let mut b0 = SsaBlock::new(0);
+            for (dest, value) in [(a, values[0]), (b, values[1])] {
+                b0.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                    dest,
+                    value: ConstValue::I32(value),
+                }));
+            }
+            b0.add_instruction(SsaInstruction::synthetic(terminator));
+            ssa.add_block(b0);
+            for index in 1..4 {
+                let mut block = SsaBlock::new(index);
+                block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+                ssa.add_block(block);
+            }
+            ssa.recompute_uses();
+            let cfg = SsaCfg::from_ssa(&ssa);
+            let result = ConstantPropagation::<MockTarget>::new(MACHINE).analyze(&ssa, &cfg);
+            (1..4)
+                .filter(|block| result.is_block_executable(*block))
+                .collect::<Vec<_>>()
+        };
+        let compare = |left, right| SsaOp::BranchCmp {
+            left,
+            right,
+            cmp: CmpKind::Lt,
+            unsigned: false,
+            true_target: 1,
+            false_target: 2,
+        };
+        assert_eq!(run(&compare, [3, 5]), vec![1]);
+        assert_eq!(run(&compare, [5, 3]), vec![2]);
+        let switch = |selector, _| SsaOp::Switch {
+            value: selector,
+            targets: vec![1, 2],
+            default: 3,
+        };
+        assert_eq!(run(&switch, [-1, 0]), vec![3], "a negative selector");
+        assert_eq!(run(&switch, [1, 0]), vec![2]);
     }
 
     /// Pins the SCCP value lattice: `Top` is the identity, equal constants
@@ -1441,5 +1527,98 @@ mod tests {
         assert!(result.is_block_executable(0));
         assert!(result.is_block_executable(1));
         assert!(!result.is_block_executable(99));
+    }
+
+    /// **A branch on a word the code composes of flag bits takes the edge its
+    /// bit states.** `InsertFlag` sets the zero flag in a word of none: the
+    /// word is `8`, and read as the result of the arithmetic that set flags,
+    /// a nonzero value, `jz` would not be taken. The word describes no
+    /// result: the zero bit is set, and `jz` is taken. A word of no flags
+    /// set, `0`, read as a zero result, took `jz`; its zero bit is clear.
+    #[test]
+    fn a_composed_flags_word_takes_the_edge_its_bit_states() {
+        let run = |ops: Vec<SsaOp<MockTarget>>, types: &[MockType]| {
+            let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
+            for (index, ty) in types.iter().enumerate() {
+                ssa.create_variable(
+                    VariableOrigin::Local(u16::try_from(index).unwrap_or(u16::MAX)),
+                    0,
+                    DefSite::instruction(0, index),
+                    *ty,
+                );
+            }
+            let mut b0 = SsaBlock::new(0);
+            for op in ops {
+                b0.add_instruction(SsaInstruction::synthetic(op));
+            }
+            ssa.add_block(b0);
+            for index in [1, 2] {
+                let mut block = SsaBlock::new(index);
+                block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+                ssa.add_block(block);
+            }
+            ssa.recompute_uses();
+            let cfg = SsaCfg::from_ssa(&ssa);
+            let mut sccp: ConstantPropagation<MockTarget> = ConstantPropagation::new(MACHINE);
+            let result = sccp.analyze(&ssa, &cfg);
+            (result.is_block_executable(1), result.is_block_executable(2))
+        };
+        let var = SsaVarId::from_index;
+        let composed = run(
+            vec![
+                SsaOp::Const {
+                    dest: var(0),
+                    value: ConstValue::U64(0),
+                },
+                SsaOp::Const {
+                    dest: var(1),
+                    value: ConstValue::True,
+                },
+                SsaOp::InsertFlag {
+                    dest: var(2),
+                    base: var(0),
+                    bit: var(1),
+                    mask: FlagsMask::ZERO,
+                },
+                SsaOp::BranchFlags {
+                    flags: var(2),
+                    condition: FlagCondition::Zero,
+                    true_target: 1,
+                    false_target: 2,
+                },
+            ],
+            &[MockType::U64, MockType::Bool, MockType::U64],
+        );
+        assert_eq!(composed, (true, false), "the set zero bit takes jz");
+        let cleared = run(
+            vec![
+                SsaOp::Const {
+                    dest: var(0),
+                    value: ConstValue::U64(0),
+                },
+                SsaOp::Const {
+                    dest: var(1),
+                    value: ConstValue::False,
+                },
+                SsaOp::InsertFlag {
+                    dest: var(2),
+                    base: var(0),
+                    bit: var(1),
+                    mask: FlagsMask::ZERO,
+                },
+                SsaOp::BranchFlags {
+                    flags: var(2),
+                    condition: FlagCondition::Zero,
+                    true_target: 1,
+                    false_target: 2,
+                },
+            ],
+            &[MockType::U64, MockType::Bool, MockType::U64],
+        );
+        assert_eq!(
+            cleared,
+            (false, true),
+            "the clear zero bit of a zero word falls through jz"
+        );
     }
 }

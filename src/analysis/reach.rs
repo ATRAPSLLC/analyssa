@@ -8,7 +8,7 @@
 //! from `&names` to the bound `&names + 256` touches every element on the way.
 //! Each such access proves the bytes it may touch belong to one object.
 //!
-//! [`for_each_reach`] states those bytes for every access whose address
+//! [`Reaches::for_each`] states those bytes for every access whose address
 //! moves - by an index the value ranges bound, or along a walk a comparison
 //! ends - measured from the constant the address is built on. What objects the
 //! reaches make is the host's question: only it knows which constants are
@@ -20,11 +20,14 @@ use std::{
     ops::Range,
 };
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::{
     analysis::{
         address::{AddressBase, AddressWalk},
-        budget::WorkBudget,
+        budget::{Allowance, Budget, Exhaustion, Unfinished},
         cfg::SsaCfg,
+        context::AnalysisContext,
         image::{ImageData, Mutability},
         memory::MemorySsa,
         pointsto::{PointsTo, UNKNOWN_LOC},
@@ -34,7 +37,8 @@ use crate::{
         RootedGraph,
         algorithms::{DominatorTree, compute_dominators},
     },
-    ir::{CmpKind, SsaFunction, SsaOp, SsaVarId, ops::AddressedAccess},
+    interrupt::{Interrupted, Probe},
+    ir::{CmpKind, PhiOperand, SsaFunction, SsaOp, SsaVarId, ops::AddressedAccess},
     passes::ranges::{self, GuardedRanges, ValueRanges},
     pointer::PointerSize,
     target::Target,
@@ -63,7 +67,7 @@ pub struct Reach {
 
 /// Where a value may point: a constant address moved by any of the multiples
 /// of `stride` from `low` to `high`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Origin {
     /// The constant address the displacements are measured from.
     root: u64,
@@ -172,36 +176,37 @@ pub fn greatest_common_step(one: u64, other: u64) -> u64 {
 pub struct IndexBounds<'a, T: Target> {
     ir: &'a SsaFunction<T>,
     ptr_size: PointerSize,
-    budget: &'a WorkBudget,
+    /// The context the value ranges run in.
+    context: AnalysisContext<'a>,
     /// The range a host states for each call's result
     /// ([`ranges::analyze`]).
     results: Option<&'a BTreeMap<SsaVarId, ValueRange>>,
-    /// The function's value ranges and dominators once asked: `None` inside
-    /// when the fixpoint did not converge, which bounds nothing.
-    ranges: Option<Option<(ValueRanges, DominatorTree)>>,
+    /// The function's value ranges and dominators once asked, or why the
+    /// fixpoint gave none, which bounds nothing.
+    ranges: Option<Result<(ValueRanges, DominatorTree), Unfinished>>,
 }
 
 impl<'a, T: Target> IndexBounds<'a, T> {
-    /// The bounds of `ir`'s indices, its value ranges to run within
-    /// `budget`'s [`Budget::RangeRounds`](crate::analysis::budget::Budget::RangeRounds)
-    /// once asked.
+    /// The bounds of `ir`'s indices, its value ranges to run in `context`
+    /// once asked: within its
+    /// [`Budget::RangeRounds`], stopped by its interrupt.
     ///
     /// # Arguments
     ///
     /// * `ir` - The function.
     /// * `ptr_size` - The target pointer width, at which an address adds an
     ///   index.
-    /// * `budget` - The work budget the value ranges run in.
+    /// * `context` - The context the value ranges run in.
     #[must_use]
     pub const fn new(
         ir: &'a SsaFunction<T>,
         ptr_size: PointerSize,
-        budget: &'a WorkBudget,
+        context: AnalysisContext<'a>,
     ) -> Self {
         Self {
             ir,
             ptr_size,
-            budget,
+            context,
             results: None,
             ranges: None,
         }
@@ -219,7 +224,7 @@ impl<'a, T: Target> IndexBounds<'a, T> {
     /// `block`: its range there, where the guards that dominate it bound it
     /// ([`ValueRanges::range_at`]), read at the pointer's width, as an
     /// address adds it. `None` where nothing bounds it, or the ranges did not
-    /// converge.
+    /// converge or were interrupted ([`Self::unfinished`]).
     ///
     /// An index as wide as a pointer wraps with the address, so its range is
     /// read in the signed window, where a byte sign-extended into a word,
@@ -229,16 +234,17 @@ impl<'a, T: Target> IndexBounds<'a, T> {
     pub fn at(&mut self, index: SsaVarId, block: usize) -> Option<(i64, i64)> {
         let width = self.ir.bit_width(index)?;
         let pointer = self.ptr_size.bits();
-        let (ir, budget, results) = (self.ir, self.budget, self.results);
+        let (ir, context, results) = (self.ir, self.context, self.results);
         let (ranges, dominators) = self
             .ranges
             .get_or_insert_with(|| {
                 let none = BTreeMap::new();
-                let ranges = ranges::analyze(ir, budget, results.unwrap_or(&none)).ok()?;
+                let ranges = ranges::analyze(ir, &context, results.unwrap_or(&none))?;
                 let cfg = SsaCfg::from_ssa(ir);
-                Some((ranges, compute_dominators(&cfg, cfg.entry())))
+                Ok((ranges, compute_dominators(&cfg, cfg.entry())))
             })
-            .as_ref()?;
+            .as_ref()
+            .ok()?;
         let range = ranges.range_at(ir, dominators, index, block);
         let read = if width == pointer {
             range.wrap(pointer, true)
@@ -257,10 +263,21 @@ impl<'a, T: Target> IndexBounds<'a, T> {
         }
         Some((read.min()?, read.max()?))
     }
+
+    /// Why the value ranges gave no bounds, where they were asked and gave
+    /// none: their budget ran out, which a caller reports, or the
+    /// interrupt stopped them, which fails the run they were part of.
+    #[must_use]
+    pub fn unfinished(&self) -> Option<Unfinished> {
+        match &self.ranges {
+            Some(Err(unfinished)) => Some(*unfinished),
+            _ => None,
+        }
+    }
 }
 
 /// Where a value may point: a constant address, and the displacements from
-/// it it may be at ([`address_origins`]).
+/// it it may be at ([`Reaches::origins`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AddressOrigin {
     /// The constant address the displacements are measured from.
@@ -326,125 +343,917 @@ impl<T: Target> fmt::Debug for LoadedValues<'_, T> {
     }
 }
 
-/// The most constants an index may be for the addresses it moves to to be
-/// told apart ([`Reaches::choices`]).
-const MOST_CHOICES: usize = 16;
+/// What a resolution asks of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Question {
+    /// Where the value may point read as an address: where its base may
+    /// point, moved by its offset and by each constant its index may be
+    /// ([`Reaches::resolve`]).
+    Origins(SsaVarId),
+    /// Where a value an address is measured from may point
+    /// ([`Reaches::base`]).
+    Base(SsaVarId),
+}
 
-/// The most cells a load's address may be at for the addresses they hold to
-/// be read one by one ([`Reaches::sealed`]).
-const MOST_SEALED_CELLS: u64 = 256;
+/// A resolution waiting for the answer to the question it asked.
+enum Waiting {
+    /// An address measured from a base: where the base may point, moved by
+    /// `moved` bytes and then by each of `choices`.
+    Moved {
+        /// The address's constant offset from its base, in bytes.
+        moved: i64,
+        /// The displacements its index may add, in bytes.
+        choices: Vec<i64>,
+    },
+    /// A sum of two values: where the pointer of `pairs[next - 1]` may point
+    /// was asked, its index lying from `bounds.0` to `bounds.1`; the pairs
+    /// from `next` on are tried where it may point anywhere.
+    Sum {
+        /// The pointer and the index each reading of the sum takes.
+        pairs: [(SsaVarId, SsaVarId); 2],
+        /// The reading tried next.
+        next: usize,
+        /// The bounds of the index of the reading asked.
+        bounds: (i64, i64),
+    },
+    /// A load from cells nothing but the loader writes: where its address
+    /// may be was asked, the cells `width` bytes each.
+    Sealed {
+        /// The value the load defines.
+        base: SsaVarId,
+        /// The bytes it reads.
+        width: u64,
+    },
+    /// Where each of `values` may point, joined: `base` is resolved through
+    /// them, and held in [`Reaches::seen`] until they are.
+    Joined {
+        /// The value resolved.
+        base: SsaVarId,
+        /// What it may hold.
+        values: Vec<SsaVarId>,
+        /// The value asked next.
+        next: usize,
+        /// Where the values asked so far may point.
+        found: Vec<Origin>,
+    },
+}
 
-/// One function's addresses and the bounds of its indices, asked lazily.
-struct Reaches<'a, T: Target> {
+/// One resolution in progress: the question it answers, what it waits for,
+/// and whether an answer it took met a value already being resolved.
+struct Open {
+    /// The question it answers.
+    question: Question,
+    /// What it waits for.
+    waiting: Waiting,
+    /// Whether an answer it took met a value being resolved
+    /// ([`Step::Answered`]).
+    cyclic: bool,
+}
+
+/// Where one step of a resolution leads.
+enum Step {
+    /// The answer, `None` where the value may point anywhere, and whether
+    /// reaching it met a value already being resolved: an answer that holds
+    /// only while that value is.
+    Answered(Option<Vec<Origin>>, bool),
+    /// A question to answer first, and what waits for its answer.
+    Asks(Question, Waiting),
+}
+
+/// Why a question was left unanswered.
+enum Stop {
+    /// It took every resolution [`Budget::ReachSteps`] allows.
+    Spent,
+    /// The host's interrupt stopped it.
+    Interrupted,
+}
+
+/// What [`Reaches::choices`] makes of one value it is asked about.
+enum Choice {
+    /// The constants it may be, where that is known without following it,
+    /// and whether knowing it met a phi being enumerated.
+    Known(Option<Vec<i64>>, bool),
+    /// A phi to enumerate: its operands.
+    Phi(Vec<SsaVarId>),
+}
+
+/// A phi [`Reaches::choices`] is enumerating.
+struct Enumerating {
+    /// The phi.
+    phi: SsaVarId,
+    /// Its operands.
+    operands: Vec<SsaVarId>,
+    /// The operand asked next.
+    next: usize,
+    /// The constants the operands asked so far may be.
+    found: BTreeSet<i64>,
+    /// Whether an operand met a phi being enumerated.
+    cyclic: bool,
+}
+
+/// Where one function's addresses may point, and the bytes its accesses
+/// that move through a constant address may touch, resolved as asked.
+///
+/// A resolution follows what defines an address as far as the binary chains
+/// it - a phi of a phi, a load of what a store wrote, a sum of a pointer and
+/// an index - on a stack of its own, so a chain of any length resolves
+/// without exhausting the thread's. What one value resolves to is kept and
+/// reused by every question that reaches it, while the access asking is in
+/// one block; only what meets a value already being resolved, a loop of
+/// values that is no walk, is resolved again for each way into the loop.
+/// The work each resolution may do is bounded by the context's budget
+/// ([`Budget::ReachChoices`], [`Budget::ReachSealedCells`],
+/// [`Budget::ReachOrigins`], [`Budget::ReachSteps`]): past one, what it
+/// bounds may point anywhere, and the exhaustion is kept for
+/// [`Self::exhausted`].
+pub struct Reaches<'a, T: Target> {
+    /// The function.
     ir: &'a SsaFunction<T>,
+    /// The values known to hold constant addresses, and the address each
+    /// holds.
     constants: &'a BTreeMap<SsaVarId, u64>,
+    /// The target pointer width.
     ptr_size: PointerSize,
+    /// The bounds of the function's indices.
     bounds: IndexBounds<'a, T>,
     /// What the function's loads may read.
     loaded: &'a LoadedValues<'a, T>,
+    /// What is asked whether the resolution must stop.
+    probe: Probe<'a>,
+    /// The work each resolution may do, and what it was refused.
+    allowance: Allowance,
     /// The block of the access being resolved, where its index is bounded by
     /// the guards that dominate it.
     block: usize,
-    /// How many resolutions ([`Self::origins`]) are open, each inside the
-    /// last: a chain of loads or sums the binary makes as long as it likes.
-    depth: usize,
+    /// The answers kept at [`Self::block`]: each holds wherever it is asked
+    /// there.
+    answers: FxHashMap<Question, Option<Vec<Origin>>>,
+    /// The constants each value asked of [`Self::choices`] may be, kept
+    /// wherever they hold: no guard bounds them.
+    choices: FxHashMap<SsaVarId, Option<Vec<i64>>>,
+    /// The values being resolved through their operands, what was stored
+    /// to them or written where they are read: one met again is a loop that
+    /// is no walk, and points anywhere.
+    seen: FxHashSet<SsaVarId>,
+    /// The resolutions the question being answered has made.
+    steps: usize,
+    /// The resolutions it may make.
+    most_steps: usize,
 }
 
-/// How many resolutions may be open, each inside the last, before what is
-/// asked of the deepest is unknown: deeper, a chain the binary makes as long
-/// as it likes would exhaust the stack.
-const MOST_DEPTH: usize = 64;
-
-impl<T: Target> Reaches<'_, T> {
-    /// Where `value` may point, or `None` where it may point anywhere.
+impl<'a, T: Target> Reaches<'a, T> {
+    /// The reaches of `ir`.
     ///
-    /// A constant address points at itself. A phi points wherever each of its
-    /// operands does, or - where it walks - wherever the walk goes
-    /// ([`Self::walked`]). A load points wherever each value the stores that
-    /// may reach it wrote does ([`MemorySsa::stored_values`]): a table's
-    /// address kept in a cell of the frame and read back. A sum of two values
-    /// no scale tells apart points wherever one of them does, moved by what
-    /// the other's range allows. Anything else is unknown, as is anything
-    /// asked more than [`MOST_DEPTH`] resolutions deep. `seen` holds the phis
-    /// being resolved, so a cycle that is no walk resolves to nothing.
-    fn origins(&mut self, value: SsaVarId, seen: &mut Vec<SsaVarId>) -> Option<Vec<Origin>> {
-        if self.depth >= MOST_DEPTH {
-            return None;
+    /// # Arguments
+    ///
+    /// * `ir` - The function.
+    /// * `constants` - The values known to hold constant addresses, and the
+    ///   address each holds.
+    /// * `ptr_size` - The target pointer width.
+    /// * `context` - The context the resolutions and the value ranges run
+    ///   in: its budget bounds them and its interrupt stops them.
+    /// * `loaded` - What the function's loads and parameters hold
+    ///   ([`LoadedValues`]): without it a value read from memory is built on
+    ///   nothing known.
+    #[must_use]
+    pub fn new(
+        ir: &'a SsaFunction<T>,
+        constants: &'a BTreeMap<SsaVarId, u64>,
+        ptr_size: PointerSize,
+        context: &AnalysisContext<'a>,
+        loaded: &'a LoadedValues<'a, T>,
+    ) -> Self {
+        let bounds = IndexBounds::new(ir, ptr_size, *context);
+        Self {
+            ir,
+            constants,
+            ptr_size,
+            bounds: match loaded.results {
+                Some(results) => bounds.with_results(results),
+                None => bounds,
+            },
+            loaded,
+            probe: context.probe(),
+            allowance: Allowance::new(*context.budget()),
+            block: 0,
+            answers: FxHashMap::default(),
+            choices: FxHashMap::default(),
+            seen: FxHashSet::default(),
+            steps: 0,
+            most_steps: context
+                .budget()
+                .limit(Budget::ReachSteps)
+                .saturating_mul(ir.variable_count().saturating_add(1)),
         }
-        self.depth = self.depth.saturating_add(1);
-        let found = self.resolve(value, seen);
-        self.depth = self.depth.saturating_sub(1);
-        found
     }
 
-    /// [`Self::origins`] of `value`, one resolution deeper.
-    fn resolve(&mut self, value: SsaVarId, seen: &mut Vec<SsaVarId>) -> Option<Vec<Origin>> {
+    /// Where `value` may point ([`AddressOrigin`]): a constant address
+    /// `constants` holds, through what its phis, sums, loads and parameters
+    /// reach, as [`Self::for_each`] resolves an access's address; `None`
+    /// where anything else may define it, or where a budget ran out first
+    /// ([`Self::exhausted`]). A host asks it of the arguments a call passes,
+    /// to say where the callee's parameters point
+    /// ([`LoadedValues::stated`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - The value asked about.
+    /// * `block` - The block it is asked at, whose guards bound an index in
+    ///   it.
+    ///
+    /// # Errors
+    ///
+    /// [`Interrupted`] where the context's interrupt stopped the resolution
+    /// or the value ranges it reads.
+    pub fn origins(
+        &mut self,
+        value: SsaVarId,
+        block: usize,
+    ) -> Result<Option<Vec<AddressOrigin>>, Interrupted> {
+        self.at_block(block);
+        let found = self.answer(Question::Origins(value))?;
+        Ok(found.map(|found| {
+            let mut origins: Vec<AddressOrigin> = found
+                .into_iter()
+                .map(|origin| AddressOrigin {
+                    root: origin.root,
+                    low: origin.low,
+                    high: origin.high,
+                    stride: origin.stride,
+                })
+                .collect();
+            origins.sort_unstable();
+            origins.dedup();
+            origins
+        }))
+    }
+
+    /// Visits every access of the function that moves through a constant
+    /// address, with the bytes it may touch ([`Reach`]): one built on such an
+    /// address, or on a value read back from where the function stored one,
+    /// which its memory says ([`MemorySsa::stored_values`]).
+    ///
+    /// An access moves where its address adds an index the function's value
+    /// ranges bound, or is measured from a pointer a loop walks from one
+    /// constant address to a constant bound. Its address is built on a value
+    /// `constants` holds an address for, directly or through phis whose
+    /// every operand is. Where the index is unbounded, an operand of a phi is
+    /// not built on a constant, or the access does not say how many bytes it
+    /// moves, it is not visited: the bytes it may touch are not known. An
+    /// access that does not move is not visited either: it proves nothing
+    /// about the bytes around it.
+    ///
+    /// The value ranges are computed once, at the first index asked about,
+    /// within the context's [`Budget::RangeRounds`]; a fixpoint that does
+    /// not converge bounds no index, and says so ([`Self::exhausted`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `visit` - Called for each access that moves, once per place it may
+    ///   be built on, in block and instruction order.
+    ///
+    /// # Errors
+    ///
+    /// [`Interrupted`] where the context's interrupt stopped a resolution or
+    /// the value ranges: what was visited is to be discarded with the run.
+    pub fn for_each(&mut self, mut visit: impl FnMut(Reach)) -> Result<(), Interrupted> {
+        if self.constants.is_empty() && self.loaded.stated.is_none_or(BTreeMap::is_empty) {
+            return Ok(());
+        }
+        let ir = self.ir;
+        let mut accesses = Vec::new();
+        for (index, block) in ir.blocks().iter().enumerate() {
+            for instruction in block.instructions() {
+                instruction
+                    .op()
+                    .for_each_addressed_access(|access| accesses.push((index, access)));
+            }
+        }
+        for (block, access) in accesses {
+            self.at_block(block);
+            let Some(width) = access
+                .width_bits
+                .filter(|bits| *bits > 0 && bits.is_multiple_of(8))
+                .and_then(|bits| i64::from(bits).checked_div(8))
+            else {
+                continue;
+            };
+            let address = AddressWalk::new(ir, self.ptr_size).normalize(access.addr);
+            let origins = match address.base {
+                base if base.is_absolute() => {
+                    let Some(&root) = self.constants.get(&address.root) else {
+                        continue;
+                    };
+                    let Some(low) = whole_bytes(address.root_offset_bits) else {
+                        continue;
+                    };
+                    vec![Origin {
+                        root,
+                        low,
+                        high: low,
+                        stride: 0,
+                        walked: None,
+                    }]
+                }
+                AddressBase::Value(base) => {
+                    let Some(moved) = whole_bytes(address.offset_bits) else {
+                        continue;
+                    };
+                    let Some(origins) = self.answer(Question::Base(base))? else {
+                        continue;
+                    };
+                    let Some(origins) = origins
+                        .into_iter()
+                        .map(|origin| origin.moved(moved))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    origins
+                }
+                _ => continue,
+            };
+            let origins = match address.index {
+                Some(index) => {
+                    let Some((low, high)) = self.bounds.at(index, block) else {
+                        self.stopped_ranges()?;
+                        continue;
+                    };
+                    let Some(origins) = origins
+                        .into_iter()
+                        .map(|origin| origin.indexed(low, high, address.stride_bytes))
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    origins
+                }
+                None => origins,
+            };
+            for origin in origins {
+                if origin.stride == 0 || origin.low == origin.high {
+                    continue;
+                }
+                let Some(end) = origin.high.checked_add(width) else {
+                    continue;
+                };
+                visit(Reach {
+                    root: origin.root,
+                    bytes: origin.low..end,
+                    stride: origin.stride,
+                    walk: origin.walked,
+                    access,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The budgets the resolutions ran out of, each once at the greatest
+    /// demand, the value ranges' rounds among them: each left out what it
+    /// bounds, which may point anywhere or bound nothing.
+    #[must_use]
+    pub fn exhausted(&self) -> Vec<Exhaustion> {
+        let mut exhausted = self.allowance.exhausted();
+        exhausted.extend(self.bounds.unfinished().and_then(Unfinished::exhaustion));
+        exhausted
+    }
+
+    /// Resolves at `block` from here on: the answers kept at another hold
+    /// no longer, since its guards bound its indices.
+    fn at_block(&mut self, block: usize) {
+        if block != self.block {
+            self.block = block;
+            self.answers.clear();
+        }
+    }
+
+    /// [`Interrupted`] where the value ranges were stopped by the interrupt.
+    fn stopped_ranges(&self) -> Result<(), Interrupted> {
+        match self.bounds.unfinished() {
+            Some(Unfinished::Interrupted) => Err(Interrupted),
+            _ => Ok(()),
+        }
+    }
+
+    /// Takes one more resolution of the question being answered: [`Stop`]
+    /// once it has taken every one it may, or the interrupt trips.
+    fn tick(&mut self) -> Result<(), Stop> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > self.most_steps {
+            return Err(Stop::Spent);
+        }
+        if self.probe.interrupted_at(self.steps) {
+            return Err(Stop::Interrupted);
+        }
+        Ok(())
+    }
+
+    /// The answer to `question`, kept, or resolved within its own
+    /// [`Budget::ReachSteps`]: one that takes them all may point anywhere,
+    /// and the exhaustion is kept.
+    fn answer(&mut self, question: Question) -> Result<Option<Vec<Origin>>, Interrupted> {
+        if let Some(known) = self.answers.get(&question) {
+            return Ok(known.clone());
+        }
+        self.steps = 0;
+        self.seen.clear();
+        let found = self.resolve_all(question);
+        self.seen.clear();
+        self.stopped_ranges()?;
+        match found {
+            Ok(found) => {
+                self.answers.insert(question, found.clone());
+                Ok(found)
+            }
+            Err(Stop::Spent) => {
+                let limit = self.allowance.limit(Budget::ReachSteps);
+                self.allowance.refuse(Exhaustion {
+                    budget: Budget::ReachSteps,
+                    limit,
+                    demand: limit.saturating_add(1),
+                });
+                Ok(None)
+            }
+            Err(Stop::Interrupted) => Err(Interrupted),
+        }
+    }
+
+    /// Resolves `root` on a stack of its own: each question a resolution
+    /// asks is answered before the resolution goes on, and each answer that
+    /// met no value being resolved is kept.
+    fn resolve_all(&mut self, root: Question) -> Result<Option<Vec<Origin>>, Stop> {
+        let mut open: Vec<Open> = Vec::new();
+        let mut question = root;
+        // Whether an answer the resolution of `question` took so far met a
+        // value being resolved.
+        let mut cyclic = false;
+        let mut step = self.open(question)?;
+        loop {
+            match step {
+                Step::Asks(asked, waiting) => {
+                    open.push(Open {
+                        question,
+                        waiting,
+                        cyclic,
+                    });
+                    question = asked;
+                    cyclic = false;
+                    step = self.open(question)?;
+                }
+                Step::Answered(found, met) => {
+                    let met = met || cyclic;
+                    if !met {
+                        self.answers.insert(question, found.clone());
+                    }
+                    let Some(waiting) = open.pop() else {
+                        return Ok(found);
+                    };
+                    question = waiting.question;
+                    cyclic = waiting.cyclic || met;
+                    step = self.resume(waiting.waiting, found)?;
+                }
+            }
+        }
+    }
+
+    /// The first step of resolving `question`: its answer where it is kept.
+    fn open(&mut self, question: Question) -> Result<Step, Stop> {
+        if let Some(known) = self.answers.get(&question) {
+            return Ok(Step::Answered(known.clone(), false));
+        }
+        self.tick()?;
+        match question {
+            Question::Origins(value) => self.resolve(value),
+            Question::Base(base) => Ok(self.base(base)),
+        }
+    }
+
+    /// Goes on with what `waiting` waited for, now that `answer` answers it.
+    fn resume(&mut self, waiting: Waiting, answer: Option<Vec<Origin>>) -> Result<Step, Stop> {
+        Ok(match waiting {
+            Waiting::Moved { moved, choices } => Step::Answered(
+                answer.and_then(|found| {
+                    let moved = found
+                        .into_iter()
+                        .map(|origin| origin.moved(moved))
+                        .collect::<Option<Vec<Origin>>>()?;
+                    self.spread(&moved, &choices)
+                }),
+                false,
+            ),
+            Waiting::Sum {
+                pairs,
+                next,
+                bounds: (low, high),
+            } => match answer {
+                Some(found) => Step::Answered(
+                    found
+                        .into_iter()
+                        .map(|origin| origin.indexed(low, high, 1))
+                        .collect(),
+                    false,
+                ),
+                None => self.sum(pairs, next),
+            },
+            Waiting::Sealed { base, width } => match answer
+                .and_then(|cells| self.sealed(&cells, width))
+                .filter(|origins| !origins.is_empty())
+            {
+                Some(origins) => Step::Answered(Some(origins), false),
+                None => self.unsealed(base),
+            },
+            Waiting::Joined {
+                base,
+                values,
+                next,
+                mut found,
+            } => match answer {
+                Some(more) => {
+                    found.extend(more);
+                    self.joined(base, values, next, found)
+                }
+                None => {
+                    self.seen.remove(&base);
+                    Step::Answered(None, false)
+                }
+            },
+        })
+    }
+
+    /// The first step of [`Question::Origins`] of `value`.
+    ///
+    /// A constant address points at itself. A value measured from another
+    /// points wherever its base does ([`Self::base`]), moved by its offset.
+    /// An index that is one of a few constants ([`Self::choices`]) moves
+    /// either by each. Anything else is unknown.
+    fn resolve(&mut self, value: SsaVarId) -> Result<Step, Stop> {
+        let unknown = Ok(Step::Answered(None, false));
         let address = AddressWalk::new(self.ir, self.ptr_size).normalize(value);
-        // An index that is one of a few constants moves the address by each.
         let choices = match address.index {
             Some(index) => {
-                let stride = i64::try_from(address.stride_bytes).ok()?;
-                self.choices(index, &mut Vec::new())?
+                let Ok(stride) = i64::try_from(address.stride_bytes) else {
+                    return unknown;
+                };
+                let Some(choices) = self.choices(index)? else {
+                    return unknown;
+                };
+                let Some(choices) = choices
                     .into_iter()
                     .map(|choice| choice.checked_mul(stride))
-                    .collect::<Option<Vec<i64>>>()?
+                    .collect::<Option<Vec<i64>>>()
+                else {
+                    return unknown;
+                };
+                choices
             }
             None => vec![0],
         };
-        let origins = if address.base.is_absolute() {
-            let root = *self.constants.get(&address.root)?;
-            let low = whole_bytes(address.root_offset_bits)?;
-            vec![Origin {
+        if address.base.is_absolute() {
+            let (Some(&root), Some(low)) = (
+                self.constants.get(&address.root),
+                whole_bytes(address.root_offset_bits),
+            ) else {
+                return unknown;
+            };
+            let origin = Origin {
                 root,
                 low,
                 high: low,
                 stride: 0,
                 walked: None,
-            }]
-        } else {
-            let AddressBase::Value(base) = address.base else {
-                return None;
             };
-            let moved = whole_bytes(address.offset_bits)?;
-            self.base_origins(base, seen)?
-                .into_iter()
-                .map(|origin| origin.moved(moved))
-                .collect::<Option<Vec<Origin>>>()?
+            return Ok(Step::Answered(self.spread(&[origin], &choices), false));
+        }
+        let (AddressBase::Value(base), Some(moved)) =
+            (address.base, whole_bytes(address.offset_bits))
+        else {
+            return unknown;
         };
-        origins
-            .iter()
-            .flat_map(|origin| choices.iter().map(|choice| origin.moved(*choice)))
-            .collect()
+        Ok(Step::Asks(
+            Question::Base(base),
+            Waiting::Moved { moved, choices },
+        ))
     }
 
-    /// The constants `value` may be, where it is one or a phi of a few
-    /// ([`MOST_CHOICES`] at most), phis inside phis at most [`MOST_DEPTH`]
-    /// deep; `None` where it may be anything else.
-    fn choices(&self, value: SsaVarId, seen: &mut Vec<SsaVarId>) -> Option<Vec<i64>> {
-        if let Some(constant) = self.ir.const_i64(value) {
-            return Some(vec![constant]);
+    /// The first step of [`Question::Base`] of `base`, where an address is
+    /// measured from it.
+    ///
+    /// A value points where the host says it does. A sum of two values no
+    /// scale tells apart points wherever one of them does, moved by what the
+    /// other's range allows. A load points where the cells nothing but the
+    /// loader writes hold ([`Self::sealed`]), or wherever each value the
+    /// stores that may reach it wrote does ([`MemorySsa::stored_values`]): a
+    /// table's address kept in a cell of the frame and read back. A phi
+    /// points wherever each of its operands does, or - where it walks -
+    /// wherever the walk goes ([`Self::walked`]). A value met again while it
+    /// is being resolved, a loop that is no walk, points anywhere.
+    fn base(&mut self, base: SsaVarId) -> Step {
+        if let Some(origins) = self.loaded.stated.and_then(|stated| stated.get(&base)) {
+            return Step::Answered(
+                Some(
+                    origins
+                        .iter()
+                        .map(|origin| Origin {
+                            root: origin.root,
+                            low: origin.low,
+                            high: origin.high,
+                            stride: origin.stride,
+                            walked: None,
+                        })
+                        .collect(),
+                ),
+                false,
+            );
         }
-        if seen.len() >= MOST_DEPTH {
-            return None;
+        if let Some(SsaOp::Add { left, right, .. }) = self.ir.get_definition(base) {
+            let (left, right) = (*left, *right);
+            return self.sum([(left, right), (right, left)], 0);
         }
-        if seen.contains(&value) {
-            return Some(Vec::new());
+        if self.seen.contains(&base) {
+            return Step::Answered(None, true);
         }
-        let (_, phi) = self.ir.find_phi_defining(value)?;
-        seen.push(value);
-        let mut choices = Vec::new();
-        for operand in phi.operands() {
-            choices.extend(self.choices(operand.value(), seen)?);
-            if choices.len() > MOST_CHOICES {
-                return None;
+        match self.sealed_read(base) {
+            Some((address, width)) => {
+                Step::Asks(Question::Origins(address), Waiting::Sealed { base, width })
+            }
+            None => self.unsealed(base),
+        }
+    }
+
+    /// The next reading of a sum, from `pairs[next]` on, whose index is
+    /// bounded at the access's block: where its pointer may point is asked.
+    fn sum(&mut self, pairs: [(SsaVarId, SsaVarId); 2], next: usize) -> Step {
+        for (at, (pointer, index)) in pairs.iter().enumerate().skip(next) {
+            if let Some(bounds) = self.bounds.at(*index, self.block) {
+                return Step::Asks(
+                    Question::Origins(*pointer),
+                    Waiting::Sum {
+                        pairs,
+                        next: at.saturating_add(1),
+                        bounds,
+                    },
+                );
             }
         }
-        seen.pop();
-        choices.sort_unstable();
-        choices.dedup();
-        (!choices.is_empty()).then_some(choices)
+        Step::Answered(None, false)
     }
 
+    /// Where `base` may point where no read-only cell holds it: through what
+    /// the stores that may reach its load wrote, its phi's operands or the
+    /// writes the points-to relation says reach it.
+    fn unsealed(&mut self, base: SsaVarId) -> Step {
+        if let Some(stored) = self.stored(base) {
+            return self.join(base, stored);
+        }
+        let Some((_, phi)) = self.ir.find_phi_defining(base) else {
+            return match self.written(base) {
+                Some(written) => self.join(base, written),
+                None => Step::Answered(None, false),
+            };
+        };
+        if let Some(walk) = self.walked(base) {
+            return Step::Answered(Some(vec![walk]), false);
+        }
+        let operands = phi
+            .operands()
+            .iter()
+            .map(PhiOperand::value)
+            .filter(|operand| *operand != base)
+            .collect();
+        self.join(base, operands)
+    }
+
+    /// Resolves `base` through `values`, holding it as being resolved until
+    /// each is asked.
+    fn join(&mut self, base: SsaVarId, values: Vec<SsaVarId>) -> Step {
+        self.seen.insert(base);
+        self.joined(base, values, 0, Vec::new())
+    }
+
+    /// Asks the next of `values` from `next` on, `found` where the ones
+    /// before may point; with none left, `base` points where they all do.
+    fn joined(
+        &mut self,
+        base: SsaVarId,
+        values: Vec<SsaVarId>,
+        next: usize,
+        found: Vec<Origin>,
+    ) -> Step {
+        if let Some(&value) = values.get(next) {
+            return Step::Asks(
+                Question::Origins(value),
+                Waiting::Joined {
+                    base,
+                    values,
+                    next: next.saturating_add(1),
+                    found,
+                },
+            );
+        }
+        self.seen.remove(&base);
+        Step::Answered(self.gathered(found), false)
+    }
+
+    /// `origins`, each moved by each of `choices` ([`Self::gathered`]).
+    fn spread(&self, origins: &[Origin], choices: &[i64]) -> Option<Vec<Origin>> {
+        let spread = origins
+            .iter()
+            .flat_map(|origin| choices.iter().map(|choice| origin.moved(*choice)))
+            .collect::<Option<Vec<Origin>>>()?;
+        self.gathered(spread)
+    }
+
+    /// `found` once each, in the order first found: `None` where it is
+    /// empty, or holds more places than [`Budget::ReachOrigins`] allows.
+    fn gathered(&self, found: Vec<Origin>) -> Option<Vec<Origin>> {
+        let mut once = FxHashSet::default();
+        let found: Vec<Origin> = found
+            .into_iter()
+            .filter(|origin| once.insert(*origin))
+            .collect();
+        (!found.is_empty() && self.allowance.admits(Budget::ReachOrigins, found.len()))
+            .then_some(found)
+    }
+
+    /// The constants `value` may be, where it is one or a phi of a few,
+    /// through phis of phis ([`Budget::ReachChoices`] at most): `None` where
+    /// it may be anything else. A phi met again while its operands are
+    /// enumerated adds nothing it does not already.
+    fn choices(&mut self, value: SsaVarId) -> Result<Option<Vec<i64>>, Stop> {
+        let mut on: FxHashSet<SsaVarId> = FxHashSet::default();
+        let mut open: Vec<Enumerating> = Vec::new();
+        // The answer for the value asked last, and whether it met a phi
+        // being enumerated.
+        let mut answered: Option<(Option<Vec<i64>>, bool)> = match self.choice(value, &on) {
+            Choice::Known(found, _) => return Ok(found),
+            Choice::Phi(operands) => {
+                self.enumerate(value, operands, &mut on, &mut open)?;
+                None
+            }
+        };
+        loop {
+            let Some(top) = open.last_mut() else {
+                return Ok(None);
+            };
+            if let Some((found, met)) = answered.take() {
+                top.cyclic |= met;
+                let refused = match found {
+                    Some(found) => {
+                        top.found.extend(found);
+                        !self.allowance.admits(Budget::ReachChoices, top.found.len())
+                    }
+                    None => true,
+                };
+                if refused {
+                    // Every phi open reads this one: none is a few constants.
+                    // Where meeting a phi being enumerated made it none, it
+                    // is none only from here.
+                    let kept = !top.cyclic && !met;
+                    for frame in open.drain(..) {
+                        if kept || frame.phi == value {
+                            self.choices.insert(frame.phi, None);
+                        }
+                    }
+                    return Ok(None);
+                }
+            }
+            if let Some(&operand) = top.operands.get(top.next) {
+                top.next = top.next.saturating_add(1);
+                match self.choice(operand, &on) {
+                    Choice::Known(found, met) => answered = Some((found, met)),
+                    Choice::Phi(operands) => {
+                        self.enumerate(operand, operands, &mut on, &mut open)?;
+                    }
+                }
+                continue;
+            }
+            let Some(done) = open.pop() else {
+                return Ok(None);
+            };
+            on.remove(&done.phi);
+            let found =
+                (!done.found.is_empty()).then(|| done.found.into_iter().collect::<Vec<_>>());
+            if !done.cyclic || open.is_empty() {
+                self.choices.insert(done.phi, found.clone());
+            }
+            if open.is_empty() {
+                return Ok(found);
+            }
+            answered = Some((found, done.cyclic));
+        }
+    }
+
+    /// What [`Self::choices`] knows of `value` without enumerating it: a
+    /// constant, an answer kept, a phi being enumerated (nothing it does not
+    /// already add), or anything but a phi (anything at all).
+    fn choice(&self, value: SsaVarId, on: &FxHashSet<SsaVarId>) -> Choice {
+        if let Some(constant) = self.ir.const_i64(value) {
+            return Choice::Known(Some(vec![constant]), false);
+        }
+        if let Some(known) = self.choices.get(&value) {
+            return Choice::Known(known.clone(), false);
+        }
+        if on.contains(&value) {
+            return Choice::Known(Some(Vec::new()), true);
+        }
+        match self.ir.find_phi_defining(value) {
+            Some((_, phi)) => Choice::Phi(phi.operands().iter().map(PhiOperand::value).collect()),
+            None => Choice::Known(None, false),
+        }
+    }
+
+    /// Opens the enumeration of the phi `value` and its `operands`.
+    fn enumerate(
+        &mut self,
+        value: SsaVarId,
+        operands: Vec<SsaVarId>,
+        on: &mut FxHashSet<SsaVarId>,
+        open: &mut Vec<Enumerating>,
+    ) -> Result<(), Stop> {
+        self.tick()?;
+        on.insert(value);
+        open.push(Enumerating {
+            phi: value,
+            operands,
+            next: 0,
+            found: BTreeSet::new(),
+            cyclic: false,
+        });
+        Ok(())
+    }
+
+    /// The address and width of the load defining `base`, where it reads
+    /// the image the function's code reads: the cells it reads are asked
+    /// ([`Self::sealed`]).
+    fn sealed_read(&self, base: SsaVarId) -> Option<(SsaVarId, u64)> {
+        self.loaded.image?;
+        let site = self.ir.variable(base)?.def_site();
+        let load = self
+            .ir
+            .block(site.block())?
+            .instructions()
+            .get(site.index()?)?;
+        let mut read = None;
+        load.op().for_each_addressed_access(|access| {
+            if access.reads && !access.writes && access.value == Some(base) {
+                read = Some((access.addr, access.width_bits));
+            }
+        });
+        let (address, bits) = read?;
+        Some((address, u64::from(bits?.checked_div(8)?)))
+    }
+
+    /// Where a load of `width` bytes from `cells` may point, where it reads
+    /// cells nothing but the loader writes: the address each cell holds
+    /// ([`ImageData::address_at`]), where every such cell lies in read-only
+    /// memory and holds one, and there are at most
+    /// [`Budget::ReachSealedCells`] of them. `None` otherwise.
+    fn sealed(&self, cells: &[Origin], width: u64) -> Option<Vec<Origin>> {
+        let image = self.loaded.image?;
+        let mut origins = Vec::new();
+        let mut count = 0u64;
+        for cell in cells {
+            if cell.walked.is_some() {
+                return None;
+            }
+            let span = u64::try_from(cell.high.checked_sub(cell.low)?).ok()?;
+            // A fixed cell is one; a stepped one is every stride from its
+            // least displacement to its greatest, a whole number of strides
+            // apart.
+            let steps = match cell.stride {
+                0 if span == 0 => 0,
+                0 => return None,
+                stride if span.checked_rem(stride)? == 0 => span.checked_div(stride)?,
+                _ => return None,
+            };
+            count = count.checked_add(steps.checked_add(1)?)?;
+            if !self.allowance.admits(
+                Budget::ReachSealedCells,
+                usize::try_from(count).unwrap_or(usize::MAX),
+            ) {
+                return None;
+            }
+            for step in 0..=steps {
+                let displacement = cell
+                    .low
+                    .checked_add(i64::try_from(step.checked_mul(cell.stride)?).ok()?)?;
+                let at = cell.root.checked_add_signed(displacement)?;
+                let region = image.region(at)?;
+                if region.mutability != Mutability::ReadOnly || !region.covers(at, width) {
+                    return None;
+                }
+                origins.push(Origin {
+                    root: image.address_at(at, width)?,
+                    low: 0,
+                    high: 0,
+                    stride: 0,
+                    walked: None,
+                });
+            }
+        }
+        Some(origins)
+    }
     /// The values the load defining `base` may read, where the points-to
     /// relation says ([`PointsTo`]): those each store that may write a cell it
     /// reads wrote, a field of a record read back through a pointer to the
@@ -516,69 +1325,6 @@ impl<T: Target> Reaches<'_, T> {
         Some(written)
     }
 
-    /// Where `base` may point where a load defines it from cells nothing but
-    /// the loader writes: the address each cell its address may be at holds
-    /// ([`ImageData::address_at`]), where every such cell lies in read-only
-    /// memory and holds one, and there are at most [`MOST_SEALED_CELLS`] of
-    /// them. `None` otherwise.
-    fn sealed(&mut self, base: SsaVarId, seen: &mut Vec<SsaVarId>) -> Option<Vec<Origin>> {
-        let image = self.loaded.image?;
-        let site = self.ir.variable(base)?.def_site();
-        let load = self
-            .ir
-            .block(site.block())?
-            .instructions()
-            .get(site.index()?)?;
-        let mut read = None;
-        load.op().for_each_addressed_access(|access| {
-            if access.reads && !access.writes && access.value == Some(base) {
-                read = Some((access.addr, access.width_bits));
-            }
-        });
-        let (address, bits) = read?;
-        let width = u64::from(bits?.checked_div(8)?);
-        let cells = self.origins(address, seen)?;
-        let mut origins = Vec::new();
-        let mut count = 0u64;
-        for cell in cells {
-            if cell.walked.is_some() {
-                return None;
-            }
-            let span = u64::try_from(cell.high.checked_sub(cell.low)?).ok()?;
-            // A fixed cell is one; a stepped one is every stride from its
-            // least displacement to its greatest, a whole number of strides
-            // apart.
-            let steps = match cell.stride {
-                0 if span == 0 => 0,
-                0 => return None,
-                stride if span.checked_rem(stride)? == 0 => span.checked_div(stride)?,
-                _ => return None,
-            };
-            count = count.checked_add(steps.checked_add(1)?)?;
-            if count > MOST_SEALED_CELLS {
-                return None;
-            }
-            for step in 0..=steps {
-                let displacement = cell
-                    .low
-                    .checked_add(i64::try_from(step.checked_mul(cell.stride)?).ok()?)?;
-                let at = cell.root.checked_add_signed(displacement)?;
-                let region = image.region(at)?;
-                if region.mutability != Mutability::ReadOnly || !region.covers(at, width) {
-                    return None;
-                }
-                origins.push(Origin {
-                    root: image.address_at(at, width)?,
-                    low: 0,
-                    high: 0,
-                    stride: 0,
-                    walked: None,
-                });
-            }
-        }
-        (!origins.is_empty()).then_some(origins)
-    }
-
     /// The values `base` may hold where a load defines it: what the stores
     /// that may reach the load wrote ([`MemorySsa::stored_values`]), or
     /// `None` where no load defines it or anything else may.
@@ -586,92 +1332,6 @@ impl<T: Target> Reaches<'_, T> {
         let memory = self.loaded.memory?;
         let site = self.ir.variable(base)?.def_site();
         memory.stored_values(self.ir, site.block(), site.index()?)
-    }
-
-    /// Where the value an address is measured from may point
-    /// ([`Self::origins`]).
-    fn base_origins(&mut self, base: SsaVarId, seen: &mut Vec<SsaVarId>) -> Option<Vec<Origin>> {
-        // A value points where the host says it does.
-        if let Some(origins) = self.loaded.stated.and_then(|stated| stated.get(&base)) {
-            return Some(
-                origins
-                    .iter()
-                    .map(|origin| Origin {
-                        root: origin.root,
-                        low: origin.low,
-                        high: origin.high,
-                        stride: origin.stride,
-                        walked: None,
-                    })
-                    .collect(),
-            );
-        }
-        if let Some(SsaOp::Add { left, right, .. }) = self.ir.get_definition(base) {
-            let (left, right) = (*left, *right);
-            for (pointer, index) in [(left, right), (right, left)] {
-                let Some((low, high)) = self.bounds.at(index, self.block) else {
-                    continue;
-                };
-                if let Some(origins) = self.origins(pointer, seen) {
-                    return origins
-                        .into_iter()
-                        .map(|origin| origin.indexed(low, high, 1))
-                        .collect();
-                }
-            }
-            return None;
-        }
-        if seen.contains(&base) {
-            return None;
-        }
-        // Memory nothing but the loader writes holds what the image says.
-        if let Some(origins) = self.sealed(base, seen) {
-            return Some(origins);
-        }
-        if let Some(stored) = self.stored(base) {
-            seen.push(base);
-            let mut origins = Vec::new();
-            for value in stored {
-                let Some(more) = self.origins(value, seen) else {
-                    seen.pop();
-                    return None;
-                };
-                origins.extend(more);
-            }
-            seen.pop();
-            return (!origins.is_empty()).then_some(origins);
-        }
-        let Some((_, phi)) = self.ir.find_phi_defining(base) else {
-            let written = self.written(base)?;
-            seen.push(base);
-            let mut origins = Vec::new();
-            for value in written {
-                let Some(more) = self.origins(value, seen) else {
-                    seen.pop();
-                    return None;
-                };
-                origins.extend(more);
-            }
-            seen.pop();
-            return (!origins.is_empty()).then_some(origins);
-        };
-        if let Some(walk) = self.walked(base) {
-            return Some(vec![walk]);
-        }
-        seen.push(base);
-        let mut origins = Vec::new();
-        for operand in phi.operands() {
-            if operand.value() == base {
-                continue;
-            }
-            let Some(more) = self.origins(operand.value(), seen) else {
-                seen.pop();
-                return None;
-            };
-            origins.extend(more);
-        }
-        seen.pop();
-        (!origins.is_empty()).then_some(origins)
     }
 
     /// The induction `value` is, where it is one: `phi(start, value + step)`,
@@ -875,203 +1535,11 @@ impl<T: Target> Reaches<'_, T> {
     }
 }
 
-/// Where `value` of `ir` may point ([`AddressOrigin`]): a constant address
-/// `constants` holds, through what its phis, sums, loads and parameters
-/// reach, as [`for_each_reach`] resolves an access's address; `None` where
-/// anything else may define it. A host asks it of the arguments a call
-/// passes, to say where the callee's parameters point
-/// ([`LoadedValues::stated`]).
-///
-/// # Arguments
-///
-/// * `ir` - The function.
-/// * `constants` - The values known to hold constant addresses, and the
-///   address each holds.
-/// * `ptr_size` - The target pointer width.
-/// * `budget` - The work budget the value ranges run in.
-/// * `loaded` - What the function's loads and parameters hold.
-/// * `value` - The value asked about.
-/// * `block` - The block it is asked at, whose guards bound an index in it.
-#[must_use]
-pub fn address_origins<T: Target>(
-    ir: &SsaFunction<T>,
-    constants: &BTreeMap<SsaVarId, u64>,
-    ptr_size: PointerSize,
-    budget: &WorkBudget,
-    loaded: &LoadedValues<'_, T>,
-    value: SsaVarId,
-    block: usize,
-) -> Option<Vec<AddressOrigin>> {
-    let mut reaches = Reaches {
-        ir,
-        constants,
-        ptr_size,
-        bounds: match loaded.results {
-            Some(results) => IndexBounds::new(ir, ptr_size, budget).with_results(results),
-            None => IndexBounds::new(ir, ptr_size, budget),
-        },
-        loaded,
-        block,
-        depth: 0,
-    };
-    let mut origins: Vec<AddressOrigin> = reaches
-        .origins(value, &mut Vec::new())?
-        .into_iter()
-        .map(|origin| AddressOrigin {
-            root: origin.root,
-            low: origin.low,
-            high: origin.high,
-            stride: origin.stride,
-        })
-        .collect();
-    origins.sort_unstable();
-    origins.dedup();
-    Some(origins)
-}
-
 /// `bits` as whole bytes, or `None` where they are not.
 fn whole_bytes(bits: i64) -> Option<i64> {
     (bits.checked_rem(8)? == 0)
         .then(|| bits.checked_div(8))
         .flatten()
-}
-
-/// Visits every access of `ir` that moves through a constant address, with
-/// the bytes it may touch ([`Reach`]): one built on such an address, or on a
-/// value read back from where the function stored one, which `memory` says
-/// ([`MemorySsa::stored_values`]).
-///
-/// An access moves where its address adds an index the function's value
-/// ranges bound, or is measured from a pointer a loop walks from one constant
-/// address to a constant bound. Its address is built on a value `constants`
-/// holds an address for, directly or through phis whose every operand is.
-/// Where the index is unbounded, an operand of a phi is not built on a
-/// constant, or the access does not say how many bytes it moves, it is not
-/// visited: the bytes it may touch are not known. An access that does not
-/// move is not visited either: it proves nothing about the bytes around it.
-///
-/// The value ranges are computed once, at the first index asked about, within
-/// `budget`'s [`Budget::RangeRounds`](crate::analysis::budget::Budget::RangeRounds);
-/// a fixpoint that does not converge bounds no index.
-///
-/// # Arguments
-///
-/// * `ir` - The function.
-/// * `constants` - The values known to hold constant addresses, and the
-///   address each holds.
-/// * `ptr_size` - The target pointer width.
-/// * `budget` - The work budget the value ranges run in.
-/// * `loaded` - What the function's loads may read ([`LoadedValues`]):
-///   without it a value read from memory is built on nothing known.
-/// * `visit` - Called for each access that moves, once per constant it may
-///   be built on, in block and instruction order.
-pub fn for_each_reach<T: Target>(
-    ir: &SsaFunction<T>,
-    constants: &BTreeMap<SsaVarId, u64>,
-    ptr_size: PointerSize,
-    budget: &WorkBudget,
-    loaded: &LoadedValues<'_, T>,
-    mut visit: impl FnMut(Reach),
-) {
-    if constants.is_empty() && loaded.stated.is_none_or(BTreeMap::is_empty) {
-        return;
-    }
-    let mut reaches = Reaches {
-        ir,
-        constants,
-        ptr_size,
-        bounds: match loaded.results {
-            Some(results) => IndexBounds::new(ir, ptr_size, budget).with_results(results),
-            None => IndexBounds::new(ir, ptr_size, budget),
-        },
-        loaded,
-        block: 0,
-        depth: 0,
-    };
-    let mut accesses = Vec::new();
-    for (index, block) in ir.blocks().iter().enumerate() {
-        for instruction in block.instructions() {
-            instruction
-                .op()
-                .for_each_addressed_access(|access| accesses.push((index, access)));
-        }
-    }
-    for (block, access) in accesses {
-        reaches.block = block;
-        let Some(width) = access
-            .width_bits
-            .filter(|bits| *bits > 0 && bits.is_multiple_of(8))
-            .and_then(|bits| i64::from(bits).checked_div(8))
-        else {
-            continue;
-        };
-        let address = AddressWalk::new(ir, ptr_size).normalize(access.addr);
-        let origins = match address.base {
-            base if base.is_absolute() => {
-                let Some(&root) = constants.get(&address.root) else {
-                    continue;
-                };
-                let Some(low) = whole_bytes(address.root_offset_bits) else {
-                    continue;
-                };
-                vec![Origin {
-                    root,
-                    low,
-                    high: low,
-                    stride: 0,
-                    walked: None,
-                }]
-            }
-            AddressBase::Value(base) => {
-                let Some(moved) = whole_bytes(address.offset_bits) else {
-                    continue;
-                };
-                let Some(origins) = reaches.base_origins(base, &mut Vec::new()) else {
-                    continue;
-                };
-                let Some(origins) = origins
-                    .into_iter()
-                    .map(|origin| origin.moved(moved))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    continue;
-                };
-                origins
-            }
-            _ => continue,
-        };
-        let origins = match address.index {
-            Some(index) => {
-                let Some((low, high)) = reaches.bounds.at(index, reaches.block) else {
-                    continue;
-                };
-                let Some(origins) = origins
-                    .into_iter()
-                    .map(|origin| origin.indexed(low, high, address.stride_bytes))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    continue;
-                };
-                origins
-            }
-            None => origins,
-        };
-        for origin in origins {
-            if origin.stride == 0 || origin.low == origin.high {
-                continue;
-            }
-            let Some(end) = origin.high.checked_add(width) else {
-                continue;
-            };
-            visit(Reach {
-                root: origin.root,
-                bytes: origin.low..end,
-                stride: origin.stride,
-                walk: origin.walked,
-                access,
-            });
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1080,17 +1548,25 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::{AnalysisContext, image::ImageRegion, pointsto::analyze_function},
+        analysis::{budget::WorkBudget, image::ImageRegion, pointsto::analyze_function},
         ir::{
             CallData, Callee, ConstValue, PhiNode, PhiOperand, SsaBlock, SsaInstruction,
             ops::AccessQualifiers,
             variable::{DefSite, VariableOrigin},
         },
         target::Endianness,
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{MACHINE, MockTarget, MockType, TripsAt},
     };
 
     const TABLE: u32 = 0x1_142c;
+
+    /// Each reach as a test reads it: its root, its bytes, its stride and
+    /// the walk that bounds it.
+    type Reached = Vec<(u64, Range<i64>, u64, Option<usize>)>;
+
+    /// The reaches of a function and the budgets they ran out of, or the
+    /// interrupt that stopped them.
+    type Resolved = Result<(Reached, Vec<Exhaustion>), Interrupted>;
 
     /// A function under construction: its blocks, and the values it declares.
     struct Built {
@@ -1253,10 +1729,15 @@ mod tests {
 
         /// The reaches of the finished function, its symbols the constants,
         /// with the points-to relation where `points_to`.
-        fn reaches_knowing(
-            mut self,
-            points_to: bool,
-        ) -> Vec<(u64, Range<i64>, u64, Option<usize>)> {
+        fn reaches_knowing(self, points_to: bool) -> Vec<(u64, Range<i64>, u64, Option<usize>)> {
+            self.resolved(points_to, &AnalysisContext::new(MACHINE))
+                .expect("nothing interrupts the resolutions")
+                .0
+        }
+
+        /// The reaches of the finished function in `context`, and the
+        /// budgets they ran out of.
+        fn resolved(mut self, points_to: bool, context: &AnalysisContext<'_>) -> Resolved {
             for block in self.blocks {
                 self.ir.add_block(block);
             }
@@ -1275,23 +1756,21 @@ mod tests {
                 })
                 .collect();
             let memory = MemorySsa::build(&self.ir, &AnalysisContext::new(MACHINE));
-            let relation = analyze_function(&self.ir, &WorkBudget::DEFAULT, None);
+            let relation = analyze_function(&self.ir, &AnalysisContext::new(MACHINE));
             let mut found = Vec::new();
-            for_each_reach(
-                &self.ir,
-                &constants,
-                PointerSize::Bit32,
-                &WorkBudget::DEFAULT,
-                &LoadedValues {
-                    image: self.image.as_ref().map(|image| image as &dyn ImageData),
-                    memory: Some(&memory),
-                    points_to: points_to.then_some(&relation),
-                    stated: Some(&self.parameters).filter(|bound| !bound.is_empty()),
-                    results: Some(&self.results).filter(|stated| !stated.is_empty()),
-                },
-                |reach| found.push((reach.root, reach.bytes, reach.stride, reach.walk)),
-            );
-            found
+            let loaded = LoadedValues {
+                image: self.image.as_ref().map(|image| image as &dyn ImageData),
+                memory: Some(&memory),
+                points_to: points_to.then_some(&relation),
+                stated: Some(&self.parameters).filter(|bound| !bound.is_empty()),
+                results: Some(&self.results).filter(|stated| !stated.is_empty()),
+            };
+            let mut reaches =
+                Reaches::new(&self.ir, &constants, PointerSize::Bit32, context, &loaded);
+            reaches.for_each(|reach| {
+                found.push((reach.root, reach.bytes, reach.stride, reach.walk));
+            })?;
+            Ok((found, reaches.exhausted()))
         }
     }
 
@@ -1489,14 +1968,24 @@ mod tests {
         assert_eq!(read(false), vec![], "the control");
     }
 
+    /// How each link of [`read_through_a_chain`] reads the last.
+    #[derive(Clone, Copy)]
+    enum Chain {
+        /// A pointer phi choosing the last.
+        Pointers,
+        /// A phi of an index choosing the last or `4`.
+        Indices,
+        /// A pointer phi choosing the last from either of two ways in.
+        SharedPointers,
+        /// A phi of an index choosing the last from either of two ways in.
+        SharedIndices,
+    }
+
     /// A read of `table[c]` through a chain of `links` resolutions, each
-    /// inside the last: pointer phis each choosing the last one where
-    /// `pointers`, phis of an index each choosing the last one or `4`
-    /// otherwise.
-    fn read_through_a_chain(
-        links: usize,
-        pointers: bool,
-    ) -> Vec<(u64, Range<i64>, u64, Option<usize>)> {
+    /// inside the last, as `chain` makes them, resolved in `context`: the
+    /// reaches and the budgets they ran out of.
+    fn read_through_a_chain(links: usize, chain: Chain, context: &AnalysisContext<'_>) -> Resolved {
+        let pointers = matches!(chain, Chain::Pointers | Chain::SharedPointers);
         let mut built = Built::new(2);
         let table = built.symbol(0, TABLE);
         let mut chained = if pointers { table } else { built.number(0, 0) };
@@ -1511,10 +2000,10 @@ mod tests {
             let phi = built
                 .ir
                 .create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), ty);
-            let operands = if pointers {
-                vec![(chained, 0)]
-            } else {
-                vec![(chained, 0), (four, 0)]
+            let operands = match chain {
+                Chain::Pointers => vec![(chained, 0)],
+                Chain::Indices => vec![(chained, 0), (four, 0)],
+                Chain::SharedPointers | Chain::SharedIndices => vec![(chained, 0), (chained, 1)],
             };
             built.close(1, phi, &operands);
             chained = phi;
@@ -1538,33 +2027,111 @@ mod tests {
         let at = built.step(1, base, Some(index), 1, 129);
         built.load(1, at, MockType::U8);
         built.push(1, SsaOp::returns(None));
-        built.reaches()
+        built.resolved(true, context)
+    }
+
+    /// The reaches of [`read_through_a_chain`] under the default budget,
+    /// none of which runs out.
+    fn reached_through_a_chain(
+        links: usize,
+        chain: Chain,
+    ) -> Vec<(u64, Range<i64>, u64, Option<usize>)> {
+        let (reached, exhausted) =
+            read_through_a_chain(links, chain, &AnalysisContext::new(MACHINE))
+                .expect("nothing interrupts the resolutions");
+        assert_eq!(exhausted, vec![], "no budget runs out");
+        reached
     }
 
     /// **A chain the binary makes as long as it likes resolves within the
-    /// stack.** A read through a chain of pointer phis, and through an index
-    /// chosen by a chain of phis, reaches its table where the chain is short;
-    /// a hundred thousand links long, resolved on a thread of 256 KiB, the
-    /// deepest is unknown and nothing reaches.
+    /// stack.** A read through a chain of pointer phis reaches its table,
+    /// and one through an index chosen by a chain of phis of the last or
+    /// `4` reaches the table at both displacements, whether the chain is
+    /// three links long or a hundred thousand, resolved on a thread of
+    /// 256 KiB: each link is resolved once, on a stack of the resolution's
+    /// own.
     #[test]
     fn a_chain_as_long_as_the_binary_likes_resolves_within_the_stack() {
-        assert_eq!(
-            read_through_a_chain(3, true),
-            vec![(u64::from(TABLE), 1..257, 1, None)]
-        );
-        assert_eq!(read_through_a_chain(3, false).len(), 2);
+        let direct = vec![(u64::from(TABLE), 1..257, 1, None)];
+        let indexed = vec![
+            (u64::from(TABLE), 1..257, 1, None),
+            (u64::from(TABLE), 5..261, 1, None),
+        ];
+        assert_eq!(reached_through_a_chain(3, Chain::Pointers), direct);
+        assert_eq!(reached_through_a_chain(3, Chain::Indices), indexed);
         let reached = thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
                 (
-                    read_through_a_chain(100_000, true),
-                    read_through_a_chain(100_000, false),
+                    reached_through_a_chain(100_000, Chain::Pointers),
+                    reached_through_a_chain(100_000, Chain::Indices),
                 )
             })
             .expect("the thread starts")
             .join()
             .expect("the resolutions keep within the stack");
-        assert_eq!(reached, (vec![], vec![]));
+        assert_eq!(reached, (direct, indexed));
+    }
+
+    /// **A value two ways read is resolved once.** Every link of a chain
+    /// reads the last from either of two ways in, so a resolution following
+    /// each way of each link apart would double its work per link: ten
+    /// thousand links resolve as one does, a pointer to its table, and an
+    /// index to the one constant it is, however many ways name it.
+    #[test]
+    fn a_value_two_ways_read_is_resolved_once() {
+        let direct = vec![(u64::from(TABLE), 1..257, 1, None)];
+        assert_eq!(
+            reached_through_a_chain(10_000, Chain::SharedPointers),
+            direct
+        );
+        assert_eq!(
+            reached_through_a_chain(10_000, Chain::SharedIndices),
+            direct
+        );
+    }
+
+    /// **A budget that runs out leaves out what it bounds, and says so.**
+    /// An index of two constants is turned away by a budget of one constant
+    /// and by one of a single place; a chain resolved with no resolution to
+    /// spare reaches nothing. Each reports its budget, at the demand turned
+    /// away.
+    #[test]
+    fn a_budget_that_runs_out_leaves_out_what_it_bounds_and_says_so() {
+        let refused = |budget: Budget, limit: usize, chain: Chain| {
+            let context = AnalysisContext::new(MACHINE)
+                .with_budget(WorkBudget::DEFAULT.with_limit(budget, limit));
+            read_through_a_chain(3, chain, &context).expect("nothing interrupts the resolutions")
+        };
+        let exhausted = |budget: Budget, limit: usize, demand: usize| Exhaustion {
+            budget,
+            limit,
+            demand,
+        };
+        assert_eq!(
+            refused(Budget::ReachChoices, 1, Chain::Indices),
+            (vec![], vec![exhausted(Budget::ReachChoices, 1, 2)])
+        );
+        assert_eq!(
+            refused(Budget::ReachOrigins, 1, Chain::Indices),
+            (vec![], vec![exhausted(Budget::ReachOrigins, 1, 2)])
+        );
+        assert_eq!(
+            refused(Budget::ReachSteps, 0, Chain::Pointers),
+            (vec![], vec![exhausted(Budget::ReachSteps, 0, 1)])
+        );
+    }
+
+    /// **The interrupt stops a resolution, and nothing it found is kept.**
+    #[test]
+    fn the_interrupt_stops_a_resolution() {
+        let interrupt = TripsAt::new(1);
+        let context = AnalysisContext::new(MACHINE).with_interrupt(&interrupt);
+        assert_eq!(
+            read_through_a_chain(5_000, Chain::Pointers, &context),
+            Err(Interrupted)
+        );
+        assert_eq!(interrupt.asks(), 1, "asked once, at a thousand resolutions");
     }
 
     /// **A word cut to a byte indexes as the byte.** `readtoken1` reads
@@ -1613,7 +2180,7 @@ mod tests {
     #[test]
     fn a_cell_only_the_loader_writes_holds_its_address() {
         const OTHER: u32 = 0x1_1224;
-        let read = |sealed: bool| {
+        let read_in = |sealed: bool, context: &AnalysisContext<'_>| {
             let mut built = Built::new(4);
             built.image = Some(Got {
                 cells: BTreeMap::from([
@@ -1659,12 +2226,19 @@ mod tests {
             let at = built.step(3, syntax, Some(index), 1, 0);
             built.load(3, at, MockType::U8);
             built.push(3, SsaOp::returns(None));
-            let mut reaches: Vec<_> = built
-                .reaches()
+            let (reaches, exhausted) = built
+                .resolved(true, context)
+                .expect("nothing interrupts the resolutions");
+            let mut reaches: Vec<_> = reaches
                 .into_iter()
                 .filter(|(root, ..)| *root != u64::from(GOT))
                 .collect();
             reaches.sort_unstable_by_key(|(root, ..)| *root);
+            (reaches, exhausted)
+        };
+        let read = |sealed: bool| {
+            let (reaches, exhausted) = read_in(sealed, &AnalysisContext::new(MACHINE));
+            assert_eq!(exhausted, vec![]);
             reaches
         };
         assert_eq!(
@@ -1675,6 +2249,21 @@ mod tests {
             ]
         );
         assert_eq!(read(false), vec![], "the control");
+        // Two cells are more than one: what the load reads is not followed,
+        // and the budget says why.
+        let one = AnalysisContext::new(MACHINE)
+            .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ReachSealedCells, 1));
+        assert_eq!(
+            read_in(true, &one),
+            (
+                vec![],
+                vec![Exhaustion {
+                    budget: Budget::ReachSealedCells,
+                    limit: 1,
+                    demand: 2,
+                }]
+            )
+        );
     }
 
     /// **A parameter points where its callers said.** A function stores the

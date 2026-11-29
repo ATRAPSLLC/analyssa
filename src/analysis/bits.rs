@@ -49,13 +49,18 @@
 //! Each value's bits are read once per query and remembered, through at most
 //! sixteen definitions from the one asked about.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+};
 
 use rustc_hash::FxHashMap;
 
 use crate::{
+    analysis::budget::{Allowance, Budget, WorkBudget},
     ir::{
         SsaFunction,
+        function::{FunctionState, Kept},
         integer::{BitWidth, IntegerBits},
         ops::SsaOp,
         value::ConstValue,
@@ -254,9 +259,6 @@ impl<T: Target> DemandSolver<'_, T> {
     }
 }
 
-/// How many definitions a query reads through from the value it asks about.
-const MOST_LINKS_CROSSED: usize = 16;
-
 /// What is known of an integer value's bits at its width: which are certainly
 /// clear and which certainly set. A bit in neither may be either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +272,31 @@ pub struct KnownBits {
 }
 
 impl KnownBits {
+    /// The bits known of `value` from what `ssa`'s own definitions state, no
+    /// constant handed in beside them: the same answer as a [`Reader`] with
+    /// none, kept with the function ([`KeptBits`]), so each value is read
+    /// once while the function stands, however many questions reach it, and
+    /// no question is bounded. `None` where `value` is no integer of at most
+    /// 64 bits.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The function.
+    /// * `value` - The value asked about.
+    #[must_use]
+    pub fn of<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId) -> Option<Self> {
+        let none = BTreeMap::new();
+        let unbounded =
+            Allowance::new(WorkBudget::DEFAULT.with_limit(Budget::BitReads, usize::MAX));
+        let mut reads = Reads::new(ssa, &none, &unbounded);
+        ssa.kept_bits().kept.read(ssa.state(), |known| {
+            reads.known = mem::take(known);
+            let found = reads.bits(value);
+            *known = mem::take(&mut reads.known);
+            found
+        })
+    }
+
     /// Nothing known of a value `width` bits wide.
     const fn unknown(width: u32) -> Self {
         Self {
@@ -394,22 +421,34 @@ enum BitFrom {
 /// `constants` known ([`Self::known_bits`]).
 ///
 /// Each question is answered afresh: what one reads is not kept for the next.
+/// One question reads each value behind it once, at most
+/// [`Budget::BitReads`] of them: a pass asks of every operation it looks at,
+/// and past them the rest are unknown, which the reader's [`Allowance`]
+/// records.
 #[derive(Clone, Copy)]
 pub struct Reader<'a, T: Target> {
     /// The function.
     ssa: &'a SsaFunction<T>,
     /// Known constant values.
     constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
+    /// The values each question may read, and what was refused.
+    allowance: &'a Allowance,
 }
 
 impl<'a, T: Target> Reader<'a, T> {
-    /// Reads the values of `ssa`, with `constants` known.
+    /// Reads the values of `ssa`, with `constants` known, each question
+    /// within `allowance`'s [`Budget::BitReads`].
     #[must_use]
     pub const fn new(
         ssa: &'a SsaFunction<T>,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
+        allowance: &'a Allowance,
     ) -> Self {
-        Self { ssa, constants }
+        Self {
+            ssa,
+            constants,
+            allowance,
+        }
     }
 
     /// Returns the bits known of `value`.
@@ -424,7 +463,7 @@ impl<'a, T: Target> Reader<'a, T> {
     /// most 64 bits.
     #[must_use]
     pub fn known_bits(&self, value: SsaVarId) -> Option<KnownBits> {
-        Reads::new(self.ssa, self.constants).bits(value, MOST_LINKS_CROSSED)
+        Reads::new(self.ssa, self.constants, self.allowance).bits(value)
     }
 
     /// Returns the constant `op`'s result is, when every bit of it is known
@@ -455,9 +494,9 @@ impl<'a, T: Target> Reader<'a, T> {
             } => *dest,
             _ => return None,
         };
-        let mut reader = Reads::new(self.ssa, self.constants);
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
         let width = reader.width(dest)?;
-        let bits = reader.result(op, width, MOST_LINKS_CROSSED)?.value()?;
+        let bits = reader.result(op, width)?.value()?;
         ConstValue::from_bits_of_type(bits, self.ssa.variable(dest)?.var_type())
     }
 
@@ -498,10 +537,10 @@ impl<'a, T: Target> Reader<'a, T> {
             } => *dest,
             _ => return None,
         };
-        let mut reader = Reads::new(self.ssa, self.constants);
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
         let width = reader.width(dest)?;
-        let known = reader.result(op, width, MOST_LINKS_CROSSED)?;
-        let origins = reader.result_origins(op, width, MOST_LINKS_CROSSED)?;
+        let known = reader.result(op, width)?;
+        let origins = reader.result_origins(op, width)?;
         let copies = |bit: u32| {
             let origin = usize::try_from(bit).ok().and_then(|at| origins.get(at));
             match origin {
@@ -524,7 +563,7 @@ impl<'a, T: Target> Reader<'a, T> {
         if matches!(op, SsaOp::IntConv { operand, .. } if *operand == source) {
             return None;
         }
-        let held = reader.bits(source, MOST_LINKS_CROSSED)?;
+        let held = reader.bits(source)?;
         let source_width = reader.width(source)?;
         // Every bit the value can have is one the result copies.
         if (0..source_width).any(|bit| !held.clear_at(bit) && copies(bit) != Some(source)) {
@@ -574,9 +613,9 @@ impl<'a, T: Target> Reader<'a, T> {
     #[must_use]
     pub fn copied_field(&self, value: SsaVarId) -> Option<(SsaVarId, u32)> {
         let op = self.ssa.get_definition(value)?;
-        let mut reader = Reads::new(self.ssa, self.constants);
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
         let width = reader.width(value)?;
-        let origins = reader.result_origins(op, width, MOST_LINKS_CROSSED)?;
+        let origins = reader.result_origins(op, width)?;
         if origins.len() != usize::try_from(width).ok()? {
             return None;
         }
@@ -641,8 +680,6 @@ impl<'a, T: Target> Reader<'a, T> {
     /// more than one term can hold a kept bit, or nothing is dropped.
     #[must_use]
     pub fn demanded_field(&self, op: &SsaOp<T>) -> Option<SsaOp<T>> {
-        /// The most `or` definitions a value's terms are read through.
-        const MOST_TERMS: usize = 16;
         let SsaOp::And {
             dest,
             left,
@@ -674,21 +711,24 @@ impl<'a, T: Target> Reader<'a, T> {
         }
         let demanded = mask.checked_shl(shift)?;
         // The terms of the container's `or`s, read down to the first that is not
-        // one.
+        // one, each once however many `or`s read it, and the bits of each read
+        // by one reader.
         let mut terms = Vec::new();
         let mut pending = vec![container];
+        let mut seen: BTreeSet<SsaVarId> = BTreeSet::new();
         while let Some(term) = pending.pop() {
+            if !seen.insert(term) {
+                continue;
+            }
             match self.ssa.get_definition(term) {
-                Some(SsaOp::Or { left, right, .. })
-                    if terms.len().saturating_add(pending.len()) < MOST_TERMS =>
-                {
-                    pending.extend([*left, *right]);
-                }
+                Some(SsaOp::Or { left, right, .. }) => pending.extend([*left, *right]),
                 _ => terms.push(term),
             }
         }
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
         let mut holding = terms.iter().copied().filter(|&term| {
-            self.known_bits(term)
+            reader
+                .bits(term)
                 .is_none_or(|known| known.possibly_set() & demanded != 0)
         });
         let term = holding.next()?;
@@ -721,14 +761,35 @@ impl<'a, T: Target> Reader<'a, T> {
     }
 }
 
+/// The bits known of one function's values from its own definitions alone
+/// ([`KnownBits::of`]), kept with the function
+/// ([`SsaFunction::kept_bits`]) as of the state they were read in, in one
+/// store the function and its copies share ([`Clone`]); a question of another
+/// state starts the store over.
+#[derive(Default, Clone)]
+pub struct KeptBits {
+    /// The bits read, by value, of one state.
+    kept: Kept<FunctionState, ReadBits>,
+}
+
+/// The bits a [`Reads`] has read, by value: `None` for a value that is no
+/// integer of at most 64 bits.
+type ReadBits = BTreeMap<SsaVarId, Option<KnownBits>>;
+
 /// One query's reads of the values' bits, each remembered.
 struct Reads<'a, T: Target> {
     /// The function.
     ssa: &'a SsaFunction<T>,
     /// Known constant values.
     constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
+    /// The values the query may read, and what was refused.
+    allowance: &'a Allowance,
+    /// The values read so far.
+    read: usize,
+    /// Whether the query has read every value it may.
+    spent: bool,
     /// The bits read so far, by value.
-    known: BTreeMap<SsaVarId, Option<KnownBits>>,
+    known: ReadBits,
     /// Where each bit of a value comes from, low bit first, read so far.
     origins: BTreeMap<SsaVarId, Option<Vec<BitFrom>>>,
 }
@@ -738,13 +799,30 @@ impl<'a, T: Target> Reads<'a, T> {
     const fn new(
         ssa: &'a SsaFunction<T>,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
+        allowance: &'a Allowance,
     ) -> Self {
         Self {
             ssa,
             constants,
+            allowance,
+            read: 0,
+            spent: false,
             known: BTreeMap::new(),
             origins: BTreeMap::new(),
         }
+    }
+
+    /// Takes one more value of the query's [`Budget::BitReads`], returning
+    /// whether one is left.
+    fn take(&mut self) -> bool {
+        if self.spent {
+            return false;
+        }
+        self.read = self.read.saturating_add(1);
+        if !self.allowance.admits(Budget::BitReads, self.read) {
+            self.spent = true;
+        }
+        !self.spent
     }
 
     /// The width of `value`'s integer type, at most 64 bits.
@@ -756,55 +834,119 @@ impl<'a, T: Target> Reads<'a, T> {
         T::bit_width(ty).filter(|width| (1..=64).contains(width))
     }
 
-    /// The bits known of `value`, reading at most `depth` definitions down.
-    fn bits(&mut self, value: SsaVarId, depth: usize) -> Option<KnownBits> {
-        if let Some(known) = self.known.get(&value) {
-            return *known;
+    /// The bits known of `value`: each value its definitions read answered
+    /// once, on a stack of the reader's own, as far as the function builds
+    /// it. A value read back by its own definition, which no well-formed
+    /// function holds, is known as nothing.
+    fn bits(&mut self, value: SsaVarId) -> Option<KnownBits> {
+        let mut open = vec![value];
+        let mut waiting: BTreeSet<SsaVarId> = BTreeSet::new();
+        while let Some(&next) = open.last() {
+            if self.known.contains_key(&next) {
+                open.pop();
+                continue;
+            }
+            if !self.take() {
+                self.known.insert(next, None);
+                break;
+            }
+            let Some(width) = self.width(next) else {
+                self.known.insert(next, None);
+                open.pop();
+                continue;
+            };
+            let mut missing = Vec::new();
+            let known = match (self.constants.get(&next), self.ssa.get_definition(next)) {
+                (Some(constant), _) => constant
+                    .as_u64_bits()
+                    .map(|bits| KnownBits::constant(bits, width)),
+                (None, Some(op)) => Some(
+                    self.read_result(op, width, &mut missing)
+                        .unwrap_or(KnownBits::unknown(width)),
+                ),
+                (None, None) => Some(KnownBits::unknown(width)),
+            };
+            if missing.is_empty() || missing.iter().any(|value| waiting.contains(value)) {
+                let known = if missing.is_empty() {
+                    known
+                } else {
+                    Some(KnownBits::unknown(width))
+                };
+                self.known.insert(next, known);
+                waiting.remove(&next);
+                open.pop();
+            } else {
+                waiting.insert(next);
+                open.extend(missing);
+            }
         }
-        let width = self.width(value)?;
-        let known = match (self.constants.get(&value), self.ssa.get_definition(value)) {
-            (Some(constant), _) => constant
-                .as_u64_bits()
-                .map(|bits| KnownBits::constant(bits, width)),
-            (None, Some(op)) if depth > 0 => Some(
-                self.result(op, width, depth)
-                    .unwrap_or(KnownBits::unknown(width)),
-            ),
-            _ => Some(KnownBits::unknown(width)),
-        };
-        self.known.insert(value, known);
-        known
+        self.known.get(&value).copied().flatten()
     }
 
-    /// The bits known of `op`'s result, `width` bits wide, reading its operands
-    /// at most `depth` definitions down.
-    fn result(&mut self, op: &SsaOp<T>, width: u32, depth: usize) -> Option<KnownBits> {
-        let below = depth.saturating_sub(1);
+    /// The bits known of `op`'s result, `width` bits wide, each of its
+    /// operands' answered first ([`Self::bits`]).
+    fn result(&mut self, op: &SsaOp<T>, width: u32) -> Option<KnownBits> {
+        loop {
+            let mut missing = Vec::new();
+            let known = self.read_result(op, width, &mut missing);
+            if missing.is_empty() {
+                return known;
+            }
+            if self.spent {
+                return None;
+            }
+            for value in missing {
+                self.bits(value);
+            }
+        }
+    }
+
+    /// The bits already known of `value`, or `None` with `value` added to
+    /// `missing` where they are not answered yet.
+    fn read(&self, value: SsaVarId, missing: &mut Vec<SsaVarId>) -> Option<KnownBits> {
+        match self.known.get(&value) {
+            Some(known) => *known,
+            None => {
+                missing.push(value);
+                None
+            }
+        }
+    }
+
+    /// The bits known of `op`'s result, `width` bits wide, from the bits
+    /// already known of its operands: `None` where one is not answered yet,
+    /// added to `missing`.
+    fn read_result(
+        &self,
+        op: &SsaOp<T>,
+        width: u32,
+        missing: &mut Vec<SsaVarId>,
+    ) -> Option<KnownBits> {
         Some(match op {
             SsaOp::Const { value, .. } => KnownBits::constant(value.as_u64_bits()?, width),
-            SsaOp::Copy { src, .. } => self.bits(*src, below)?,
+            SsaOp::Copy { src, .. } => self.read(*src, missing)?,
             SsaOp::And { left, right, .. } => {
-                let (left, right) = (self.bits(*left, below)?, self.bits(*right, below)?);
+                let (left, right) = (self.read(*left, missing)?, self.read(*right, missing)?);
                 left.combined(right, width, IntegerBits::and)?
             }
             SsaOp::Or { left, right, .. } => {
-                let (left, right) = (self.bits(*left, below)?, self.bits(*right, below)?);
+                let (left, right) = (self.read(*left, missing)?, self.read(*right, missing)?);
                 left.combined(right, width, IntegerBits::or)?
             }
             SsaOp::Xor { left, right, .. } => {
-                let (left, right) = (self.bits(*left, below)?, self.bits(*right, below)?);
+                let (left, right) = (self.read(*left, missing)?, self.read(*right, missing)?);
                 left.combined(right, width, IntegerBits::xor)?
             }
             SsaOp::Not { operand, .. } => {
-                let operand = self.bits(*operand, below)?;
+                let operand = self.read(*operand, missing)?;
                 if operand.width != width {
                     return None;
                 }
                 KnownBits::narrow(operand.wide()?.inverted())?
             }
             SsaOp::Shl { value, amount, .. } => {
-                let amount = self.amount(*amount, width, below)?;
-                self.bits(*value, below)?.shifted_left(amount)?
+                let amount = self.amount(*amount, width, missing)?;
+                self.read(*value, missing)?.shifted_left(amount)?
             }
             SsaOp::Shr {
                 value,
@@ -812,76 +954,134 @@ impl<'a, T: Target> Reads<'a, T> {
                 unsigned,
                 ..
             } => {
-                let amount = self.amount(*amount, width, below)?;
-                self.bits(*value, below)?.shifted_right(amount, *unsigned)?
+                let amount = self.amount(*amount, width, missing)?;
+                self.read(*value, missing)?
+                    .shifted_right(amount, *unsigned)?
             }
             SsaOp::IntConv {
                 operand,
                 overflow_check: false,
                 unsigned,
                 ..
-            } => self.bits(*operand, below)?.converted(width, *unsigned)?,
+            } => self.read(*operand, missing)?.converted(width, *unsigned)?,
             // Either value: a bit is known where both know it alike.
             SsaOp::Select {
                 true_val,
                 false_val,
                 ..
             } => {
-                let (chosen, other) = (self.bits(*true_val, below)?, self.bits(*false_val, below)?);
+                let (chosen, other) = (
+                    self.read(*true_val, missing)?,
+                    self.read(*false_val, missing)?,
+                );
                 chosen.combined(other, width, IntegerBits::join)?
             }
             _ => return None,
         })
     }
 
-    /// Where each bit of `value` comes from, low bit first, reading at most
-    /// `depth` definitions down: a known bit is [`BitFrom::Known`], and a value
-    /// whose definition moves no bit it can name is its own bits' origin.
-    fn origins(&mut self, value: SsaVarId, depth: usize) -> Option<Vec<BitFrom>> {
-        if let Some(origins) = self.origins.get(&value) {
-            return origins.clone();
-        }
-        let width = self.width(value)?;
-        let known = self.bits(value, depth)?;
-        let traced = match self.ssa.get_definition(value) {
-            Some(op) if depth > 0 && !self.constants.contains_key(&value) => {
-                self.result_origins(op, width, depth)
+    /// Where each bit of `value` comes from, low bit first: a known bit is
+    /// [`BitFrom::Known`], and a value whose definition moves no bit it can
+    /// name is its own bits' origin. Each value is traced once, on a stack of
+    /// the reader's own; a value its own definition reads back is its own
+    /// bits' origin.
+    fn origins(&mut self, value: SsaVarId) -> Option<Vec<BitFrom>> {
+        let mut open = vec![value];
+        let mut waiting: BTreeSet<SsaVarId> = BTreeSet::new();
+        while let Some(&next) = open.last() {
+            if self.origins.contains_key(&next) {
+                open.pop();
+                continue;
             }
-            _ => None,
-        };
-        let mut origins = traced.unwrap_or_else(|| {
-            (0..width)
-                .map(|bit| BitFrom::Copy { source: value, bit })
-                .collect()
-        });
-        for (bit, origin) in (0..width).zip(origins.iter_mut()) {
-            if known.clear_at(bit) || known.set_at(bit) {
-                *origin = BitFrom::Known;
+            if !self.take() {
+                self.origins.insert(next, None);
+                break;
             }
+            let (Some(width), Some(known)) = (self.width(next), self.bits(next)) else {
+                self.origins.insert(next, None);
+                open.pop();
+                continue;
+            };
+            let mut missing = Vec::new();
+            let traced = match self.ssa.get_definition(next) {
+                Some(op) if !self.constants.contains_key(&next) => {
+                    self.read_origins(op, width, &mut missing)
+                }
+                _ => None,
+            };
+            if !missing.is_empty() && !missing.iter().any(|value| waiting.contains(value)) {
+                waiting.insert(next);
+                open.extend(missing);
+                continue;
+            }
+            let traced = traced.filter(|_| missing.is_empty());
+            let mut origins = traced.unwrap_or_else(|| {
+                (0..width)
+                    .map(|bit| BitFrom::Copy { source: next, bit })
+                    .collect()
+            });
+            for (bit, origin) in (0..width).zip(origins.iter_mut()) {
+                if known.clear_at(bit) || known.set_at(bit) {
+                    *origin = BitFrom::Known;
+                }
+            }
+            self.origins.insert(next, Some(origins));
+            waiting.remove(&next);
+            open.pop();
         }
-        self.origins.insert(value, Some(origins.clone()));
-        Some(origins)
+        self.origins.get(&value).cloned().flatten()
     }
 
-    /// Where each bit of `op`'s result, `width` bits wide, comes from: through
-    /// a copy, a conversion, a shift by a constant, and an `and`, `or` or `xor`
-    /// whose other operand fixes the bit; `None` for any other operation.
-    fn result_origins(&mut self, op: &SsaOp<T>, width: u32, depth: usize) -> Option<Vec<BitFrom>> {
-        let below = depth.saturating_sub(1);
+    /// Where each bit of `op`'s result, `width` bits wide, comes from, each of
+    /// its operands traced first ([`Self::origins`]).
+    fn result_origins(&mut self, op: &SsaOp<T>, width: u32) -> Option<Vec<BitFrom>> {
+        loop {
+            let mut missing = Vec::new();
+            let origins = self.read_origins(op, width, &mut missing);
+            if missing.is_empty() {
+                return origins;
+            }
+            if self.spent {
+                return None;
+            }
+            for value in missing {
+                self.origins(value);
+            }
+        }
+    }
+
+    /// Where each bit of `op`'s result, `width` bits wide, comes from, from
+    /// the origins already traced of its operands: through a copy, a
+    /// conversion, a shift by a constant, and an `and`, `or` or `xor` whose
+    /// other operand fixes the bit; `None` for any other operation, or where
+    /// an operand is not traced yet, added to `missing`.
+    fn read_origins(
+        &mut self,
+        op: &SsaOp<T>,
+        width: u32,
+        missing: &mut Vec<SsaVarId>,
+    ) -> Option<Vec<BitFrom>> {
         let at = |origins: &[BitFrom], bit: u32| {
             usize::try_from(bit)
                 .ok()
                 .and_then(|bit| origins.get(bit).copied())
         };
+        let mut traced = |reads: &mut Self, value: SsaVarId| match reads.origins.get(&value) {
+            Some(origins) => origins.clone(),
+            None => {
+                missing.push(value);
+                None
+            }
+        };
         Some(match op {
-            SsaOp::Copy { src, .. } => self.origins(*src, below)?,
+            SsaOp::Copy { src, .. } => traced(self, *src)?,
             SsaOp::IntConv {
                 operand,
                 overflow_check: false,
                 unsigned,
                 ..
             } => {
-                let inner = self.origins(*operand, below)?;
+                let inner = traced(self, *operand)?;
                 // Bits past the operand are clear, or copies of its sign.
                 let extension = if *unsigned {
                     BitFrom::Known
@@ -893,8 +1093,9 @@ impl<'a, T: Target> Reads<'a, T> {
                     .collect()
             }
             SsaOp::Shl { value, amount, .. } => {
-                let shift = self.amount(*amount, width, below)?;
-                let inner = self.origins(*value, below)?;
+                self.bits(*amount);
+                let shift = self.amount(*amount, width, &mut Vec::new())?;
+                let inner = traced(self, *value)?;
                 (0..width)
                     .map(|bit| match bit.checked_sub(shift) {
                         Some(from) => at(&inner, from).unwrap_or(BitFrom::Mixed),
@@ -908,8 +1109,9 @@ impl<'a, T: Target> Reads<'a, T> {
                 unsigned: true,
                 ..
             } => {
-                let shift = self.amount(*amount, width, below)?;
-                let inner = self.origins(*value, below)?;
+                self.bits(*amount);
+                let shift = self.amount(*amount, width, &mut Vec::new())?;
+                let inner = traced(self, *value)?;
                 (0..width)
                     .map(|bit| {
                         bit.checked_add(shift)
@@ -921,10 +1123,8 @@ impl<'a, T: Target> Reads<'a, T> {
             SsaOp::And { left, right, .. }
             | SsaOp::Or { left, right, .. }
             | SsaOp::Xor { left, right, .. } => {
-                let (left_from, right_from) =
-                    (self.origins(*left, below)?, self.origins(*right, below)?);
-                let (left_known, right_known) =
-                    (self.bits(*left, below)?, self.bits(*right, below)?);
+                let (left_from, right_from) = (traced(self, *left)?, traced(self, *right)?);
+                let (left_known, right_known) = (self.bits(*left)?, self.bits(*right)?);
                 let and = matches!(op, SsaOp::And { .. });
                 (0..width)
                     .map(|bit| {
@@ -956,20 +1156,133 @@ impl<'a, T: Target> Reads<'a, T> {
     }
 
     /// The amount `amount` names, when it is known and shifts by less than
-    /// `width`.
-    fn amount(&mut self, amount: SsaVarId, width: u32, depth: usize) -> Option<u32> {
-        let amount = u32::try_from(self.bits(amount, depth)?.value()?).ok()?;
+    /// `width`: `None` where its bits are not answered yet, added to
+    /// `missing`.
+    fn amount(&self, amount: SsaVarId, width: u32, missing: &mut Vec<SsaVarId>) -> Option<u32> {
+        let amount = u32::try_from(self.read(amount, missing)?.value()?).ok()?;
         (amount < width).then_some(amount)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
     use crate::{
-        ir::{SsaDefSpec, SsaFunctionBuilder},
+        ir::{SsaDefSpec, SsaFunctionBuilder, variable::SsaVariable},
         testing::{MockTarget, MockType, mock_i32},
     };
+
+    /// **The bits kept with a function are the function's as it stands.**
+    /// An argument masked to its low byte has nothing set above it, and a
+    /// copy of the function reads the same; with the mask widened to the low
+    /// half, the function's value may have bits up to the half, while the
+    /// copy, which still holds the byte mask, reads the byte.
+    #[test]
+    fn the_bits_kept_with_a_function_are_the_function_as_it_stands() {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 1);
+        let mut found = None;
+        builder
+            .in_block(0, |block| {
+                let r = block.emit_def(SsaDefSpec::argument(0, MockType::I32), |dest| {
+                    SsaOp::LoadArg { dest, arg_index: 0 }
+                })?;
+                let byte = block.const_i32(mock_i32(), 0xff)?;
+                let half = block.const_i32(mock_i32(), 0xffff)?;
+                let masked = block.and(mock_i32(), r, byte)?;
+                found = Some((r, half, masked));
+                block.ret(Some(masked))?;
+                Ok(())
+            })
+            .expect("build block");
+        let mut ssa = builder.finish().expect("finish");
+        let (r, half, masked) = found.expect("the mask");
+        let set =
+            |ssa: &SsaFunction<MockTarget>| KnownBits::of(ssa, masked).map(KnownBits::possibly_set);
+        assert_eq!(set(&ssa), Some(0xff));
+        let copy = ssa.clone();
+        assert_eq!(set(&copy), Some(0xff), "a copy reads the same");
+        let Some(site) = ssa.variable(masked).map(SsaVariable::def_site) else {
+            panic!("the mask is defined");
+        };
+        if let Some(instruction) = ssa
+            .block_mut(site.block())
+            .and_then(|block| block.instruction_mut(site.index().unwrap_or_default()))
+        {
+            instruction.set_op(SsaOp::And {
+                dest: masked,
+                left: r,
+                right: half,
+                flags: None,
+            });
+        }
+        assert_eq!(
+            set(&ssa),
+            Some(0xffff),
+            "the rewritten function reads its own"
+        );
+        assert_eq!(set(&copy), Some(0xff), "the copy reads the one it holds");
+    }
+
+    /// **Bits known through a chain as long as the binary likes are read,
+    /// within the reader's budget.** An argument masked to its low byte and
+    /// then a hundred thousand times to its low half has no bit above the
+    /// byte, so masking it to the byte again is redundant: allowed a read per
+    /// mask, read on a thread of 256 KiB, each mask once, on a stack of the
+    /// reader's own. Allowed the default, the read stops past it, the mask
+    /// stays, and the budget says so.
+    #[test]
+    fn bits_known_through_a_chain_as_long_as_the_binary_likes_are_read() {
+        let read = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 1);
+                let mut found = None;
+                builder
+                    .in_block(0, |block| {
+                        let r = block.emit_def(SsaDefSpec::argument(0, MockType::I32), |dest| {
+                            SsaOp::LoadArg { dest, arg_index: 0 }
+                        })?;
+                        let byte = block.const_i32(mock_i32(), 0xff)?;
+                        let half = block.const_i32(mock_i32(), 0xffff)?;
+                        let mut masked = block.and(mock_i32(), r, byte)?;
+                        for _ in 0..100_000 {
+                            masked = block.and(mock_i32(), masked, half)?;
+                        }
+                        let last = block.and(mock_i32(), masked, byte)?;
+                        found = Some((masked, last));
+                        block.ret(Some(last))?;
+                        Ok(())
+                    })
+                    .expect("build block");
+                let ssa = builder.finish().expect("finish");
+                let constants = constants_of(&ssa);
+                let (masked, last) = found.expect("the last mask");
+                let op = ssa.get_definition(last).cloned().expect("defined");
+                let every =
+                    Allowance::new(WorkBudget::DEFAULT.with_limit(Budget::BitReads, 200_010));
+                let default = Allowance::new(WorkBudget::DEFAULT);
+                (
+                    masked,
+                    Reader::new(&ssa, &constants, &every).redundant_mask(&op),
+                    every.exhausted(),
+                    Reader::new(&ssa, &constants, &default).redundant_mask(&op),
+                    default.exhausted(),
+                )
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the reads keep within the stack");
+        let (masked, redundant, unrefused, kept, refused) = read;
+        assert_eq!(redundant, Some(masked));
+        assert_eq!(unrefused, vec![]);
+        assert_eq!(kept, None);
+        assert!(
+            matches!(refused.as_slice(), [refused] if refused.budget == Budget::BitReads),
+            "{refused:?}"
+        );
+    }
 
     /// The constants of `ssa`, by the value each defines.
     fn constants_of(ssa: &SsaFunction<MockTarget>) -> BTreeMap<SsaVarId, ConstValue<MockTarget>> {
@@ -1174,11 +1487,15 @@ mod tests {
             (ssa, found.expect("the or"), constants)
         };
         let (ssa, op, constants) = built(-2);
-        assert_eq!(Reader::new(&ssa, &constants).copied_value(&op), None);
+        assert_eq!(
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).copied_value(&op),
+            None
+        );
         let (ssa, op, constants) = built(0);
         assert!(
             matches!(
-                Reader::new(&ssa, &constants).copied_value(&op),
+                Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
+                    .copied_value(&op),
                 Some(SsaOp::IntConv { .. })
             ),
             "the control: or 0 is the extension"
@@ -1192,7 +1509,7 @@ mod tests {
     fn a_mask_over_a_smaller_mask_is_its_operand() {
         let (ssa, op, converted, constants) = fixture(31, MockType::U8, true, 31);
         assert_eq!(
-            Reader::new(&ssa, &constants).redundant_mask(&op),
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
             Some(converted)
         );
     }
@@ -1202,7 +1519,10 @@ mod tests {
     #[test]
     fn a_mask_narrower_than_its_operand_stays() {
         let (ssa, op, _, constants) = fixture(31, MockType::U8, true, 15);
-        assert_eq!(Reader::new(&ssa, &constants).redundant_mask(&op), None);
+        assert_eq!(
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            None
+        );
     }
 
     /// A sign-extension of a value whose sign bit the inner mask can set fills
@@ -1210,10 +1530,13 @@ mod tests {
     #[test]
     fn a_sign_extension_that_can_fill_ones_keeps_the_mask() {
         let (ssa, op, _, constants) = fixture(-1, MockType::I64, false, 0xff);
-        assert_eq!(Reader::new(&ssa, &constants).redundant_mask(&op), None);
+        assert_eq!(
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            None
+        );
         let (ssa, op, converted, constants) = fixture(0x7f, MockType::I64, false, 0xff);
         assert_eq!(
-            Reader::new(&ssa, &constants).redundant_mask(&op),
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
             Some(converted)
         );
     }
@@ -1272,14 +1595,17 @@ mod tests {
     fn a_select_is_known_where_both_values_agree() {
         let (ssa, op, chosen, constants) = masked_select(1, 0, 1);
         assert_eq!(
-            Reader::new(&ssa, &constants).redundant_mask(&op),
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
             Some(chosen)
         );
         let (ssa, op, _, constants) = masked_select(1, 2, 1);
-        assert_eq!(Reader::new(&ssa, &constants).redundant_mask(&op), None);
+        assert_eq!(
+            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            None
+        );
         // Both values set the bit, so it is known set.
         let (ssa, _, chosen, constants) = masked_select(3, 1, 1);
-        let known = Reader::new(&ssa, &constants)
+        let known = Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
             .known_bits(chosen)
             .expect("an integer");
         assert_eq!(known.possibly_set(), 3);
@@ -1411,7 +1737,8 @@ mod tests {
         let clear = 0x07ff_ffff;
         for shape in [ReadBack::Word, ReadBack::Extended, ReadBack::ThroughAByte] {
             let (ssa, op, q, constants) = flag_read_back(1, clear, shape);
-            let rewrite = Reader::new(&ssa, &constants).copied_value(&op);
+            let rewrite = Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
+                .copied_value(&op);
             let Some(SsaOp::IntConv {
                 operand,
                 unsigned: true,
@@ -1423,13 +1750,15 @@ mod tests {
             assert_eq!(operand, q);
             let (ssa, op, _, constants) = flag_read_back(1, u32::MAX, shape);
             assert_eq!(
-                Reader::new(&ssa, &constants).copied_value(&op),
+                Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
+                    .copied_value(&op),
                 None,
                 "control: bit 27 kept"
             );
             let (ssa, op, _, constants) = flag_read_back(0x20, clear, shape);
             assert_eq!(
-                Reader::new(&ssa, &constants).copied_value(&op),
+                Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
+                    .copied_value(&op),
                 None,
                 "control: a bit dropped"
             );
@@ -1487,12 +1816,22 @@ mod tests {
     fn a_field_read_back_after_a_write_is_the_value_written() {
         let (ssa, read) = field_round_trip(Some(3));
         assert_eq!(
-            Reader::new(&ssa, &constants_of(&ssa)).known_constant(&read),
+            Reader::new(
+                &ssa,
+                &constants_of(&ssa),
+                &Allowance::new(WorkBudget::DEFAULT)
+            )
+            .known_constant(&read),
             Some(ConstValue::U8(3))
         );
         let (ssa, read) = field_round_trip(None);
         assert_eq!(
-            Reader::new(&ssa, &constants_of(&ssa)).known_constant(&read),
+            Reader::new(
+                &ssa,
+                &constants_of(&ssa),
+                &Allowance::new(WorkBudget::DEFAULT)
+            )
+            .known_constant(&read),
             None
         );
     }
@@ -1557,7 +1896,12 @@ mod tests {
     fn a_field_read_back_is_the_value_written_into_it() {
         let rewritten = |clear, at, field| {
             let (ssa, read, narrowed) = container_field(clear, at, field);
-            let rewrite = Reader::new(&ssa, &constants_of(&ssa)).demanded_field(&read);
+            let rewrite = Reader::new(
+                &ssa,
+                &constants_of(&ssa),
+                &Allowance::new(WorkBudget::DEFAULT),
+            )
+            .demanded_field(&read);
             let SsaOp::And { dest, right, .. } = read else {
                 unreachable!("the read is an and")
             };

@@ -31,6 +31,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     PointerSize,
     analysis::{
+        budget::{Budget, Exhaustion, WorkBudget},
         consts::{
             Destination, Machine, OperandLayout,
             scalar::{OperationLayout, ScalarOperation, nonreturn_terminal},
@@ -59,6 +60,10 @@ pub struct SymbolicEvaluator<'a, T: Target> {
     expressions: FxHashMap<SsaVarId, SymbolicExpr<T>>,
     /// Target layout and explicitly supplied arithmetic policy.
     machine: Machine,
+    /// The most nodes an expression may hold ([`Budget::SymbolicNodes`]).
+    most_nodes: usize,
+    /// The budget an expression ran out of, where one did.
+    exhausted: Option<Exhaustion>,
 }
 
 impl<'a, T: Target> SymbolicEvaluator<'a, T> {
@@ -93,7 +98,25 @@ impl<'a, T: Target> SymbolicEvaluator<'a, T> {
             halted: false,
             expressions: FxHashMap::default(),
             machine,
+            most_nodes: WorkBudget::DEFAULT.limit(Budget::SymbolicNodes),
+            exhausted: None,
         }
+    }
+
+    /// Returns this evaluator bounded by `budget`: an expression is built of
+    /// at most [`Budget::SymbolicNodes`] nodes, past which a value is an
+    /// opaque variable of its own ([`Self::exhausted`]).
+    #[must_use]
+    pub const fn with_budget(mut self, budget: &WorkBudget) -> Self {
+        self.most_nodes = budget.limit(Budget::SymbolicNodes);
+        self
+    }
+
+    /// The budget an expression ran out of, where one did: the value it
+    /// would have been is an opaque variable instead.
+    #[must_use]
+    pub const fn exhausted(&self) -> Option<Exhaustion> {
+        self.exhausted
     }
 
     /// Sets a variable to a named symbolic value.
@@ -323,10 +346,18 @@ impl<'a, T: Target> SymbolicEvaluator<'a, T> {
         let second_expression = operands[1]
             .and_then(|id| self.expressions.get(&id))
             .or(second_leaf.as_ref());
-        let too_large = match second_expression {
-            Some(second) => SymbolicExpr::combining_reaches_limits(&[first_expression, second]),
-            None => SymbolicExpr::combining_reaches_limits(&[first_expression]),
-        };
+        let inputs: Vec<&SymbolicExpr<T>> = [Some(first_expression), second_expression]
+            .into_iter()
+            .flatten()
+            .collect();
+        let too_large = SymbolicExpr::combining_exceeds(&inputs, self.most_nodes);
+        if too_large {
+            self.exhausted = Some(Exhaustion {
+                budget: Budget::SymbolicNodes,
+                limit: self.most_nodes,
+                demand: self.most_nodes.saturating_add(1),
+            });
+        }
         if too_large {
             self.expressions.insert(dest, SymbolicExpr::variable(dest));
             return;

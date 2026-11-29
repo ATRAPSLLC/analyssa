@@ -36,7 +36,7 @@
 //! Every term, every `or` joining them and the value reversed must share one
 //! known width. A conversion between them changes which bits a term reads
 //! (`zext32(trunc16(x)) >> 8` has lost byte 2 of `x`), so operands are only
-//! looked through `operands::peel`, which crosses no width change.
+//! looked through [`SsaFunction::peeled`], which crosses no width change.
 //!
 //! # Why the flags must be dead
 //!
@@ -47,17 +47,10 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    analysis::operands::{const_amount, peel, word_width},
+    analysis::operands::{const_amount, word_width},
     ir::{SsaFunction, ops::SsaOp, value::ConstValue, variable::SsaVarId},
     target::Target,
 };
-
-/// How deep an `or` tree is walked looking for the chain's terms.
-///
-/// A reversal of a 64-bit value is eight terms, so seven `or` nodes and a
-/// depth of seven. The bound keeps a malformed or cyclic chain from walking
-/// forever without excluding any shape a compiler emits.
-const MAX_OR_DEPTH: usize = 8;
 
 /// The rewrite a byte-reversal chain yields.
 pub struct ByteSwapFold<T: Target> {
@@ -77,22 +70,29 @@ struct Lane {
     to: u32,
 }
 
-/// Collects the non-`or` leaves of an `or` tree.
+/// The non-`or` leaves of the `or` trees `roots` begin, left before right,
+/// on a stack of the walk's own: `None` once there are more than `most`. A
+/// reversal has as many terms as its result has bytes, so a tree of more is
+/// none, and the walk stops at the first leaf past them, however the tree
+/// goes on.
 fn collect_terms<T: Target>(
     ssa: &SsaFunction<T>,
-    var: SsaVarId,
-    depth: usize,
-    terms: &mut Vec<SsaVarId>,
-) {
-    if depth >= MAX_OR_DEPTH || terms.len() > 8 {
-        return;
-    }
-    if let Some(SsaOp::Or { left, right, .. }) = ssa.get_definition(peel(ssa, var)) {
-        collect_terms(ssa, *left, depth.saturating_add(1), terms);
-        collect_terms(ssa, *right, depth.saturating_add(1), terms);
-    } else {
+    roots: [SsaVarId; 2],
+    most: usize,
+) -> Option<Vec<SsaVarId>> {
+    let mut terms = Vec::new();
+    let mut pending = vec![roots[1], roots[0]];
+    while let Some(var) = pending.pop() {
+        if let Some(SsaOp::Or { left, right, .. }) = ssa.get_definition(ssa.peeled(var)) {
+            pending.extend([*right, *left]);
+            continue;
+        }
+        if terms.len() >= most {
+            return None;
+        }
         terms.push(var);
     }
+    Some(terms)
 }
 
 /// A mask constant's bit pattern at `width` bits.
@@ -109,7 +109,7 @@ fn const_mask<T: Target>(
     var: SsaVarId,
     width: u32,
 ) -> Option<u64> {
-    let value = constants.get(&peel(ssa, var))?;
+    let value = constants.get(&ssa.peeled(var))?;
     let bits = match value.as_u64() {
         Some(bits) => bits,
         None => value.as_i64()?.cast_unsigned(),
@@ -137,7 +137,7 @@ fn masked_by<T: Target>(
     var: SsaVarId,
     width: u32,
 ) -> Option<(SsaVarId, u64)> {
-    let SsaOp::And { left, right, .. } = ssa.get_definition(peel(ssa, var))? else {
+    let SsaOp::And { left, right, .. } = ssa.get_definition(ssa.peeled(var))? else {
         return None;
     };
     match const_mask(ssa, constants, *right, width) {
@@ -151,10 +151,10 @@ fn masked_by<T: Target>(
 /// The width is read from this value's own type, so resolving a whole lane to
 /// find it would be circular.
 fn source_of<T: Target>(ssa: &SsaFunction<T>, term: SsaVarId) -> Option<SsaVarId> {
-    let shifted = match ssa.get_definition(peel(ssa, term))? {
+    let shifted = match ssa.get_definition(ssa.peeled(term))? {
         SsaOp::And { left, right, .. } => {
             if matches!(
-                ssa.get_definition(peel(ssa, *left)),
+                ssa.get_definition(ssa.peeled(*left)),
                 Some(SsaOp::Shl { .. } | SsaOp::Shr { .. })
             ) {
                 *left
@@ -164,7 +164,7 @@ fn source_of<T: Target>(ssa: &SsaFunction<T>, term: SsaVarId) -> Option<SsaVarId
         }
         _ => term,
     };
-    match ssa.get_definition(peel(ssa, shifted))? {
+    match ssa.get_definition(ssa.peeled(shifted))? {
         SsaOp::Shl { value, .. } | SsaOp::Shr { value, .. } => Some(*value),
         _ => None,
     }
@@ -187,7 +187,7 @@ fn lane_of<T: Target>(
         None => (term, None),
     };
 
-    let (value, amount, shifts_left) = match ssa.get_definition(peel(ssa, shifted))? {
+    let (value, amount, shifts_left) = match ssa.get_definition(ssa.peeled(shifted))? {
         SsaOp::Shl { value, amount, .. } => (*value, const_amount(ssa, constants, *amount)?, true),
         SsaOp::Shr {
             value,
@@ -286,15 +286,12 @@ pub fn fold<T: Target>(
         return None;
     }
 
-    let mut terms = Vec::new();
-    collect_terms(ssa, *left, 0, &mut terms);
-    collect_terms(ssa, *right, 0, &mut terms);
-
     // The width is the one the `or` computes at, which the value reversed
     // is read whole at, so the term count and the lane arithmetic are both
     // checked against the same fact.
     let width = word_width(ssa, *dest)?;
     let lanes = width / 8;
+    let terms = collect_terms(ssa, [*left, *right], usize::try_from(lanes).ok()?)?;
     if terms.len() != lanes as usize
         || !ssa.is_read_whole_at(source_of(ssa, *terms.first()?)?, width)
     {
@@ -308,7 +305,7 @@ pub fn fold<T: Target>(
         // One value, or it is not a reversal of anything in particular.
         match source {
             None => source = Some(lane.source),
-            Some(known) if peel(ssa, known) == peel(ssa, lane.source) => {}
+            Some(known) if ssa.peeled(known) == ssa.peeled(lane.source) => {}
             Some(_) => return None,
         }
         // The reversal condition: byte `from` lands at `n - 1 - from`.

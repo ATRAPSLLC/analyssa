@@ -145,7 +145,8 @@ pub trait ImageData: Send + Sync {
     ///
     /// A returned identity covers every positive and negative answer from
     /// [`Self::endianness`], [`Self::region`], [`Self::read_only_overlap`],
-    /// [`Self::bytes`], [`Self::number_offset`] and [`Self::address_at`], including
+    /// [`Self::bytes`], [`Self::instruction_bytes`], [`Self::number_offset`] and
+    /// [`Self::address_at`], including
     /// the meaning and lifetime of its mutability promises. Those answers must stay
     /// unchanged for this provider's lifetime. The identity must bind its canonical
     /// data and query semantics; changing either requires a different identity.
@@ -219,6 +220,26 @@ pub trait ImageData: Send + Sync {
     /// * `len` - How many bytes.
     fn bytes(&self, address: u64, len: usize) -> Option<&[u8]>;
 
+    /// The `len` bytes starting at `address` the loader maps for execution,
+    /// as the module holds them before a run writes any: the code a run
+    /// fetches where no lifted body holds it (a computed transfer into code
+    /// no function starts at). `None` where the host maps no such code
+    /// there, the default.
+    ///
+    /// Apart from [`Self::bytes`], which serves only what a fold may rest
+    /// on: code is data a packer or a self-modifying routine rewrites, so it
+    /// is no constant of the program, and a run reads what its own writes
+    /// left there before these.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - An address in the host's symbol space.
+    /// * `len` - How many bytes.
+    fn instruction_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        let _ = (address, len);
+        None
+    }
+
     /// What to add to an address the program states as a bare integer to reach
     /// the host's symbol space, or `None` when the host does not know.
     ///
@@ -270,6 +291,18 @@ pub trait ReadOnlyExtents: Send + Sync {
     ///
     /// * `address` - An address in the host's symbol space.
     fn served_word(&self, address: u64) -> Option<(Range<u64>, &[u8])>;
+
+    /// Whether any extent these facts serve read-only, a sealed extent or a
+    /// served word, intersects the `len` bytes at `address`; the span ends at
+    /// the last representable address rather than wrapping, and an empty one
+    /// touches nothing. A run asks it of whole spans a write forgets, so it
+    /// answers from the extents' order, not byte by byte.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The span's first address.
+    /// * `len` - Its length in bytes.
+    fn read_only_overlap(&self, address: u64, len: u64) -> bool;
 
     /// The address the `len`-byte cell at `address` holds, for a served word
     /// that holds one; see [`ImageData::address_at`].
@@ -373,6 +406,13 @@ where
         })
     }
 
+    /// Read-only beneath, or a sealed extent or served word the overlay
+    /// adds: sealed extents lie in the image's writable data and served
+    /// words outside every region, so each is read-only where it lies.
+    fn read_only_overlap(&self, address: u64, len: u64) -> bool {
+        self.image.read_only_overlap(address, len) || self.extents.read_only_overlap(address, len)
+    }
+
     fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
         if self.image.region(address).is_some() {
             return self.image.bytes(address, len);
@@ -384,6 +424,10 @@ where
         }
         let from = usize::try_from(address.checked_sub(extent.start)?).ok()?;
         bytes.get(from..from.checked_add(len)?)
+    }
+
+    fn instruction_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        self.image.instruction_bytes(address, len)
     }
 
     fn number_offset(&self) -> Option<i64> {
@@ -417,10 +461,56 @@ mod tests {
             })
         }
 
+        /// Its one region is writable.
+        fn read_only_overlap(&self, _: u64, _: u64) -> bool {
+            false
+        }
+
         fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
             let from = usize::try_from(address.checked_sub(0x1000)?).ok()?;
             self.0.get(from..from.checked_add(len)?)
         }
+    }
+
+    /// Code the loader maps at `0x3000..0x3004`, never served as data.
+    struct Code([u8; 4]);
+
+    impl ImageData for Code {
+        fn endianness(&self) -> Endianness {
+            Endianness::Little
+        }
+
+        fn region(&self, _address: u64) -> Option<ImageRegion> {
+            None
+        }
+
+        fn bytes(&self, _address: u64, _len: usize) -> Option<&[u8]> {
+            None
+        }
+
+        fn instruction_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+            let from = usize::try_from(address.checked_sub(0x3000)?).ok()?;
+            self.0.get(from..from.checked_add(len)?)
+        }
+    }
+
+    /// **An overlay fetches the code beneath it.** The extents it proves
+    /// read-only are data, and the code the image maps for execution is
+    /// what a run fetches where no lifted body holds it: the overlay hands
+    /// it on as the image states it, and states none where the image does
+    /// not.
+    #[test]
+    fn an_overlay_fetches_the_code_beneath_it() {
+        let code = Code([0x90, 0xc3, 0xcc, 0xcc]);
+        let overlay = ReadOnlyOverlay::new(&code, &Proven([0; 4]));
+        assert_eq!(
+            overlay.instruction_bytes(0x3001, 2),
+            Some(&[0xc3, 0xcc][..])
+        );
+        assert_eq!(overlay.bytes(0x3000, 1), None, "code is no data");
+        let data = Data([0; 16]);
+        let plain = ReadOnlyOverlay::new(&data, &Proven([0; 4]));
+        assert_eq!(plain.instruction_bytes(0x1000, 1), None, "control: no code");
     }
 
     /// `0x1004..0x1008` proven unwritten, and a served word at `0x2000`.
@@ -441,6 +531,15 @@ mod tests {
 
         fn served_address(&self, address: u64, len: u64) -> Option<u64> {
             (address == 0x2000 && len == 4).then_some(0x1000)
+        }
+
+        fn read_only_overlap(&self, address: u64, len: u64) -> bool {
+            let end = u128::from(address).saturating_add(u128::from(len));
+            [0x1004..0x1008, 0x2000..0x2004]
+                .into_iter()
+                .any(|extent: Range<u64>| {
+                    len != 0 && u128::from(extent.start) < end && address < extent.end
+                })
         }
     }
 
@@ -480,6 +579,9 @@ mod tests {
             (0x1ffe, 3, true),
             (0x2003, 1, true),
             (0x2004, 1, false),
+            (0x2004, u64::MAX, false),
+            (0, u64::MAX, true),
+            (0x1009, 1 << 60, true),
         ] {
             assert_eq!(
                 overlay.read_only_overlap(start, len),

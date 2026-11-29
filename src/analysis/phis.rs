@@ -88,7 +88,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     BitSet,
     analysis::consts::ConstEvaluator,
-    graph::NodeId,
+    graph::{NodeId, algorithms::DominanceFrontiers},
     ir::{
         block::SsaBlock,
         function::SsaFunction,
@@ -403,12 +403,13 @@ type LeaveTargetFn<'a, T> = dyn Fn(usize, &[SsaBlock<T>]) -> Option<usize> + 'a;
 
 /// Input sets and callbacks used when placing pruned phi nodes.
 pub struct PhiPlacementConfig<'a, T: Target> {
-    /// Definition sites for each rename group.
-    pub defs: &'a BTreeMap<u32, BitSet>,
-    /// Live-in sets for each rename group.
-    pub live_in: &'a BTreeMap<u32, BitSet>,
-    /// Dominance frontier sets indexed by block.
-    pub dominance_frontiers: &'a [BitSet],
+    /// Definition blocks for each rename group.
+    pub defs: &'a BTreeMap<u32, BTreeSet<usize>>,
+    /// The blocks each rename group is live into; a group without one is
+    /// taken as live wherever a phi would go.
+    pub live_in: &'a BTreeMap<u32, BTreeSet<usize>>,
+    /// Each block's dominance frontier.
+    pub dominance_frontiers: &'a DominanceFrontiers,
     /// Reachable block set, or `None` to treat every block as reachable.
     pub reachable: Option<&'a BitSet>,
     /// Predicate that selects rename groups to process.
@@ -461,20 +462,22 @@ pub fn place_pruned_phis<T: Target>(
             continue;
         }
 
-        // Compute iterated dominance frontier
-        let mut phi_blocks = BitSet::new(block_count);
-        let mut worklist: Vec<usize> = def_blocks.iter().collect();
+        // Compute iterated dominance frontier: a set of the blocks it holds,
+        // where a bit per block for every group is the square of a function
+        // of many groups.
+        let mut phi_blocks: BTreeSet<usize> = BTreeSet::new();
+        let mut worklist: Vec<usize> = def_blocks.iter().copied().collect();
 
         while let Some(block_idx) = worklist.pop() {
             let node_id = NodeId::new(block_idx);
-            if let Some(frontier) = dominance_frontiers.get(node_id.index()) {
-                for frontier_idx in frontier.iter() {
-                    // `contains_checked`, not `contains`: the bounds guard on the
+            {
+                for &frontier_idx in dominance_frontiers.of(node_id.index()) {
+                    // `contains`, not `contains`: the bounds guard on the
                     // next line does not protect this, because `is_reachable` is
                     // evaluated first. A dominance-frontier index can exceed the
                     // reachable set's capacity on malformed IR, and `contains`
                     // asserts rather than answering.
-                    let is_reachable = reachable.is_none_or(|r| r.contains_checked(frontier_idx));
+                    let is_reachable = reachable.is_none_or(|r| r.contains(frontier_idx));
                     if frontier_idx < block_count && is_reachable && phi_blocks.insert(frontier_idx)
                     {
                         worklist.push(frontier_idx);
@@ -488,7 +491,7 @@ pub fn place_pruned_phis<T: Target>(
             {
                 // Same reasoning: a `Leave` target comes from the IR and may name
                 // a block that was never recovered.
-                let is_reachable = reachable.is_none_or(|r| r.contains_checked(target));
+                let is_reachable = reachable.is_none_or(|r| r.contains(target));
                 if target < block_count && is_reachable && phi_blocks.insert(target) {
                     worklist.push(target);
                 }
@@ -500,9 +503,9 @@ pub fn place_pruned_phis<T: Target>(
         // converter for Stack origins that don't have liveness tracking).
         let group_live_in = live_in.get(&group);
 
-        for phi_block_idx in phi_blocks.iter() {
+        for &phi_block_idx in &phi_blocks {
             if let Some(live_set) = group_live_in
-                && !live_set.contains(phi_block_idx)
+                && !live_set.contains(&phi_block_idx)
             {
                 continue;
             }

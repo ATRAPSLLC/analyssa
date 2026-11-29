@@ -19,6 +19,10 @@
 //! (a local, a constant, a folded expression), and each copy states which
 //! destinations its source reads.
 
+use std::{collections::BTreeSet, hash::Hash, mem};
+
+use rustc_hash::FxHashMap;
+
 /// One predecessor's copies, which take effect together.
 #[derive(Debug, Clone)]
 pub struct ParallelCopy<D, S> {
@@ -39,7 +43,7 @@ struct Assignment<D, S> {
     reads: Vec<D>,
 }
 
-impl<D: Copy + PartialEq, S> ParallelCopy<D, S> {
+impl<D: Copy + Eq + Hash, S> ParallelCopy<D, S> {
     /// Gathers copies that take effect together.
     ///
     /// # Arguments
@@ -59,7 +63,13 @@ impl<D: Copy + PartialEq, S> ParallelCopy<D, S> {
     /// wrote.
     ///
     /// Among the copies that may go next, the first given goes first, so copies
-    /// that do not depend on one another keep their order.
+    /// that do not depend on one another keep their order. Each copy counts
+    /// the reads of its destination by copies still to come, so the order
+    /// costs a step per copy and per destination read: a copy is
+    /// written when its count falls to zero. Where every copy left is still
+    /// read, the copies form a cycle; one copy on it, and never a copy merely
+    /// hanging off it, is read into a temporary, so a cycle costs one
+    /// temporary and one copy more.
     ///
     /// # Arguments
     ///
@@ -71,42 +81,97 @@ impl<D: Copy + PartialEq, S> ParallelCopy<D, S> {
     ///
     /// `(destination, source)` assignments in the order to write them.
     pub fn sequence(self, mut fresh: impl FnMut() -> D, read: impl Fn(D) -> S) -> Vec<(D, S)> {
-        let mut pending = self.pending;
-        let mut ordered: Vec<Assignment<D, S>> = Vec::with_capacity(pending.len());
-        while !pending.is_empty() {
-            let ready = (0..pending.len()).find(|&candidate| {
-                let dest = pending.get(candidate).map(|copy| copy.dest);
-                !pending.iter().enumerate().any(|(other, copy)| {
-                    other != candidate && dest.is_some_and(|dest| copy.reads.contains(&dest))
-                })
-            });
-            match ready {
-                Some(index) => ordered.push(pending.remove(index)),
-                None => {
-                    // A cycle: every destination is still to be read. The first
-                    // copy's source is read into a temporary now, while all of
-                    // its inputs are intact, and its destination is written
-                    // from the temporary after the copies that still need the
-                    // old value.
-                    let first = pending.remove(0);
-                    let temporary = fresh();
-                    pending.push(Assignment {
-                        dest: first.dest,
-                        src: read(temporary),
-                        reads: vec![temporary],
-                    });
-                    ordered.push(Assignment {
-                        dest: temporary,
-                        src: first.src,
-                        reads: first.reads,
-                    });
+        let mut pending: Vec<Option<Assignment<D, S>>> =
+            self.pending.into_iter().map(Some).collect();
+        let by_dest: FxHashMap<D, usize> = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(index, copy)| copy.as_ref().map(|copy| (copy.dest, index)))
+            .collect();
+        // For each copy, the copies whose destinations its source reads (other
+        // than its own), and the copies that read its destination; a copy's
+        // count is how many of those readers are still to be written.
+        let mut feeds: Vec<Vec<usize>> = vec![Vec::new(); pending.len()];
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); pending.len()];
+        for (index, copy) in pending.iter().enumerate() {
+            let Some(copy) = copy else { continue };
+            for read in &copy.reads {
+                if let Some(&fed) = by_dest.get(read)
+                    && fed != index
+                    && let (Some(feeding), Some(reading)) =
+                        (feeds.get_mut(index), readers.get_mut(fed))
+                {
+                    feeding.push(fed);
+                    reading.push(index);
                 }
             }
         }
+        let mut count: Vec<usize> = readers.iter().map(Vec::len).collect();
+        let mut ready: BTreeSet<usize> = count
+            .iter()
+            .enumerate()
+            .filter_map(|(index, readers)| (*readers == 0).then_some(index))
+            .collect();
+        let mut left = pending.len();
+        let mut ordered: Vec<(D, S)> = Vec::with_capacity(left.saturating_add(1));
+        // Releases the destinations `copy` read: they wait for one reader fewer.
+        let mut release = |copy: usize, count: &mut Vec<usize>, ready: &mut BTreeSet<usize>| {
+            for &fed in feeds.get(copy).map(Vec::as_slice).unwrap_or_default() {
+                if let Some(waiting) = count.get_mut(fed) {
+                    *waiting = waiting.saturating_sub(1);
+                    if *waiting == 0 {
+                        ready.insert(fed);
+                    }
+                }
+            }
+            if let Some(feeding) = feeds.get_mut(copy) {
+                feeding.clear();
+            }
+        };
+        while left > 0 {
+            if let Some(index) = ready.pop_first() {
+                let Some(copy) = pending.get_mut(index).and_then(Option::take) else {
+                    continue;
+                };
+                left = left.saturating_sub(1);
+                ordered.push((copy.dest, copy.src));
+                release(index, &mut count, &mut ready);
+                continue;
+            }
+            // Every copy left is read by another left: following, from the
+            // first, a reader still to come must come round to a copy met
+            // before, which lies on a cycle. Its source is read into a
+            // temporary now, while all of its inputs are intact; its
+            // destination is written from the temporary once the copies that
+            // still need its old value are.
+            let Some(start) = pending.iter().position(Option::is_some) else {
+                break;
+            };
+            let mut met = vec![false; pending.len()];
+            let mut at = start;
+            while let Some(seen) = met.get_mut(at)
+                && !*seen
+            {
+                *seen = true;
+                let Some(&next) = readers.get(at).and_then(|readers| {
+                    readers
+                        .iter()
+                        .find(|reader| pending.get(**reader).is_some_and(Option::is_some))
+                }) else {
+                    break;
+                };
+                at = next;
+            }
+            let Some(copy) = pending.get_mut(at).and_then(Option::as_mut) else {
+                break;
+            };
+            let temporary = fresh();
+            let src = mem::replace(&mut copy.src, read(temporary));
+            copy.reads = vec![temporary];
+            ordered.push((temporary, src));
+            release(at, &mut count, &mut ready);
+        }
         ordered
-            .into_iter()
-            .map(|copy| (copy.dest, copy.src))
-            .collect()
     }
 }
 
@@ -182,6 +247,68 @@ mod tests {
     #[test]
     fn a_rotation_with_a_tail_is_sequenced() {
         assert_sequenced_correctly(&[1, 2, 3, 4], &[(1, 2), (2, 3), (3, 1), (4, 1)]);
+    }
+
+    /// **Ten thousand copies chained back to front are ordered without a
+    /// temporary, and a rotation of as many with one.** Each copy reads the
+    /// next one's destination, given last first, so the copy that may go first
+    /// is the last given; a search for it among the copies still to come at
+    /// every step made the order cubic in their number. Joined into a
+    /// rotation, they form one cycle, broken once.
+    #[test]
+    fn long_chains_and_rotations_are_ordered_in_one_pass() {
+        let ids: Vec<u32> = (1..=10_000).collect();
+        // Sequences `copies` with temporaries above every id, and checks the
+        // ids against the simultaneous meaning.
+        let sequenced = |copies: &[(u32, u32)]| {
+            let mut next = 20_000;
+            let sequenced =
+                ParallelCopy::new(copies.iter().map(|(dest, src)| (*dest, *src, vec![*src])))
+                    .sequence(
+                        || {
+                            next += 1;
+                            next
+                        },
+                        |temporary| temporary,
+                    );
+            let mut after = run(&ids, &sequenced);
+            after.retain(|id, _| *id <= 10_000);
+            assert_eq!(after, simultaneous(&ids, copies));
+            sequenced.len()
+        };
+        let chain: Vec<(u32, u32)> = ids
+            .windows(2)
+            .rev()
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+        assert_eq!(sequenced(&chain), chain.len(), "no temporary");
+        let mut rotation = chain.clone();
+        rotation.push((10_000, 1));
+        assert_eq!(sequenced(&rotation), rotation.len() + 1, "one temporary");
+    }
+
+    /// **A cycle is broken at a copy on it, not at one hanging off it.** `4`
+    /// reads nothing a copy writes, but the cycle `1 <- 2`, `2 <- 1` reads it
+    /// (`1`'s source is `2 + 4`) and it is given first: broken there, the
+    /// cycle still needed a second temporary of its own.
+    #[test]
+    fn a_cycle_is_broken_on_the_cycle() {
+        let mut next = 100;
+        let sequenced =
+            ParallelCopy::new([(4u32, 9u32, vec![]), (1, 2, vec![2, 4]), (2, 1, vec![1])])
+                .sequence(
+                    || {
+                        next += 1;
+                        next
+                    },
+                    |temporary| temporary,
+                );
+        let temporaries = sequenced.iter().filter(|(dest, _)| *dest > 100).count();
+        assert_eq!(temporaries, 1, "{sequenced:?}");
+        // The order: what reads 1 and 4 goes before they are written.
+        let position = |dest: u32| sequenced.iter().position(|(written, _)| *written == dest);
+        assert!(position(101) < position(2) && position(2) < position(1));
+        assert!(position(101) < position(4));
     }
 
     /// A copy may read its own destination: `x = x` reads before it writes, and

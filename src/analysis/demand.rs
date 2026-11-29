@@ -11,7 +11,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     analysis::{
         bindingtime::{BindingOracle, BindingTime, CallBinding},
-        budget::Exhaustion,
+        budget::{Exhaustion, Unfinished},
         cache::FunctionAnalyses,
         cfg::SsaCfg,
         context::AnalysisContext,
@@ -362,6 +362,18 @@ pub enum DependencyRefusal {
     InvalidObservation,
     /// Canonical memory analysis refused its retained-cell allowance.
     Memory(Exhaustion),
+    /// The host's interrupt stopped the canonical memory analysis: the run
+    /// the request is part of fails.
+    Interrupted,
+}
+
+impl From<Unfinished> for DependencyRefusal {
+    fn from(unfinished: Unfinished) -> Self {
+        match unfinished {
+            Unfinished::Exhausted(exhaustion) => Self::Memory(exhaustion),
+            Unfinished::Interrupted => Self::Interrupted,
+        }
+    }
 }
 
 /// A compact edge shared by binding-time and observation requests.
@@ -645,7 +657,7 @@ impl<'a, T: Target> Dependencies<'a, T> {
         let cfg = SsaCfg::from_ssa(ssa);
         let dominators = compute_dominators(&cfg, cfg.entry());
         let memory = MemorySsa::build_with_cfg(&cfg, context, Some(&dominators), || {
-            analyze_function(ssa, context.budget(), context.models())
+            analyze_function(ssa, context)
         });
         Self {
             ssa,
@@ -674,6 +686,13 @@ impl<'a, T: Target> Dependencies<'a, T> {
         self.memory.exhaustion()
     }
 
+    /// Why the canonical memory analysis stopped short, when it did: its
+    /// retained-cell refusal, or the host's interrupt.
+    #[must_use]
+    pub const fn unfinished(&self) -> Option<Unfinished> {
+        self.memory.unfinished()
+    }
+
     /// Computes scalar binding times from the same dependency producer.
     pub fn binding_times(mut self) -> Vec<BindingTime> {
         self.tracing = false;
@@ -689,14 +708,14 @@ impl<'a, T: Target> Dependencies<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns invalid observations or canonical memory exhaustion without
-    /// publishing a partial signature.
+    /// Returns invalid observations, or canonical memory exhaustion or
+    /// interruption, without publishing a partial signature.
     pub fn request(
         &mut self,
         observation: Observation<'_, T>,
     ) -> Result<DependencySignature<T>, DependencyRefusal> {
-        if let Some(exhaustion) = self.memory.exhaustion() {
-            return Err(DependencyRefusal::Memory(exhaustion));
+        if let Some(unfinished) = self.memory.unfinished() {
+            return Err(unfinished.into());
         }
         let root = self.observation_source(observation)?;
         self.trace(root)
@@ -717,8 +736,8 @@ impl<'a, T: Target> Dependencies<'a, T> {
         &mut self,
         observations: &[Observation<'_, T>],
     ) -> Result<DependencySignature<T>, DependencyRefusal> {
-        if let Some(exhaustion) = self.memory.exhaustion() {
-            return Err(DependencyRefusal::Memory(exhaustion));
+        if let Some(unfinished) = self.memory.unfinished() {
+            return Err(unfinished.into());
         }
         if let [observation] = observations {
             return self.request(observation.clone());
@@ -764,8 +783,8 @@ impl<'a, T: Target> Dependencies<'a, T> {
                 block,
                 instruction,
             } => {
-                if let Some(exhaustion) = self.memory.exhaustion() {
-                    return Err(DependencyRefusal::Memory(exhaustion));
+                if let Some(unfinished) = self.memory.unfinished() {
+                    return Err(unfinished.into());
                 }
                 let Some(id) = self.memory.location_id(location) else {
                     return Err(DependencyRefusal::InvalidObservation);
@@ -812,13 +831,13 @@ impl<'a, T: Target> Dependencies<'a, T> {
             let closure = self.closure((input.value, input.role))?;
             match (&mut union, &members) {
                 (Some(union), _) => {
-                    union.union_growing(&closure);
+                    union.union_with(&closure);
                 }
                 // The first input's closure, shared while it is the only one.
                 (None, None) => members = Some(closure),
                 (None, Some(first)) => {
                     let mut joined = BitSet::clone(first);
-                    joined.union_growing(&closure);
+                    joined.union_with(&closure);
                     union = Some(joined);
                 }
             }
@@ -994,11 +1013,11 @@ impl<'a, T: Target> Dependencies<'a, T> {
             let mut closure = BitSet::new(0);
             for member in &members {
                 if let Some(mine) = own.get(member) {
-                    closure.union_growing(mine);
+                    closure.union_with(mine);
                 }
                 for read in reads.get(member).into_iter().flatten() {
                     if let Some(theirs) = self.closures.get(read) {
-                        closure.union_growing(theirs);
+                        closure.union_with(theirs);
                     }
                 }
             }
@@ -1515,6 +1534,8 @@ impl<'a, T: Target> Dependencies<'a, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use rustc_hash::FxHashSet;
 
     use super::*;
@@ -1614,7 +1635,7 @@ mod tests {
     /// closure is found on a 256 KiB thread and names the chain's one input.
     #[test]
     fn a_long_chain_is_walked_on_a_small_stack() {
-        let reached = std::thread::Builder::new()
+        let reached = thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
                 let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);

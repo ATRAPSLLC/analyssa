@@ -84,8 +84,6 @@
 //!   and how far past, from the (width, signedness) pair at each link. Walks the
 //!   chain through the guarded def-site lookup, so a stale site costs the
 //!   optimization rather than the answer.
-//! - **`patterns`**: Obfuscation pattern detection (control flow flattening dispatchers,
-//!   opaque predicates, source block identification).
 //! - **`taint`**: Generic forward/backward taint propagation with configurable PHI
 //!   handling modes. Used for CFF state tracking and cleanup neutralization.
 //! - **`recovery`**: The bridge from an `SsaFunction` to `structure`. Reads the
@@ -124,6 +122,9 @@
 //! - **`execution`**: Static execution. Evaluates what the program alone fixes:
 //!   constants, the read-only image, and memory addressed as a root plus an
 //!   offset. Everything else is carried as unknown.
+//! - **`faultless`**: Which loads no execution can fault on (a frame slot, a
+//!   bound symbol's first word, a cell the image maps), and so are their
+//!   result alone: the memory pass removes those nothing reads.
 //!
 //! ## Context and Budgets
 //!
@@ -174,6 +175,7 @@ pub mod context;
 pub mod convert;
 pub mod copies;
 pub mod dataflow;
+pub mod decide;
 pub mod defuse;
 pub mod demand;
 pub mod distribute;
@@ -181,19 +183,21 @@ pub mod doubleword;
 pub mod evaluator;
 pub mod exceptions;
 pub mod execution;
+pub mod faultless;
 pub mod flags;
 pub mod folding;
 pub mod frame;
 pub mod guards;
+pub mod handed;
 pub mod image;
 mod inactive;
+pub mod joined;
 pub mod liveness;
 pub mod loopanalyzer;
 pub mod loops;
 pub mod mba;
 pub mod memory;
 mod operands;
-pub mod patterns;
 pub mod phis;
 pub mod pointsto;
 pub mod range;
@@ -211,12 +215,12 @@ pub mod verifier;
 pub mod webs;
 
 pub use address::{
-    AbsoluteUse, AddressBase, AddressExpr, AddressUse, AddressWalk, AliasKey, FrameUse,
-    alignment_mask,
+    AbsoluteUse, AddressBase, AddressExpr, AddressForms, AddressUse, AddressWalk, AliasKey,
+    FrameUse, alignment_mask,
 };
 pub use algebraic::{SimplifyResult, executing_nothing, simplify_op};
 pub use bindingtime::{BindingTime, BindingTimes};
-pub use budget::{Budget, Exhaustion, Rounds, WorkBudget};
+pub use budget::{Allowance, Budget, Exhaustion, Rounds, Unfinished, WorkBudget};
 pub use cfg::SsaCfg;
 pub use congruence::Congruence;
 pub use consts::{ConstEvaluator, Destination, FoldedResults, Machine, MisalignedAccess};
@@ -227,18 +231,15 @@ pub use defuse::{DefUseIndex, Location};
 pub use evaluator::{ControlFlow, EvaluatorMark, SsaEvaluator};
 pub use exceptions::{EhDominance, ExceptionRoot, FunctionRoots, RootKind};
 pub use execution::{StaticExecution, StaticFacts};
+pub use faultless::{Faultless, FaultlessReads};
 pub use folding::{FoldForest, FoldPolicy};
 pub use image::{ImageData, ImageRegion, Mutability, ReadOnlyExtents, ReadOnlyOverlay};
 pub use loopanalyzer::{LoopAnalyzer, SsaLoopAnalysis};
-pub use loops::{InductionVar, LoopForest, LoopInfo, LoopType, detect_loops};
-pub use patterns::PatternDetector;
+pub use loops::{Cycles, InductionVar, LoopForest, LoopInfo, LoopType, detect_loops};
 pub use phis::{PhiAnalyzer, place_pruned_phis};
 pub use pointsto::{CallEscape, Constraint, PointsTo};
 pub use range::ValueRange;
-pub use reach::{
-    AddressOrigin, IndexBounds, LoadedValues, Reach, address_origins, for_each_reach,
-    greatest_common_step,
-};
+pub use reach::{AddressOrigin, IndexBounds, LoadedValues, Reach, Reaches, greatest_common_step};
 pub use recovery::{
     ClauseRejection, ProtectedRegions, Recovered, RejectedClause, condition_only_blocks,
     structure_ssa,
@@ -251,4 +252,4 @@ pub use structure::{
 };
 pub use symbolic::{SymbolicEvaluator, SymbolicExpr};
 pub use verifier::{SsaVerifier, VerifierError, VerifyLevel};
-pub use webs::{Conflicts, Gathered, Gathering, Group, first_fit_partition};
+pub use webs::{Conflicts, Gathered, Gathering, Group, exceptional_shares, first_fit_partition};

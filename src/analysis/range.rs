@@ -839,48 +839,6 @@ impl ValueRange {
         Self::Top
     }
 
-    /// Combines two ranges into the range of values in either.
-    ///
-    /// `Bottom` drops out and `Top` absorbs. Two intervals that overlap or abut
-    /// collapse to their hull; otherwise they are kept as a sorted two-element
-    /// `Union` so the gap between them is preserved. Anything involving an
-    /// existing `Union` is flattened and handed to `normalize_union`, which
-    /// re-sorts and re-merges the whole set.
-    ///
-    /// # Arguments
-    ///
-    /// * `a` - The first range.
-    /// * `b` - The second range.
-    ///
-    /// # Returns
-    ///
-    /// The union, simplified to a single interval where the pieces are contiguous.
-    #[must_use]
-    pub fn union(a: Self, b: Self) -> Self {
-        match (a, b) {
-            (Self::Bottom, other) | (other, Self::Bottom) => other,
-            (Self::Top, _) | (_, Self::Top) => Self::Top,
-            (Self::Interval(ia), Self::Interval(ib)) => {
-                if ia.overlaps(&ib) || ia.adjacent(&ib) {
-                    Self::Interval(ia.join(&ib))
-                } else {
-                    // Sort intervals
-                    let (first, second) = if ia.min <= ib.min { (ia, ib) } else { (ib, ia) };
-                    Self::Union(vec![first, second])
-                }
-            }
-            (Self::Union(mut intervals), Self::Interval(i))
-            | (Self::Interval(i), Self::Union(mut intervals)) => {
-                intervals.push(i);
-                Self::normalize_union(intervals)
-            }
-            (Self::Union(mut a_intervals), Self::Union(b_intervals)) => {
-                a_intervals.extend(b_intervals);
-                Self::normalize_union(a_intervals)
-            }
-        }
-    }
-
     /// Canonicalizes a bag of intervals into a sorted, gap-preserving range.
     ///
     /// Sorting by lower bound (unbounded-below first) puts touching intervals
@@ -902,7 +860,7 @@ impl ValueRange {
             return Self::Bottom;
         }
         if intervals.len() == 1 {
-            return Self::Interval(intervals.remove(0));
+            return Self::of_interval(intervals.remove(0));
         }
 
         // Sort by min value
@@ -926,9 +884,20 @@ impl ValueRange {
         }
 
         if merged.len() == 1 {
-            Self::Interval(merged.remove(0))
+            Self::of_interval(merged.remove(0))
         } else {
             Self::Union(merged)
+        }
+    }
+
+    /// The range of exactly the values `interval` holds: [`Self::Top`] for the
+    /// interval unbounded both ways, which is the one spelling of
+    /// "unconstrained".
+    fn of_interval(interval: IntervalRange) -> Self {
+        if interval.min.is_none() && interval.max.is_none() {
+            Self::Top
+        } else {
+            Self::Interval(interval)
         }
     }
 
@@ -1247,7 +1216,7 @@ impl ValueRange {
 
             // Interval meet
             (Self::Interval(a), Self::Interval(b)) => match a.meet(b) {
-                Some(result) => Self::Interval(result),
+                Some(result) => Self::of_interval(result),
                 None => Self::Bottom,
             },
 
@@ -1272,14 +1241,8 @@ impl ValueRange {
         }
     }
 
-    /// Join operation (union hull) - the least upper bound in the lattice.
-    ///
-    /// Returns a range containing all values from both `self` and `other`.
-    /// `Bottom` is the identity and `Top` absorbs. Two plain intervals take
-    /// their hull, which may admit values in neither input; this differs from
-    /// [`union`](Self::union), which would keep disjoint intervals apart. Cases
-    /// involving a `Union` are flattened through `normalize_union`, merging only
-    /// contiguous pieces.
+    /// The join of `self` and `other`: the hull of both, as
+    /// [`Self::join_all`] joins any number of ranges.
     ///
     /// # Arguments
     ///
@@ -1287,33 +1250,10 @@ impl ValueRange {
     ///
     /// # Returns
     ///
-    /// The smallest range in the lattice above both operands.
+    /// The smallest range above both operands.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
-        match (self, other) {
-            // Bottom is identity
-            (Self::Bottom, x) | (x, Self::Bottom) => x.clone(),
-
-            // Top absorbs
-            (Self::Top, _) | (_, Self::Top) => Self::Top,
-
-            // Interval join: take hull
-            (Self::Interval(a), Self::Interval(b)) => Self::Interval(a.join(b)),
-
-            // Union join
-            (Self::Union(intervals), Self::Interval(i))
-            | (Self::Interval(i), Self::Union(intervals)) => {
-                let mut all = intervals.clone();
-                all.push(*i);
-                Self::normalize_union(all)
-            }
-
-            (Self::Union(a), Self::Union(b)) => {
-                let mut all = a.clone();
-                all.extend(b.iter().copied());
-                Self::normalize_union(all)
-            }
-        }
+        Self::join_all([self, other])
     }
 
     /// Widen operation for loop fixpoint computation.
@@ -1337,13 +1277,13 @@ impl ValueRange {
         match (self, other) {
             (Self::Bottom, x) | (x, Self::Bottom) => x.clone(),
             (Self::Top, _) | (_, Self::Top) => Self::Top,
-            (Self::Interval(a), Self::Interval(b)) => Self::Interval(a.widen(b)),
+            (Self::Interval(a), Self::Interval(b)) => Self::of_interval(a.widen(b)),
             // For unions, widen the hull
             _ => {
                 let self_hull = self.hull();
                 let other_hull = other.hull();
                 match (self_hull, other_hull) {
-                    (Self::Interval(a), Self::Interval(b)) => Self::Interval(a.widen(&b)),
+                    (Self::Interval(a), Self::Interval(b)) => Self::of_interval(a.widen(&b)),
                     _ => Self::Top,
                 }
             }
@@ -1374,7 +1314,7 @@ impl ValueRange {
                 } else {
                     let min_val = intervals.first().and_then(|i| i.min);
                     let max_val = intervals.last().and_then(|i| i.max);
-                    Self::Interval(IntervalRange::new(min_val, max_val))
+                    Self::of_interval(IntervalRange::new(min_val, max_val))
                 }
             }
         }
@@ -1429,13 +1369,11 @@ impl ValueRange {
 
     /// Joins every range in `ranges` at once.
     ///
-    /// The result contains every value of every input, exactly as a chain of
-    /// [`Self::join`] calls would, but the pieces are gathered and normalised
-    /// once instead of re-sorting a growing union at each step: a phi with
-    /// thousands of operands costs one sort, not one per operand. Plain
-    /// intervals take their hull, as a pairwise join does; once a `Union` is
-    /// involved the gaps are kept, up to `MAX_JOINED_PIECES` pieces, and
-    /// beyond that the hull is taken so the representation stays bounded.
+    /// The hull of every input's pieces, whether an input was an interval or
+    /// a union: one interval from the least bound to the greatest, so the
+    /// join of a set of ranges is the same however they were represented or
+    /// grouped. A union arises from a meet (a value known to differ from a
+    /// constant), and holds until a join merges it with another range.
     ///
     /// # Arguments
     ///
@@ -1447,34 +1385,19 @@ impl ValueRange {
     #[must_use]
     pub fn join_all<'a>(ranges: impl IntoIterator<Item = &'a Self>) -> Self {
         let mut pieces: Vec<IntervalRange> = Vec::new();
-        let mut saw_union = false;
         for range in ranges {
             match range {
                 Self::Bottom => {}
                 Self::Top => return Self::Top,
                 Self::Interval(interval) => pieces.push(*interval),
-                Self::Union(intervals) => {
-                    saw_union = true;
-                    pieces.extend(intervals.iter().copied());
-                }
+                Self::Union(intervals) => pieces.extend(intervals.iter().copied()),
             }
         }
         let Some(first) = pieces.first().copied() else {
             return Self::Bottom;
         };
-        if !saw_union || pieces.len() > Self::MAX_JOINED_PIECES {
-            let hull = pieces
-                .iter()
-                .skip(1)
-                .fold(first, |acc, piece| acc.join(piece));
-            return Self::Interval(hull);
-        }
-        Self::normalize_union(pieces)
+        Self::of_interval(pieces.iter().fold(first, |hull, piece| hull.join(piece)))
     }
-
-    /// The most intervals [`Self::join_all`] keeps apart before it settles for
-    /// their hull.
-    const MAX_JOINED_PIECES: usize = 64;
 
     /// Reduces every value of this range to a `width`-bit machine value.
     ///
@@ -1650,13 +1573,13 @@ impl ValueRange {
         match (self, other) {
             (Self::Bottom, _) | (_, Self::Bottom) => Self::Bottom,
             (Self::Top, _) | (_, Self::Top) => Self::Top,
-            (Self::Interval(a), Self::Interval(b)) => Self::Interval(op(a, b)),
+            (Self::Interval(a), Self::Interval(b)) => Self::of_interval(op(a, b)),
             // For unions, operate on hulls (loses precision but correct)
             _ => {
                 let a_hull = self.hull();
                 let b_hull = other.hull();
                 match (a_hull, b_hull) {
-                    (Self::Interval(a), Self::Interval(b)) => Self::Interval(op(&a, &b)),
+                    (Self::Interval(a), Self::Interval(b)) => Self::of_interval(op(&a, &b)),
                     _ => Self::Top,
                 }
             }
@@ -2061,34 +1984,31 @@ mod tests {
         assert_eq!(join.max(), Some(15));
     }
 
-    /// Union keeps disjoint intervals apart but merges adjacent and overlapping ones.
+    /// A meet keeps disjoint pieces apart but merges abutting and
+    /// overlapping ones; a join takes the hull of whatever it joins.
     #[test]
     fn test_range_union() {
-        let a = ValueRange::bounded(0, 5);
-        let b = ValueRange::bounded(10, 15);
-        let union = ValueRange::union(a, b);
-
-        // Should be a union, not merged
-        assert!(matches!(union, ValueRange::Union(_)));
+        let split = ValueRange::Union(vec![
+            IntervalRange::bounded(0, 5),
+            IntervalRange::bounded(10, 15),
+        ]);
+        let union = split.meet(&ValueRange::bounded(0, 15));
+        assert!(matches!(union, ValueRange::Union(_)), "{union:?}");
         assert!(union.may_contain(3));
         assert!(union.may_contain(12));
         assert!(!union.may_contain(7)); // Gap
 
-        // Adjacent ranges merge
-        let c = ValueRange::bounded(0, 5);
-        let d = ValueRange::bounded(6, 10);
-        let merged = ValueRange::union(c, d);
-        assert!(matches!(merged, ValueRange::Interval(_)));
-        assert_eq!(merged.min(), Some(0));
-        assert_eq!(merged.max(), Some(10));
+        // Abutting pieces merge
+        let abutting = ValueRange::Union(vec![
+            IntervalRange::bounded(0, 5),
+            IntervalRange::bounded(6, 10),
+        ])
+        .meet(&ValueRange::bounded(0, 10));
+        assert_eq!(abutting, ValueRange::bounded(0, 10));
 
-        // Overlapping ranges merge
-        let e = ValueRange::bounded(0, 7);
-        let f = ValueRange::bounded(5, 10);
-        let merged2 = ValueRange::union(e, f);
-        assert!(matches!(merged2, ValueRange::Interval(_)));
-        assert_eq!(merged2.min(), Some(0));
-        assert_eq!(merged2.max(), Some(10));
+        // A join is the hull, gap and all
+        let joined = ValueRange::bounded(0, 5).join(&ValueRange::bounded(10, 15));
+        assert_eq!(joined, ValueRange::bounded(0, 15));
     }
 
     /// Widening a `ValueRange` relaxes the growing bound to infinity.
@@ -2181,7 +2101,10 @@ mod tests {
     /// A disjoint union renders with the union symbol between its member intervals.
     #[test]
     fn test_range_union_display() {
-        let union = ValueRange::union(ValueRange::bounded(0, 5), ValueRange::bounded(10, 15));
+        let union = ValueRange::Union(vec![
+            IntervalRange::bounded(0, 5),
+            IntervalRange::bounded(10, 15),
+        ]);
         let s = format!("{union}");
         assert!(s.contains("∪"));
         assert!(s.contains("[0, 5]"));
@@ -2281,40 +2204,45 @@ mod tests {
         assert!(ValueRange::bottom().wrap(8, true).is_bottom());
     }
 
-    /// Joining many ranges at once contains every input, as a chain of joins
-    /// does, and keeps the gaps between union members.
+    /// **A join is one answer however its operands were written or grouped.**
+    /// The hull of every piece: a union and the interval of the same values
+    /// join alike, every grouping of a chain of joins and the join of all at
+    /// once agree, and the interval unbounded both ways is `Top`, the one
+    /// spelling of unconstrained.
     #[test]
-    fn join_all_contains_every_input() {
-        let ranges = [
-            ValueRange::constant(1),
-            ValueRange::union(ValueRange::constant(10), ValueRange::constant(20)),
-            ValueRange::constant(5),
+    fn a_join_is_one_answer_however_written_or_grouped() {
+        let gapped = ValueRange::Union(vec![
+            IntervalRange::constant(10),
+            IntervalRange::constant(20),
+        ]);
+        let (one, five) = (ValueRange::constant(1), ValueRange::constant(5));
+        let all = [
+            one.clone(),
+            gapped.clone(),
+            five.clone(),
             ValueRange::bottom(),
         ];
-        let joined = ValueRange::join_all(&ranges);
-        for value in [1, 5, 10, 20] {
-            assert!(joined.may_contain(value), "{value} in {joined:?}");
-        }
-        assert!(
-            !joined.may_contain(15),
-            "the union's gap is kept: {joined:?}"
+        let at_once = ValueRange::join_all(&all);
+        assert_eq!(at_once, ValueRange::bounded(1, 20));
+        assert_eq!(one.join(&gapped).join(&five), at_once);
+        assert_eq!(one.join(&gapped.join(&five)), at_once);
+        assert_eq!(gapped.join(&five).join(&one), at_once);
+        assert_eq!(
+            gapped.join(&ValueRange::bottom()),
+            ValueRange::bounded(10, 20),
+            "a union joins as the interval of its values"
         );
-        // Plain intervals take their hull, as a pairwise join does.
-        let plain = [ValueRange::constant(1), ValueRange::constant(9)];
-        assert_eq!(ValueRange::join_all(&plain), ValueRange::bounded(1, 9));
-        assert!(ValueRange::join_all(&[ValueRange::constant(1), ValueRange::top()]).is_top());
+        assert!(ValueRange::join_all(&[one.clone(), ValueRange::top()]).is_top());
         assert!(ValueRange::join_all(&[]).is_bottom());
-        // Past the cap, the pieces collapse to their hull.
-        let many: Vec<ValueRange> = (0..=i64::try_from(ValueRange::MAX_JOINED_PIECES)
-            .unwrap_or(64))
-            .map(|value| ValueRange::union(ValueRange::constant(value * 3), ValueRange::bottom()))
-            .chain([ValueRange::Union(vec![
-                IntervalRange::constant(-10),
-                IntervalRange::constant(-5),
-            ])])
-            .collect();
-        let capped = ValueRange::join_all(&many);
-        assert!(matches!(capped, ValueRange::Interval(_)), "{capped:?}");
-        assert!(capped.may_contain(-10) && capped.may_contain(192));
+        let below = ValueRange::Interval(IntervalRange {
+            min: None,
+            max: Some(0),
+        });
+        let above = ValueRange::Interval(IntervalRange {
+            min: Some(0),
+            max: None,
+        });
+        assert!(below.join(&above).is_top(), "{:?}", below.join(&above));
+        assert!(below.add(&above).is_top(), "{:?}", below.add(&above));
     }
 }

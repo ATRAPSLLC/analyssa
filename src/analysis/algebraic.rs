@@ -120,14 +120,18 @@ pub fn simplify_op<T: Target>(
     // them apart. An unknown type is treated as possibly-float and refused.
     let self_identity_is_sound =
         operand_type.is_some_and(|ty| !T::is_floating(ty) && !T::is_unknown(ty));
-    // Self-cancellation produces a zero (or one) at the width the operand
-    // computes at ([`Target::operand_width`]): its type's own on a machine,
-    // where hard-coding `I32` would redefine an `I64` destination with a
-    // 32-bit constant (`xor rax, rax` is the ubiquitous case), and `int32` for
-    // a CIL `byte`, which the evaluation stack holds as one.
+    // Self-cancellation produces a zero (or one) of the operand's type, the
+    // width it computes at ([`Target::bit_width`]): hard-coding `I32` would
+    // redefine an `I64` destination with a 32-bit constant (`xor rax, rax` is
+    // the ubiquitous case), and a truth value holds only `False` or `True`,
+    // never an integer of its storage width
+    // ([`ConstValue::from_bits_of_type`]).
     let typed_zero = |value: i64| -> Option<ConstValue<T>> {
         let ty = operand_type.filter(|ty| !T::is_floating(ty))?;
-        let width = T::operand_width(ty)?;
+        if T::is_integer(ty) || T::is_boolean(ty) {
+            return ConstValue::from_bits_of_type(value.cast_unsigned(), ty);
+        }
+        let width = T::bit_width(ty)?;
         // A width no scalar integer has - a vector, a one-bit boolean - has no
         // constant here to be materialised as.
         match width {

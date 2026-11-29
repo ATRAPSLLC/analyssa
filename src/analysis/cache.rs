@@ -32,13 +32,13 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use crate::{
     analysis::{
         address::{AddressWalk, AliasKey},
-        budget::Exhaustion,
+        budget::Unfinished,
         cfg::SsaCfg,
         consts::Machine,
         context::AnalysisContext,
@@ -47,7 +47,7 @@ use crate::{
         memory::MemorySsa,
         pointsto::{CallEscape, PointsTo, analyze_function},
     },
-    ir::function::{AddressTakenSlots, InstrLocations, SsaFunction},
+    ir::function::{AddressTakenSlots, FunctionState, InstrLocations, SsaFunction},
     passes::ranges::{self, ValueRanges},
     target::Target,
 };
@@ -58,6 +58,11 @@ use crate::{
 /// only for that one. Slots are [`OnceLock`]s rather than a lock around a map:
 /// accessors take `&self`, the type stays `Sync`, and once a slot is filled
 /// reads are uncontended.
+///
+/// A slot holds what its analysis answered under the context, an answer the
+/// context's interrupt stopped included: a tripped interrupt stays tripped,
+/// so asked again under it the analysis would stop again, and the run these
+/// analyses serve fails.
 ///
 /// # Examples
 ///
@@ -96,10 +101,10 @@ pub struct FunctionAnalyses<'ir, T: Target> {
     /// ([`AddressWalk::alias_keys`](crate::analysis::address::AddressWalk::alias_keys)).
     alias_keys: OnceLock<BTreeMap<u32, AliasKey>>,
     /// Definitions and uses of every value ([`DefUseIndex::build`]).
-    def_use: OnceLock<DefUseIndex<T>>,
+    def_use: OnceLock<Arc<DefUseIndex<T>>>,
     /// Proved value ranges, or the budget the fixpoint ran out of
     /// ([`ranges::analyze`]).
-    ranges: OnceLock<Result<ValueRanges, Exhaustion>>,
+    ranges: OnceLock<Result<ValueRanges, Unfinished>>,
     /// Where each instruction identity currently sits
     /// ([`SsaFunction::instruction_locations`]).
     instr_locations: OnceLock<InstrLocations>,
@@ -111,7 +116,11 @@ pub struct FunctionAnalyses<'ir, T: Target> {
     sparse_dense: OnceLock<SparseDenseSchedule>,
     /// The function's memory, read through the points-to relation above
     /// ([`MemorySsa::build_with_cfg`]).
-    memory: OnceLock<MemorySsa<T>>,
+    memory: OnceLock<Arc<MemorySsa<T>>>,
+    /// The analyses kept for the function across the passes of a pipeline
+    /// run, which the slots above read from and fill when there are any
+    /// ([`Self::kept_in`]).
+    kept: Option<&'ir KeptAnalyses<T>>,
 }
 
 impl<'ir, T: Target> FunctionAnalyses<'ir, T> {
@@ -135,7 +144,25 @@ impl<'ir, T: Target> FunctionAnalyses<'ir, T> {
             address_taken: OnceLock::new(),
             sparse_dense: OnceLock::new(),
             memory: OnceLock::new(),
+            kept: None,
         }
+    }
+
+    /// Builds an empty set of analyses over `ir`, run under `context`, that
+    /// reads the points-to relation, the definitions and uses and the memory
+    /// SSA from `kept` and keeps there those it computes.
+    ///
+    /// `kept` must have been computed under `context` ([`KeptAnalyses`]); what
+    /// it holds of `ir` in another state is computed again.
+    #[must_use]
+    pub const fn kept_in(
+        ir: &'ir SsaFunction<T>,
+        context: &AnalysisContext<'ir>,
+        kept: &'ir KeptAnalyses<T>,
+    ) -> Self {
+        let mut analyses = Self::new(ir, context);
+        analyses.kept = Some(kept);
+        analyses
     }
 
     /// Returns the function these analyses describe.
@@ -171,8 +198,10 @@ impl<'ir, T: Target> FunctionAnalyses<'ir, T> {
 
     /// The points-to relation as the slot shares it, solving on first use.
     fn shared_points_to(&self) -> &Arc<PointsTo> {
-        self.points_to
-            .get_or_init(|| analyze_function(self.ir, self.context.budget(), self.context.models()))
+        self.points_to.get_or_init(|| match self.kept {
+            Some(kept) => kept.points_to(self.ir, &self.context),
+            None => analyze_function(self.ir, &self.context),
+        })
     }
 
     /// Returns which cells the function's calls can write, deriving the oracle
@@ -200,7 +229,10 @@ impl<'ir, T: Target> FunctionAnalyses<'ir, T> {
     /// See [`DefUseIndex`]; built without the defining operations.
     #[must_use]
     pub fn def_use(&self) -> &DefUseIndex<T> {
-        self.def_use.get_or_init(|| DefUseIndex::build(self.ir))
+        self.def_use.get_or_init(|| match self.kept {
+            Some(kept) => kept.def_use(self.ir),
+            None => Arc::new(DefUseIndex::build(self.ir)),
+        })
     }
 
     /// Returns the function's proved value ranges, solving on first use.
@@ -212,14 +244,14 @@ impl<'ir, T: Target> FunctionAnalyses<'ir, T> {
     ///
     /// # Errors
     ///
-    /// The [`Exhaustion`] [`ranges::analyze`] reports when the fixpoint did not
-    /// converge within the budget, which means "no facts", not "no
-    /// constraints".
-    pub fn ranges(&self) -> Result<&ValueRanges, Exhaustion> {
+    /// What [`ranges::analyze`] reports: the exhaustion of a fixpoint that did
+    /// not converge within the budget, which means "no facts", not "no
+    /// constraints", or the interruption.
+    pub fn ranges(&self) -> Result<&ValueRanges, Unfinished> {
         self.ranges
-            .get_or_init(|| ranges::analyze(self.ir, self.context.budget(), &BTreeMap::new()))
+            .get_or_init(|| ranges::analyze(self.ir, &self.context, &BTreeMap::new()))
             .as_ref()
-            .map_err(|exhaustion| *exhaustion)
+            .map_err(|unfinished| *unfinished)
     }
 
     /// Returns where every identified instruction currently sits, indexing on
@@ -261,10 +293,14 @@ impl<'ir, T: Target> FunctionAnalyses<'ir, T> {
     /// relation shares one of each.
     #[must_use]
     pub fn memory_ssa(&self) -> &MemorySsa<T> {
-        self.memory.get_or_init(|| {
-            MemorySsa::build_with_cfg(&SsaCfg::from_ssa(self.ir), &self.context, None, || {
-                self.points_to()
-            })
+        self.memory.get_or_init(|| match self.kept {
+            Some(kept) => kept.memory_ssa(self.ir, &self.context),
+            None => Arc::new(MemorySsa::build_with_cfg(
+                &SsaCfg::from_ssa(self.ir),
+                &self.context,
+                None,
+                || self.points_to(),
+            )),
         })
     }
 
@@ -283,6 +319,190 @@ impl<'ir, T: Target> FunctionAnalyses<'ir, T> {
             Analysis::SparseDenseSchedule => self.sparse_dense.get().is_some(),
             Analysis::MemorySsa => self.memory.get().is_some(),
         }
+    }
+}
+
+/// One analysis of a function, with the state of the function it describes
+/// ([`SsaFunction::state`]): asked about the function in another state, it is
+/// computed again, whatever changed the function and however it said so.
+#[derive(Debug)]
+struct Kept<V>(Mutex<Option<(FunctionState, Arc<V>)>>);
+
+impl<V> Kept<V> {
+    /// An empty slot.
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// The analysis of the function in `state`: the one held where it was
+    /// computed on that state, else one computed with `compute`, kept in its
+    /// place where `keeps` says it may be. An analysis the host's interrupt
+    /// stopped is no answer of the function's, and is not kept.
+    fn get_or(
+        &self,
+        state: FunctionState,
+        compute: impl FnOnce() -> Arc<V>,
+        keeps: impl FnOnce(&V) -> bool,
+    ) -> Arc<V> {
+        // A panic inside the computation leaves the slot unwritten, so a
+        // poisoned lock still guards a consistent value.
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.as_ref() {
+            Some((held, value)) if *held == state => Arc::clone(value),
+            _ => {
+                let value = compute();
+                if keeps(&value) {
+                    *slot = Some((state, Arc::clone(&value)));
+                }
+                value
+            }
+        }
+    }
+
+    /// The analysis held of the function in `state`, if one is.
+    fn held(&self, state: FunctionState) -> Option<Arc<V>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(held, _)| *held == state)
+            .map(|(_, value)| Arc::clone(value))
+    }
+
+    /// Whether the slot holds an analysis of any state.
+    fn holds(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Holds `value`, the analysis of the function in `state`, in place of
+    /// what the slot held.
+    fn put(&self, state: FunctionState, value: Arc<V>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((state, value));
+    }
+
+    /// Forgets what the slot held.
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// The analyses of one function kept across the passes of a pipeline run
+/// while the function stands as they describe it: its points-to relation,
+/// its definitions and uses, and its memory SSA, each computed on first use.
+///
+/// Each analysis is held with the state of the function it describes
+/// ([`SsaFunction::state`]): a pass that leaves the function alone leaves them
+/// true, so the next pass reads them rather than computing them again, and an
+/// analysis asked of the function in another state, whatever changed it, is
+/// computed again. [`Self::invalidate`] forgets them outright, as the
+/// pipeline's [`PassEnv::invalidate`](crate::scheduling::PassEnv::invalidate)
+/// does. Every analysis here runs under one context, the one its holder runs
+/// its passes under.
+#[derive(Debug)]
+pub struct KeptAnalyses<T: Target> {
+    /// The points-to relation ([`analyze_function`]).
+    points_to: Kept<PointsTo>,
+    /// The definitions and uses, with the defining operations once a reader
+    /// asked for them ([`DefUseIndex::build_with_ops`]).
+    def_use: Kept<DefUseIndex<T>>,
+    /// The memory SSA, over the points-to relation above
+    /// ([`MemorySsa::build_with_cfg`]).
+    memory: Kept<MemorySsa<T>>,
+}
+
+impl<T: Target> KeptAnalyses<T> {
+    /// Keeps nothing yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            points_to: Kept::new(),
+            def_use: Kept::new(),
+            memory: Kept::new(),
+        }
+    }
+
+    /// Returns `ir`'s points-to relation, solving it under `context` unless
+    /// it is kept.
+    #[must_use]
+    pub fn points_to(&self, ir: &SsaFunction<T>, context: &AnalysisContext<'_>) -> Arc<PointsTo> {
+        self.points_to.get_or(
+            ir.state(),
+            || analyze_function(ir, context),
+            |relation| !relation.interrupted(),
+        )
+    }
+
+    /// Returns `ir`'s definitions and uses, indexing them unless they are
+    /// kept ([`DefUseIndex::build`]).
+    #[must_use]
+    pub fn def_use(&self, ir: &SsaFunction<T>) -> Arc<DefUseIndex<T>> {
+        self.def_use
+            .get_or(ir.state(), || Arc::new(DefUseIndex::build(ir)), |_| true)
+    }
+
+    /// Returns `ir`'s definitions and uses with each value's defining
+    /// operation ([`DefUseIndex::build_with_ops`]): the kept index when it
+    /// holds them, else one built with them, which is kept in its place and
+    /// answers every reader of the plain index as well.
+    #[must_use]
+    pub fn def_use_with_ops(&self, ir: &SsaFunction<T>) -> Arc<DefUseIndex<T>> {
+        let state = ir.state();
+        if let Some(held) = self.def_use.held(state).filter(|index| index.has_ops()) {
+            return held;
+        }
+        let built = Arc::new(DefUseIndex::build_with_ops(ir));
+        self.def_use.put(state, Arc::clone(&built));
+        built
+    }
+
+    /// Returns `ir`'s memory SSA, building it under `context` over the kept
+    /// points-to relation unless it is kept.
+    #[must_use]
+    pub fn memory_ssa(
+        &self,
+        ir: &SsaFunction<T>,
+        context: &AnalysisContext<'_>,
+    ) -> Arc<MemorySsa<T>> {
+        self.memory.get_or(
+            ir.state(),
+            || {
+                Arc::new(MemorySsa::build_with_cfg(
+                    &SsaCfg::from_ssa(ir),
+                    context,
+                    None,
+                    || self.points_to(ir, context),
+                ))
+            },
+            |memory| !memory.interrupted(),
+        )
+    }
+
+    /// Forgets every kept analysis: the function they described has changed.
+    pub fn invalidate(&self) {
+        self.points_to.clear();
+        self.def_use.clear();
+        self.memory.clear();
+    }
+
+    /// Returns whether `analysis` is kept, for tests and accounting: the
+    /// points-to relation, the definitions and uses, or the memory SSA.
+    #[must_use]
+    pub fn holds(&self, analysis: Analysis) -> bool {
+        match analysis {
+            Analysis::PointsTo => self.points_to.holds(),
+            Analysis::DefUse => self.def_use.holds(),
+            Analysis::MemorySsa => self.memory.holds(),
+            _ => false,
+        }
+    }
+}
+
+impl<T: Target> Default for KeptAnalyses<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -322,7 +542,7 @@ mod tests {
             address::AddressBase,
             budget::{Budget, WorkBudget},
         },
-        ir::{ops::SsaOp, variable::SsaVarId},
+        ir::{instruction::SsaInstruction, ops::SsaOp, variable::SsaVarId},
         testing::{MACHINE, MockTarget, const_i32_return, memory_effect_fixture},
     };
 
@@ -436,6 +656,71 @@ mod tests {
             format!("{first:?}"),
             format!("{:?}", MemorySsa::build(&function, &context))
         );
+    }
+
+    /// **Analyses read through a kept store are built once for every handle
+    /// over the function.** Two handles over one store share its points-to
+    /// relation, definitions and memory SSA, each the one a handle with no
+    /// store builds; the store forgets them when it is invalidated.
+    #[test]
+    fn handles_over_a_kept_store_share_one_build() {
+        let function = memory_effect_fixture();
+        let context = AnalysisContext::new(MACHINE);
+        let kept = KeptAnalyses::<MockTarget>::new();
+        let first = FunctionAnalyses::kept_in(&function, &context, &kept);
+        let second = FunctionAnalyses::kept_in(&function, &context, &kept);
+        assert!(ptr::eq(first.memory_ssa(), second.memory_ssa()));
+        assert!(ptr::eq(first.points_to(), second.points_to()));
+        assert!(ptr::eq(first.def_use(), second.def_use()));
+        assert_eq!(
+            format!("{:?}", first.memory_ssa()),
+            format!("{:?}", MemorySsa::build(&function, &context))
+        );
+        for analysis in [Analysis::PointsTo, Analysis::DefUse, Analysis::MemorySsa] {
+            assert!(kept.holds(analysis), "{analysis:?} is kept");
+        }
+        kept.invalidate();
+        for analysis in [Analysis::PointsTo, Analysis::DefUse, Analysis::MemorySsa] {
+            assert!(!kept.holds(analysis), "{analysis:?} is forgotten");
+        }
+    }
+
+    /// **A kept analysis describes the function as it stands, however it
+    /// changed.** The memory SSA asked of an unchanged function is the one
+    /// kept; a write outside the editor, which no pass reports and nothing
+    /// invalidates, leaves the function in another state, and the memory SSA
+    /// asked of it then is built again.
+    #[test]
+    fn a_kept_analysis_follows_a_write_outside_the_editor() {
+        let mut function = memory_effect_fixture();
+        let context = AnalysisContext::new(MACHINE);
+        let kept = KeptAnalyses::<MockTarget>::new();
+        let before = kept.memory_ssa(&function, &context);
+        assert!(Arc::ptr_eq(&before, &kept.memory_ssa(&function, &context)));
+        if let Some(block) = function.block_mut(0) {
+            block
+                .instructions_mut()
+                .insert(0, SsaInstruction::synthetic(SsaOp::Nop));
+        }
+        let after = kept.memory_ssa(&function, &context);
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "a changed function's analysis is built again"
+        );
+        assert!(Arc::ptr_eq(&after, &kept.memory_ssa(&function, &context)));
+    }
+
+    /// **A plain index kept is replaced by one with the defining operations
+    /// once a reader asks for them, which every reader then shares.**
+    #[test]
+    fn a_kept_index_gains_its_operations_once() {
+        let function = memory_effect_fixture();
+        let kept = KeptAnalyses::<MockTarget>::new();
+        assert!(!kept.def_use(&function).has_ops());
+        let with_ops = kept.def_use_with_ops(&function);
+        assert!(with_ops.has_ops());
+        assert!(Arc::ptr_eq(&with_ops, &kept.def_use(&function)));
+        assert!(Arc::ptr_eq(&with_ops, &kept.def_use_with_ops(&function)));
     }
 
     /// Pins that the solve schedule is derived on first use and handed back

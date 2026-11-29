@@ -12,7 +12,8 @@
 //! moved through by address arithmetic ([`Constraint::Offset`]); and a managed
 //! front end's locals, arguments and struct fields get stable synthetic
 //! locations so two addresses of the same cell coincide. A host states what
-//! the functions a call reaches do ([`CallModels`]); an object whose address
+//! the functions a call reaches do
+//! ([`CallModels`](crate::analysis::context::CallModels)); an object whose address
 //! leaves the function by any other call, a return or the image may hold
 //! anything ([`Constraint::Escape`]), and of the frame, the locals from the
 //! least address that leaves up: a register spilled below them holds what the
@@ -33,7 +34,7 @@
 //!
 //! An empty or absent points-to set means **unconstrained**, not "points
 //! nowhere". A definition this module does not model - the result of a call no
-//! model describes, a `Select` - is seeded with [`UNKNOWN_LOC`], which aliases
+//! model describes - is seeded with [`UNKNOWN_LOC`], which aliases
 //! everything, and what it holds is unknown too. Implement "could these
 //! alias?" as
 //!
@@ -56,8 +57,8 @@ use log::warn;
 use crate::{
     analysis::{
         address::{AddressBase, AliasKey},
-        budget::{Budget, Exhaustion, WorkBudget},
-        context::CallModels,
+        budget::{Budget, Exhaustion, Unfinished, WorkBudget},
+        context::AnalysisContext,
         execution::{Allocation, Delivery, LibraryModel},
     },
     ir::{
@@ -254,9 +255,13 @@ pub struct Reach {
 /// The points-to relation - each location's points-to set.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PointsTo {
-    /// The budget the solve ran out of, when it did. Such a relation is not a
+    /// Why the solve stopped short of the fixpoint, when it did: the budget
+    /// it ran out of, or the host's interrupt. Such a relation is not a
     /// fixpoint, and answers every location with [`UNKNOWN_LOC`].
-    exhaustion: Option<Exhaustion>,
+    unfinished: Option<Unfinished>,
+    /// The object named apart in more bytes than [`Budget::ObjectCells`],
+    /// where one was: it is one cell, a fixpoint coarser than it would be.
+    coarsened: Option<Exhaustion>,
     sets: BTreeMap<Loc, BTreeSet<Loc>>,
     /// Each cell location's object and byte, by its distance from
     /// [`CELL_LOC_BASE`]; `None` for the byte of a collapsed object.
@@ -280,7 +285,8 @@ impl PointsTo {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            exhaustion: None,
+            unfinished: None,
+            coarsened: None,
             sets: BTreeMap::new(),
             cells: Vec::new(),
             escaped: BTreeSet::new(),
@@ -293,10 +299,10 @@ impl PointsTo {
     /// any call among them. The image and the caller's bytes always have
     /// ([`Object::always_escaped`]); of the frame, the bytes from the least
     /// one whose address escaped up. Every byte has, of a relation whose
-    /// solve ran out of budget.
+    /// solve stopped short ([`Self::unfinished`]).
     #[must_use]
     pub fn has_escaped(&self, object: Object, offset: Option<i64>) -> bool {
-        self.exhaustion.is_some()
+        self.unfinished.is_some()
             || object.always_escaped()
             || self.escaped.contains(&object)
             || (object == Object::Frame
@@ -345,14 +351,14 @@ impl PointsTo {
     /// Returns the points-to set of `loc`, empty when the location points
     /// nowhere known.
     ///
-    /// For a relation whose solve ran out of budget, every location's answer is
-    /// `{`[`UNKNOWN_LOC`]`}`: the solve stopped before the fixpoint, so no set it
-    /// holds is known to be complete.
+    /// For a relation whose solve stopped short ([`Self::unfinished`]), every
+    /// location's answer is `{`[`UNKNOWN_LOC`]`}`: the solve stopped before the
+    /// fixpoint, so no set it holds is known to be complete.
     #[must_use]
     pub fn get(&self, loc: Loc) -> &BTreeSet<Loc> {
         static EMPTY: BTreeSet<Loc> = BTreeSet::new();
         static ANYWHERE: LazyLock<BTreeSet<Loc>> = LazyLock::new(|| BTreeSet::from([UNKNOWN_LOC]));
-        if self.exhaustion.is_some() {
+        if self.unfinished.is_some() {
             return &ANYWHERE;
         }
         self.sets.get(&loc).unwrap_or(&EMPTY)
@@ -360,10 +366,11 @@ impl PointsTo {
 
     /// Iterates each location with a non-empty points-to set and its pointees.
     ///
-    /// Empty for a relation whose solve ran out of budget: it lists nothing it
-    /// cannot vouch for, and [`get`](Self::get) answers every location.
+    /// Empty for a relation whose solve stopped short ([`Self::unfinished`]):
+    /// it lists nothing it cannot vouch for, and [`get`](Self::get) answers
+    /// every location.
     pub fn iter(&self) -> impl Iterator<Item = (Loc, &BTreeSet<Loc>)> {
-        let listed = if self.exhaustion.is_some() {
+        let listed = if self.unfinished.is_some() {
             None
         } else {
             Some(&self.sets)
@@ -371,10 +378,36 @@ impl PointsTo {
         listed.into_iter().flatten().map(|(loc, set)| (*loc, set))
     }
 
+    /// Why the solve stopped short of the fixpoint, when it did.
+    #[must_use]
+    pub const fn unfinished(&self) -> Option<Unfinished> {
+        self.unfinished
+    }
+
+    /// The object made one cell for being named apart in more bytes than
+    /// [`Budget::ObjectCells`], where one was: the relation is a fixpoint,
+    /// coarser there than the budget a larger limit would give.
+    #[must_use]
+    pub const fn coarsened(&self) -> Option<Exhaustion> {
+        self.coarsened
+    }
+
     /// Returns the budget the solve ran out of, when it did.
     #[must_use]
     pub const fn exhaustion(&self) -> Option<Exhaustion> {
-        self.exhaustion
+        match self.unfinished {
+            Some(unfinished) => unfinished.exhaustion(),
+            None => None,
+        }
+    }
+
+    /// Whether the host's interrupt stopped the solve. Such a relation
+    /// answers as one that ran out of budget does, says nothing of the
+    /// function, and is not kept ([`SolvedPointsTo`]): the run it is part of
+    /// fails.
+    #[must_use]
+    pub const fn interrupted(&self) -> bool {
+        matches!(self.unfinished, Some(Unfinished::Interrupted))
     }
 
     /// Returns the transitive points-to closure reachable from `seeds`.
@@ -847,10 +880,6 @@ struct DerefConstraints {
     copies: BTreeMap<Loc, BTreeSet<(Loc, Loc)>>,
 }
 
-/// How many distinct bytes of one object the cells name before the object is
-/// one cell.
-const MAX_OBJECT_BYTES: usize = 4096;
-
 /// How many distinct bytes of one object one pointer may point at before
 /// the object is one cell: a pointer a loop walks reaches a new byte each
 /// trip, where a record's pointer names one of a few.
@@ -860,6 +889,11 @@ const MAX_POINTER_BYTES: usize = 16;
 /// and moves reach them.
 #[derive(Default)]
 struct Cells {
+    /// The most bytes of one object named apart ([`Budget::ObjectCells`]).
+    most_bytes: usize,
+    /// The object named past [`Self::most_bytes`] in most bytes, where one
+    /// was: it is one cell.
+    coarsened: Option<Exhaustion>,
     /// Each cell's location, by object and byte.
     by_name: BTreeMap<(Object, Option<i64>), Loc>,
     /// Each cell's object and byte, by its distance from [`CELL_LOC_BASE`].
@@ -925,8 +959,9 @@ impl Cells {
     /// minted on first sight; [`UNKNOWN_LOC`] once the cell band is full.
     ///
     /// A byte of the frame's space of offsets is the caller's or the frame's
-    /// as it lies ([`Object::at`]). Naming the whole object, or more than
-    /// [`MAX_OBJECT_BYTES`] of its bytes, makes it one cell: every cell of it holds what the others do
+    /// as it lies ([`Object::at`]). Naming the whole object, or more of its
+    /// bytes than [`Budget::ObjectCells`], makes it one cell, and is recorded
+    /// ([`PointsTo::coarsened`]): every cell of it holds what the others do
     /// ([`Self::collapse`]), and every byte of it is that cell from then on.
     fn cell(
         &mut self,
@@ -949,9 +984,19 @@ impl Cells {
         };
         self.by_name.insert((object, offset), loc);
         self.names.push((object, offset));
+        let most_bytes = self.most_bytes;
         let cells = self.of.entry(object).or_default();
         cells.push(loc);
-        let too_many = cells.len() > MAX_OBJECT_BYTES;
+        let named = cells.len();
+        // The whole object's cell, minted when it is made one, is no byte.
+        let too_many = offset.is_some() && named > most_bytes;
+        if too_many && self.coarsened.is_none_or(|known| known.demand < named) {
+            self.coarsened = Some(Exhaustion {
+                budget: Budget::ObjectCells,
+                limit: most_bytes,
+                demand: named,
+            });
+        }
         if self.has_escaped(object, offset) {
             graph.tie_to_unknown(loc, work);
         }
@@ -1306,6 +1351,9 @@ impl Cells {
 struct SolverGraph {
     /// Each location's current points-to set.
     sets: BTreeMap<Loc, BTreeSet<Loc>>,
+    /// The members each location gained since it was last popped: what a
+    /// pop propagates, everything before it having gone on already.
+    fresh: BTreeMap<Loc, BTreeSet<Loc>>,
     /// Copy edges `src → {dst}`: `pts(src) ⊆ pts(dst)` for every `dst`.
     copy_edges: BTreeMap<Loc, BTreeSet<Loc>>,
 }
@@ -1313,40 +1361,37 @@ struct SolverGraph {
 impl SolverGraph {
     /// Adds `target` to `loc`'s points-to set, returning `true` when it grew.
     fn add_pointee(&mut self, loc: Loc, target: Loc) -> bool {
-        self.sets.entry(loc).or_default().insert(target)
+        let grew = self.sets.entry(loc).or_default().insert(target);
+        if grew {
+            self.fresh.entry(loc).or_default().insert(target);
+        }
+        grew
     }
 
-    /// Copies `src`'s current points-to set into `dst`, enqueueing `dst` when it
-    /// grew so the new pointees propagate onward.
+    /// Adds `members` to `dst`'s points-to set, enqueueing `dst` when it grew
+    /// so the new pointees propagate onward.
     ///
-    /// Takes `sets` rather than `&mut self` so a caller can iterate
+    /// Takes the sets rather than `&mut self` so a caller can iterate
     /// `copy_edges` - a different field - while this mutates the points-to
     /// sets, instead of cloning the edge list to break the borrow.
-    fn propagate_copy(
+    fn propagate_into(
         sets: &mut BTreeMap<Loc, BTreeSet<Loc>>,
-        src: Loc,
+        fresh: &mut BTreeMap<Loc, BTreeSet<Loc>>,
+        members: &BTreeSet<Loc>,
         dst: Loc,
         work: &mut Worklist,
     ) {
-        if src == dst {
-            return;
+        let held = sets.entry(dst).or_default();
+        let mut grew = false;
+        for &member in members {
+            if held.insert(member) {
+                fresh.entry(dst).or_default().insert(member);
+                grew = true;
+            }
         }
-        let Some(src_set) = sets.get(&src) else {
-            return;
-        };
-        // Diff-propagate: only the pointees `dst` does not already hold are new.
-        let additions: Vec<Loc> = match sets.get(&dst) {
-            Some(dst_set) => src_set.difference(dst_set).copied().collect(),
-            None => src_set.iter().copied().collect(),
-        };
-        if additions.is_empty() {
-            return;
+        if grew {
+            work.push(dst);
         }
-        let dst_set = sets.entry(dst).or_default();
-        for target in additions {
-            dst_set.insert(target);
-        }
-        work.push(dst);
     }
 
     /// Adds a copy edge `src → dst` and immediately propagates `src`'s set across
@@ -1355,8 +1400,12 @@ impl SolverGraph {
         if src == dst {
             return;
         }
-        if self.copy_edges.entry(src).or_default().insert(dst) {
-            Self::propagate_copy(&mut self.sets, src, dst, work);
+        // A new edge carries everything `src` holds once; what `src` gains
+        // later goes on along it as `src`'s fresh members.
+        if self.copy_edges.entry(src).or_default().insert(dst)
+            && let Some(members) = self.sets.get(&src).cloned()
+        {
+            Self::propagate_into(&mut self.sets, &mut self.fresh, &members, dst, work);
         }
     }
 
@@ -1417,19 +1466,25 @@ impl Worklist {
 ///
 /// * `constraints` - The inclusion constraints to solve; base `AddressOf` facts
 ///   seed the points-to sets and the rest form the copy / load / store edges.
-/// * `budget` - The work budget the solve is bounded by.
+/// * `context` - The host's context: its budget bounds the solve, and its
+///   interrupt stops it.
 ///
 /// # Returns
 ///
 /// The [`PointsTo`] relation at the least fixpoint, or, when the step budget was
-/// exceeded, a saturated one that answers every location with [`UNKNOWN_LOC`]
-/// and records the [`Exhaustion`] (see [`PointsTo::get`]).
+/// exceeded or the interrupt tripped, a saturated one that answers every
+/// location with [`UNKNOWN_LOC`] and records why ([`PointsTo::unfinished`],
+/// [`PointsTo::get`]).
 #[must_use]
-pub fn solve(constraints: &[Constraint], budget: &WorkBudget) -> PointsTo {
+pub fn solve(constraints: &[Constraint], context: &AnalysisContext<'_>) -> PointsTo {
+    let probe = context.probe();
     let mut graph = SolverGraph::default();
     let mut deref = DerefConstraints::default();
     let mut work = Worklist::default();
-    let mut cells = Cells::default();
+    let mut cells = Cells {
+        most_bytes: context.budget().limit(Budget::ObjectCells),
+        ..Cells::default()
+    };
     // What may be anywhere holds what may be anything: a load through an
     // unknown pointer reads an unknown value.
     if graph.add_pointee(UNKNOWN_LOC, UNKNOWN_LOC) {
@@ -1529,14 +1584,23 @@ pub fn solve(constraints: &[Constraint], budget: &WorkBudget) -> PointsTo {
     // have gained - so the relation is saturated rather than returned partial:
     // a partial may-relation answers "no alias" for exactly the pointers it had
     // not finished.
-    let safety_bound = budget
+    let safety_bound = context
+        .budget()
         .limit(Budget::PointsToStepsPerConstraint)
         .saturating_mul(constraints.len().saturating_add(1));
-    let mut exhaustion = None;
+    let mut unfinished = None;
     let mut steps = 0usize;
+    let mut pops = 0usize;
     while let Some(loc) = work.pop() {
         // A pop is work of its own, whatever it propagates.
         steps = steps.saturating_add(1);
+        // The probe is asked by pops: the steps grow by uneven amounts, and
+        // would step over the multiples it is asked at.
+        pops = pops.saturating_add(1);
+        if probe.interrupted_at(pops) {
+            unfinished = Some(Unfinished::Interrupted);
+            break;
+        }
         // The budget counts *work*, not pops. A single pop propagates along
         // every outgoing copy edge and, for each load or store through `loc`,
         // does `pointees x destinations` work - so bounding pops left the cubic
@@ -1547,65 +1611,90 @@ pub fn solve(constraints: &[Constraint], budget: &WorkBudget) -> PointsTo {
                 "points-to analysis exceeded its step budget ({} constraints, bound {safety_bound}); every location may point anywhere",
                 constraints.len()
             );
-            exhaustion = Some(Exhaustion {
+            unfinished = Some(Unfinished::Exhausted(Exhaustion {
                 budget: Budget::PointsToStepsPerConstraint,
                 limit: safety_bound,
                 demand: steps,
-            });
+            }));
             break;
         }
-        // Propagate `loc`'s set along every static copy edge out of it.
+        // What `loc` gained since it was last popped: everything it held
+        // before has gone along every edge and through every constraint on it
+        // already, so only these are new to any of them.
+        let fresh = graph.fresh.remove(&loc).unwrap_or_default();
+        if fresh.is_empty() {
+            continue;
+        }
+        // Propagate the new members along every copy edge out of `loc`.
         // `copy_edges` and `sets` are disjoint fields, so the edge list is
         // iterated in place rather than cloned.
         if let Some(dsts) = graph.copy_edges.get(&loc) {
-            steps = steps.saturating_add(dsts.len());
+            steps = steps.saturating_add(fresh.len().saturating_mul(dsts.len()));
             for &dst in dsts {
-                SolverGraph::propagate_copy(&mut graph.sets, loc, dst, &mut work);
+                if dst != loc {
+                    SolverGraph::propagate_into(
+                        &mut graph.sets,
+                        &mut graph.fresh,
+                        &fresh,
+                        dst,
+                        &mut work,
+                    );
+                }
             }
         }
         // For each load `dst = *loc`, every pointee `o ∈ pts(loc)` contributes a
-        // dynamic copy edge `o → dst` (`pts(o) ⊆ pts(dst)`).
-        //
-        // The pointee set *is* cloned: `add_copy_edge` grows `sets`, so it
-        // cannot be iterated in place. The load / store index is not, because
-        // `deref` is never written after setup.
+        // dynamic copy edge `o → dst` (`pts(o) ⊆ pts(dst)`); the earlier
+        // pointees' edges are in place. The load / store index is read in
+        // place, because `deref` is never written after setup.
         if let Some(dsts) = deref.loads.get(&loc) {
-            let pointees = graph.sets.get(&loc).cloned().unwrap_or_default();
-            steps = steps.saturating_add(pointees.len().saturating_mul(dsts.len()));
-            for pointee in pointees {
+            steps = steps.saturating_add(fresh.len().saturating_mul(dsts.len()));
+            for &pointee in &fresh {
                 for &dst in dsts {
                     graph.add_copy_edge(pointee, dst, &mut work);
                 }
             }
         }
         // Each block copy through `loc`, between every pair of cells its two
-        // pointers may point at.
+        // pointers may point at that one of `loc`'s new pointees is in: the
+        // pairs of earlier pointees were copied when the later of the two
+        // arrived.
         if let Some(copies) = deref.copies.get(&loc) {
             for &(dst, src) in copies {
-                let targets = graph.sets.get(&dst).cloned().unwrap_or_default();
-                let sources = graph.sets.get(&src).cloned().unwrap_or_default();
-                steps = steps.saturating_add(targets.len().saturating_mul(sources.len()));
-                for &target in &targets {
-                    for &source in &sources {
-                        cells.copy(target, source, &mut graph, &mut work);
-                    }
+                let mut pairs: BTreeSet<(Loc, Loc)> = BTreeSet::new();
+                if dst == loc {
+                    let sources = graph.sets.get(&src).cloned().unwrap_or_default();
+                    pairs.extend(
+                        fresh.iter().flat_map(|&target| {
+                            sources.iter().map(move |&source| (target, source))
+                        }),
+                    );
+                }
+                if src == loc {
+                    let targets = graph.sets.get(&dst).cloned().unwrap_or_default();
+                    pairs.extend(
+                        targets
+                            .iter()
+                            .flat_map(|&target| fresh.iter().map(move |&source| (target, source))),
+                    );
+                }
+                steps = steps.saturating_add(pairs.len());
+                for (target, source) in pairs {
+                    cells.copy(target, source, &mut graph, &mut work);
                 }
             }
         }
         cells.drain(&mut graph, &mut work);
         // What an escaping pointer points at escapes.
         if deref.escapes.contains(&loc) {
-            let pointees = graph.sets.get(&loc).cloned().unwrap_or_default();
-            steps = steps.saturating_add(pointees.len());
-            for pointee in pointees {
+            steps = steps.saturating_add(fresh.len());
+            for &pointee in &fresh {
                 cells.escape(pointee, &mut graph, &mut work);
             }
         }
         // What each call reaches through `loc`, of every cell it may point at.
         if let Some(touches) = deref.touches.get(&loc) {
-            let pointees = graph.sets.get(&loc).cloned().unwrap_or_default();
-            steps = steps.saturating_add(pointees.len().saturating_mul(touches.len()));
-            for pointee in pointees {
+            steps = steps.saturating_add(fresh.len().saturating_mul(touches.len()));
+            for &pointee in &fresh {
                 for &(reached, reach) in touches {
                     cells.touch(pointee, reached, reach, &mut graph, &mut work);
                 }
@@ -1613,9 +1702,8 @@ pub fn solve(constraints: &[Constraint], budget: &WorkBudget) -> PointsTo {
         }
         // Each access through `loc` at its width, on every cell it may reach.
         if let Some(widths) = deref.widths.get(&loc) {
-            let pointees = graph.sets.get(&loc).cloned().unwrap_or_default();
-            steps = steps.saturating_add(pointees.len().saturating_mul(widths.len()));
-            for pointee in pointees {
+            steps = steps.saturating_add(fresh.len().saturating_mul(widths.len()));
+            for &pointee in &fresh {
                 for &bytes in widths {
                     cells.access(pointee, bytes, &mut graph, &mut work);
                 }
@@ -1624,9 +1712,8 @@ pub fn solve(constraints: &[Constraint], budget: &WorkBudget) -> PointsTo {
         // For each move `dst = loc + by`, every pointee moved that far is one
         // of `dst`'s.
         if let Some(moves) = deref.offsets.get(&loc) {
-            let pointees = graph.sets.get(&loc).cloned().unwrap_or_default();
-            steps = steps.saturating_add(pointees.len().saturating_mul(moves.len()));
-            for pointee in pointees {
+            steps = steps.saturating_add(fresh.len().saturating_mul(moves.len()));
+            for &pointee in &fresh {
                 for &(dst, by) in moves {
                     let moved = cells.moved(pointee, by, &mut graph, &mut work);
                     if graph.add_pointee(dst, moved) {
@@ -1639,9 +1726,8 @@ pub fn solve(constraints: &[Constraint], budget: &WorkBudget) -> PointsTo {
         // For each store `*loc = src`, every pointee `o ∈ pts(loc)` contributes a
         // dynamic copy edge `src → o` (`pts(src) ⊆ pts(o)`).
         if let Some(srcs) = deref.stores.get(&loc) {
-            let pointees = graph.sets.get(&loc).cloned().unwrap_or_default();
-            steps = steps.saturating_add(pointees.len().saturating_mul(srcs.len()));
-            for pointee in pointees {
+            steps = steps.saturating_add(fresh.len().saturating_mul(srcs.len()));
+            for &pointee in &fresh {
                 for &src in srcs {
                     graph.add_copy_edge(src, pointee, &mut work);
                 }
@@ -1650,7 +1736,8 @@ pub fn solve(constraints: &[Constraint], budget: &WorkBudget) -> PointsTo {
     }
 
     PointsTo {
-        exhaustion,
+        unfinished,
+        coarsened: cells.coarsened,
         sets: graph.sets,
         cells: cells.names,
         escaped: cells.escaped,
@@ -1708,11 +1795,13 @@ fn stated_call<T: Target>(
             }
             let bytes = match extent.at_call(&call.args, |count| ir.const_u64(count)) {
                 // No bytes are none reached.
-                PointeeExtent::Bytes(bytes) => match NonZeroU64::new(bytes) {
-                    Some(bytes) => Some(bytes),
-                    None => continue,
-                },
-                PointeeExtent::InArgument(_) | PointeeExtent::Unbounded => None,
+                PointeeExtent::Bytes(bytes) | PointeeExtent::Object { bytes } => {
+                    match NonZeroU64::new(bytes) {
+                        Some(bytes) => Some(bytes),
+                        None => continue,
+                    }
+                }
+                PointeeExtent::InArgument { .. } | PointeeExtent::Unbounded => None,
             };
             constraints.push(Constraint::Touch {
                 ptr: arg.as_u32(),
@@ -1789,7 +1878,7 @@ fn frame_reaches<T: Target>(
 /// returns one of its arguments returns that pointer.
 fn modelled_call<T: Target>(
     constraints: &mut Vec<Constraint>,
-    call: &crate::ir::CallData<T>,
+    call: &CallData<T>,
     site: Option<InstrId>,
     model: &LibraryModel,
 ) -> bool {
@@ -1797,9 +1886,9 @@ fn modelled_call<T: Target>(
     let result = call.dest.map(|dest| dest.as_u32());
     match model {
         LibraryModel::Fill
-        | LibraryModel::CopyString
-        | LibraryModel::AppendString
-        | LibraryModel::Length
+        | LibraryModel::CopyString { .. }
+        | LibraryModel::AppendString { .. }
+        | LibraryModel::Length { .. }
         | LibraryModel::Free(_)
         | LibraryModel::NoWrites
         | LibraryModel::Identity { .. }
@@ -1949,23 +2038,24 @@ impl FieldCells {
 /// # Arguments
 ///
 /// * `ir` - The SSA function to extract constraints from.
-/// * `budget` - The work budget the solve is bounded by ([`solve`]).
-/// * `models` - What the functions the code calls do, as the host states it
-///   ([`CallModels`]): a call no model describes may do anything with what
-///   it is handed.
+/// * `context` - The host's context: its budget bounds the solve and its
+///   interrupt stops it ([`solve`]), and its call models
+///   ([`AnalysisContext::models`]) say what the functions the code calls do:
+///   a call no model describes may do anything with what it is handed.
 ///
 /// # Returns
 ///
 /// The solved [`PointsTo`] relation for the function's SSA value ids and
-/// synthetic object cells; see [`solve`] for what exhaustion does to it.
+/// synthetic object cells; see [`solve`] for what a solve stopped short does
+/// to it.
 /// Constraints the function was solved to before are not solved again
 /// ([`SsaFunction::solved_points_to`]).
 #[must_use]
 pub fn analyze_function<T: Target>(
     ir: &SsaFunction<T>,
-    budget: &WorkBudget,
-    models: Option<&dyn CallModels>,
+    context: &AnalysisContext<'_>,
 ) -> Arc<PointsTo> {
+    let models = context.models();
     let mut constraints: Vec<Constraint> = Vec::new();
     let mut field_cells = FieldCells::default();
     // The stack pointer the function is entered with is its frame's first
@@ -2181,6 +2271,22 @@ pub fn analyze_function<T: Target>(
                         target: UNKNOWN_LOC,
                     }),
                 },
+                // A selection is one of its arms: it may hold what either
+                // holds, and hands neither anywhere else. Its condition is a
+                // truth value.
+                SsaOp::Select {
+                    dest,
+                    true_val,
+                    false_val,
+                    ..
+                } => {
+                    for arm in [true_val, false_val] {
+                        constraints.push(Constraint::Copy {
+                            dst: dest.as_u32(),
+                            src: arm.as_u32(),
+                        });
+                    }
+                }
                 // A branch compares and goes; it hands nothing on.
                 SsaOp::Jump { .. }
                 | SsaOp::Branch { .. }
@@ -2257,7 +2363,7 @@ pub fn analyze_function<T: Target>(
                     stated_call(&mut constraints, ir, op, call);
                 }
                 // Anything not modelled above - a call no model describes, a
-                // return, `Select` - may hand what it is given anywhere, and
+                // return - may hand what it is given anywhere, and
                 // defines a value whose pointees this module cannot determine.
                 // Recording `UNKNOWN_LOC` keeps "unmodelled" distinguishable from
                 // "points nowhere"; the latter would let a consumer prove NoAlias
@@ -2280,7 +2386,7 @@ pub fn analyze_function<T: Target>(
             }
         }
     }
-    ir.solved_points_to().solve(constraints, budget)
+    ir.solved_points_to().solve(constraints, context)
 }
 
 /// The relations a function's points-to constraints were last solved to,
@@ -2289,7 +2395,8 @@ pub fn analyze_function<T: Target>(
 ///
 /// A relation is what its constraints and budget solve to, whatever the
 /// function: one is reused only where both are equal to a kept solve's, so a
-/// reuse is that solve. The pipeline runs a pass again after any other pass
+/// reuse is that solve. A solve the interrupt stopped is no such answer, and
+/// is not kept. The pipeline runs a pass again after any other pass
 /// changes the function, and each consumer of the relation asks for it of the
 /// function as it then stands, so most solves are of constraints solved
 /// before: the state a function was last solved in is the one asked of
@@ -2317,15 +2424,22 @@ impl SolvedPointsTo {
     /// How many solves are kept.
     pub const KEPT: usize = 1;
 
-    /// The relation `constraints` solve to within `budget`: a kept solve's
-    /// where they are its constraints and budget, solved and kept otherwise.
+    /// The relation `constraints` solve to in `context`: a kept solve's
+    /// where they are its constraints and budget, solved and kept otherwise,
+    /// unless the interrupt stopped it.
     ///
     /// # Arguments
     ///
     /// * `constraints` - The constraints to solve.
-    /// * `budget` - The budget to solve them within.
+    /// * `context` - The context to solve them in: its budget and interrupt
+    ///   ([`solve`]).
     #[must_use]
-    pub fn solve(&self, constraints: Vec<Constraint>, budget: &WorkBudget) -> Arc<PointsTo> {
+    pub fn solve(
+        &self,
+        constraints: Vec<Constraint>,
+        context: &AnalysisContext<'_>,
+    ) -> Arc<PointsTo> {
+        let budget = context.budget();
         let found = self.kept.lock().ok().and_then(|kept| {
             kept.iter()
                 .find(|solved| solved.budget == *budget && solved.constraints == constraints)
@@ -2334,7 +2448,10 @@ impl SolvedPointsTo {
         if let Some(relation) = found {
             return relation;
         }
-        let relation = Arc::new(solve(&constraints, budget));
+        let relation = Arc::new(solve(&constraints, context));
+        if relation.interrupted() {
+            return relation;
+        }
         if let Ok(mut kept) = self.kept.lock() {
             kept.insert(
                 0,
@@ -2376,7 +2493,7 @@ mod tests {
     use crate::{
         analysis::{
             cache::FunctionAnalyses,
-            context::AnalysisContext,
+            context::CallModels,
             execution::{AllocatorFamily, Conditions, Operand},
         },
         ir::{
@@ -2386,7 +2503,7 @@ mod tests {
             phi::{PhiNode, PhiOperand},
             variable::{DefSite, VariableOrigin, VariableRole},
         },
-        testing::{MACHINE, MOCK_FIELD_UNRESOLVED, MockTarget, MockType},
+        testing::{MACHINE, MOCK_FIELD_UNRESOLVED, MockTarget, MockType, TripsAt},
     };
 
     /// Declares a pointer-typed variable defined at `(block, instruction)`.
@@ -2460,7 +2577,7 @@ mod tests {
         ir.add_block(b3);
         ir.recompute_uses();
 
-        let result = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let result = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         let pointees = result.get(merged.as_u32());
 
         assert!(
@@ -2470,6 +2587,48 @@ mod tests {
         assert!(
             pointees.contains(&(LOCAL_LOC_BASE + 9)),
             "and the false arm's; got {pointees:?}"
+        );
+    }
+
+    /// `cond ? &a : &b` points at `a` and `b`: a selection is one of its arms,
+    /// as a phi is one of its operands, and nothing unknown.
+    #[test]
+    fn a_selection_points_at_what_its_arms_point_at() {
+        let mut ir: SsaFunction<MockTarget> = SsaFunction::new(1, 4);
+        let condition = ir.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::Bool,
+        );
+        let left = ptr_var(&mut ir, VariableOrigin::Local(0), 0, 0);
+        let right = ptr_var(&mut ir, VariableOrigin::Local(1), 0, 1);
+        let chosen = ptr_var(&mut ir, VariableOrigin::Local(2), 0, 2);
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(instr(SsaOp::LoadLocalAddr {
+            dest: left,
+            local_index: 5,
+        }));
+        block.add_instruction(instr(SsaOp::LoadLocalAddr {
+            dest: right,
+            local_index: 9,
+        }));
+        block.add_instruction(instr(SsaOp::Select {
+            dest: chosen,
+            condition,
+            true_val: left,
+            false_val: right,
+        }));
+        block.add_instruction(instr(SsaOp::returns(None)));
+        ir.add_block(block);
+        ir.recompute_uses();
+
+        let result = analyze_function(&ir, &AnalysisContext::new(MACHINE));
+        let pointees: Vec<Loc> = result.get(chosen.as_u32()).iter().copied().collect();
+        assert_eq!(
+            pointees,
+            vec![LOCAL_LOC_BASE + 5, LOCAL_LOC_BASE + 9],
+            "both arms' locals and nothing else"
         );
     }
 
@@ -2516,7 +2675,7 @@ mod tests {
         ir.add_block(block);
         ir.recompute_uses();
 
-        let result = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let result = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         assert!(
             result.get(sum.as_u32()).contains(&UNKNOWN_LOC),
             "an unmodelled pointer definition must be unconstrained, not empty"
@@ -2532,7 +2691,7 @@ mod tests {
                 Constraint::AddressOf { ptr: 1, target: 10 },
                 Constraint::Copy { dst: 2, src: 1 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert!(pts.get(2).contains(&10));
     }
@@ -2550,7 +2709,7 @@ mod tests {
                 }, // a -> b(30)
                 Constraint::Load { dst: 2, ptr: 1 },          // q = *p
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert!(pts.get(2).contains(&30));
     }
@@ -2565,7 +2724,7 @@ mod tests {
                 Constraint::AddressOf { ptr: 3, target: 30 }, // s -> b(30)
                 Constraint::Store { ptr: 1, src: 3 },         // *p = s
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert!(pts.get(20).contains(&30));
     }
@@ -2586,7 +2745,7 @@ mod tests {
                 src: dst.saturating_sub(1),
             });
         }
-        let pts = solve(&constraints, &WorkBudget::DEFAULT);
+        let pts = solve(&constraints, &AnalysisContext::new(MACHINE));
         assert!(pts.get(64).contains(&500));
         assert!(pts.get(32).contains(&500));
     }
@@ -2610,7 +2769,10 @@ mod tests {
             });
         }
         let starved = WorkBudget::DEFAULT.with_limit(Budget::PointsToStepsPerConstraint, 0);
-        let pts = solve(&constraints, &starved);
+        let pts = solve(
+            &constraints,
+            &AnalysisContext::new(MACHINE).with_budget(starved),
+        );
         let exhaustion = pts.exhaustion().expect("a zero budget cannot converge");
         assert_eq!(exhaustion.budget, Budget::PointsToStepsPerConstraint);
         assert_eq!(pts.get(64), &BTreeSet::from([UNKNOWN_LOC]));
@@ -2624,7 +2786,10 @@ mod tests {
             0,
             "it lists nothing it cannot vouch for"
         );
-        assert_eq!(solve(&constraints, &WorkBudget::DEFAULT).exhaustion(), None);
+        assert_eq!(
+            solve(&constraints, &AnalysisContext::new(MACHINE)).exhaustion(),
+            None
+        );
     }
 
     /// A large but legitimate chain stays under the step budget and is not truncated.
@@ -2645,12 +2810,62 @@ mod tests {
                 src: dst.saturating_sub(1),
             });
         }
-        let pts = solve(&constraints, &WorkBudget::DEFAULT);
+        let pts = solve(&constraints, &AnalysisContext::new(MACHINE));
         assert!(
             pts.get(2000).contains(&777),
             "tail must resolve the address"
         );
         assert!(pts.get(1000).contains(&777));
+    }
+
+    /// **An interrupt stops the solve, whose relation then answers nothing
+    /// and is kept nowhere.** A three-thousand-link chain pops a location
+    /// per link, and the probe is asked every [`Probe::STEPS`] pops: tripping
+    /// on its second ask, the solve stops there and asks no more, and its
+    /// relation is saturated, interrupted and no exhaustion. A function's
+    /// kept solves keep no such relation: asked again of the same
+    /// constraints, uninterrupted, the solve runs and converges, and is kept.
+    #[test]
+    fn an_interrupted_solve_answers_anywhere_and_is_not_kept() {
+        let mut constraints = vec![Constraint::AddressOf {
+            ptr: 0,
+            target: 777,
+        }];
+        for dst in 1u32..=3000 {
+            constraints.push(Constraint::Copy {
+                dst,
+                src: dst.saturating_sub(1),
+            });
+        }
+        let tripping = TripsAt::new(2);
+        let stopping = AnalysisContext::new(MACHINE).with_interrupt(&tripping);
+        let stopped = solve(&constraints, &stopping);
+        assert_eq!(tripping.asks(), 2, "asked no more once it tripped");
+        assert!(stopped.interrupted());
+        assert_eq!(stopped.unfinished(), Some(Unfinished::Interrupted));
+        assert_eq!(
+            stopped.exhaustion(),
+            None,
+            "an interruption is no exhaustion"
+        );
+        assert_eq!(stopped.get(5), &BTreeSet::from([UNKNOWN_LOC]));
+        assert_eq!(stopped.iter().count(), 0, "it lists nothing");
+
+        let kept = SolvedPointsTo::default();
+        let tripped = TripsAt::new(1);
+        let first = kept.solve(
+            constraints.clone(),
+            &AnalysisContext::new(MACHINE).with_interrupt(&tripped),
+        );
+        assert!(first.interrupted());
+        let plain = AnalysisContext::new(MACHINE);
+        let second = kept.solve(constraints.clone(), &plain);
+        assert!(!second.interrupted(), "the interrupted solve was not kept");
+        assert!(second.get(3000).contains(&777));
+        assert!(
+            Arc::ptr_eq(&second, &kept.solve(constraints, &plain)),
+            "the converged one is"
+        );
     }
 
     /// The objects and bytes of `loc`'s pointees, a non-cell as `None`.
@@ -2660,6 +2875,78 @@ mod tests {
             .iter()
             .map(|pointee| relation.cell(*pointee))
             .collect()
+    }
+
+    /// A pointer stored at the frame's byte 8, read back through another
+    /// address of byte 8 into `5` and through byte 0 into `6`, solved in
+    /// `context`.
+    fn two_fields(context: &AnalysisContext<'_>) -> PointsTo {
+        let (frame, at_8, again_8, table, read, other) = (1, 2, 3, 4, 5, 6);
+        solve(
+            &[
+                Constraint::Points {
+                    ptr: frame,
+                    object: Object::Frame,
+                    offset: -128,
+                },
+                Constraint::Offset {
+                    dst: at_8,
+                    src: frame,
+                    by: Shift::Bytes(8),
+                },
+                Constraint::Points {
+                    ptr: table,
+                    object: Object::Image,
+                    offset: 0x1000,
+                },
+                Constraint::Store {
+                    ptr: at_8,
+                    src: table,
+                },
+                Constraint::Offset {
+                    dst: again_8,
+                    src: frame,
+                    by: Shift::Bytes(8),
+                },
+                Constraint::Load {
+                    dst: read,
+                    ptr: again_8,
+                },
+                Constraint::Load {
+                    dst: other,
+                    ptr: frame,
+                },
+            ],
+            context,
+        )
+    }
+
+    /// **An object named in more bytes than its budget is one cell, and says
+    /// so.** The frame's bytes 0 and 8, two cells under the default budget,
+    /// are one under a budget of one: a read of byte 0 sees what byte 8
+    /// holds, and the relation records the frame's two bytes against the
+    /// budget of one. The control is the default budget, which keeps them
+    /// apart and records nothing.
+    #[test]
+    fn an_object_named_past_its_budget_is_one_cell_and_says_so() {
+        let one = WorkBudget::DEFAULT.with_limit(Budget::ObjectCells, 1);
+        let coarse = two_fields(&AnalysisContext::new(MACHINE).with_budget(one));
+        assert_eq!(
+            cells_of(&coarse, 6),
+            vec![Some((Object::Image, Some(0x1000)))],
+            "one cell holds what each byte does"
+        );
+        assert_eq!(
+            coarse.coarsened(),
+            Some(Exhaustion {
+                budget: Budget::ObjectCells,
+                limit: 1,
+                demand: 2,
+            })
+        );
+        let apart = two_fields(&AnalysisContext::new(MACHINE));
+        assert!(apart.get(6).is_empty());
+        assert_eq!(apart.coarsened(), None);
     }
 
     /// **Bytes of one object are cells of their own.** A pointer stored at
@@ -2703,7 +2990,7 @@ mod tests {
                     ptr: frame,
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert_eq!(
             cells_of(&relation, read),
@@ -2762,7 +3049,7 @@ mod tests {
                     by: Shift::Unknown,
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert_eq!(
             cells_of(&relation, read),
@@ -2806,7 +3093,7 @@ mod tests {
                     ptr: UNKNOWN_LOC,
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert!(relation.exhaustion().is_none(), "converged");
         assert!(
@@ -2838,7 +3125,7 @@ mod tests {
                 Constraint::Store { ptr: 1, src: 2 }, // *p = q  => a -> a
                 Constraint::Load { dst: 3, ptr: 1 },  // r = *p  => r -> a
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         // a now points at itself (the store wrote q's pointee a into a).
         assert!(pts.get(100).contains(&100));
@@ -2856,7 +3143,7 @@ mod tests {
                 Constraint::Copy { dst: 2, src: 1 },
                 Constraint::Copy { dst: 3, src: 2 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert!(pts.get(3).contains(&99));
         assert!(pts.get(4).is_empty());
@@ -2878,7 +3165,7 @@ mod tests {
         ir.recompute_uses();
 
         // p = &local_5; q = p  =>  both point to the local_5 object.
-        let pts = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let pts = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         let local5 = LOCAL_LOC_BASE.saturating_add(5);
         assert!(pts.get(p.as_u32()).contains(&local5));
         assert!(pts.get(q.as_u32()).contains(&local5));
@@ -2910,7 +3197,7 @@ mod tests {
         ir.add_block(block);
         ir.recompute_uses();
 
-        let pts = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let pts = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         let local3 = LOCAL_LOC_BASE.saturating_add(3);
         let a_set = pts.get(field_a.as_u32());
         let b_set = pts.get(field_b.as_u32());
@@ -2952,7 +3239,7 @@ mod tests {
         ir.add_block(block);
         ir.recompute_uses();
 
-        let pts = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let pts = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         let local7 = LOCAL_LOC_BASE.saturating_add(7);
         let set = pts.get(field_dest.as_u32());
         // The fallback aliases the whole object: only the object's pointee, no
@@ -2996,7 +3283,7 @@ mod tests {
                     },
                     Constraint::Escape { ptr: mark },
                 ],
-                &WorkBudget::DEFAULT,
+                &AnalysisContext::new(MACHINE),
             );
             let escape = CallEscape::new(Arc::new(relation), [mark]);
             [48, 56, 100, 20].map(|byte: i64| {
@@ -3027,7 +3314,7 @@ mod tests {
                     target: 200,
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         let escape = CallEscape::new(Arc::new(points_to), [9u32]);
         assert!(!escape.clobbers(&cell_of(1)), "100 never reaches a call");
@@ -3085,7 +3372,7 @@ mod tests {
                         ptr: inner,
                     },
                 ],
-                &WorkBudget::DEFAULT,
+                &AnalysisContext::new(MACHINE),
             );
             relation.get(read).is_empty()
         };
@@ -3115,7 +3402,7 @@ mod tests {
             if escapes {
                 constraints.push(Constraint::Escape { ptr: frame });
             }
-            solve(&constraints, &WorkBudget::DEFAULT)
+            solve(&constraints, &AnalysisContext::new(MACHINE))
                 .get(read)
                 .contains(&UNKNOWN_LOC)
         };
@@ -3181,7 +3468,7 @@ mod tests {
                 });
                 constraints.push(Constraint::Escape { ptr: low });
             }
-            let relation = solve(&constraints, &WorkBudget::DEFAULT);
+            let relation = solve(&constraints, &AnalysisContext::new(MACHINE));
             let held = relation.get(read);
             !held.is_empty() && !held.contains(&UNKNOWN_LOC)
         };
@@ -3246,7 +3533,7 @@ mod tests {
                     ptr: spill,
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert!(relation.get(moved).contains(&UNKNOWN_LOC));
         let held = relation.get(read);
@@ -3302,7 +3589,7 @@ mod tests {
                     ptr: to,
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert_eq!(
             cells_of(&relation, read),
@@ -3338,7 +3625,7 @@ mod tests {
                 Constraint::CopyCells { dst: on, src: from },
                 Constraint::Load { dst: onto, ptr: on },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         assert!(
             onto_itself.exhaustion().is_none(),
@@ -3423,12 +3710,12 @@ mod tests {
     fn a_modelled_call_keeps_what_it_is_handed() {
         let (ir, read) = filled_record();
         let fill = Models(vec![((0, 3), LibraryModel::Fill)]);
-        let modelled = analyze_function(&ir, &WorkBudget::DEFAULT, Some(&fill));
+        let modelled = analyze_function(&ir, &AnalysisContext::new(MACHINE).with_models(&fill));
         assert_eq!(
             cells_of(&modelled, read.as_u32()),
             vec![Some((Object::Image, Some(0x1000)))]
         );
-        let unmodelled = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let unmodelled = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         assert!(
             unmodelled.get(read.as_u32()).contains(&UNKNOWN_LOC),
             "the control: a call no model describes may write the record"
@@ -3452,7 +3739,7 @@ mod tests {
         ir.add_block(block);
         ir.recompute_uses();
         let fill = Models(vec![((0, 0), LibraryModel::Fill)]);
-        let modelled = analyze_function(&ir, &WorkBudget::DEFAULT, Some(&fill));
+        let modelled = analyze_function(&ir, &AnalysisContext::new(MACHINE).with_models(&fill));
         assert!(modelled.get(beside.as_u32()).contains(&UNKNOWN_LOC));
     }
 
@@ -3540,7 +3827,7 @@ mod tests {
                 failure: 12,
             }),
         )]);
-        let delivered = analyze_function(&ir, &WorkBudget::DEFAULT, Some(&out));
+        let delivered = analyze_function(&ir, &AnalysisContext::new(MACHINE).with_models(&out));
         assert!(
             cells_of(&delivered, result.as_u32())
                 .iter()
@@ -3548,7 +3835,7 @@ mod tests {
             "a status points at no block"
         );
         let returned = Models(vec![((0, 1), allocation(Delivery::Returned))]);
-        let made = analyze_function(&ir, &WorkBudget::DEFAULT, Some(&returned));
+        let made = analyze_function(&ir, &AnalysisContext::new(MACHINE).with_models(&returned));
         assert!(
             cells_of(&made, result.as_u32())
                 .iter()
@@ -3595,13 +3882,13 @@ mod tests {
             offset_bits: 0,
         };
         let stored = build(true);
-        let points_to = analyze_function(&stored, &WorkBudget::DEFAULT, None);
+        let points_to = analyze_function(&stored, &AnalysisContext::new(MACHINE));
         assert!(
             CallEscape::of(points_to, &stored).clobbers(&slot),
             "the call can reach local 3 through the field"
         );
         let kept = build(false);
-        let points_to = analyze_function(&kept, &WorkBudget::DEFAULT, None);
+        let points_to = analyze_function(&kept, &AnalysisContext::new(MACHINE));
         assert!(
             !CallEscape::of(points_to, &kept).clobbers(&slot),
             "control: nothing hands the call local 3's address"
@@ -3632,7 +3919,7 @@ mod tests {
         block.add_instruction(instr(SsaOp::returns(None)));
         ir.add_block(block);
         ir.recompute_uses();
-        let points_to = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let points_to = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         let escape = CallEscape::of(points_to, &ir);
         assert!(escape.clobbers(&cell_of(hidden.as_u32())));
         assert!(!escape.clobbers(&cell_of(private.as_u32())));
@@ -3717,7 +4004,7 @@ mod tests {
                         ptr: inner,
                     },
                 ],
-                &WorkBudget::DEFAULT,
+                &AnalysisContext::new(MACHINE),
             );
             (
                 relation.get(read0).contains(&UNKNOWN_LOC),
@@ -3773,7 +4060,7 @@ mod tests {
                         ptr: frame,
                     },
                 ],
-                &WorkBudget::DEFAULT,
+                &AnalysisContext::new(MACHINE),
             );
             [-40, -32, -16].map(|byte| relation.has_escaped(Object::Frame, Some(byte)))
         };
@@ -3895,6 +4182,7 @@ mod tests {
             termination: CallTermination::Returns,
             returns_twice,
             may_throw: false,
+            reaches: Vec::new(),
         }
     }
 
@@ -3916,7 +4204,7 @@ mod tests {
         let solved = |captures: Capture| {
             let (ir, from_record, from_slot) =
                 handed_record(stated(vec![record.clone()], captures, false));
-            let relation = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+            let relation = analyze_function(&ir, &AnalysisContext::new(MACHINE));
             (
                 holds(&relation, from_record.as_u32()).0,
                 holds(&relation, from_slot.as_u32()),
@@ -3949,7 +4237,10 @@ mod tests {
         let counted = CallAccess {
             location: CallLocation::Pointee {
                 arg: 0,
-                extent: PointeeExtent::InArgument(1),
+                extent: PointeeExtent::InArgument {
+                    index: 1,
+                    element_bytes: 1,
+                },
             },
             access: AccessMode::Update,
         };
@@ -3958,7 +4249,7 @@ mod tests {
                 stated(vec![counted.clone()], Capture::AnyBut(vec![0, 1]), false),
                 count,
             );
-            let relation = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+            let relation = analyze_function(&ir, &AnalysisContext::new(MACHINE));
             holds(&relation, from_slot.as_u32()).0
         };
         assert!(!slot_anything(Some(4)), "four bytes reach the record alone");
@@ -3984,7 +4275,7 @@ mod tests {
                 Capture::Nothing,
                 false,
             ));
-            let relation = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+            let relation = analyze_function(&ir, &AnalysisContext::new(MACHINE));
             (
                 holds(&relation, from_record.as_u32()).0,
                 holds(&relation, from_slot.as_u32()).0,
@@ -4008,7 +4299,7 @@ mod tests {
         let solved = |returns_twice: bool| {
             let (ir, _, from_slot) =
                 handed_record(stated(Vec::new(), Capture::Nothing, returns_twice));
-            let relation = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+            let relation = analyze_function(&ir, &AnalysisContext::new(MACHINE));
             (
                 holds(&relation, from_slot.as_u32()).0,
                 relation.has_escaped(Object::Frame, Some(-16)),
@@ -4050,7 +4341,7 @@ mod tests {
             if escaped_from.is_some() {
                 constraints.push(Constraint::Escape { ptr: local });
             }
-            solve(&constraints, &WorkBudget::DEFAULT)
+            solve(&constraints, &AnalysisContext::new(MACHINE))
         };
         let kept = relation(None);
         let placed = |spans: Vec<(Object, Option<(i64, i64)>)>| kept.placed(spans, false);
@@ -4096,7 +4387,7 @@ mod tests {
                     by: Shift::Bytes(0xffff_fff8),
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         let pointer = SsaVarId::from_index(moved as usize);
         assert_eq!(
@@ -4127,7 +4418,7 @@ mod tests {
                 object: Object::Frame,
                 offset: -8,
             }],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         let escape = CallEscape::new(Arc::new(points_to), std::iter::empty());
         let at = |bytes: i64| AliasKey {
@@ -4163,7 +4454,7 @@ mod tests {
                     offset: 8,
                 },
             ],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         let reached: BTreeSet<Option<(Object, Option<i64>)>> = points_to
             .reachable_closure([local])
@@ -4197,7 +4488,7 @@ mod tests {
                         bytes: Some(bytes),
                     },
                 ],
-                &WorkBudget::DEFAULT,
+                &AnalysisContext::new(MACHINE),
             )
             .has_escaped(Object::Frame, Some(-4))
         };
@@ -4228,7 +4519,7 @@ mod tests {
                         by: Shift::Unknown,
                     },
                 ],
-                &WorkBudget::DEFAULT,
+                &AnalysisContext::new(MACHINE),
             );
             (
                 cells_of(&relation, aligned),
@@ -4258,7 +4549,7 @@ mod tests {
                 object: Object::Frame,
                 offset: 0,
             }],
-            &WorkBudget::DEFAULT,
+            &AnalysisContext::new(MACHINE),
         );
         let pointer = SsaVarId::from_index(entry as usize);
         let indexed = |first: i64| relation.footprint(pointer, first, None, PointerSize::Bit64);
@@ -4290,18 +4581,21 @@ mod tests {
     #[test]
     fn the_same_constraints_are_solved_once() {
         let (mut ir, _, _) = handed_record(stated(Vec::new(), Capture::Nothing, false));
-        let first = analyze_function(&ir, &WorkBudget::DEFAULT, None);
+        let first = analyze_function(&ir, &AnalysisContext::new(MACHINE));
         assert!(Arc::ptr_eq(
             &first,
-            &analyze_function(&ir, &WorkBudget::DEFAULT, None)
+            &analyze_function(&ir, &AnalysisContext::new(MACHINE))
         ));
         assert!(Arc::ptr_eq(
             &first,
-            &analyze_function(&ir.clone(), &WorkBudget::DEFAULT, None)
+            &analyze_function(&ir.clone(), &AnalysisContext::new(MACHINE))
         ));
         let tight = WorkBudget::DEFAULT.with_limit(Budget::PointsToStepsPerConstraint, 1);
         assert!(
-            !Arc::ptr_eq(&first, &analyze_function(&ir, &tight, None)),
+            !Arc::ptr_eq(
+                &first,
+                &analyze_function(&ir, &AnalysisContext::new(MACHINE).with_budget(tight))
+            ),
             "the control: another budget"
         );
         let value = ptr_var(&mut ir, VariableOrigin::Local(9), 0, 8);
@@ -4313,7 +4607,10 @@ mod tests {
         }
         ir.recompute_uses();
         assert!(
-            !Arc::ptr_eq(&first, &analyze_function(&ir, &WorkBudget::DEFAULT, None)),
+            !Arc::ptr_eq(
+                &first,
+                &analyze_function(&ir, &AnalysisContext::new(MACHINE))
+            ),
             "the control: other constraints"
         );
     }

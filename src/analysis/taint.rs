@@ -54,7 +54,7 @@
 //! ```rust
 //! use analyssa::{
 //!     analysis::{
-//!         budget::WorkBudget,
+//!         AnalysisContext,
 //!         taint::{PhiTaintMode, TaintAnalysis, TaintConfig},
 //!     },
 //!     ir::SsaVarId,
@@ -71,9 +71,9 @@
 //!     phi_mode: PhiTaintMode::TaintAllOperands,
 //! };
 //!
-//! let mut taint = TaintAnalysis::new(config, &WorkBudget::DEFAULT);
+//! let mut taint = TaintAnalysis::new(config);
 //! taint.add_tainted_var(SsaVarId::from_index(0));
-//! taint.propagate(&ssa);
+//! taint.propagate(&ssa, &AnalysisContext::new(testing::MACHINE));
 //!
 //! // Check what's tainted: the seed and everything derived from it.
 //! assert!(taint.is_var_tainted(SsaVarId::from_index(0)));
@@ -86,7 +86,10 @@
 use rustc_hash::FxHashSet;
 
 use crate::{
-    analysis::budget::{Budget, Exhaustion, Rounds, WorkBudget},
+    analysis::{
+        budget::{Budget, Exhaustion},
+        context::AnalysisContext,
+    },
     ir::{
         function::SsaFunction,
         ops::SsaOp,
@@ -223,6 +226,9 @@ pub struct TaintStats {
     /// spreading at its last allowed round: the taint found is then an
     /// under-approximation of what is connected to the sources.
     pub exhausted: Option<Exhaustion>,
+    /// Whether the host's interrupt stopped propagation: the taint found is
+    /// to be discarded with the run it was part of.
+    pub interrupted: bool,
     /// Number of SSA variables found to be tainted by the analysis.
     pub tainted_vars: usize,
     /// Number of instructions found to be tainted by the analysis.
@@ -252,9 +258,6 @@ pub struct TaintAnalysis {
     /// Configuration.
     config: TaintConfig,
 
-    /// The rounds propagation may take, the host's [`Budget::TaintRounds`].
-    rounds: usize,
-
     /// Statistics from the last propagation.
     stats: TaintStats,
 }
@@ -265,20 +268,17 @@ impl TaintAnalysis {
     /// # Arguments
     ///
     /// * `config` - Configuration controlling propagation behavior.
-    /// * `budget` - The host's work budget, whose [`Budget::TaintRounds`]
-    ///   bound propagation.
     ///
     /// # Returns
     ///
     /// A new `TaintAnalysis` with empty taint sets.
     #[must_use]
-    pub fn new(config: TaintConfig, budget: &WorkBudget) -> Self {
+    pub fn new(config: TaintConfig) -> Self {
         Self {
             tainted_vars: FxHashSet::default(),
             tainted_instrs: FxHashSet::default(),
             tainted_phis: FxHashSet::default(),
             config,
-            rounds: budget.limit(Budget::TaintRounds),
             stats: TaintStats::default(),
         }
     }
@@ -366,14 +366,17 @@ impl TaintAnalysis {
     /// Runs taint propagation to fixpoint.
     ///
     /// Iteratively propagates taint through the SSA graph until no more
-    /// changes occur or the iteration limit is reached.
+    /// changes occur, `context`'s [`Budget::TaintRounds`] are spent, or its
+    /// interrupt says to stop ([`TaintStats::interrupted`]).
     ///
     /// # Arguments
     ///
     /// * `ssa` - The SSA function to analyze.
-    pub fn propagate<T: Target>(&mut self, ssa: &SsaFunction<T>) {
+    /// * `context` - The host's context: its budget bounds propagation and
+    ///   its interrupt stops it.
+    pub fn propagate<T: Target>(&mut self, ssa: &SsaFunction<T>, context: &AnalysisContext<'_>) {
         let mut iterations: usize = 0;
-        let mut rounds = Rounds::new(Budget::TaintRounds, self.rounds);
+        let mut rounds = context.rounds(Budget::TaintRounds);
         while rounds.next_round() {
             iterations = iterations.saturating_add(1);
 
@@ -392,6 +395,7 @@ impl TaintAnalysis {
         self.stats = TaintStats {
             iterations,
             exhausted: rounds.exhausted(),
+            interrupted: rounds.interrupted(),
             tainted_vars: self.tainted_vars.len(),
             tainted_instrs: self.tainted_instrs.len(),
             tainted_phis: self.tainted_phis.len(),
