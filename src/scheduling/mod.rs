@@ -51,4 +51,4 @@ pub use pipeline::{
     RollbackReason,
 };
 pub use scheduler::{FailurePolicy, PassScheduler, PipelineConfig};
-pub use transaction::{GroupOutcome, Guarded, PassTransaction, Verify};
+pub use transaction::{GROUP_VERIFY_LEVEL, GroupOutcome, Guarded, PassTransaction, Verify};

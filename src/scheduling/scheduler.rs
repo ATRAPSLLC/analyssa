@@ -40,13 +40,11 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    analysis::{
-        budget::{Budget, Rounds},
-        verifier::VerifyLevel,
-    },
+    analysis::{budget::Budget, verifier::VerifyLevel},
     error::{Error, Result},
-    events::{Event, EventKind},
+    events::{Event, EventCounts, EventKind},
     graph::IndexedGraph,
+    interrupt::Interrupted,
     ir::function::SsaFunction,
     parallel::MapCarried,
     passes::{
@@ -357,14 +355,23 @@ where
         let mut deps: Vec<Vec<usize>> = vec![vec![]; n];
         for (i, (pass, _)) in self.passes.iter().enumerate() {
             for cap in pass.requires() {
-                if let Some(provider_indices) = providers.get(cap) {
-                    for &j in provider_indices {
-                        if j != i {
-                            if let Some(slot) = deps.get_mut(i) {
-                                slot.push(j);
-                            }
-                            let _ = graph.add_edge(j, i, ());
+                // A capability no registered pass provides is nothing to
+                // wait for: the pass keeps its fallback layer, as the
+                // contract of `SsaPass::requires` says, and the log says so.
+                let Some(provider_indices) = providers.get(cap) else {
+                    debug!(
+                        "pass {} requires {cap:?}, which no registered pass provides; \
+                         it keeps its fallback layer",
+                        pass.name()
+                    );
+                    continue;
+                };
+                for &j in provider_indices {
+                    if j != i {
+                        if let Some(slot) = deps.get_mut(i) {
+                            slot.push(j);
                         }
+                        let _ = graph.add_edge(j, i, ());
                     }
                 }
             }
@@ -452,7 +459,10 @@ where
     /// # Errors
     ///
     /// Returns an error if a cycle is detected in the capability
-    /// dependency graph or if any pass fails.
+    /// dependency graph or if any pass fails, and the interruption
+    /// ([`Interrupted`]) where the host's interrupt
+    /// ([`AnalysisContext::with_interrupt`](crate::analysis::AnalysisContext::with_interrupt))
+    /// stopped the run: what it left is to be discarded with it.
     pub fn run_pipeline(&mut self, host: &H) -> Result<usize> {
         // Seed the dirty set with all methods that have SSA. On the
         // first iteration every method qualifies. Hosts that pre-seed
@@ -481,7 +491,6 @@ where
         let mut stable_count: usize = 0;
         let mut iterations: usize = 0;
         let budget = *host.context().budget();
-        let max_phase = budget.limit(Budget::PhaseRounds);
         let max_iterations = budget.limit(Budget::PipelineRounds);
         let stable_iterations = budget.limit(Budget::StableRounds);
         let checks = RunChecks {
@@ -492,7 +501,7 @@ where
         // Whether the last round taken changed something: a run whose rounds
         // all ran out with it set stopped short of the fixpoint.
         let mut last_changed = false;
-        let mut rounds = Rounds::new(Budget::PipelineRounds, max_iterations);
+        let mut rounds = host.context().rounds(Budget::PipelineRounds);
         while rounds.next_round() {
             let iteration = iterations;
             iterations = iteration.saturating_add(1);
@@ -503,7 +512,6 @@ where
                 host,
                 iteration_modified: &iteration_modified,
                 checks,
-                max_phase_iterations: max_phase,
             };
             let mut iteration_changed = false;
 
@@ -547,6 +555,9 @@ where
                     rounds.settle();
                 }
             }
+        }
+        if rounds.interrupted() {
+            return Err(Interrupted.into());
         }
         if let Some(exhaustion) = rounds.exhausted().filter(|_| last_changed) {
             host.events().push(Event::exhausted(None, exhaustion));
@@ -650,8 +661,8 @@ where
     ///
     /// # Errors
     ///
-    /// The pass's error when it fails, and an error when it left an edit
-    /// half applied or a graph change it did not repair.
+    /// The pass's error when it fails, and an error when it left a graph
+    /// change it did not repair.
     fn run_and_repair(
         pass: &dyn SsaPass<T, H>,
         ssa: &mut SsaFunction<T>,
@@ -675,13 +686,13 @@ where
 /// # Arguments
 ///
 /// * `delta` - Per-kind event counts recorded during one pass, as produced by
-///   [`EventListener::count_by_kind_since`](crate::events::EventListener::count_by_kind_since).
+///   [`EventCounts::since`](crate::events::EventCounts::since).
 ///
 /// # Returns
 ///
 /// A comma-separated summary, or the empty string if no transformation events
 /// are present.
-fn format_event_delta(delta: &FxHashMap<EventKind, usize>) -> String {
+fn format_event_delta(delta: &EventCounts) -> String {
     let mut parts: Vec<String> = delta
         .iter()
         .filter(|(kind, _)| kind.is_transformation())
@@ -701,8 +712,6 @@ struct PipelineRun<'a, T: Target, H> {
     iteration_modified: &'a DashSet<T::MethodRef>,
     /// What is checked after each pass, and what a failure costs.
     checks: RunChecks,
-    /// The rounds one phase may run to its fixpoint.
-    max_phase_iterations: usize,
 }
 
 impl<T, H> PipelineRun<'_, T, H>
@@ -715,7 +724,7 @@ where
     /// Run normalize passes to fixpoint.
     ///
     /// Repeats a full sweep of `passes` until one sweep reports no change or
-    /// `max_phase_iterations` is reached. This is the convergence loop
+    /// the host's [`Budget::PhaseRounds`] are spent. This is the convergence loop
     /// [`layer_to_fixpoint`](Self::layer_to_fixpoint) invokes after each round
     /// of structural changes, letting cleanup (DCE, GVN, copy propagation)
     /// cascade before the next layer sweep.
@@ -734,13 +743,16 @@ where
     /// [`run_passes_once`](Self::run_passes_once).
     fn normalize_to_fixpoint(&self, passes: &mut [Box<dyn SsaPass<T, H>>]) -> Result<bool> {
         let mut any_changed = false;
-        let mut rounds = Rounds::new(Budget::PhaseRounds, self.max_phase_iterations);
+        let mut rounds = self.host.context().rounds(Budget::PhaseRounds);
         while rounds.next_round() {
             if self.run_passes_once(passes)? {
                 any_changed = true;
             } else {
                 rounds.settle();
             }
+        }
+        if rounds.interrupted() {
+            return Err(Interrupted.into());
         }
         if let Some(exhaustion) = rounds.exhausted() {
             self.host.events().push(Event::exhausted(None, exhaustion));
@@ -782,7 +794,7 @@ where
 
         let mut phase_changed = false;
 
-        let mut rounds = Rounds::new(Budget::PhaseRounds, self.max_phase_iterations);
+        let mut rounds = self.host.context().rounds(Budget::PhaseRounds);
         while rounds.next_round() {
             let pass_changed = self.run_layer_passes_once(all_passes, layer_indices)?;
 
@@ -799,6 +811,9 @@ where
             if !normalize_passes.is_empty() {
                 self.normalize_to_fixpoint(normalize_passes)?;
             }
+        }
+        if rounds.interrupted() {
+            return Err(Interrupted.into());
         }
         if let Some(exhaustion) = rounds.exhausted() {
             self.host.events().push(Event::exhausted(None, exhaustion));
@@ -933,7 +948,7 @@ where
     ///
     /// For each method (via rayon): takes - or, for a peer-reading pass,
     /// clones - the SSA from the store and runs the pass inside a
-    /// [`PassTransaction`], one reusable snapshot buffer per worker. Inside the
+    /// [`PassTransaction`]. Inside the
     /// transaction the pass runs, and when it changed the function (by its own
     /// report, or by the function's edit flag when it claims otherwise) the
     /// scheduler applies the SSA repair its
@@ -969,7 +984,7 @@ where
         methods: &[T::MethodRef],
         any_changed: &AtomicBool,
     ) -> Result<()> {
-        let event_snapshot = self.host.events().recorded_count();
+        let counted_before = self.host.events().counts();
         let pass_change_count = AtomicUsize::new(0);
         let verify = if self.checks.verify_hard {
             Verify::Always(VerifyLevel::Standard)
@@ -1059,7 +1074,7 @@ where
         if log_enabled!(Level::Debug) {
             let count = pass_change_count.load(Ordering::Relaxed);
             if count > 0 {
-                let event_delta = self.host.events().count_by_kind_since(event_snapshot);
+                let event_delta = self.host.events().counts().since(&counted_before);
                 if event_delta.is_empty() {
                     debug!("  pass '{}' changed {} methods", pass.name(), count);
                 } else {

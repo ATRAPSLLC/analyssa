@@ -25,7 +25,7 @@ use std::{
     collections::VecDeque,
     hash::Hash,
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use rustc_hash::FxHashMap;
@@ -54,13 +54,12 @@ pub struct CacheStats {
 ///
 /// Entries are handed out as [`Arc`]s and the map lock is released before the
 /// caller touches one, so an analysis runs with no lock held: two threads
-/// asking for *different* methods never contend, and two asking for the same
-/// method share one entry whose own slots settle the race.
-///
-/// The builder may run more than once for a key under contention; the first
-/// entry to be inserted wins and is the one every caller sees. Analyses are
-/// pure functions of the IR, so a discarded duplicate costs work, never
-/// correctness.
+/// asking for *different* methods never contend. Each key has one slot, and
+/// the builder runs for it once: a second thread missing the same key waits
+/// for the first's build and shares its entry, so a method's analyses are
+/// built once however many threads ask for them at once. A builder must not
+/// ask for its own key. One that panics leaves the key unbuilt, and the next
+/// lookup builds it.
 ///
 /// # Capacity
 ///
@@ -81,11 +80,15 @@ pub struct AnalysisCache<K, V> {
     stats: Mutex<CacheStats>,
 }
 
+/// The slot one key's entry is built into: shared by every thread asking for
+/// the key while it is built, and the entry once it is.
+type Slot<V> = Arc<OnceLock<Arc<V>>>;
+
 /// The entries of an [`AnalysisCache`], and the order they were inserted in.
 #[derive(Debug)]
 struct Entries<K, V> {
-    /// Method identity to its analysis set.
-    map: FxHashMap<K, Arc<V>>,
+    /// Method identity to the slot its analysis set is built into, once.
+    map: FxHashMap<K, Slot<V>>,
     /// The keys in `map`, earliest insertion first. Kept only when the cache is
     /// bounded.
     order: VecDeque<K>,
@@ -146,12 +149,11 @@ impl<K: Eq + Hash + Clone, V> AnalysisCache<K, V> {
     ///
     /// A hit clones the stored [`Arc`] and returns immediately. On a miss
     /// `make` runs **without the map lock held** - analyses can be expensive
-    /// and must not serialize unrelated methods - then the result is committed
-    /// under the lock. The first insert of a key wins: if another thread
-    /// inserted the same key meanwhile, its entry stands and this thread's
-    /// build is discarded. A bounded cache that is full drops its earliest
-    /// entry to make room.
-    /// A poisoned lock (another thread panicked mid-update) falls back to
+    /// and must not serialize unrelated methods - into the key's slot, and a
+    /// thread missing the same key meanwhile waits for it rather than building
+    /// again: the entry is built once, and every caller gets that one. A
+    /// bounded cache that is full drops its earliest entry to make room. A
+    /// poisoned lock (another thread panicked mid-update) falls back to
     /// returning the freshly built, uncached value rather than propagating the
     /// panic: the cache holds only derived facts, so a correct answer is still
     /// available.
@@ -159,29 +161,30 @@ impl<K: Eq + Hash + Clone, V> AnalysisCache<K, V> {
     /// # Arguments
     ///
     /// * `key` - Method identity to look up or populate.
-    /// * `make` - Builder invoked once on a miss to produce the analysis set.
+    /// * `make` - Builder invoked once on a miss to produce the analysis set;
+    ///   it must not ask for `key` itself.
     ///
     /// # Returns
     ///
-    /// A shared [`Arc`] to `key`'s analysis set - the existing entry on a hit,
-    /// or the winning entry on a miss.
+    /// A shared [`Arc`] to `key`'s analysis set.
     pub fn get_or_insert_with<F>(&self, key: &K, make: F) -> Arc<V>
     where
         F: FnOnce() -> V,
     {
-        if let Some(entry) = self.lookup(key) {
-            self.record(true);
-            return entry;
-        }
-        let built = Arc::new(make());
-        self.record(false);
-        match self.entries.lock() {
-            Ok(mut entries) => entries.insert(key, built),
+        let Ok(slot) = self.entries.lock().map(|mut entries| entries.slot(key)) else {
             // A poisoned lock means another thread panicked mid-update. The
             // cache holds only derived facts, so the caller still gets a
             // correct - merely uncached - answer.
-            Err(_) => built,
-        }
+            self.record(false);
+            return Arc::new(make());
+        };
+        let mut built = false;
+        let entry = Arc::clone(slot.get_or_init(|| {
+            built = true;
+            Arc::new(make())
+        }));
+        self.record(!built);
+        entry
     }
 
     /// Drops `key`'s analyses, so the next lookup rebuilds them.
@@ -217,23 +220,6 @@ impl<K: Eq + Hash + Clone, V> AnalysisCache<K, V> {
         self.stats.lock().map(|stats| *stats).unwrap_or_default()
     }
 
-    /// Returns `key`'s entry when one is present.
-    ///
-    /// Acquires the map lock, clones the stored [`Arc`] on a hit, and releases
-    /// the lock before returning - the caller touches the analysis set with no
-    /// lock held. A poisoned lock is treated as a miss.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - Method identity to look up.
-    ///
-    /// # Returns
-    ///
-    /// The shared entry when present, otherwise `None`.
-    fn lookup(&self, key: &K) -> Option<Arc<V>> {
-        self.entries.lock().ok()?.map.get(key).map(Arc::clone)
-    }
-
     /// Records one lookup outcome.
     ///
     /// Bumps the hit or miss counter with a saturating add so the tallies never
@@ -256,15 +242,17 @@ impl<K: Eq + Hash + Clone, V> AnalysisCache<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> Entries<K, V> {
-    /// Commits `built` as `key`'s entry unless one is already there, and
-    /// returns the entry that stands.
+    /// The slot of `key`'s entry, made where it has none.
     ///
-    /// A bounded cache drops its earliest entries until the new one fits.
-    fn insert(&mut self, key: &K, built: Arc<V>) -> Arc<V> {
+    /// A bounded cache drops its earliest entries until a new one fits; a
+    /// dropped slot whose entry is still being built is built all the same,
+    /// for the threads that hold it.
+    fn slot(&mut self, key: &K) -> Slot<V> {
         if let Some(existing) = self.map.get(key) {
             return Arc::clone(existing);
         }
-        self.map.insert(key.clone(), Arc::clone(&built));
+        let slot = Slot::default();
+        self.map.insert(key.clone(), Arc::clone(&slot));
         if let Some(capacity) = self.capacity {
             self.order.push_back(key.clone());
             while self.map.len() > capacity.get() {
@@ -274,7 +262,7 @@ impl<K: Eq + Hash + Clone, V> Entries<K, V> {
                 self.map.remove(&oldest);
             }
         }
-        built
+        slot
     }
 
     /// Drops `key`'s entry, if there is one.
@@ -287,7 +275,16 @@ impl<K: Eq + Hash + Clone, V> Entries<K, V> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
 
     use super::*;
 
@@ -308,6 +305,59 @@ mod tests {
 
         assert_eq!(builds.get(), 1);
         assert_eq!(cache.stats(), CacheStats { hits: 2, misses: 1 });
+    }
+
+    /// **Two threads missing one method build it once.** The first thread's
+    /// build waits until the second has asked for the same key; the second
+    /// waits for that build rather than running its own, and both get the one
+    /// entry, counted as one miss and one hit.
+    #[test]
+    fn two_threads_missing_one_method_build_it_once() {
+        let cache: Arc<AnalysisCache<u32, u32>> = Arc::new(AnalysisCache::new());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let (asked, waiting) = mpsc::channel::<()>();
+        let first = {
+            let (cache, builds) = (Arc::clone(&cache), Arc::clone(&builds));
+            thread::spawn(move || {
+                *cache.get_or_insert_with(&7, || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    // The second thread has asked by the time this build
+                    // ends, and is waiting for it.
+                    let _ = waiting.recv();
+                    thread::sleep(Duration::from_millis(50));
+                    11
+                })
+            })
+        };
+        while builds.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        let second = {
+            let (cache, builds) = (Arc::clone(&cache), Arc::clone(&builds));
+            thread::spawn(move || {
+                let _ = asked.send(());
+                *cache.get_or_insert_with(&7, || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    22
+                })
+            })
+        };
+        let answers = (first.join().ok(), second.join().ok());
+        assert_eq!(answers, (Some(11), Some(11)));
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "built once");
+        assert_eq!(cache.stats(), CacheStats { hits: 1, misses: 1 });
+    }
+
+    /// **A build that panics leaves its method unbuilt.** The next lookup
+    /// builds it.
+    #[test]
+    fn a_build_that_panics_leaves_its_method_to_build_again() {
+        let cache: AnalysisCache<u32, u32> = AnalysisCache::new();
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            cache.get_or_insert_with(&3, || panic!("the build fails"))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*cache.get_or_insert_with(&3, || 4), 4);
     }
 
     /// Distinct keys are cached independently: a second key gets its own entry,

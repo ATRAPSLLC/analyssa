@@ -164,19 +164,15 @@ impl ModificationScope {
     ///
     /// # Errors
     ///
-    /// Returns an error when an edit session of the pass failed and left its
-    /// edits applied, and when a pass that does not repair its own SSA changed
-    /// the control-flow graph. Either way only the caller's snapshot of the
-    /// function from before the pass is known to be sound.
+    /// Returns an error when a pass that does not repair its own SSA changed
+    /// the control-flow graph: only the caller's snapshot of the function from
+    /// before the pass is known to be sound.
     pub fn settle<T: Target>(
         self,
         ssa: &mut SsaFunction<T>,
         repairs_ssa: bool,
         reported: bool,
     ) -> Result<bool> {
-        if let Some(failure) = ssa.take_edit_failure() {
-            return Err(Error::new(format!("left a failed edit applied: {failure}")));
-        }
         // Taking the flag here is safe: the returned `changed` carries it to
         // the caller, which only needs one of the two to say "changed".
         let changed = ssa.take_edit_dirty() || reported;

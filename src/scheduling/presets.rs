@@ -19,9 +19,10 @@ use crate::{
     passes::{
         AlgebraicSimplificationPass, ArmMergingPass, BlockMergingPass,
         ControlFlowSimplificationPass, CopyPropagationPass, DeadCodeEliminationPass,
-        DuplicateMergingPass, GlobalValueNumberingPass, JumpThreadingPass, LicmPass,
-        LoopCanonicalizationPass, LoopRejoiningPass, MemoryOptimizationPass, MootTestPass,
-        OpaquePredicatePass, ReassociationPass, StrengthReductionPass, ValueRangePropagationPass,
+        DuplicateMergingPass, GlobalValueNumberingPass, InductionRebasePass, JumpThreadingPass,
+        LicmPass, LoopCanonicalizationPass, LoopRejoiningPass, MemoryOptimizationPass,
+        MootTestPass, OpaquePredicatePass, ReassociationPass, StrengthReductionPass,
+        ValueRangePropagationPass,
     },
     scheduling::{
         env::FunctionPass,
@@ -75,6 +76,7 @@ where
             "loops",
             vec![
                 Box::new(LoopCanonicalizationPass::new()),
+                Box::new(InductionRebasePass::new()),
                 Box::new(LicmPass::new()),
             ],
         ),
@@ -148,6 +150,7 @@ where
         Box::new(CopyPropagationPass),
         Box::new(ValueRangePropagationPass::new()),
         Box::new(LoopCanonicalizationPass::new()),
+        Box::new(InductionRebasePass::new()),
         Box::new(LicmPass::new()),
         Box::new(MemoryOptimizationPass),
         Box::new(DeadCodeEliminationPass),
@@ -162,7 +165,12 @@ mod tests {
     use crate::{
         analysis::context::AnalysisContext,
         events::NullListener,
-        scheduling::{FunctionPipeline, PassEnv},
+        passes::{
+            ConstantCallTargetPass, DemandedBitsPass, EqualityPropagationPass, IdleLoopPass,
+            JumpThreadingPass, OpaquePredicatePass, SwitchBoundsPass, UnreadPassthroughPass,
+            ValueRangePropagationPass,
+        },
+        scheduling::{FunctionPass, FunctionPipeline, PassEnv},
         testing::{self, MACHINE, MockTarget},
     };
 
@@ -197,6 +205,51 @@ mod tests {
             Some("unobfuscate"),
             "it runs before the work it makes unnecessary"
         );
+    }
+
+    /// **A pass that reports no change writes nothing.** Over every fixture,
+    /// run to its fixpoint and then again, each pass of the normalization and
+    /// each other pass a host's normalization runs, that says it changed
+    /// nothing, leaves the function in the state it found it: a
+    /// write that changes nothing still renews a stamp, so the analyses the
+    /// pipeline keeps of the function are computed again, and copies a block
+    /// a snapshot shares.
+    #[test]
+    fn a_pass_reporting_no_change_writes_nothing() {
+        for (label, mut ssa) in [
+            ("diamond", testing::diamond_phi_fixture()),
+            ("loop", testing::loop_counter_fixture()),
+            ("try/catch", testing::try_catch_fixture()),
+            ("scalar", testing::scalar_rewrite_fixture()),
+        ] {
+            let env =
+                PassEnv::<MockTarget>::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+            let others: Vec<Box<dyn FunctionPass<MockTarget>>> = vec![
+                Box::new(OpaquePredicatePass::<MockTarget>::new()),
+                Box::new(ValueRangePropagationPass::new()),
+                Box::new(JumpThreadingPass::new()),
+                Box::new(SwitchBoundsPass::new()),
+                Box::new(IdleLoopPass::new()),
+                Box::new(DemandedBitsPass::new()),
+                Box::new(EqualityPropagationPass::new()),
+                Box::new(ConstantCallTargetPass::new()),
+                Box::new(UnreadPassthroughPass::new()),
+            ];
+            for _ in 0..3 {
+                let groups = normalization_spec::<MockTarget>().groups;
+                for pass in groups.iter().flat_map(|group| &group.passes).chain(&others) {
+                    {
+                        let before = ssa.state();
+                        let changed = pass.run(&mut ssa, &env);
+                        assert!(
+                            !matches!(changed, Ok(false)) || ssa.state() == before,
+                            "{label}: {} reported no change and wrote",
+                            pass.name()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
