@@ -18,7 +18,7 @@ optimization passes, and scheduler integration.
 - `ir` - SSA IR core: blocks, instructions, phi nodes, variables,
   ops, values, exception handlers, functions.
 - `analysis` - SSA-level analyses: CFG, constants, evaluator, liveness,
-  memory SSA, points-to and address analysis, patterns, phi placement,
+  memory SSA, points-to and address analysis, phi placement,
   resolver, verifier, symbolic execution, and dataflow.
 - `passes` - reusable optimization and deobfuscation pass bodies.
 - `interproc` - call graph plus an SCC-ordered summary solver for
@@ -93,6 +93,8 @@ assert!(index.full_definition(analyssa::ir::SsaVarId::from_index(0)).is_some());
 
 `MockTarget` (`analyssa::testing::MockTarget`) is the minimal `Target`
 implementation for tests and examples that do not need host-specific metadata.
+The `testing` module is built for tests only: enable the `testing` feature in
+the `[dev-dependencies]` that read it.
 
 ## Development
 
