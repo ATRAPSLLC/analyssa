@@ -2,14 +2,19 @@
 //!
 //! These helpers intentionally use [`crate::MockTarget`] so examples and tests
 //! can exercise analyssa APIs without depending on a concrete instruction-set host.
+//!
+//! The module is built for tests only (the `testing` feature): a fixture that
+//! cannot be built fails its test at the caller's line, with what went wrong.
+
+#![allow(clippy::panic)] // a fixture that cannot be built fails its test
 
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    fmt, process,
+    fmt,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
-use log::error;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +23,7 @@ use crate::{
     analysis::{Machine, SsaVerifier, VerifyLevel, image::ImageRead},
     error::Result,
     facts::{Derivation, FunctionFacts, InstructionFacts, Join, Substitution, VariableFacts},
+    interrupt::Interrupt,
     ir::{
         FlagCondition, FlagsMask,
         block::SsaBlock,
@@ -42,30 +48,74 @@ use crate::{
     world::World,
 };
 
+mod differential;
+mod programs;
+mod rewrites;
+
+pub use differential::{
+    Baseline, CallSeen, Datum, Differential, Inputs, Memory, Mismatch, Observation, Outcome,
+    Verdict,
+};
+pub use programs::Program;
+pub use rewrites::Rewrite;
+
+/// An interrupt that trips on its `at`th ask, counting from one, and stays
+/// tripped; it counts every ask ([`Self::asks`]), so a test can say how soon
+/// a loop asked and that it asked no more once told to stop.
+#[derive(Debug)]
+pub struct TripsAt {
+    /// The ask it trips on: `1` is tripped from the start, `usize::MAX` in
+    /// effect never.
+    at: usize,
+    /// Asks so far.
+    asks: AtomicUsize,
+}
+
+impl TripsAt {
+    /// An interrupt that trips on its `at`th ask.
+    #[must_use]
+    pub const fn new(at: usize) -> Self {
+        Self {
+            at,
+            asks: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many times it has been asked.
+    #[must_use]
+    pub fn asks(&self) -> usize {
+        self.asks.load(Ordering::Relaxed)
+    }
+}
+
+impl Interrupt for TripsAt {
+    fn interrupted(&self) -> bool {
+        self.asks.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= self.at
+    }
+}
+
 /// A 64-bit machine stating no byte order and no float rule: what an analysis
 /// whose test reads neither computes on.
 pub const MACHINE: Machine = Machine::new(PointerSize::Bit64, None, FloatRules::NONE)
     .with_division_rules(DivisionRules::CHECKED);
 
-/// Unwraps a fixture-construction [`Result`], aborting the process on error.
+/// Unwraps a fixture-construction [`Result`]; an error fails the test at the
+/// caller's line, with the error.
+#[track_caller]
 fn fixture_result<T>(result: Result<T>) -> T {
     match result {
         Ok(value) => value,
-        Err(error) => {
-            error!("mock fixture construction failed: {error}");
-            process::abort();
-        }
+        Err(error) => panic!("mock fixture construction failed: {error}"),
     }
 }
 
-/// Unwraps a fixture [`Option`], aborting the process with `message` on `None`.
+/// Unwraps a fixture [`Option`]; `None` fails the test at the caller's line,
+/// with `message`.
+#[track_caller]
 fn fixture_option<T>(value: Option<T>, message: &str) -> T {
     match value {
         Some(value) => value,
-        None => {
-            error!("{message}");
-            process::abort();
-        }
+        None => panic!("{message}"),
     }
 }
 
@@ -255,11 +305,12 @@ impl Target for FactfulTarget {
         MockTarget::pointer_type(bytes)
     }
 
-    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) {
+    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) -> bool {
         facts.image_reads.push((read.address, read.len));
         if read.entered {
             facts.entered_reads.push(read.address);
         }
+        true
     }
 
     fn ptr_bytes(&self) -> u32 {
@@ -302,6 +353,10 @@ impl Target for FactfulTarget {
 
     fn is_unknown(t: &Self::Type) -> bool {
         MockTarget::is_unknown(t)
+    }
+
+    fn admits_copy(from: &Self::Type, to: &Self::Type) -> bool {
+        MockTarget::admits_copy(from, to)
     }
 
     fn bit_width(t: &Self::Type) -> Option<u32> {
@@ -418,6 +473,9 @@ pub enum MockType {
     Ref,
     /// Native-pointer test type.
     Ptr,
+    /// 32-bit pointer test type, narrower than the native pointer: what an
+    /// address-size override addresses through.
+    Ptr32,
     /// 128-bit vector of four 32-bit integer lanes.
     V4I32,
     /// 128-bit vector of two 64-bit floating-point lanes.
@@ -477,6 +535,7 @@ impl fmt::Display for MockType {
             Self::F80 => write!(f, "f80"),
             Self::Ref => write!(f, "ref"),
             Self::Ptr => write!(f, "ptr"),
+            Self::Ptr32 => write!(f, "ptr32"),
             Self::V4I32 => write!(f, "v4i32"),
             Self::V16I4 => write!(f, "v16i4"),
             Self::V4I16 => write!(f, "v4i16"),
@@ -528,7 +587,11 @@ impl Target for MockTarget {
     }
 
     fn pointer_type(bytes: u32) -> Option<Self::Type> {
-        (bytes == 8).then_some(MockType::Ptr)
+        match bytes {
+            8 => Some(MockType::Ptr),
+            4 => Some(MockType::Ptr32),
+            _ => None,
+        }
     }
 
     fn ptr_bytes(&self) -> u32 {
@@ -592,7 +655,7 @@ impl Target for MockTarget {
     }
 
     fn is_pointer(t: &Self::Type) -> bool {
-        matches!(t, MockType::Ptr)
+        matches!(t, MockType::Ptr | MockType::Ptr32)
     }
 
     fn is_reference(t: &Self::Type) -> bool {
@@ -603,12 +666,16 @@ impl Target for MockTarget {
         matches!(t, MockType::Unknown)
     }
 
+    fn admits_copy(from: &Self::Type, to: &Self::Type) -> bool {
+        Self::copy_keeps_bits(from, to)
+    }
+
     fn bit_width(t: &Self::Type) -> Option<u32> {
         match t {
             MockType::I1 | MockType::Bool => Some(1),
             MockType::I8 | MockType::U8 => Some(8),
             MockType::I16 | MockType::U16 => Some(16),
-            MockType::I32 | MockType::U32 | MockType::V4I8 => Some(32),
+            MockType::I32 | MockType::U32 | MockType::V4I8 | MockType::Ptr32 => Some(32),
             MockType::I64
             | MockType::U64
             | MockType::F64

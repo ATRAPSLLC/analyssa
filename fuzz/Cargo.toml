@@ -31,3 +31,10 @@ path = "fuzz_targets/pipeline.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "differential"
+path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false
