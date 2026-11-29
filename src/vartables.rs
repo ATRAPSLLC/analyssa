@@ -169,25 +169,6 @@ impl<S> VarBuckets<S> {
         }
     }
 
-    /// Returns the occurrences of `var`.
-    #[must_use]
-    pub fn get(&self, var: SsaVarId) -> &[S] {
-        if var.is_placeholder() {
-            return &[];
-        }
-        let index = var.index();
-        if index >= self.starts.len().saturating_sub(1) {
-            return self.beyond.get(&index).map_or(&[], Vec::as_slice);
-        }
-        match (
-            self.starts.get(index),
-            self.starts.get(index.saturating_add(1)),
-        ) {
-            (Some(&from), Some(&to)) => self.sites.get(from..to).unwrap_or_default(),
-            _ => &[],
-        }
-    }
-
     /// Returns the occurrences of `var`, mutable.
     pub fn get_mut(&mut self, var: SsaVarId) -> &mut [S] {
         if var.is_placeholder() {
@@ -279,16 +260,16 @@ mod tests {
                 emit(var, site);
             }
         });
-        assert_eq!(buckets.get(a), [3]);
-        assert_eq!(buckets.get(SsaVarId::from_index(1)), [] as [u32; 0]);
-        assert_eq!(buckets.get(b), [1, 5]);
-        assert_eq!(buckets.get(far), [2, 6]);
-        assert_eq!(buckets.get(SsaVarId::PLACEHOLDER), [] as [u32; 0]);
+        assert_eq!(buckets.get_mut(a), [3]);
+        assert_eq!(buckets.get_mut(SsaVarId::from_index(1)), [] as [u32; 0]);
+        assert_eq!(buckets.get_mut(b), [1, 5]);
+        assert_eq!(buckets.get_mut(far), [2, 6]);
+        assert_eq!(buckets.get_mut(SsaVarId::PLACEHOLDER), [] as [u32; 0]);
         assert_eq!(buckets.sites.len(), 3, "only the dense ids take the sort");
         assert_eq!(buckets.beyond.len(), 1);
 
         buckets.get_mut(b).reverse();
-        assert_eq!(buckets.get(b), [5, 1]);
+        assert_eq!(buckets.get_mut(b), [5, 1]);
         assert!(buckets.get_mut(SsaVarId::PLACEHOLDER).is_empty());
     }
 
@@ -300,7 +281,7 @@ mod tests {
     fn a_mismatched_second_run_does_not_spill_into_the_next_bucket() {
         let (a, b) = (SsaVarId::from_index(0), SsaVarId::from_index(1));
         let runs = Cell::new(0u32);
-        let mismatched = VarBuckets::build(2, 0u32, |emit| {
+        let mut mismatched = VarBuckets::build(2, 0u32, |emit| {
             let second = runs.get() == 1;
             runs.set(runs.get().saturating_add(1));
             emit(b, 20);
@@ -309,15 +290,15 @@ mod tests {
                 emit(a, 11);
             }
         });
-        assert_eq!(mismatched.get(a), [10]);
-        assert_eq!(mismatched.get(b), [20]);
+        assert_eq!(mismatched.get_mut(a), [10]);
+        assert_eq!(mismatched.get_mut(b), [20]);
 
-        let matched = VarBuckets::build(2, 0u32, |emit| {
+        let mut matched = VarBuckets::build(2, 0u32, |emit| {
             emit(b, 20);
             emit(a, 10);
             emit(a, 11);
         });
-        assert_eq!(matched.get(a), [10, 11]);
-        assert_eq!(matched.get(b), [20]);
+        assert_eq!(matched.get_mut(a), [10, 11]);
+        assert_eq!(matched.get_mut(b), [20]);
     }
 }

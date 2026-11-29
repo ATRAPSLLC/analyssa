@@ -4,7 +4,8 @@
 //! whole-program flow, or the normalization of one large function, runs for
 //! seconds inside a single call, with no suspension point a caller's timeout
 //! could ever land on. The probe here is what the work itself consults, at
-//! phase, pass and item boundaries, so a host can bound it
+//! phase, pass and item boundaries, between the rounds of a fixpoint and
+//! every [`Probe::STEPS`] steps of a long loop, so a host can bound it
 //! ([`AnalysisContext::with_interrupt`](crate::analysis::AnalysisContext::with_interrupt)).
 //!
 //! **A tripped interrupt aborts; it never truncates.** Discovery is bounded by
@@ -15,7 +16,7 @@
 //! of work, and whatever a phase left half done is discarded with it.
 
 use std::{
-    error, fmt,
+    error, fmt, ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -56,6 +57,77 @@ impl Interrupt for NeverInterrupted {
         false
     }
 }
+
+/// An interrupt as an analysis holds it: the host's ([`Self::of`]), or none
+/// ([`Self::none`], the default), which never trips.
+///
+/// `Copy`, so every part of an analysis - a context, the options of a
+/// recovery, the rounds of a fixpoint - holds the one probe alike, and itself
+/// an [`Interrupt`], so it goes wherever one is asked. Two compare equal when
+/// they hold the same interrupt, or none.
+#[derive(Clone, Copy, Default)]
+pub struct Probe<'a>(Option<&'a dyn Interrupt>);
+
+impl<'a> Probe<'a> {
+    /// How many steps of a loop go between two asks
+    /// ([`Self::interrupted_at`]): an atomic load each, small beside the
+    /// work between, and soon enough that a tripped interrupt stops a loop
+    /// well within a millisecond's work.
+    pub const STEPS: usize = 1 << 10;
+
+    /// Asks `interrupt`.
+    #[must_use]
+    pub const fn of(interrupt: &'a dyn Interrupt) -> Self {
+        Self(Some(interrupt))
+    }
+
+    /// Asks nothing: never interrupted.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(None)
+    }
+
+    /// The interrupt asked: [`NeverInterrupted`] where there is none.
+    #[must_use]
+    pub fn interrupt(&self) -> &'a dyn Interrupt {
+        self.0.unwrap_or(&NeverInterrupted)
+    }
+
+    /// Whether the interrupt has tripped, asked at a loop's `steps`th step
+    /// where that is a multiple of [`Self::STEPS`]; `false` between.
+    #[must_use]
+    pub fn interrupted_at(&self, steps: usize) -> bool {
+        steps.is_multiple_of(Self::STEPS) && self.interrupted()
+    }
+}
+
+impl Interrupt for Probe<'_> {
+    fn interrupted(&self) -> bool {
+        self.0.is_some_and(Interrupt::interrupted)
+    }
+}
+
+impl fmt::Debug for Probe<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Probe(Some(..))"
+        } else {
+            "Probe(None)"
+        })
+    }
+}
+
+impl PartialEq for Probe<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0, other.0) {
+            (Some(left), Some(right)) => ptr::addr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Probe<'_> {}
 
 /// A run that stopped because its [`Interrupt`] tripped.
 ///
@@ -128,41 +200,19 @@ impl<'a> Latch<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
     use super::*;
-
-    /// An interrupt that trips on its `after`th poll and stays tripped.
-    struct After {
-        /// The poll it trips on, counting from one.
-        after: usize,
-        /// Polls so far.
-        polls: AtomicUsize,
-    }
-
-    impl Interrupt for After {
-        fn interrupted(&self) -> bool {
-            self.polls.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= self.after
-        }
-    }
+    use crate::testing::TripsAt;
 
     /// **A latch that trips stays tripped**: the item that sees the probe trip
     /// and every item after it stop, without asking the probe again, and the
     /// loop ends interrupted; a latch that never tripped ends clean.
     #[test]
     fn a_latch_that_trips_stays_tripped() {
-        let probe = After {
-            after: 3,
-            polls: AtomicUsize::new(0),
-        };
+        let probe = TripsAt::new(3);
         let latch = Latch::new(&probe);
         let stopped: Vec<bool> = (0..6).map(|_| latch.stopped()).collect();
         assert_eq!(stopped, [false, false, true, true, true, true]);
-        assert_eq!(
-            probe.polls.load(Ordering::Relaxed),
-            3,
-            "asked until it tripped"
-        );
+        assert_eq!(probe.asks(), 3, "asked until it tripped");
         assert_eq!(latch.finish(), Err(Interrupted));
         let clean = Latch::new(&NeverInterrupted);
         assert!(!clean.stopped());

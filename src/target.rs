@@ -1121,8 +1121,16 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     ///
     /// * `facts` - The folding function's facts.
     /// * `read` - What was read, and where.
-    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) {
+    ///
+    /// # Returns
+    ///
+    /// Whether the facts keep anything they did not: a write that changes
+    /// nothing is no change of the function ([`SsaFunction::update_facts`]).
+    ///
+    /// [`SsaFunction::update_facts`]: crate::ir::SsaFunction::update_facts
+    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) -> bool {
         let _ = (facts, read);
+        false
     }
 
     /// Keeps that the function reads `len` bytes at `address`, in the host's
@@ -1138,8 +1146,14 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// * `facts` - The reading function's facts.
     /// * `address` - Where the read starts, in the host's symbol space.
     /// * `len` - How many bytes it reads.
-    fn record_mapped_read(facts: &mut Self::FunctionFacts, address: u64, len: u64) {
+    ///
+    /// # Returns
+    ///
+    /// Whether the facts keep anything they did not: a read they already
+    /// keep changes nothing.
+    fn record_mapped_read(facts: &mut Self::FunctionFacts, address: u64, len: u64) -> bool {
         let _ = (facts, address, len);
+        false
     }
 
     /// Whether `facts` hold that `len` bytes at `address` are storage the
@@ -1235,31 +1249,53 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// `true` if `t` is the unknown / not-yet-inferred type.
     fn is_unknown(t: &Self::Type) -> bool;
 
+    /// Whether this target's code states a value of type `from` copied into
+    /// one of type `to` as an [`SsaOp::Copy`](crate::ir::ops::SsaOp::Copy):
+    /// the verifier reports a copy it refuses
+    /// ([`crate::analysis::VerifierError::InvalidConversion`]).
+    ///
+    /// Every copy by default. CIL stores an evaluation-stack `int32` into a
+    /// `bool` or `char` local, and an `object` into a local of a class, as a
+    /// copy, which the store converts (ECMA-335 III.1.6). A target whose
+    /// copies keep a value's bits as they are answers
+    /// [`Self::copy_keeps_bits`].
+    fn admits_copy(_from: &Self::Type, _to: &Self::Type) -> bool {
+        true
+    }
+
+    /// Whether a copy of `from` into `to` keeps the value's bits as they are:
+    /// the two are one width and one vector shape, as far as either is known,
+    /// or either type is not inferred yet. A relabel of the same bits - an
+    /// integer's sign, an integer as a pointer of its width - keeps them; a
+    /// copy into another width, or another arrangement of lanes, does not.
+    fn copy_keeps_bits(from: &Self::Type, to: &Self::Type) -> bool {
+        if Self::is_unknown(from) || Self::is_unknown(to) {
+            return true;
+        }
+        let widths_differ = matches!(
+            (Self::bit_width(from), Self::bit_width(to)),
+            (Some(from), Some(to)) if from != to
+        );
+        !widths_differ
+            && Self::vector_shape(from) == Self::vector_shape(to)
+            && Self::scalable_vector_shape(from) == Self::scalable_vector_shape(to)
+    }
+
     /// Bit-width for primitive types where it is statically known. `None` for
     /// pointer-sized integers, references, and aggregates.
-    fn bit_width(t: &Self::Type) -> Option<u32>;
-
-    /// The width the verifier compares a value of type `t` at as an operand of
-    /// a scalar arithmetic, logical, shift, comparison or select operation,
-    /// where it requires the operands of one operation to agree
-    /// ([`crate::analysis::VerifierError::InvalidOperandWidths`]). `None` where
-    /// the width is not fixed - a pointer-sized integer, a float whose
-    /// evaluation width is the runtime's, a truth value - and such an operand is
-    /// not compared.
     ///
-    /// The default is the type's own width ([`Self::bit_width`]), and a target
-    /// should answer no other: every analysis reads an operand at its type's
-    /// own width, and a conversion reads its operand at that width and extends
-    /// it by the conversion's signedness. A host whose operations widen what
-    /// they read - CIL's evaluation stack holds every integer up to 32 bits as
-    /// an `int32` (ECMA-335 III.1.1) - states each widening as an
-    /// [`SsaOp::IntConv`](crate::ir::ops::SsaOp::IntConv) of the narrow value.
-    /// A wider answer here only makes the verifier accept operands of mixed
-    /// widths, which the analyses then read at their own widths, not as the
-    /// host computes them.
-    fn operand_width(t: &Self::Type) -> Option<u32> {
-        Self::bit_width(t)
-    }
+    /// It is also the width an operation computes a value of type `t` at:
+    /// every analysis reads an operand at its type's own width, and a
+    /// conversion reads its operand at that width and extends it by the
+    /// conversion's signedness. The verifier holds the operands of a scalar
+    /// arithmetic, logical, shift, comparison or select operation to one width
+    /// ([`crate::analysis::VerifierError::InvalidOperandWidths`]); an operand
+    /// whose width is `None` is not compared. A host whose operations widen
+    /// what they read - CIL's evaluation stack holds every integer up to 32
+    /// bits as an `int32` (ECMA-335 III.1.1) - states each widening as an
+    /// [`SsaOp::IntConv`](crate::ir::ops::SsaOp::IntConv) of the narrow value,
+    /// so that every operation reads operands of the width it computes at.
+    fn bit_width(t: &Self::Type) -> Option<u32>;
 
     /// The integer type `bits` wide with signedness `signed`, when the target
     /// has one to name.

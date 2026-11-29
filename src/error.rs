@@ -16,6 +16,8 @@ use std::result;
 
 use thiserror::Error;
 
+use crate::interrupt::Interrupted;
+
 /// Primary error type for analyssa operations.
 ///
 /// Wraps a free-form message string describing the failure. This single
@@ -50,6 +52,15 @@ impl Error {
     /// A new `Error` instance wrapping the message.
     pub fn new<S: Into<String>>(msg: S) -> Self {
         Self(msg.into())
+    }
+}
+
+/// A run its interrupt stopped fails with the interruption's message
+/// ([`Interrupted`]): the whole unit of work fails, and nothing it left half
+/// done is kept.
+impl From<Interrupted> for Error {
+    fn from(interrupted: Interrupted) -> Self {
+        Self(interrupted.to_string())
     }
 }
 
