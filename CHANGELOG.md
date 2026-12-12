@@ -5,7 +5,7 @@ All notable changes to this crate are documented here. The format follows
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
-## [0.8.0] - Unreleased
+## [0.8.0] - 2026-12-12
 
 Every bounded analysis states its bound and answers the host's interrupt, every
 edit is applied whole or undone, and static execution follows much more of what
