@@ -9,13 +9,14 @@
 //!   alternatives, which the explorer joins. The lineage is a hash chain; two
 //!   alternatives whose lineages collide are explored apart without joining,
 //!   which costs work and never soundness.
-//! - **The loops the path is in**, each visit with the bytes written during it
-//!   and whether it stayed *clean*: entered once, left once, with no undecided
-//!   branch, no join and no call inside. A clean visit is one whole run of the
-//!   loop the program alone decided.
+//! - **The loops the path is in**, each visit with the bytes written during it,
+//!   how many rounds it has made, and whether it stayed *clean*: entered once,
+//!   left once, with no undecided branch, no join and no call inside. A clean
+//!   visit is one whole run of the loop the program alone decided.
 
 use std::{
     cell::RefCell,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
     mem,
@@ -31,8 +32,10 @@ use crate::{
         facts::CodeTransfer,
         findings::{Decision, Decisions},
         memory::Memory,
+        retention::Tally,
         uses::{UseTrace, Uses},
         value::{Address, Root, Value},
+        writeguard::InForce,
     },
     ir::{
         float::{FloatBits, FloatFormat},
@@ -63,11 +66,18 @@ impl Lineage {
         Self::chain(&(self.0, 2u8, site, alternative))
     }
 
-    /// The lineage of the state joined at `block`, arrived at from
-    /// `previous`, for the `generation`th time.
+    /// Extends the lineage with one way of the permissions in force over
+    /// what the access at `site` reaches.
     #[must_use]
-    pub fn merged(block: usize, previous: Option<usize>, generation: u32) -> Self {
-        Self::chain(&(1u8, block, previous, generation))
+    pub fn split(self, site: (usize, usize), in_force: InForce) -> Self {
+        Self::chain(&(self.0, 3u8, site, in_force))
+    }
+
+    /// The lineage of the state this one's record joined at `block`, for
+    /// the `generation`th time.
+    #[must_use]
+    pub fn merged(self, block: usize, generation: u32) -> Self {
+        Self::chain(&(self.0, 1u8, block, generation))
     }
 
     /// Hashes `link` into a lineage.
@@ -295,6 +305,13 @@ pub struct LoopVisit {
     written: Written,
     /// Whether the visit is still one run the program alone decided.
     pub clean: bool,
+    /// How many times the path has come back round to the header since the
+    /// visit began.
+    rounds: u32,
+    /// Whether the path has taken an undecided branch that may decide
+    /// whether the loop makes another round, a modelled call's alternative
+    /// or a raise since it last stood at the header ([`Trace::pass`]).
+    forked: bool,
 }
 
 impl LoopVisit {
@@ -387,10 +404,38 @@ pub struct Trace {
 }
 
 /// The recorded code transfers a path took last: one, or after a join each
-/// joined path's. They describe how the path got somewhere, not where it is:
-/// two paths compare equal whatever transfers they carry.
-#[derive(Debug, Clone, Default)]
-struct LastTransfers(BTreeSet<CodeTransfer>);
+/// joined path's, and whether a path joined in had taken none yet. They
+/// describe how the path got somewhere, not where it is: two paths compare
+/// equal whatever transfers they carry.
+#[derive(Debug, Clone)]
+struct LastTransfers {
+    /// Whether a path this one stands for has recorded no transfer yet: the
+    /// next is its first.
+    first: bool,
+    /// The transfers the paths it stands for took last.
+    taken: BTreeSet<CodeTransfer>,
+}
+
+impl LastTransfers {
+    /// None taken: the next transfer is the path's first.
+    const FIRST: Self = Self {
+        first: true,
+        taken: BTreeSet::new(),
+    };
+
+    /// Those of this path or of `other`, which it joined.
+    fn union(&self, other: &Self) -> Self {
+        Self {
+            first: self.first || other.first,
+            taken: self.taken.union(&other.taken).copied().collect(),
+        }
+    }
+
+    /// Whether these hold all of `other`'s.
+    fn holds(&self, other: &Self) -> bool {
+        (self.first || !other.first) && other.taken.is_subset(&self.taken)
+    }
+}
 
 impl PartialEq for LastTransfers {
     fn eq(&self, _: &Self) -> bool {
@@ -401,10 +446,31 @@ impl PartialEq for LastTransfers {
 impl Eq for LastTransfers {}
 
 impl Trace {
-    /// Takes the recorded code transfer `transfer`, returning the ones the
-    /// path took immediately before it: none where it is the path's first.
-    pub fn take_transfer(&mut self, transfer: CodeTransfer) -> BTreeSet<CodeTransfer> {
-        mem::replace(&mut self.transfers.0, BTreeSet::from([transfer]))
+    /// Counts what this trace holds ([`Tally`]): the decisions behind it.
+    pub fn tally(&self, tally: &mut Tally) {
+        self.decisions.tally(tally);
+    }
+
+    /// Takes the recorded code transfer `transfer`, returning whether it is
+    /// the first of a path this one stands for, and the ones the paths it
+    /// stands for took immediately before it.
+    pub fn take_transfer(&mut self, transfer: CodeTransfer) -> (bool, BTreeSet<CodeTransfer>) {
+        let before = mem::replace(
+            &mut self.transfers,
+            LastTransfers {
+                first: false,
+                taken: BTreeSet::from([transfer]),
+            },
+        );
+        (before.first, before.taken)
+    }
+
+    /// Whether this trace already stands for the transfers `other` took
+    /// last: a path arriving with others than the record it meets has its
+    /// own to record at its next transfer, even where its state is covered.
+    #[must_use]
+    pub fn holds_transfers(&self, other: &Self) -> bool {
+        self.transfers.holds(&other.transfers)
     }
 
     /// The trace of the path entering the function.
@@ -414,7 +480,7 @@ impl Trace {
             loops: Vec::new(),
             uses: None,
             decisions: Decisions::new(),
-            transfers: LastTransfers(BTreeSet::new()),
+            transfers: LastTransfers::FIRST,
         }
     }
 
@@ -436,7 +502,8 @@ impl Trace {
 
     /// Takes `successor` at the undecided branch ending `block` of `body`:
     /// forks the lineage, records the decision and marks every open loop
-    /// visit unclean.
+    /// visit unclean. Which loops the branch may make another round of
+    /// ([`Self::undecided`]) the caller says.
     pub fn fork(&mut self, body: usize, block: usize, successor: usize) {
         self.taint();
         self.lineage = self.lineage.fork(block, successor);
@@ -451,6 +518,7 @@ impl Trace {
     /// marks every open loop visit unclean.
     pub fn fork_call(&mut self, body: usize, site: (usize, usize), alternative: usize) {
         self.taint();
+        self.diverge();
         self.lineage = self.lineage.call(site, alternative);
         self.decisions = self.decisions.then(Decision::Alternative {
             body,
@@ -459,17 +527,50 @@ impl Trace {
         });
     }
 
+    /// Takes the way `in_force` of the permissions paths that met hold over
+    /// what the access at `site` of `body` reaches, and marks every open
+    /// loop visit unclean.
+    pub fn split(&mut self, body: usize, site: (usize, usize), in_force: InForce) {
+        self.taint();
+        self.diverge();
+        self.lineage = self.lineage.split(site, in_force);
+        self.decisions = self.decisions.then(Decision::Protection {
+            body,
+            site,
+            in_force,
+        });
+    }
+
     /// Enters `handler` for a raise at `site` of `body`: forks the lineage,
     /// records the decision and marks every open loop visit unclean, since a
     /// raise leaves the loops it is in by no edge of theirs.
     pub fn raise(&mut self, body: usize, site: (usize, usize), handler: usize) {
         self.taint();
+        self.diverge();
         self.lineage = self.lineage.fork(site.0, handler);
         self.decisions = self.decisions.then(Decision::Raise {
             body,
             site,
             handler,
         });
+    }
+
+    /// Notes in every open loop visit that the path has taken an undecided
+    /// way since it last stood at the loop's header.
+    fn diverge(&mut self) {
+        self.undecided(|_, _| true);
+    }
+
+    /// Notes, in each open visit to the loop headed by a header in an
+    /// activation that `decides` says the undecided branch the path just
+    /// took may decide another round of, that the path has taken such a
+    /// branch since it last stood at the header.
+    pub fn undecided(&mut self, decides: impl Fn(usize, u32) -> bool) {
+        for visit in &mut self.loops {
+            if decides(visit.header, visit.activation) {
+                visit.forked = true;
+            }
+        }
     }
 
     /// Marks every open loop visit unclean, and lets go of what each wrote:
@@ -488,7 +589,82 @@ impl Trace {
             activation,
             written: Written::default(),
             clean: true,
+            rounds: 0,
+            forked: false,
         });
+    }
+
+    /// Notes that the path stands at `header` in `activation`, the header of
+    /// its innermost visit: from here on it has taken no undecided way since.
+    pub fn pass(&mut self, header: usize, activation: u32) {
+        if let Some(visit) = self
+            .loops
+            .last_mut()
+            .filter(|visit| visit.header == header && visit.activation == activation)
+        {
+            visit.forked = false;
+        }
+    }
+
+    /// Whether the path, come back round to `header` in `activation`, the
+    /// header of its innermost visit, has taken an undecided way since it
+    /// last stood there that may decide whether the loop makes another
+    /// round: it is then one of the rounds the loop may make, as no decided
+    /// round is. `false` where `header` is no header of its innermost visit.
+    #[must_use]
+    pub fn forked_at(&self, header: usize, activation: u32) -> bool {
+        self.loops.last().is_some_and(|visit| {
+            visit.header == header && visit.activation == activation && visit.forked
+        })
+    }
+
+    /// Counts one more round of the innermost visit, where it is the visit to
+    /// `header` in `activation` that the path has just come back round to.
+    pub fn come_round(&mut self, header: usize, activation: u32) {
+        if let Some(visit) = self
+            .loops
+            .last_mut()
+            .filter(|visit| visit.header == header && visit.activation == activation)
+        {
+            visit.rounds = visit.rounds.saturating_add(1);
+        }
+    }
+
+    /// The headers of the loops the path is in within `activation`,
+    /// outermost first.
+    pub fn headers_in(&self, activation: u32) -> impl Iterator<Item = usize> + '_ {
+        self.loops
+            .iter()
+            .filter(move |visit| visit.activation == activation)
+            .map(|visit| visit.header)
+    }
+
+    /// The loops the path is in within `activation`, outermost first: each
+    /// one's header, and how many times the path has come back round to it.
+    #[cfg(test)]
+    pub fn rounds_in(&self, activation: u32) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.loops
+            .iter()
+            .filter(move |visit| visit.activation == activation)
+            .map(|visit| (visit.header, visit.rounds))
+    }
+
+    /// How this path's rounds compare with `other`'s in the loops both are
+    /// in ([`Self::join`] keeps those): at the outermost such loop at which
+    /// their rounds differ, `Less` where this path stands behind (it holds
+    /// what the loop moves as of a round the other has left) and `Greater`
+    /// where it stands ahead; `Equal` where they agree in every one.
+    #[must_use]
+    pub fn rounds_against(&self, other: &Self) -> Ordering {
+        self.loops
+            .iter()
+            .zip(&other.loops)
+            .take_while(|(mine, theirs)| {
+                mine.header == theirs.header && mine.activation == theirs.activation
+            })
+            .map(|(mine, theirs)| mine.rounds.cmp(&theirs.rounds))
+            .find(|order| order.is_ne())
+            .unwrap_or(Ordering::Equal)
     }
 
     /// Ends the innermost visit if it leaves, without allocating a drain buffer.
@@ -546,23 +722,17 @@ impl Trace {
         }
     }
 
-    /// The trace of the state joined at `block` from `previous`: a new
+    /// The trace of the state joined at `block`: a new
     /// lineage, and the loops both paths are in, none of them clean and so
-    /// none holding what it wrote.
+    /// none holding what it wrote, each at the later round of the two, and
+    /// forked since where either was.
     ///
     /// # Arguments
     ///
     /// * `other` - The trace of the other path.
     /// * `block` - Where the paths meet.
-    /// * `previous` - The block both arrived from.
     /// * `generation` - How many joins have been made there before.
-    pub fn join(
-        &self,
-        other: &Self,
-        block: usize,
-        previous: Option<usize>,
-        generation: u32,
-    ) -> Self {
+    pub fn join(&self, other: &Self, block: usize, generation: u32) -> Self {
         let mut loops = Vec::new();
         for (mine, theirs) in self.loops.iter().zip(&other.loops) {
             if mine.header != theirs.header || mine.activation != theirs.activation {
@@ -574,18 +744,14 @@ impl Trace {
                 activation: mine.activation,
                 written: Written::default(),
                 clean: false,
+                rounds: mine.rounds.max(theirs.rounds),
+                forked: mine.forked || theirs.forked,
             });
         }
         Self {
-            lineage: Lineage::merged(block, previous, generation),
+            lineage: self.lineage.merged(block, generation),
             decisions: self.decisions.joined(),
-            transfers: LastTransfers(
-                self.transfers
-                    .0
-                    .union(&other.transfers.0)
-                    .copied()
-                    .collect(),
-            ),
+            transfers: self.transfers.union(&other.transfers),
             loops,
             uses: match (&self.uses, &other.uses) {
                 (Some(left), Some(right)) => left.join(right),
@@ -603,6 +769,7 @@ impl Trace {
 mod tests {
 
     use super::*;
+    use crate::analysis::execution::InstructionPermissions;
 
     /// **A visit holds what it wrote as runs, shared with its copies, and
     /// only while it is clean.** A loop writing 4096 bytes one at a time, in
@@ -712,9 +879,33 @@ mod tests {
         assert_eq!(taken, Lineage::ENTRY.fork(3, 4));
         assert_ne!(taken, Lineage::ENTRY.fork(3, 5));
         assert_ne!(taken.fork(3, 4), taken);
-        assert_ne!(
-            Lineage::merged(3, Some(2), 0),
-            Lineage::merged(3, Some(2), 1)
+        assert_ne!(Lineage::ENTRY.merged(3, 0), Lineage::ENTRY.merged(3, 1));
+        assert_ne!(Lineage::ENTRY.merged(3, 0), taken.merged(3, 0));
+    }
+
+    /// **The ways a path splits into at an access are apart.** Each way of
+    /// the permissions in force is a lineage of its own, so arrivals never
+    /// take one way for another coming round again; the split spoils the
+    /// loop visits it is in, as a fork does, and each way's witness records
+    /// the way it took at the access.
+    #[test]
+    fn the_ways_a_path_splits_into_are_apart() {
+        let read = InForce::from(InstructionPermissions::readable(false, false));
+        let mut own = Trace::new();
+        own.enter_loop(1, 0);
+        let mut held = own.clone();
+        own.split(0, (3, 2), InForce::OWN);
+        held.split(0, (3, 2), read);
+        assert_ne!(own.lineage(), held.lineage());
+        assert_ne!(own.lineage(), Trace::new().lineage());
+        assert!(!own.loops().iter().any(|visit| visit.clean));
+        assert_eq!(
+            held.decisions().witness().decisions,
+            [Decision::Protection {
+                body: 0,
+                site: (3, 2),
+                in_force: read,
+            }]
         );
     }
 
@@ -757,7 +948,7 @@ mod tests {
         left.fork(0, 3, 4);
         let mut right = left.clone();
         right.enter_loop(2, 0);
-        let joined = left.join(&right, 5, Some(4), 0);
+        let joined = left.join(&right, 5, 0);
         assert_ne!(joined.lineage(), left.lineage());
         assert_eq!(joined.loops().len(), 1);
         assert!(!joined.loops().iter().any(|visit| visit.clean));
@@ -801,7 +992,7 @@ mod tests {
 
         assert_eq!(left, before);
         assert_eq!(right, other_before);
-        let joined = left.join(&right, 4, Some(3), 1);
+        let joined = left.join(&right, 4, 1);
         assert_eq!(joined.loops.len(), 2);
         for visit in joined.loops {
             assert!(!visit.clean);

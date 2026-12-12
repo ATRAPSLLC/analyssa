@@ -128,7 +128,8 @@ impl CallLimits {
                         .and_then(ConstValue::as_u64)
                         .and_then(|count| count.checked_mul(u64::from(element_bytes)))
                 }
-                PointeeExtent::Unbounded => None,
+                // A count memory holds is no argument's value.
+                PointeeExtent::ThroughArgument { .. } | PointeeExtent::Unbounded => None,
             };
             limit.include(bytes.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)));
         }

@@ -1,6 +1,9 @@
 //! Execution regressions for typed lane computations that execute no element.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{
     PointerSize,
@@ -8,8 +11,9 @@ use crate::{
         budget::{Budget, Exhaustion, WorkBudget},
         context::AnalysisContext,
         execution::{
-            Address, Completion, ExecutionHost, InstructionSourceId, InstructionSources,
-            MemoryRefusal, MemoryWriteGuard, Root, StaticExecution, Value, WritePath,
+            Address, CallResolver, CodeRelifter, Completion, InstructionSourceId,
+            InstructionSources, MemoryRefusal, MemoryWriteGuard, ProcessEnvironment, Root,
+            StaticExecution, Value, WritePath, WriteReach,
             frame::Frame,
             state::State,
             step::{Stepper, Stop},
@@ -43,7 +47,7 @@ impl MemoryWriteGuard for Guard {
     fn check_unresolved_write(
         &self,
         _: &mut WritePath<'_>,
-        _: Option<Address>,
+        _: WriteReach,
         _: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
         self.writes.fetch_add(1, Ordering::Relaxed);
@@ -69,7 +73,7 @@ impl ImageData for Guard {
         self.reads.fetch_add(1, Ordering::Relaxed);
         None
     }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
+    fn bytes(&self, _: u64, _: usize) -> Option<Cow<'_, [u8]>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         None
     }
@@ -78,7 +82,11 @@ impl ImageData for Guard {
     }
 }
 
-impl ExecutionHost<MockTarget> for Guard {
+impl CallResolver<MockTarget> for Guard {}
+
+impl ProcessEnvironment<MockTarget> for Guard {}
+
+impl CodeRelifter<MockTarget> for Guard {
     fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
         Some(self)
     }
@@ -628,7 +636,11 @@ fn guarded_zero_store_completes_through_the_public_executor() {
 
 #[derive(Debug)]
 struct Unstable;
-impl ExecutionHost<MockTarget> for Unstable {
+impl CallResolver<MockTarget> for Unstable {}
+
+impl ProcessEnvironment<MockTarget> for Unstable {}
+
+impl CodeRelifter<MockTarget> for Unstable {
     fn admit_code_source(
         &self,
         _: &SsaFunction<MockTarget>,

@@ -14,7 +14,7 @@ use crate::{
         budget::Exhaustion,
         context::AnalysisContext,
         execution::{
-            Address, InstructionPermissions, MemoryRefusal, Root,
+            Address, InForce, MemoryRefusal, Root,
             access::Access,
             memory::{Loaded, Memory, Transfer, WriteSite},
             state::State,
@@ -236,6 +236,7 @@ impl<'a> CodeMemory<'a> {
 
     /// Reads reaching instruction bytes under the declared initial-source contract.
     fn instruction_run(self, address: Address, limit: usize) -> Vec<u8> {
+        self.memory.note_read(address, limit);
         let mut bytes = self.access.known_run(self.memory, address, limit);
         let Some(image) = self.initial_instructions else {
             return bytes;
@@ -290,22 +291,31 @@ impl<'a> CodeMemory<'a> {
         self.memory.instruction_sources().fetch_synchronized()
     }
 
-    /// Returns the permissions the path's protection changes installed in
-    /// force at `base`, if any.
+    /// The bytes the live allocation `root` is known to hold on every path:
+    /// the extent code an allocation holds may be fetched from, whatever more
+    /// an allocator may have granted.
     #[must_use]
-    pub fn instruction_permissions(self, base: Address) -> Option<InstructionPermissions> {
+    pub fn allocation_size(self, root: Root) -> Option<u64> {
+        self.memory.object(root).map(|(size, _)| size)
+    }
+
+    /// Returns what may be in force at `base`: the storage's own
+    /// permissions, or those the path's protection changes installed, on
+    /// each path that met ([`InForce`]).
+    #[must_use]
+    pub fn instruction_permissions(self, base: Address) -> InForce {
         self.memory.instruction_sources().permissions(base)
     }
 
-    /// The `len` bytes from `address`, cut where the permissions the path's
-    /// protection changes installed change: each piece's start, length and
-    /// what was installed over it, `None` where the storage's own hold.
+    /// The `len` bytes from `address`, cut where what may be in force
+    /// changes: each piece's start, length and what may be in force over it
+    /// ([`InForce`]).
     #[must_use]
     pub fn instruction_permissions_over(
         self,
         address: Address,
         len: u64,
-    ) -> Vec<(Address, u64, Option<InstructionPermissions>)> {
+    ) -> Vec<(Address, u64, InForce)> {
         self.memory
             .instruction_sources()
             .permissions_over(address, len)
@@ -542,7 +552,10 @@ impl<'a> CodeMemory<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::MACHINE;
+    use crate::{
+        analysis::execution::{memory::Launched, span::Span},
+        testing::{BytesImage, MACHINE},
+    };
 
     #[test]
     fn pointer_cells_keep_unknown_write_and_join_origins() {
@@ -578,7 +591,7 @@ mod tests {
             CodeMemory::new(&memory, &context).unchanged_image_binding(slot),
             Ok(false)
         );
-        let joined = untouched.join(&memory, None);
+        let joined = untouched.join(&memory, None, Span::join);
         assert_eq!(
             CodeMemory::new(&joined, &context).unchanged_image_binding(slot),
             Ok(false)
@@ -712,30 +725,37 @@ mod tests {
             Err(MemoryRefusal::AddressRange)
         );
     }
-    struct MutableInstructions;
 
-    impl ImageData for MutableInstructions {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-        fn region(&self, at: u64) -> Option<crate::analysis::image::ImageRegion> {
-            (0x1000..0x1008)
-                .contains(&at)
-                .then_some(crate::analysis::image::ImageRegion {
-                    start: 0x1000,
-                    end: 0x1008,
-                    mutability: crate::analysis::image::Mutability::Writable,
-                })
-        }
-        fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
-            let offset = usize::try_from(at.checked_sub(0x1000)?).ok()?;
-            [0xb8, 42, 0, 0, 0, 0xc3, 0x90, 0x90].get(offset..offset.checked_add(len)?)
-        }
+    fn mutable_instructions() -> BytesImage {
+        BytesImage::new().with_span(
+            0x1000,
+            [0xb8, 42, 0, 0, 0, 0xc3, 0x90, 0x90],
+            crate::analysis::image::Mutability::Writable,
+        )
+    }
+
+    /// **Fetching code reads it.** A process that runs bytes of its launch
+    /// as code (code placed in its arguments or environment) depends on that
+    /// launch: the fetch notes a read of it, as a load would.
+    #[test]
+    fn a_fetch_from_the_launch_reads_it() {
+        let context = AnalysisContext::new(MACHINE);
+        let at = Address::new(Root::Stack, 0, MACHINE.ptr_size);
+        let launch = Launched::new(Root::Stack, 0..8);
+        let mut memory = Memory::default();
+        memory.store_bytes(at, &[0x90, 0xc3]);
+        memory.set_launch(launch.clone());
+        assert!(!launch.was_read());
+        assert_eq!(
+            CodeMemory::new(&memory, &context).read(at, 2),
+            Ok(Some(vec![0x90, 0xc3]))
+        );
+        assert!(launch.was_read());
     }
 
     #[test]
     fn initial_instruction_bytes_follow_origins_and_never_supply_ordinary_data() {
-        let image = MutableInstructions;
+        let image = mutable_instructions();
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         let at = Address::new(Root::Symbol, 0x1000, MACHINE.ptr_size);
         let mut memory = Memory::default();

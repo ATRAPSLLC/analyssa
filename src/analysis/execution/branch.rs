@@ -7,12 +7,17 @@
 //! about the value, while carry and overflow are facts about how it was
 //! computed, whose sense differs between architectures.
 
+use std::fmt;
+
 use crate::{
     analysis::{
         consts::{Machine, OperandLayout},
         execution::{
+            alignment::CongruenceLookup,
+            memory::Memory,
+            span::Span,
             types::TypeLayouts,
-            value::{Root, Value},
+            value::{Address, Root, Value},
         },
     },
     ir::{
@@ -20,7 +25,7 @@ use crate::{
         float::FloatRules,
         function::SsaFunction,
         integer::IntegerBits,
-        ops::{CmpKind, FlagCondition, SsaOp},
+        ops::{CmpKind, FlagCondition, SsaOp, SwitchCases},
         value::ConstValue,
         variable::SsaVarId,
     },
@@ -45,7 +50,6 @@ pub enum Decision {
 }
 
 /// Decides the transfers of one function.
-#[derive(Debug)]
 pub struct Branches<'a, T: Target> {
     /// The function, for the instruction a flags value was set by.
     ssa: &'a SsaFunction<T>,
@@ -55,6 +59,27 @@ pub struct Branches<'a, T: Target> {
     float: FloatRules,
     /// Numeric layouts shared by all paths of the body.
     layouts: Option<&'a TypeLayouts<'a, T>>,
+    /// The path's memory, which says what addresses are never null
+    /// ([`Memory::never_null`]).
+    memory: Option<&'a Memory>,
+    /// The path's spans of its values ([`Span`]).
+    spans: Option<&'a dyn Fn(SsaVarId) -> Option<Span>>,
+    /// The path's knowledge of the low bits of its roots' bases.
+    congruences: Option<CongruenceLookup<'a>>,
+}
+
+impl<T: Target> fmt::Debug for Branches<'_, T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Branches")
+            .field("ptr_size", &self.ptr_size)
+            .field("float", &self.float)
+            .field("layouts", &self.layouts.is_some())
+            .field("memory", &self.memory.is_some())
+            .field("spans", &self.spans.is_some())
+            .field("congruences", &self.congruences)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a, T: Target> Branches<'a, T> {
@@ -66,6 +91,45 @@ impl<'a, T: Target> Branches<'a, T> {
             ptr_size,
             float: FloatRules::NONE,
             layouts: None,
+            memory: None,
+            spans: None,
+            congruences: None,
+        }
+    }
+
+    /// Installs the path's spans of its values: an equality one side's
+    /// known bits admit no number of the other side's span of cannot hold
+    /// ([`Span::admits`]).
+    pub const fn with_spans(mut self, spans: &'a dyn Fn(SsaVarId) -> Option<Span>) -> Self {
+        self.spans = Some(spans);
+        self
+    }
+
+    /// Installs the path's knowledge of the low bits of its roots' bases,
+    /// which an address's own known bits are.
+    pub const fn with_congruences(mut self, congruences: CongruenceLookup<'a>) -> Self {
+        self.congruences = Some(congruences);
+        self
+    }
+
+    /// Installs the path's memory, which says what addresses are never null.
+    pub const fn with_memory(mut self, memory: &'a Memory) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// Whether `address` is never null: the start of a heap block, or where
+    /// the path's memory says so ([`Memory::never_null`]).
+    fn never_null(&self, address: Address) -> bool {
+        address.never_null() || self.memory.is_some_and(|memory| memory.never_null(address))
+    }
+
+    /// A condition's truth ([`Value::truth`]), an address that is never null
+    /// true.
+    fn truth(&self, condition: &Value<T>) -> Option<bool> {
+        match condition {
+            Value::Addr(address) if self.never_null(*address) => Some(true),
+            _ => condition.truth(),
         }
     }
 
@@ -110,7 +174,7 @@ impl<'a, T: Target> Branches<'a, T> {
                 condition,
                 true_target,
                 false_target,
-            } => Self::two_way(value(*condition).truth(), *true_target, *false_target),
+            } => Self::two_way(self.truth(&value(*condition)), *true_target, *false_target),
             SsaOp::BranchCmp {
                 left,
                 right,
@@ -134,6 +198,9 @@ impl<'a, T: Target> Branches<'a, T> {
                             (*left, &left_value),
                             (*right, &right_value),
                         )
+                    })
+                    .or_else(|| {
+                        self.compare_spans(*cmp, (*left, &left_value), (*right, &right_value))
                     }),
                     *true_target,
                     *false_target,
@@ -151,19 +218,19 @@ impl<'a, T: Target> Branches<'a, T> {
             ),
             SsaOp::Switch {
                 value: selector,
-                targets,
+                cases,
                 default,
             } => {
                 let held = value(*selector);
-                match held.constant().and_then(ConstValue::as_u64) {
-                    Some(index) => Decision::Goto(
-                        usize::try_from(index)
-                            .ok()
-                            .and_then(|index| targets.get(index))
-                            .copied()
-                            .unwrap_or(*default),
-                    ),
-                    None => Self::cases(held.integer_bits(), targets, *default),
+                let pattern = self
+                    .comparison_value(*selector, held.clone())
+                    .constant()
+                    .and_then(|constant| constant.scalar_integer_pattern(self.ptr_size));
+                match pattern {
+                    Some((bits, width)) => {
+                        Decision::Goto(cases.select(bits, width).unwrap_or(*default))
+                    }
+                    None => Self::cases(held.integer_bits(), cases, *default),
                 }
             }
             SsaOp::IndirectBranch {
@@ -189,30 +256,41 @@ impl<'a, T: Target> Branches<'a, T> {
         }
     }
 
-    /// Where a switch on a selector not known whole goes: each case whose
-    /// index the selector's known bits admit, and the default where the
-    /// selector may lie past the last case. No bits admit every case.
-    fn cases(bits: Option<IntegerBits>, targets: &[usize], default: usize) -> Decision {
-        // A case index past the selector's width is no value it holds.
-        let admits = |index: usize| {
-            bits.is_none_or(|bits| {
-                u128::try_from(index)
-                    .ok()
-                    .filter(|index| *index <= bits.mask())
-                    .and_then(|index| IntegerBits::constant(bits.width(), index))
-                    .is_some_and(|case| bits.compare(CmpKind::Eq, true, case) != Some(false))
-            })
+    /// Where a switch on a selector not known whole goes: each case whose key
+    /// the selector's known bits admit, and the default unless the admitted
+    /// keys are every value those bits allow. No bits admit every case and the
+    /// default.
+    fn cases(bits: Option<IntegerBits>, cases: &SwitchCases, default: usize) -> Decision {
+        let mut all: Vec<usize> = match bits {
+            None => cases.targets().chain([default]).collect(),
+            Some(bits) => {
+                // Each key reduced to the selector's width; a key whose bits
+                // contradict a known bit is no value the selector holds.
+                let mut admitted: Vec<(u128, usize)> = cases
+                    .iter()
+                    .map(|(key, target)| (i128::from(key).cast_unsigned() & bits.mask(), target))
+                    .filter(|(key, _)| {
+                        IntegerBits::constant(bits.width(), *key).is_some_and(|case| {
+                            bits.compare(CmpKind::Eq, true, case) != Some(false)
+                        })
+                    })
+                    .collect();
+                // Two keys equal in the width are one value; the lower key's
+                // case is the one taken, and a stable sort keeps it first.
+                admitted.sort_by_key(|(key, _)| *key);
+                admitted.dedup_by_key(|(key, _)| *key);
+                let unknown = (bits.mask() & !(bits.zeros() | bits.ones())).count_ones();
+                let covered = 1u128
+                    .checked_shl(unknown)
+                    .and_then(|allowed| usize::try_from(allowed).ok())
+                    .is_some_and(|allowed| admitted.len() == allowed);
+                admitted
+                    .into_iter()
+                    .map(|(_, target)| target)
+                    .chain((!covered).then_some(default))
+                    .collect()
+            }
         };
-        let past = bits.is_none_or(|bits| {
-            u128::try_from(targets.len()).is_ok_and(|count| bits.possibly_set() >= count)
-        });
-        let mut all: Vec<usize> = targets
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| admits(*index))
-            .map(|(_, target)| *target)
-            .chain(past.then_some(default))
-            .collect();
         all.sort_unstable();
         all.dedup();
         match all.as_slice() {
@@ -257,6 +335,31 @@ impl<'a, T: Target> Branches<'a, T> {
             _ => None,
         };
         bits(left)?.compare(cmp, unsigned, bits(right)?)
+    }
+
+    /// Whether the equality `cmp` asks holds, where one side's known bits
+    /// admit no number the other side spans ([`Span::admits`]): they are then
+    /// unequal. An address's known bits are those its root's alignment fixes.
+    fn compare_spans(
+        &self,
+        cmp: CmpKind,
+        left: (SsaVarId, &Value<T>),
+        right: (SsaVarId, &Value<T>),
+    ) -> Option<bool> {
+        if !matches!(cmp, CmpKind::Eq | CmpKind::Ne) {
+            return None;
+        }
+        let spans = self.spans?;
+        let machine = Machine::new(self.ptr_size, None, self.float);
+        let facts = |(var, value): (SsaVarId, &Value<T>)| {
+            (
+                value.known_bits(self.operand_layout(var), machine, |address, width| {
+                    self.congruences?.low_bits(address, width)
+                }),
+                spans(var),
+            )
+        };
+        Span::apart(facts(left), facts(right)).then_some(cmp == CmpKind::Ne)
     }
 
     /// Whether `left cmp right` holds, when that is known.
@@ -310,7 +413,7 @@ impl<'a, T: Target> Branches<'a, T> {
 
             (Value::Addr(address), Value::Const(constant))
             | (Value::Const(constant), Value::Addr(address))
-                if constant.is_zero() && address.never_null() =>
+                if constant.is_zero() && self.never_null(*address) =>
             {
                 match cmp {
                     CmpKind::Eq => Some(false),
@@ -336,15 +439,30 @@ impl<'a, T: Target> Branches<'a, T> {
         condition: FlagCondition,
         value: &impl Fn(SsaVarId) -> Value<T>,
     ) -> Option<bool> {
-        if let Some(holds) = value(flags)
-            .integer_bits()
-            .and_then(|word| condition.holds_in_word(word))
-        {
+        // A word known whole is a constant, one known in part a partial
+        // integer.
+        let word = match value(flags) {
+            Value::Const(word) => word
+                .as_u64()
+                .and_then(|word| IntegerBits::constant(64, u128::from(word))),
+            held => held.integer_bits(),
+        };
+        if let Some(holds) = word.and_then(|word| condition.holds_in_word(word)) {
             return Some(holds);
         }
         let result = self.ssa.flag_source(flags)?;
         let op = self.ssa.recorded_definition(flags)?.op();
         let result = value(result);
+        // A result that is an address never null is no zero.
+        if let Value::Addr(address) = result
+            && self.never_null(address)
+        {
+            return match condition {
+                FlagCondition::Zero => Some(false),
+                FlagCondition::NotZero => Some(true),
+                _ => None,
+            };
+        }
         // A partially known result settles what its known bits do: zero is
         // ruled out by a bit known set, the sign by a known sign bit.
         if let Some(bits) = result.integer_bits() {
@@ -403,7 +521,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::execution::Address,
+        analysis::execution::{Address, PartialInteger},
         ir::function::{SsaDefSpec, SsaFunctionBuilder},
         testing::{MockTarget, MockType},
     };
@@ -542,7 +660,7 @@ mod tests {
         let selector = builder
             .in_block(0, |b| {
                 let selector = b.const_i32(SsaDefSpec::tmp(MockType::I32), 0)?;
-                b.switch(selector, vec![1, 2, 1], 3)?;
+                b.switch(selector, SwitchCases::dense(vec![1, 2, 1]), 3)?;
                 Ok(selector)
             })
             .unwrap_or_else(abort);
@@ -568,6 +686,85 @@ mod tests {
         assert_eq!(
             branches.decide(block, nothing),
             Decision::Either(vec![1, 2, 3])
+        );
+    }
+
+    /// A keyed switch matches its keys in the selector's width: a negative key
+    /// matches the selector's two's-complement bits, and a selector held as
+    /// partial bits reaches each key those bits admit, plus the default unless
+    /// the admitted keys are every value the bits allow.
+    #[test]
+    fn a_keyed_switch_decides_by_key_in_the_selector_width() {
+        let keyed = |cases: Vec<(i64, usize)>| {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+            let cases = SwitchCases::keyed(cases).expect("distinct keys");
+            let selector = builder
+                .in_block(0, |b| {
+                    let selector = b.const_i32(SsaDefSpec::tmp(MockType::I32), 0)?;
+                    b.switch(selector, cases, 3)?;
+                    Ok(selector)
+                })
+                .unwrap_or_else(abort);
+            for block in [1, 2, 3] {
+                builder
+                    .in_block(block, |b| b.ret(None))
+                    .unwrap_or_else(abort);
+            }
+            (builder.finish().unwrap_or_else(abort), selector)
+        };
+        let holding = |selector: SsaVarId, held: Value<MockTarget>| {
+            move |var: SsaVarId| {
+                if var == selector {
+                    held.clone()
+                } else {
+                    Value::Unknown
+                }
+            }
+        };
+        // Bit 4 alone unknown: the selector is 0 or 16.
+        let zero_or_sixteen = || {
+            IntegerBits::new(32, 0xffff_ffef, 0)
+                .and_then(PartialInteger::of_numbers)
+                .map(Value::Integer)
+                .unwrap_or_else(|| abort(()))
+        };
+
+        let (ssa, selector) = keyed(vec![(-1, 1), (16, 2)]);
+        let block = ssa.block(0).unwrap_or_else(|| abort(()));
+        let branches = Branches::new(&ssa, PointerSize::Bit64);
+        assert_eq!(
+            branches.decide(block, holding(selector, Value::Const(ConstValue::I32(-1)))),
+            Decision::Goto(1)
+        );
+        assert_eq!(
+            branches.decide(
+                block,
+                holding(selector, Value::Const(ConstValue::U32(0xffff_ffff)))
+            ),
+            Decision::Goto(1),
+            "the same bits read unsigned"
+        );
+        assert_eq!(
+            branches.decide(block, holding(selector, Value::Const(ConstValue::I32(16)))),
+            Decision::Goto(2)
+        );
+        assert_eq!(
+            branches.decide(block, holding(selector, Value::Const(ConstValue::I32(15)))),
+            Decision::Goto(3)
+        );
+        assert_eq!(
+            branches.decide(block, holding(selector, zero_or_sixteen())),
+            Decision::Either(vec![2, 3]),
+            "key -1 contradicts the known bits; 0 takes the default"
+        );
+
+        let (ssa, selector) = keyed(vec![(0, 1), (16, 2)]);
+        let block = ssa.block(0).unwrap_or_else(|| abort(()));
+        let branches = Branches::new(&ssa, PointerSize::Bit64);
+        assert_eq!(
+            branches.decide(block, holding(selector, zero_or_sixteen())),
+            Decision::Either(vec![1, 2]),
+            "both values the bits allow are keys: no default"
         );
     }
 

@@ -16,11 +16,12 @@ use crate::{
         ModelCall,
         access::Access,
         arguments::{ArgumentProjection, PhysicalArgument},
+        dependence::{Carried, Dependence},
         state::State,
         trace::Trace,
         value::{Address, Value},
     },
-    ir::{CallInput, CallInputKey, SsaVarId, StagedValue},
+    ir::{CallInput, CallInputKey, PointerReach, SsaVarId, StagedValue},
     target::Target,
 };
 
@@ -37,7 +38,7 @@ pub enum InputIndex {
 
 impl InputIndex {
     /// Builds an inline or indexed lookup, retaining the last position of repeated keys.
-    fn new(inputs: &[CallInput]) -> Self {
+    pub fn new(inputs: &[CallInput]) -> Self {
         if inputs.len() <= 2 {
             Self::Inline(
                 inputs
@@ -97,6 +98,9 @@ impl<T: Target> CallValues<'_, T> {
 pub struct CallInputs<T: Target> {
     /// Captured ordinary, implicit and staged values in emission order.
     values: Vec<Value<T>>,
+    /// What else is known of each captured value, how it depends on the
+    /// process launch and its span, in the same order.
+    carried: Vec<Carried>,
     /// Length of the ordinary prefix.
     ordinary_count: usize,
     /// Exclusive end of confirmed implicit inputs, before staged candidates.
@@ -110,6 +114,12 @@ pub struct CallInputs<T: Target> {
     /// The start of the object each ordinary argument is a pointer into,
     /// where it is one.
     objects: Vec<Option<Address>>,
+    /// How far the callee reaches through its ordinary arguments, by
+    /// position, where a declaration bounds it ([`PointerReach`]).
+    reaches: Vec<PointerReach>,
+    /// The operand each logical argument views, where a host bound them
+    /// ([`Self::project`]): `None` before, each argument its own operand.
+    sources: Option<Vec<Option<usize>>>,
 }
 
 impl<T: Target> CallInputs<T> {
@@ -133,6 +143,7 @@ impl<T: Target> CallInputs<T> {
                 })?;
         let index = InputIndex::new(implicit);
         let mut values = Vec::with_capacity(count);
+        let mut carried = Vec::with_capacity(count);
         let mut stack_aliases = false;
         for value in ordinary
             .iter()
@@ -143,15 +154,19 @@ impl<T: Target> CallInputs<T> {
             let held = state.value(value);
             stack_aliases |= held.may_reference_stack();
             values.push(held);
+            carried.push(state.carried(value));
         }
         Some(Self {
             values,
+            carried,
             ordinary_count: ordinary.len(),
             implicit_end,
             stack_aliases,
             index,
             physical: None,
             objects: Vec::new(),
+            reaches: Vec::new(),
+            sources: None,
         })
     }
 
@@ -160,6 +175,17 @@ impl<T: Target> CallInputs<T> {
     #[must_use]
     pub fn with_objects(mut self, objects: Vec<Option<Address>>) -> Self {
         self.objects = objects;
+        self
+    }
+
+    /// States how far the callee reaches through its ordinary arguments, by
+    /// position, where a declaration bounds it: the bounds the call's
+    /// operation states ([`CallEffects::reaches`]).
+    ///
+    /// [`CallEffects::reaches`]: crate::ir::CallEffects::reaches
+    #[must_use]
+    pub fn with_reaches(mut self, reaches: Vec<PointerReach>) -> Self {
+        self.reaches = reaches;
         self
     }
 
@@ -196,10 +222,52 @@ impl<T: Target> CallInputs<T> {
     }
 
     /// Installs one host-bound logical view while retaining every original alias source.
+    ///
+    /// Each logical argument that views an ordinary operand points into the
+    /// object that operand points into; any other points into none known.
+    /// The callee reaches through them as far as the host declares
+    /// ([`ArgumentProjection::reaches`]): the operation's bounds were stated
+    /// for its operands, which the logical arguments replace.
     pub fn project(&mut self, projection: ArgumentProjection<T>) {
         let Some(mut values) = projection.values else {
             return;
         };
+        self.objects = projection
+            .sources
+            .iter()
+            .map(|source| source.and_then(|index| self.objects.get(index).copied().flatten()))
+            .collect();
+        self.reaches = projection.reaches;
+        // A logical argument viewing an operand depends on the launch as it
+        // does, and spans what it spans; one viewing none of them may hold
+        // any of their bits, varies where any of them depends on the launch,
+        // and spans nothing.
+        let any =
+            Carried {
+                dependence: if self.carried.get(..self.ordinary_count).is_some_and(|held| {
+                    held.iter().all(|held| held.dependence == Dependence::Fixed)
+                }) {
+                    Dependence::Fixed
+                } else {
+                    Dependence::Varies
+                },
+                span: None,
+            };
+        let mut carried: Vec<Carried> = projection
+            .sources
+            .iter()
+            .map(|source| match source {
+                Some(index) => self.carried.get(*index).copied().unwrap_or_default(),
+                None => any,
+            })
+            .collect();
+        carried.resize(values.len(), any);
+        let mut original_carried = mem::take(&mut self.carried);
+        let mut suffix_carried = original_carried.split_off(self.ordinary_count);
+        carried.append(&mut suffix_carried);
+        carried.append(&mut original_carried);
+        self.carried = carried;
+        self.sources = Some(projection.sources);
         let mut original = mem::take(&mut self.values);
         let mut suffix = original.split_off(self.ordinary_count);
         let ordinary_count = values.len();
@@ -217,6 +285,16 @@ impl<T: Target> CallInputs<T> {
         self.physical = Some(projection.physical);
     }
 
+    /// The operand ordinary argument `argument` views: itself, unless a host
+    /// bound the arguments ([`Self::project`]), and then the operand it
+    /// bound there, where it bound one.
+    pub fn operand(&self, argument: usize) -> Option<usize> {
+        match &self.sources {
+            None => Some(argument),
+            Some(sources) => sources.get(argument).copied().flatten(),
+        }
+    }
+
     /// Returns whether logical positions replace the source operand indices.
     pub const fn is_projected(&self) -> bool {
         self.physical.is_some()
@@ -230,6 +308,19 @@ impl<T: Target> CallInputs<T> {
     /// Returns cached stack provenance gathered while capturing inputs.
     pub const fn may_reference_stack(&self) -> bool {
         self.stack_aliases
+    }
+
+    /// What else is known of each ordinary argument ([`Carried`]).
+    pub fn ordinary_carried(&self) -> &[Carried] {
+        self.carried.get(..self.ordinary_count).unwrap_or(&[])
+    }
+
+    /// What else is known of each confirmed implicit input ([`Carried`]),
+    /// in [`Self::implicit`]'s order.
+    pub fn implicit_carried(&self) -> &[Carried] {
+        self.carried
+            .get(self.ordinary_count..self.implicit_end)
+            .unwrap_or(&[])
     }
 
     /// Returns all possible inputs for escape, alias and unknown-effect handling.
@@ -248,18 +339,30 @@ impl<T: Target> CallInputs<T> {
     }
 
     /// Opens one alternative of a model's call on these inputs, on the path
-    /// `state` and `trace` record: its own copy of the captured values, the
-    /// implicit inputs' lookup, and the object each ordinary argument is a
-    /// pointer into.
+    /// `state` and `trace` record: its own copy of the captured values, each
+    /// ordinary argument `flags` names read as the value it pairs it with
+    /// (the way this alternative reads the flags the model tests), the
+    /// implicit inputs' lookup, the object each ordinary argument is a
+    /// pointer into and how far the callee reaches through each.
     pub fn model_call<'a>(
         &'a self,
         state: &'a mut State<T>,
         trace: &'a mut Trace,
         access: Access<'a>,
+        flags: &[(usize, Value<T>)],
     ) -> ModelCall<'a, T> {
-        ModelCall::new(self.values.clone(), state, trace, access)
+        let mut values = self.values.clone();
+        for (argument, value) in flags {
+            if *argument < self.ordinary_count
+                && let Some(held) = values.get_mut(*argument)
+            {
+                *held = value.clone();
+            }
+        }
+        ModelCall::new(values, state, trace, access)
             .with_implicit_inputs(self.ordinary_count, &self.index)
             .with_objects(&self.objects)
+            .with_reaches(&self.reaches)
     }
 }
 
@@ -268,9 +371,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::execution::frame::Frame,
+        analysis::execution::{frame::Frame, value::Root},
         ir::{
-            ConstValue, SsaFunction,
+            ConstValue, PointeeExtent, SsaFunction,
             variable::{DefSite, VariableOrigin},
         },
         pointer::PointerSize,
@@ -365,5 +468,68 @@ mod tests {
         assert_eq!(captured.implicit().1.get(CallInputKey::new(0)), None);
         assert_eq!(captured.all().len(), 1);
         assert!(captured.may_reference_stack());
+    }
+
+    /// **A projected argument points into what its operand points into.** A
+    /// host that binds the arguments in another order (the second operand
+    /// first) keeps each one's object with it: the operand that pointed into
+    /// an object still does at its new position, and an unknown position the
+    /// host added points into none. The oracle is the capture order itself.
+    /// The callee reaches through the logical arguments as the host states,
+    /// not as the operation stated for its operands.
+    #[test]
+    fn a_projected_argument_keeps_its_operands_object() {
+        let mut body = SsaFunction::<MockTarget>::new(0, 2);
+        let [first, second] = [0, 1].map(|slot| {
+            body.create_variable(
+                VariableOrigin::EntryLiveIn,
+                slot,
+                DefSite::entry(),
+                MockType::Ptr,
+            )
+        });
+        let object = Address::new(Root::Symbol, 0x100, PointerSize::Bit64);
+        let [one, two] = [0x108, 0x200]
+            .map(|offset| Value::Addr(Address::new(Root::Symbol, offset, PointerSize::Bit64)));
+        let state = State::new(Frame::enter(
+            &body,
+            0,
+            0,
+            0,
+            vec![(first, one.clone()), (second, two.clone())],
+            PointerSize::Bit64,
+        ));
+        let mut captured = CallInputs::capture(&[first, second], &[], &[], &state)
+            .unwrap()
+            .with_objects(vec![Some(object), None])
+            .with_reaches(vec![PointerReach {
+                arg: 0,
+                extent: PointeeExtent::Bytes(8),
+            }]);
+        assert_eq!(captured.object_of(&one), Some(object));
+        let declared = PointerReach {
+            arg: 1,
+            extent: PointeeExtent::InArgument {
+                index: 2,
+                element_bytes: 1,
+            },
+        };
+        captured.project(ArgumentProjection {
+            values: Some(vec![two.clone(), one.clone(), Value::StackDerived]),
+            physical: Vec::new(),
+            sources: vec![Some(1), Some(0), None],
+            reaches: vec![declared],
+            accesses: Vec::new(),
+            exhaustion: None,
+            unresolved: false,
+        });
+        assert_eq!(
+            captured.ordinary(),
+            [two.clone(), one.clone(), Value::StackDerived]
+        );
+        assert_eq!(captured.object_of(&one), Some(object));
+        assert_eq!(captured.object_of(&two), None);
+        assert_eq!(captured.object_of(&Value::StackDerived), None);
+        assert_eq!(captured.reaches, [declared]);
     }
 }

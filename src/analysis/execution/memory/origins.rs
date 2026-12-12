@@ -49,6 +49,26 @@ impl ImageOrigins {
         }
     }
 
+    /// Binds the `len` image bytes at `address` afresh, as a mapping placed
+    /// over them does: no write reached them since. A span no image address
+    /// holds, or one that wraps, binds nothing.
+    pub fn rebind(&mut self, address: Address, len: usize) {
+        if len == 0 || address.root() != Root::Symbol || address.linear_prefix_len(len) != len {
+            return;
+        }
+        let Some(last) = address.offset_at(len.saturating_sub(1)) else {
+            return;
+        };
+        if self.unknown {
+            // A write nothing placed may have reached any other byte.
+            self.unknown = false;
+            self.changed.insert(0..u128::from(u64::MAX) + 1);
+        }
+        self.changed.remove(
+            u128::from(address.offset().cast_unsigned())..u128::from(last.cast_unsigned()) + 1,
+        );
+    }
+
     /// Invalidates every initial binding after a possible unplaced image write.
     pub fn clobber(&mut self) {
         self.unknown = true;

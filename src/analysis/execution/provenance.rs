@@ -26,7 +26,7 @@
 use crate::{
     analysis::execution::{
         access::Access,
-        memory::Through,
+        memory::{Storing, Through},
         renaming::{Rename, Renaming},
         state::State,
         value::{Address, Value},
@@ -165,10 +165,37 @@ impl<'a, T: Target> Provenance<'a, T> {
     /// writes them through, a gather's or a scatter's base for every lane.
     /// Where two of its pointers serve one way, a block compare's two
     /// blocks, that way names none here: the compare states each block's as
-    /// it reads it.
+    /// it reads it. It states as well the offsets the one pointer it writes
+    /// through may lie at, where the paths that met keep them.
     pub fn before(&self, op: &SsaOp<T>, state: &mut State<T>) {
+        // A store writes its width from its pointer up: where the paths that
+        // met keep the offsets the pointer may lie at, it writes among them.
+        let storing = match op {
+            SsaOp::StoreIndirect { addr, access, .. } | SsaOp::AtomicStore { addr, access, .. }
+                if access.address_space.is_none() =>
+            {
+                state
+                    .frame()
+                    .and_then(|frame| frame.span(*addr))
+                    .filter(|span| span.root().is_some())
+                    .map(|span| Storing {
+                        span,
+                        named: match state.value(*addr) {
+                            Value::Addr(address) if address.is_named() => Some(address),
+                            _ => None,
+                        },
+                    })
+            }
+            _ => None,
+        };
         // With no object stated, no pointer is formed into one.
-        if !state.memory().states_objects() {
+        if !state.memory().states_objects() && !state.memory().has_returned() {
+            if storing.is_some() {
+                state.memory_mut().set_through(Through {
+                    storing,
+                    ..Through::default()
+                });
+            }
             return;
         }
         let (mut reads, mut writes) = (Served::None, Served::None);
@@ -204,15 +231,64 @@ impl<'a, T: Target> Provenance<'a, T> {
             writes: writes
                 .one()
                 .and_then(|pointer| self.pointer_object(state, pointer)),
+            storing,
         };
         state.memory_mut().set_through(through);
+    }
+
+    /// Keeps the span of a value `op` stored whole, once it has run, and
+    /// states the span a load of such a store defined ([`Span`]).
+    ///
+    /// [`Span`]: crate::analysis::execution::Span
+    pub fn spans(&self, op: &SsaOp<T>, state: &mut State<T>) {
+        match op {
+            SsaOp::LoadIndirect {
+                dest,
+                addr,
+                value_type,
+                access,
+            }
+            | SsaOp::AtomicLoad {
+                dest,
+                addr,
+                value_type,
+                access,
+                ..
+            } if access.address_space.is_none() => {
+                if let (Some(at), Some(width)) =
+                    (self.address(state, *addr), self.bytes(value_type))
+                {
+                    state.load_span(*dest, at, width);
+                }
+            }
+            SsaOp::StoreIndirect {
+                addr,
+                value,
+                value_type,
+                access,
+            }
+            | SsaOp::AtomicStore {
+                addr,
+                value,
+                value_type,
+                access,
+                ..
+            } if access.address_space.is_none() => {
+                if let (Some(at), Some(width)) =
+                    (self.address(state, *addr), self.bytes(value_type))
+                {
+                    state.store_span(*value, at, width);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// States the origin of what `op` defined, once it has run, and keeps
     /// the object of a pointer it stored.
     pub fn after(&self, op: &SsaOp<T>, state: &mut State<T>) {
         // With no object stated, no pointer is formed into one.
-        if !state.memory().states_objects() {
+        if !state.memory().states_objects() && !state.memory().has_returned() {
             return;
         }
         match op {

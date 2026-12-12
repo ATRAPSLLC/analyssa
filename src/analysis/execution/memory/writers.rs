@@ -218,10 +218,68 @@ impl Ranges {
             .collect()
     }
 
-    /// Every range, by start.
-    fn iter(&self) -> impl Iterator<Item = (i64, (i64, Writer))> + '_ {
-        self.pages(i64::MIN, i64::MAX)
-            .flat_map(|ranges| ranges.iter().map(|(at, range)| (*at, *range)))
+    /// The starts of this set's ranges that lie in a page `other` does not
+    /// hold alike, shared or equal, in order: every other range is `other`'s
+    /// too.
+    fn unshared_starts(&self, other: &Self) -> Vec<i64> {
+        let mut starts = Vec::new();
+        if Arc::ptr_eq(&self.chunks, &other.chunks) {
+            return starts;
+        }
+        for (number, pages) in self.chunks.iter() {
+            let theirs = other.chunks.get(number);
+            if theirs.is_some_and(|theirs| Arc::ptr_eq(pages, theirs) || pages == theirs) {
+                continue;
+            }
+            for (page, ranges) in pages.iter() {
+                if theirs
+                    .and_then(|theirs| theirs.get(page))
+                    .is_some_and(|theirs| Arc::ptr_eq(ranges, theirs) || ranges == theirs)
+                {
+                    continue;
+                }
+                starts.extend(ranges.keys().copied());
+            }
+        }
+        starts
+    }
+
+    /// The ranges `keep` accepts, sharing every page whose ranges it all
+    /// accepts and every chunk whose pages it all keeps whole.
+    fn filtered(&self, keep: impl Fn(&(i64, Writer)) -> bool) -> Self {
+        let mut chunks = BTreeMap::new();
+        let mut whole = true;
+        for (number, pages) in self.chunks.iter() {
+            let mut kept = Chunk::new();
+            let mut chunk_whole = true;
+            for (page, ranges) in pages.iter() {
+                if ranges.values().all(&keep) {
+                    kept.insert(*page, Arc::clone(ranges));
+                    continue;
+                }
+                chunk_whole = false;
+                let accepted: Page = ranges
+                    .iter()
+                    .filter(|(_, range)| keep(range))
+                    .map(|(start, range)| (*start, *range))
+                    .collect();
+                if !accepted.is_empty() {
+                    kept.insert(*page, Arc::new(accepted));
+                }
+            }
+            whole &= chunk_whole;
+            if chunk_whole {
+                chunks.insert(*number, Arc::clone(pages));
+            } else if !kept.is_empty() {
+                chunks.insert(*number, Arc::new(kept));
+            }
+        }
+        if whole {
+            return self.clone();
+        }
+        Self {
+            chunks: Arc::new(chunks),
+        }
     }
 
     /// Sets the range starting at `start`.
@@ -271,6 +329,12 @@ pub struct ImageWriters {
 }
 
 impl ImageWriters {
+    /// Whether no byte holds a recorded writer.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.chunks.is_empty()
+    }
+
     /// Records `writer` for the `len` image bytes at `address`, or forgets their
     /// writer when there is none. Writes under other roots are ignored.
     pub fn write(&mut self, address: Address, len: usize, writer: Option<Writer>) {
@@ -298,6 +362,21 @@ impl ImageWriters {
         }
     }
 
+    /// Whether every byte from `start` to `end`, both included, has a writer.
+    #[must_use]
+    pub fn writes_all(&self, start: i64, end: i64) -> bool {
+        let mut at = start;
+        while let Some((_, (reach, _))) = self.ranges.reaching(at)
+            && reach >= at
+        {
+            match reach.checked_add(1) {
+                Some(next) if reach < end => at = next,
+                _ => return true,
+            }
+        }
+        false
+    }
+
     /// The writer of the image byte at `offset`.
     pub fn writer(&self, offset: i64) -> Option<Writer> {
         self.ranges
@@ -308,24 +387,39 @@ impl ImageWriters {
 
     /// The bytes whose writer is activation `since` or a later one: on one path
     /// the activations entered after `since` are the ones it ran, so these are
-    /// the bytes that activation's own execution wrote.
+    /// the bytes that activation's own execution wrote. A page every range
+    /// of which is owned stays shared with this set.
     #[must_use]
     pub fn owned_since(&self, since: u32) -> Self {
-        let mut owned = Self::default();
-        for (start, range) in self.ranges.iter() {
-            if range.1.activation >= since {
-                owned.ranges.insert(start, range);
-            }
+        Self {
+            ranges: self
+                .ranges
+                .filtered(|(_, writer)| writer.activation >= since),
         }
-        owned
     }
 
     /// The writers of the bytes both paths wrote. A byte only one path wrote has
     /// no writer here: on the other path it holds what was there before.
+    ///
+    /// A page both paths hold alike, shared or equal, holds the same ranges
+    /// on each, which the join keeps as they are, this path's: only the
+    /// ranges starting in a page the two hold apart are joined anew. A range
+    /// of the other path's that overlaps one of them starts in such a page
+    /// too, as the ranges of one path are disjoint and one starting in a
+    /// page held alike is this path's as well.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
-        let mut joined = Self::default();
-        for (start, (end, writer)) in self.ranges.iter() {
+        let mut joined = self.clone();
+        let mine: Vec<(i64, (i64, Writer))> = self
+            .ranges
+            .unshared_starts(&other.ranges)
+            .into_iter()
+            .filter_map(|start| Some((start, self.ranges.get(start)?)))
+            .collect();
+        for (start, _) in &mine {
+            joined.ranges.remove(*start);
+        }
+        for (start, (end, writer)) in mine {
             let reaching = other
                 .ranges
                 .before(start)
@@ -406,11 +500,44 @@ impl StorageWriters {
     /// Records `writer` for the `len` bytes at `address`, or forgets their
     /// writer when there is none. Writes into the image are ignored.
     pub fn write(&mut self, address: Address, len: usize, writer: Option<Writer>) {
-        if address.root() != Root::Symbol {
-            Arc::make_mut(&mut self.0)
-                .entry(address.root())
-                .or_default()
-                .record(address, len, writer);
+        let root = address.root();
+        if root == Root::Symbol || len == 0 {
+            return;
+        }
+        if writer.is_none() && !self.0.contains_key(&root) {
+            return;
+        }
+        let map = Arc::make_mut(&mut self.0);
+        if let Some(entry) = map.get_mut(&root) {
+            entry.record(address, len, writer);
+            if entry.is_empty() {
+                map.remove(&root);
+            }
+        } else if writer.is_some() {
+            let mut entry = ImageWriters::default();
+            entry.record(address, len, writer);
+            if !entry.is_empty() {
+                map.insert(root, entry);
+            }
+        }
+    }
+
+    /// Forgets every recorded writer in `start..=end` under `root`, dropping
+    /// `root` whole when the entire root or its last range is cleared.
+    pub fn erase(&mut self, root: Root, start: i64, end: i64) {
+        if root == Root::Symbol || start > end || !self.0.contains_key(&root) {
+            return;
+        }
+        let map = Arc::make_mut(&mut self.0);
+        if start == i64::MIN && end == i64::MAX {
+            map.remove(&root);
+            return;
+        }
+        if let Some(entry) = map.get_mut(&root) {
+            entry.assign(start, end, None);
+            if entry.is_empty() {
+                map.remove(&root);
+            }
         }
     }
 
@@ -419,13 +546,23 @@ impl StorageWriters {
         self.0.get(&root)?.writer(offset)
     }
 
-    /// The writers of the bytes both paths wrote.
+    /// The writers of the bytes both paths wrote; roots both share are
+    /// shared unread.
     #[must_use]
     pub fn join(&self, other: &Self) -> Self {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return self.clone();
+        }
+        if self.0.is_empty() || other.0.is_empty() {
+            return Self::default();
+        }
         Self(Arc::new(
             self.0
                 .iter()
-                .filter_map(|(root, mine)| Some((*root, mine.join(other.0.get(root)?))))
+                .filter_map(|(root, mine)| {
+                    let joined = mine.join(other.0.get(root)?);
+                    (!joined.is_empty()).then_some((*root, joined))
+                })
                 .collect(),
         ))
     }
@@ -523,6 +660,165 @@ mod tests {
         );
         assert_eq!(joined.writer(0x408), None);
         assert_eq!(left.join(&left), left);
+    }
+
+    /// **A join reads only the pages two paths do not share, and agrees
+    /// byte by byte with what both wrote.** Two copies of one set of writes
+    /// over many pages and two chunks each write on: one overwrites and
+    /// forgets bytes, the other writes across pages with another writer and
+    /// forgets bytes the first wrote.
+    /// Every byte of the join has the join of its two writers where both
+    /// paths have one and none otherwise, the join equals the set written
+    /// byte by byte with those writers, and a page neither copy wrote stays
+    /// the first copy's own.
+    #[test]
+    fn a_join_reads_only_the_pages_the_paths_do_not_share() {
+        let mut base = ImageWriters::default();
+        for page in 0..12_i64 {
+            base.write(at(page * 0x100), 0x40, Some(writer(1, 1)));
+            base.write(at(page * 0x100 + 0x40), 0x80, Some(writer(2, 2)));
+        }
+        base.write(at(0x1_0000), 0x300, Some(writer(1, 3)));
+        let mut left = base.clone();
+        left.write(at(0x230), 0x20, Some(writer(5, 4)));
+        left.write(at(0x500), 0x10, None);
+        left.write(at(0x1_0100), 0x8, Some(writer(6, 5)));
+        let mut right = base.clone();
+        right.write(at(0x220), 0x180, Some(writer(7, 6)));
+        right.write(at(0x240), 0x10, None);
+        right.write(at(0x1_0104), 0x8, Some(writer(6, 5)));
+        let joined = left.join(&right);
+        let mut expected = ImageWriters::default();
+        for offset in 0..0x1_0400 {
+            let both = left
+                .writer(offset)
+                .zip(right.writer(offset))
+                .map(|(mine, theirs)| mine.join(theirs));
+            assert_eq!(joined.writer(offset), both, "offset {offset:#x}");
+            if both.is_some() {
+                expected.write(at(offset), 1, both);
+            }
+        }
+        assert_eq!(joined, expected);
+        let page = |of: &ImageWriters, number: i64| {
+            of.ranges
+                .chunks
+                .get(&Ranges::chunk(number))
+                .and_then(|pages| pages.get(&number))
+                .cloned()
+        };
+        assert!(matches!(
+            (page(&left, 9), page(&joined, 9)),
+            (Some(mine), Some(kept)) if Arc::ptr_eq(&mine, &kept)
+        ));
+    }
+
+    /// **The bytes an activation owns share every page it owns whole.**
+    /// Owned from the first activation, the set is itself; from a later one,
+    /// a page only older activations wrote goes, a page only it wrote stays
+    /// shared, and a page both wrote holds just its ranges. Every range is
+    /// owned exactly where its writer is that activation or a later one.
+    #[test]
+    fn owned_bytes_share_the_pages_owned_whole() {
+        let mut writers = ImageWriters::default();
+        writers.write(at(0x000), 0x10, Some(writer(1, 1)));
+        writers.write(at(0x100), 0x10, Some(writer(5, 2)));
+        writers.write(at(0x200), 0x10, Some(writer(1, 3)));
+        writers.write(at(0x210), 0x10, Some(writer(6, 4)));
+        writers.write(at(0x2_0000), 0x10, Some(writer(7, 5)));
+        assert_eq!(writers.owned_since(0), writers);
+        assert!(Arc::ptr_eq(
+            &writers.owned_since(0).ranges.chunks,
+            &writers.ranges.chunks
+        ));
+        let owned = writers.owned_since(5);
+        let mut expected = ImageWriters::default();
+        expected.write(at(0x100), 0x10, Some(writer(5, 2)));
+        expected.write(at(0x210), 0x10, Some(writer(6, 4)));
+        expected.write(at(0x2_0000), 0x10, Some(writer(7, 5)));
+        assert_eq!(owned, expected);
+        let page = |of: &ImageWriters, number: i64| {
+            of.ranges
+                .chunks
+                .get(&Ranges::chunk(number))
+                .and_then(|pages| pages.get(&number))
+                .cloned()
+        };
+        assert!(page(&owned, 0).is_none());
+        assert!(matches!(
+            (page(&writers, 1), page(&owned, 1)),
+            (Some(mine), Some(kept)) if Arc::ptr_eq(&mine, &kept)
+        ));
+        assert!(matches!(
+            (page(&writers, 2), page(&owned, 2)),
+            (Some(mine), Some(kept)) if !Arc::ptr_eq(&mine, &kept)
+        ));
+        let chunk = |of: &ImageWriters, number: i64| of.ranges.chunks.get(&number).cloned();
+        assert!(matches!(
+            (chunk(&writers, 2), chunk(&owned, 2)),
+            (Some(mine), Some(kept)) if Arc::ptr_eq(&mine, &kept)
+        ));
+    }
+
+    /// **Whether a span is written whole reads across the ranges it
+    /// meets.** Two touching ranges with different writers write their span
+    /// whole; a gap between them, a span reaching past the last, or one
+    /// starting before the first does not.
+    #[test]
+    fn a_span_is_written_whole_across_touching_ranges() {
+        let mut writers = ImageWriters::default();
+        writers.write(at(0x100), 0x10, Some(writer(1, 1)));
+        writers.write(at(0x110), 0x10, Some(writer(2, 2)));
+        writers.write(at(0x130), 0x10, Some(writer(2, 3)));
+        assert!(writers.writes_all(0x100, 0x11f));
+        assert!(writers.writes_all(0x108, 0x108));
+        assert!(!writers.writes_all(0x100, 0x120));
+        assert!(!writers.writes_all(0xff, 0x10f));
+        assert!(!writers.writes_all(0x118, 0x135));
+        assert!(writers.writes_all(0x130, 0x13f));
+    }
+
+    /// **Pages two paths hold alike without sharing them join to this
+    /// path's own.** Two sets built apart write the same ranges over many
+    /// pages; one also writes one page apart. Every byte of the join has the
+    /// join of its two writers, and every page but that one is the first
+    /// set's own.
+    #[test]
+    fn pages_held_alike_apart_join_to_this_paths_own() {
+        let built = || {
+            let mut writers = ImageWriters::default();
+            for page in 0..6_i64 {
+                writers.write(at(page * 0x100), 0x30, Some(writer(1, 1)));
+                writers.write(at(page * 0x100 + 0x30), 0x90, Some(writer(2, 2)));
+            }
+            writers
+        };
+        let left = built();
+        let mut right = built();
+        right.write(at(0x310), 0x40, Some(writer(3, 3)));
+        let joined = left.join(&right);
+        for offset in 0..0x600 {
+            let both = left
+                .writer(offset)
+                .zip(right.writer(offset))
+                .map(|(mine, theirs)| mine.join(theirs));
+            assert_eq!(joined.writer(offset), both, "offset {offset:#x}");
+        }
+        let page = |of: &ImageWriters, number: i64| {
+            of.ranges
+                .chunks
+                .get(&Ranges::chunk(number))
+                .and_then(|pages| pages.get(&number))
+                .cloned()
+        };
+        for number in 0..6 {
+            let kept = matches!(
+                (page(&left, number), page(&joined, number)),
+                (Some(mine), Some(joined)) if Arc::ptr_eq(&mine, &joined)
+            );
+            assert_eq!(kept, number != 3, "page {number}");
+        }
+        assert_eq!(left.join(&built()), left);
     }
 
     /// Forgetting a writer splits the range around the forgotten bytes.
@@ -652,5 +948,35 @@ mod tests {
             Some(writer(1, 1)),
         );
         assert_eq!(writers, ImageWriters::default());
+    }
+
+    /// Erasing a root or its last range evicts it from [`StorageWriters`] so
+    /// dead stack frames and freed heap allocations do not accumulate.
+    #[test]
+    fn erasing_a_storage_root_evicts_it() {
+        let mut writers = StorageWriters::default();
+        let frame = Root::StackFrame(7);
+        let heap = Root::Heap(3);
+        writers.write(
+            Address::new(frame, -8, PointerSize::Bit64),
+            4,
+            Some(writer(7, 1)),
+        );
+        writers.write(
+            Address::new(heap, 0, PointerSize::Bit64),
+            8,
+            Some(writer(7, 2)),
+        );
+        assert_eq!(writers.0.len(), 2);
+
+        writers.erase(frame, i64::MIN, i64::MAX);
+        assert_eq!(writers.writer(frame, -8), None);
+        assert_eq!(writers.0.len(), 1);
+
+        writers.erase(heap, 0, 3);
+        assert_eq!(writers.writer(heap, 0), None);
+        assert_eq!(writers.writer(heap, 4), Some(writer(7, 2)));
+        writers.erase(heap, 4, 7);
+        assert!(writers.0.is_empty());
     }
 }

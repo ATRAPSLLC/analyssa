@@ -28,7 +28,9 @@ use crate::analysis::execution::{
     facts::{ExtentSource, StorageObject},
     marks::UnwrittenUseKind,
     memory::AllocatorFamily,
+    retention::Tally,
     value::{Address, Root},
+    writeguard::InForce,
 };
 
 /// What a run found wrong with the program at one instruction, with its
@@ -108,6 +110,17 @@ pub enum Decision {
         /// The alternative taken.
         alternative: usize,
     },
+    /// At an access paths that met hold different permissions for, the
+    /// path took the way `in_force` holds
+    /// ([`MemoryRefusal::UndecidedProtection`](crate::analysis::execution::MemoryRefusal::UndecidedProtection)).
+    Protection {
+        /// The body, as the execution numbers its bodies.
+        body: usize,
+        /// The access, `(block, instruction)`.
+        site: (usize, usize),
+        /// What the path holds in force over the bytes from there on.
+        in_force: InForce,
+    },
     /// An instruction raised and the path entered `handler`.
     Raise {
         /// The body, as the execution numbers its bodies.
@@ -164,6 +177,19 @@ impl Drop for Link {
 }
 
 impl Decisions {
+    /// Counts the decisions in this chain ([`Tally`]), each once however
+    /// many chains share it.
+    pub fn tally(&self, tally: &mut Tally) {
+        let mut link = self.last.as_ref();
+        while let Some(held) = link {
+            if !tally.first(Arc::as_ptr(held)) {
+                return;
+            }
+            tally.held.decisions = tally.held.decisions.saturating_add(1);
+            link = held.previous.as_ref();
+        }
+    }
+
     /// No decision: the path that entered the function.
     #[must_use]
     pub const fn new() -> Self {
@@ -257,6 +283,16 @@ pub enum FindingKind {
     /// a failed `mmap`'s result unchecked). The machine faults the store: the
     /// path ends there, unless a handler receives the raise.
     UnmappedWrite,
+    /// A load read storage the path leaves without read permission: a
+    /// mapping the program made with no access (`PROT_NONE`), or one it took
+    /// access from. The machine faults the load: the path ends there, unless
+    /// a handler receives the raise.
+    UnreadableRead,
+    /// A transfer reached code in storage the path leaves without execute
+    /// permission (a jump into memory the program wrote, where the call that
+    /// was to make it executable failed). The machine faults the fetch: the
+    /// path ends there, unless a handler receives the raise.
+    UnexecutableFetch,
 }
 
 /// How surely the storage an access or a release reached had ended, or how

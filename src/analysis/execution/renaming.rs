@@ -159,7 +159,7 @@ macro_rules! holds_none {
     };
 }
 
-holds_none!(u8, u64, i64, usize, bool, SsaVarId, CallInputKey);
+holds_none!(u8, u64, i64, i128, usize, bool, SsaVarId, CallInputKey);
 
 impl<V: Rename> Rename for Option<V> {
     fn rename(&mut self, renaming: &mut Renaming) {

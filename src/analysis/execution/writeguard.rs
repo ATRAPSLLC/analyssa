@@ -1,10 +1,15 @@
 //! Execution-local admission of known and unresolved memory writes before their effects.
 
-use std::{collections::BTreeMap, fmt, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    ops::Range,
+};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+pub use crate::model::{InstructionPermissions, ProtectionEncoding};
 use crate::{
     analysis::{
         execution::{
@@ -82,20 +87,30 @@ pub struct InstructionSources {
 }
 
 /// What a path's protection changes left on the storage they named: the
-/// permissions in force over each range a change installed them on, and every
-/// byte any change covered. A later change over part of a range replaces that
-/// part; the rest keeps what it held.
+/// permissions that may be in force over each range a change installed them
+/// on, and every byte any change covered. A later change over part of a range
+/// replaces that part; the rest keeps what it held. Where paths met, a range
+/// holds what each path held there ([`InForce`]): their join cuts wherever
+/// either path's ranges start or end, so over a range holding more than one
+/// way each path that met held one way throughout, and such a range never
+/// becomes one with a neighbour. A path learning which way holds there
+/// learns it for the whole range ([`Self::narrow`]).
+///
+/// A range's end is exclusive and wider than an offset, so a range reaching
+/// its root's last offset (a block whose size the run does not know, covered
+/// to the end of its root) has one.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 struct Protections {
-    /// The permissions in force, by the start of the disjoint range they hold
-    /// over, with its end in the same root's coordinates.
-    current: BTreeMap<Address, (i64, InstructionPermissions)>,
+    /// What may be in force, by the start of the disjoint range it holds
+    /// over, with its end in the same root's coordinates: never the
+    /// storage's own alone, which a byte no range holds has.
+    current: BTreeMap<Address, (i128, InForce)>,
     /// Every range a change covered, by start, with its end: disjoint and
     /// never adjacent.
-    changed: BTreeMap<Address, i64>,
+    changed: BTreeMap<Address, i128>,
 }
 
-impl Rename for InstructionPermissions {
+impl Rename for InForce {
     fn rename(&mut self, _: &mut Renaming) {}
 }
 
@@ -125,20 +140,34 @@ impl Rename for InstructionSources {
 }
 
 impl Protections {
+    /// The exclusive end of the `len` bytes from `start`: no further than
+    /// just past its root's last offset, where the bytes end.
+    fn end(start: Address, len: u64) -> i128 {
+        i128::from(start.offset())
+            .saturating_add(i128::from(len))
+            .min(i128::from(i64::MAX).saturating_add(1))
+    }
+
+    /// The offset `end` names, as a key at or before it: an end just past the
+    /// root's last offset names that offset.
+    fn at_most(root: Address, end: i128) -> Address {
+        let offset = i64::try_from(end).unwrap_or(i64::MAX);
+        Address::new(root.root(), offset, root.pointer_size())
+    }
+
     /// The ranges of `map` that overlap `start..end` in `start`'s root, by
     /// start, with their ends.
     fn overlapping<V: Copy>(
-        map: &BTreeMap<Address, (i64, V)>,
+        map: &BTreeMap<Address, (i128, V)>,
         start: Address,
-        end: i64,
-    ) -> Vec<(Address, i64, V)> {
-        let before = map
-            .range(..start)
-            .next_back()
-            .filter(|(key, (until, _))| key.root() == start.root() && *until > start.offset());
+        end: i128,
+    ) -> Vec<(Address, i128, V)> {
+        let before = map.range(..start).next_back().filter(|(key, (until, _))| {
+            key.root() == start.root() && *until > i128::from(start.offset())
+        });
         let from = map
             .range(start..)
-            .take_while(|(key, _)| key.root() == start.root() && key.offset() < end);
+            .take_while(|(key, _)| key.root() == start.root() && i128::from(key.offset()) < end);
         before
             .into_iter()
             .chain(from)
@@ -149,42 +178,90 @@ impl Protections {
     /// Installs `permissions` over `len` bytes from `start`, replacing what
     /// was in force there and keeping it on either side.
     fn set(&mut self, start: Address, len: u64, permissions: InstructionPermissions) {
-        let Some(end) = i64::try_from(len)
-            .ok()
-            .and_then(|len| start.offset().checked_add(len))
-        else {
-            return;
-        };
         if len == 0 {
             return;
         }
+        self.put(start, Self::end(start, len), InForce::from(permissions));
+        self.cover(start, Self::end(start, len));
+    }
+
+    /// States that `in_force` holds over `start..end`, replacing what held
+    /// there and keeping it on either side.
+    fn put(&mut self, start: Address, end: i128, in_force: InForce) {
         for (key, until, held) in Self::overlapping(&self.current, start, end) {
             self.current.remove(&key);
             if key.offset() < start.offset() {
-                self.current.insert(key, (start.offset(), held));
+                self.current.insert(key, (i128::from(start.offset()), held));
             }
+            // A range reaching past `end` holds an offset after it.
             if until > end {
-                let rest = Address::new(start.root(), end, start.pointer_size());
-                self.current.insert(rest, (until, held));
+                self.current
+                    .insert(Self::at_most(start, end), (until, held));
             }
         }
-        self.current.insert(start, (end, permissions));
-        self.cover(start, end);
+        if in_force == InForce::OWN {
+            return;
+        }
+        if in_force.definite().is_none() {
+            self.current.insert(start, (end, in_force));
+            return;
+        }
+        // A range holding what its neighbour just before or after it holds
+        // is one with it, so equal paths hold equal ranges.
+        let (mut from, mut to) = (start, end);
+        if let Some((key, (until, held))) = self.current.range(..start).next_back()
+            && key.root() == start.root()
+            && *until == i128::from(start.offset())
+            && *held == in_force
+        {
+            from = *key;
+            self.current.remove(&from);
+        }
+        let next = Self::at_most(start, end);
+        if let Some((until, held)) = self.current.get(&next).copied()
+            && i128::from(next.offset()) == end
+            && held == in_force
+        {
+            to = until;
+            self.current.remove(&next);
+        }
+        self.current.insert(from, (to, in_force));
+    }
+
+    /// Keeps of what may be in force over the range holding `address` the
+    /// ways `kept` holds: a path that learned which way its permissions there
+    /// hold, over the whole range, as each path that met held one way over
+    /// all of it.
+    fn narrow(&mut self, address: Address, kept: InForce) {
+        if let Some((start, end, held)) =
+            Self::overlapping(&self.current, address, Self::end(address, 1)).first()
+        {
+            self.put(*start, *end, held.intersection(kept));
+        }
+    }
+
+    /// Whether some byte holds more than one way.
+    fn undecided(&self) -> bool {
+        self.current
+            .values()
+            .any(|(_, in_force)| in_force.definite().is_none())
     }
 
     /// Adds `start..end` to the bytes a change covered, joining the ranges
     /// it meets or touches.
-    fn cover(&mut self, start: Address, end: i64) {
+    fn cover(&mut self, start: Address, end: i128) {
         let (mut from, mut to) = (start, end);
         // The ranges are disjoint, so walking back from the last one starting
         // at or before `end`, each ends before the next: the first to end
         // before `start` leaves every earlier one apart.
-        let last = Address::new(start.root(), end, start.pointer_size());
-        let meets: Vec<(Address, i64)> = self
+        let last = Self::at_most(start, end);
+        let meets: Vec<(Address, i128)> = self
             .changed
             .range(..=last)
             .rev()
-            .take_while(|(key, until)| key.root() == start.root() && **until >= start.offset())
+            .take_while(|(key, until)| {
+                key.root() == start.root() && **until >= i128::from(start.offset())
+            })
             .map(|(key, until)| (*key, *until))
             .collect();
         for (key, until) in meets {
@@ -197,158 +274,214 @@ impl Protections {
         self.changed.insert(from, to);
     }
 
-    /// The permissions in force at `address`, where a change installed any.
-    fn at(&self, address: Address) -> Option<InstructionPermissions> {
-        let end = address.offset().checked_add(1)?;
-        Self::overlapping(&self.current, address, end)
+    /// What may be in force at `address`.
+    fn at(&self, address: Address) -> InForce {
+        Self::overlapping(&self.current, address, Self::end(address, 1))
             .first()
-            .map(|(_, _, permissions)| *permissions)
+            .map_or(InForce::OWN, |(_, _, in_force)| *in_force)
     }
 
-    /// The `len` bytes from `address`, cut where what is in force changes:
-    /// each piece's start, length and the permissions a change installed
-    /// over it, `None` where none did.
-    fn over(
-        &self,
-        address: Address,
-        len: u64,
-    ) -> Vec<(Address, u64, Option<InstructionPermissions>)> {
-        let Some(end) = i64::try_from(len)
-            .ok()
-            .and_then(|len| address.offset().checked_add(len))
-        else {
-            return vec![(address, len, None)];
-        };
+    /// The `len` bytes from `address`, cut where what may be in force
+    /// changes: each piece's start, length and what may be in force over it.
+    fn over(&self, address: Address, len: u64) -> Vec<(Address, u64, InForce)> {
+        let end = Self::end(address, len);
         let mut pieces = Vec::new();
-        let mut at = address.offset();
-        let piece = |from: i64, to: i64, permissions| {
+        let mut at = i128::from(address.offset());
+        let piece = |from: i128, to: i128, permissions| {
             (
-                Address::new(address.root(), from, address.pointer_size()),
+                Self::at_most(address, from),
                 u64::try_from(to.saturating_sub(from)).unwrap_or(0),
                 permissions,
             )
         };
-        for (key, until, permissions) in Self::overlapping(&self.current, address, end) {
-            let from = key.offset().max(address.offset());
+        for (key, until, in_force) in Self::overlapping(&self.current, address, end) {
+            let from = i128::from(key.offset().max(address.offset()));
             if from > at {
-                pieces.push(piece(at, from, None));
+                pieces.push(piece(at, from, InForce::OWN));
             }
             let to = until.min(end);
-            pieces.push(piece(from, to, Some(permissions)));
+            pieces.push(piece(from, to, in_force));
             at = to;
         }
         if at < end {
-            pieces.push(piece(at, end, None));
+            pieces.push(piece(at, end, InForce::OWN));
         }
         pieces
     }
 
     /// Whether a change covered any of the `len` bytes from `address`.
     fn changed(&self, address: Address, len: u64) -> bool {
-        let Some(end) = i64::try_from(len)
-            .ok()
-            .and_then(|len| address.offset().checked_add(len))
-        else {
-            return true;
-        };
         if len == 0 {
             return false;
         }
         // Of disjoint ranges, the last one starting before `end` reaches
         // furthest: the span meets a range only if it meets that one.
-        let last = Address::new(
-            address.root(),
-            end.saturating_sub(1),
-            address.pointer_size(),
-        );
+        let last = Self::at_most(address, Self::end(address, len).saturating_sub(1));
         self.changed
             .range(..=last)
             .next_back()
-            .is_some_and(|(key, until)| key.root() == address.root() && *until > address.offset())
+            .is_some_and(|(key, until)| {
+                key.root() == address.root() && *until > i128::from(address.offset())
+            })
     }
 
-    /// Joins `other`: the permissions both paths hold in force over the
-    /// same range stay, and every byte either changed stays changed.
+    /// Forgets what is in force anywhere under `root`, as a change somewhere
+    /// there nobody can place leaves it: every byte of the root is one a
+    /// change covered, from its lowest offset to its last.
+    fn forget(&mut self, root: Root, width: PointerSize) {
+        self.current.retain(|key, _| key.root() != root);
+        self.changed.retain(|key, _| key.root() != root);
+        let lowest = if root.unsigned_offsets() { 0 } else { i64::MIN };
+        let first = Address::new(root, lowest, width);
+        self.changed
+            .insert(first, Self::end(Address::new(root, i64::MAX, width), 1));
+    }
+
+    /// Joins `other`: over each byte, every way either path holds may be in
+    /// force, and every byte either changed stays changed.
     fn merge(&mut self, other: &Self) {
-        self.current
-            .retain(|start, held| other.current.get(start) == Some(held));
+        if self.current != other.current {
+            // Every place what either holds starts or ends, by root: between
+            // two in a row, each side holds one way of its own.
+            let mut cuts: BTreeMap<Root, (PointerSize, BTreeSet<i128>)> = BTreeMap::new();
+            for (start, (end, _)) in self.current.iter().chain(&other.current) {
+                let (_, root) = cuts
+                    .entry(start.root())
+                    .or_insert_with(|| (start.pointer_size(), BTreeSet::new()));
+                root.insert(i128::from(start.offset()));
+                root.insert(*end);
+            }
+            let mut joined = Self {
+                current: BTreeMap::new(),
+                changed: BTreeMap::new(),
+            };
+            for (root, (width, offsets)) in cuts {
+                for (&from, &to) in offsets.iter().zip(offsets.iter().skip(1)) {
+                    let start = Self::at_most(Address::new(root, 0, width), from);
+                    let held = self.at(start).union(other.at(start));
+                    joined.put(start, to, held);
+                }
+            }
+            self.current = joined.current;
+        }
         for (start, end) in &other.changed {
             self.cover(*start, *end);
         }
     }
 }
 
-/// Permissions installed by an established instruction-storage transition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InstructionPermissions {
-    /// Whether the mapping admits ordinary writes.
-    pub writable: bool,
-    /// Whether the mapping admits instruction fetch after visibility checks.
-    pub executable: bool,
-}
-
-/// How a protection routine spells the access it installs, as its operating
-/// system defines the argument.
-///
-/// Every spelling here keeps the bytes readable: an access that removes read
-/// permission, or adds a modifier such as a guard page, states nothing
-/// [`InstructionPermissions`] can hold and decodes to none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The permissions that may be in force over a byte: on each path that met,
+/// the storage's own, where no protection change installed any, or those a
+/// change installed. A path no join reached holds one; paths that met holding
+/// different ones hold each.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum ProtectionEncoding {
-    /// POSIX `PROT_READ` (1), `PROT_WRITE` (2) and `PROT_EXEC` (4) as bits,
-    /// as `mprotect` takes them.
-    Posix,
-    /// Windows `PAGE_*` constants: one access value (`PAGE_READONLY` 0x02,
-    /// `PAGE_READWRITE` 0x04, `PAGE_WRITECOPY` 0x08, `PAGE_EXECUTE_READ`
-    /// 0x20, `PAGE_EXECUTE_READWRITE` 0x40, `PAGE_EXECUTE_WRITECOPY` 0x80) in
-    /// the low byte and modifiers above it, as `VirtualProtect` takes them.
-    Windows,
-}
+pub struct InForce(u16);
 
-impl ProtectionEncoding {
-    /// The permissions `value` installs, or `None` where it removes read
-    /// access, names a modifier, or is no access value of this encoding.
-    #[must_use]
-    pub const fn decode(self, value: u64) -> Option<InstructionPermissions> {
-        let (writable, executable) = match self {
-            Self::Posix => {
-                if value & !0b111 != 0 || value & 1 == 0 {
-                    return None;
-                }
-                (value & 2 != 0, value & 4 != 0)
+impl InForce {
+    /// The storage's own permissions alone: no change installed any.
+    pub const OWN: Self = Self(1);
+
+    /// The bit standing for `member`: bit zero the storage's own, and one
+    /// bit above it for each set of installed permissions.
+    const fn bit(member: Option<InstructionPermissions>) -> u16 {
+        match member {
+            None => 1,
+            Some(permissions) => {
+                let index = (permissions.readable as u16)
+                    | ((permissions.writable as u16) << 1)
+                    | ((permissions.executable as u16) << 2);
+                2 << index
             }
-            Self::Windows => match value {
-                0x02 => (false, false),
-                0x04 | 0x08 => (true, false),
-                0x20 => (false, true),
-                0x40 | 0x80 => (true, true),
-                _ => return None,
-            },
-        };
-        Some(InstructionPermissions {
-            writable,
-            executable,
-        })
+        }
     }
 
-    /// The value this encoding spells readable `permissions` with: the one
-    /// a protection routine reports as a mapping's previous access.
-    #[must_use]
-    pub const fn encode(self, permissions: InstructionPermissions) -> u64 {
-        let InstructionPermissions {
-            writable,
-            executable,
-        } = permissions;
-        match self {
-            Self::Posix => 1 | if writable { 2 } else { 0 } | if executable { 4 } else { 0 },
-            Self::Windows => match (writable, executable) {
-                (false, false) => 0x02,
-                (true, false) => 0x04,
-                (false, true) => 0x20,
-                (true, true) => 0x40,
-            },
+    /// The permissions `member` stands for at `bit`.
+    const fn member(bit: u16) -> Option<InstructionPermissions> {
+        match bit {
+            0 => None,
+            index => {
+                let index = index.saturating_sub(1);
+                Some(InstructionPermissions {
+                    readable: index & 1 != 0,
+                    writable: index & 2 != 0,
+                    executable: index & 4 != 0,
+                })
+            }
         }
+    }
+
+    /// Every way either may hold.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The ways both may hold.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// The one way that holds, where one does: `Some(None)` for the
+    /// storage's own, `Some(Some(_))` for installed permissions.
+    #[must_use]
+    pub const fn definite(self) -> Option<Option<InstructionPermissions>> {
+        if self.0.is_power_of_two() {
+            Some(Self::member(self.0.trailing_zeros() as u16))
+        } else {
+            None
+        }
+    }
+
+    /// Each way that may hold, `None` for the storage's own.
+    pub fn members(self) -> impl Iterator<Item = Option<InstructionPermissions>> {
+        (0..9_u16)
+            .filter(move |bit| self.0 & (1 << bit) != 0)
+            .map(Self::member)
+    }
+
+    /// What every way that may hold fares alike under `outcome`, or `None`
+    /// where two fare apart: an access to bytes held so is decided without
+    /// knowing which way the path took, and one they fare apart under splits
+    /// the path ([`MemoryRefusal::UndecidedProtection`]).
+    pub fn decide<R: PartialEq>(
+        self,
+        outcome: impl Fn(Option<InstructionPermissions>) -> R,
+    ) -> Option<R> {
+        let mut ways = self.members().map(outcome);
+        let first = ways.next()?;
+        ways.all(|other| other == first).then_some(first)
+    }
+
+    /// Whether every way that may hold is one `allows` admits.
+    pub fn all(self, allows: impl Fn(Option<InstructionPermissions>) -> bool) -> bool {
+        self.members().all(allows)
+    }
+
+    /// Each way alone, apart: what a path holding them all splits into.
+    pub fn each(self) -> impl Iterator<Item = Self> {
+        self.members().map(Self::from)
+    }
+}
+
+/// The installed permissions alone, or the storage's own for `None`.
+impl From<Option<InstructionPermissions>> for InForce {
+    fn from(member: Option<InstructionPermissions>) -> Self {
+        Self(Self::bit(member))
+    }
+}
+
+/// The installed permissions alone.
+impl From<InstructionPermissions> for InForce {
+    fn from(permissions: InstructionPermissions) -> Self {
+        Self::from(Some(permissions))
+    }
+}
+
+impl fmt::Debug for InForce {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_set().entries(self.members()).finish()
     }
 }
 
@@ -413,22 +546,81 @@ impl InstructionSources {
         self.protections.set(start, len, permissions);
     }
 
-    /// The permissions a change installed in force at `address`, if any.
+    /// Forgets the permissions any change left in force under `root`, whose
+    /// addresses are `width` wide, as a change there nobody can place does:
+    /// the storage's own permissions hold again, and every byte of the root
+    /// is one a change covered ([`Self::protection_changed`]).
+    pub fn forget_permissions(&mut self, root: Root, width: PointerSize) {
+        self.protections.forget(root, width);
+    }
+
+    /// What may be in force at `address`: the storage's own permissions,
+    /// or those a change installed, on each path that met.
     #[must_use]
-    pub fn permissions(&self, address: Address) -> Option<InstructionPermissions> {
+    pub fn permissions(&self, address: Address) -> InForce {
         self.protections.at(address)
     }
 
-    /// The `len` bytes from `address`, cut where what is in force changes:
-    /// each piece's start, length and the permissions a change installed
-    /// over it, `None` where the storage's own permissions hold.
+    /// The `len` bytes from `address`, cut where what may be in force
+    /// changes: each piece's start, length and what may be in force over it.
     #[must_use]
-    pub fn permissions_over(
+    pub fn permissions_over(&self, address: Address, len: u64) -> Vec<(Address, u64, InForce)> {
+        self.protections.over(address, len)
+    }
+
+    /// What holds in force at `address`, the first of the `len` bytes a
+    /// protection change names, where one way does: the storage's own
+    /// (`None`) or the permissions installed there. Where paths that met hold
+    /// more than one, the refusal the path splits on
+    /// ([`MemoryRefusal::UndecidedProtection`]).
+    ///
+    /// # Errors
+    /// Returns the undecided bytes where more than one way holds.
+    pub fn held_permissions(
         &self,
         address: Address,
         len: u64,
-    ) -> Vec<(Address, u64, Option<InstructionPermissions>)> {
-        self.protections.over(address, len)
+    ) -> Result<Option<InstructionPermissions>, MemoryRefusal> {
+        self.permissions(address)
+            .definite()
+            .ok_or(MemoryRefusal::UndecidedProtection { address, len })
+    }
+
+    /// Keeps of what may be in force at `address` the ways `kept` holds, one
+    /// of those that may hold there, over the whole range paths that met left
+    /// holding them: each of those paths held one way throughout it. The
+    /// path one of the ways that met there splits into
+    /// ([`MemoryRefusal::UndecidedProtection`]).
+    pub fn narrow_permissions(&mut self, address: Address, kept: InForce) {
+        self.protections.narrow(address, kept);
+    }
+
+    /// Whether some byte may hold more than one set of permissions, where
+    /// paths that met held different ones.
+    #[must_use]
+    pub fn undecided_permissions(&self) -> bool {
+        self.protections.undecided()
+    }
+
+    /// Whether `other` holds this history but for what its protection
+    /// changes left in force: paths that may join ([`Self::union`]).
+    #[must_use]
+    pub fn joins(&self, other: &Self) -> bool {
+        let Self {
+            states,
+            active,
+            synchronized,
+            protections: _,
+            generation,
+            changes,
+            widest,
+        } = self;
+        *synchronized == other.synchronized
+            && *generation == other.generation
+            && *widest == other.widest
+            && *states == other.states
+            && *active == other.active
+            && *changes == other.changes
     }
 
     /// Whether a change ever covered any of the `len` bytes from `address`
@@ -545,6 +737,21 @@ impl InstructionSources {
         self.generation
     }
 
+    /// Scalar summary of the fields [`Self::joins`] requires to match exactly,
+    /// computed in O(1) without allocating, to partition arrivals by source
+    /// history before checking full map equality.
+    #[must_use]
+    pub fn join_summary(&self) -> (bool, u64, u64, usize, usize, usize) {
+        (
+            self.synchronized,
+            self.generation,
+            self.widest,
+            self.states.len(),
+            self.active.len(),
+            self.changes.len(),
+        )
+    }
+
     /// Whether a write numbered after `since` changed any of `bytes` of
     /// `source`, in the coordinates the source's instructions name. Only the
     /// ranges that can reach `bytes` are visited: those starting at most the
@@ -641,49 +848,110 @@ impl<'a> WritePath<'a> {
         self.sources
     }
 
-    /// Whether the path may write none of the `len` image bytes from
-    /// `address`, so a write anywhere among them faults: where a protection
-    /// change installed permissions over a byte, those say; elsewhere the
-    /// image's own, a byte no region holds being none it denies. A span that
-    /// wraps the address space, or lies outside the image, is not; neither is
-    /// any span where the path knows no image.
+    /// Whether the path may write none of the `len` bytes from `address`,
+    /// so a write anywhere among them faults, whichever way may be in force
+    /// over each: where a protection change installed permissions over a
+    /// byte, those say; elsewhere an image byte's own, a byte no region holds
+    /// being none it denies. A span that wraps the address space is not;
+    /// neither is any byte nothing was installed over outside the image the
+    /// path knows, whose own permissions the write guard judges.
     #[must_use]
     pub fn writes_none(&self, address: Address, len: usize) -> bool {
-        let (Some(image), Some(at), Ok(span)) =
-            (self.image, address.image_address(), u64::try_from(len))
-        else {
+        let Ok(span) = u64::try_from(len) else {
             return false;
         };
         if len == 0 || address.linear_prefix_len(len) != len {
             return false;
         }
+        let image = self.image.zip(address.image_address());
         self.sources
             .permissions_over(address, span)
             .into_iter()
-            .all(|(piece, bytes, installed)| match installed {
-                Some(permissions) => !permissions.writable,
-                None => {
-                    let mut from = at.wrapping_add(
-                        piece
-                            .offset()
-                            .wrapping_sub(address.offset())
-                            .cast_unsigned(),
-                    );
-                    let end = from.saturating_add(bytes);
-                    while from < end {
-                        match image.region(from) {
-                            Some(region)
-                                if region.mutability == Mutability::ReadOnly
-                                    && region.end > from =>
-                            {
-                                from = region.end;
+            .all(|(piece, bytes, in_force)| {
+                in_force.all(|held| match (held, image) {
+                    (Some(permissions), _) => !permissions.writable,
+                    (None, None) => false,
+                    (None, Some((image, at))) => {
+                        let mut from = at.wrapping_add(
+                            piece
+                                .offset()
+                                .wrapping_sub(address.offset())
+                                .cast_unsigned(),
+                        );
+                        let end = from.saturating_add(bytes);
+                        while from < end {
+                            match image.region(from) {
+                                Some(region)
+                                    if region.mutability == Mutability::ReadOnly
+                                        && region.end > from =>
+                                {
+                                    from = region.end;
+                                }
+                                _ => return false,
                             }
-                            _ => return false,
                         }
+                        true
                     }
-                    true
-                }
+                })
             })
+    }
+}
+
+/// Where a write whose footprint nobody can place may land, as far as the
+/// execution knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WriteReach {
+    /// From this address, its extent or direction unknown.
+    From(Address),
+    /// Somewhere among the bytes under `start`'s root from `start` up to the
+    /// offset `end`, or to the end of the root where no end is known: a
+    /// pointer whose offsets the paths that met keep
+    /// ([`Span`](crate::analysis::execution::Span)), the write's
+    /// length past the highest.
+    Between {
+        /// The lowest byte the write may reach.
+        start: Address,
+        /// The offset past the highest byte it may reach, where one is known.
+        end: Option<i64>,
+    },
+    /// Somewhere under this root, at an offset nobody knows: an address
+    /// under it ([`Value::Within`](crate::analysis::execution::Value::Within)),
+    /// or a number computed from numbers alone, under the root the program's
+    /// numbers name.
+    Within(Root),
+    /// Anywhere the path may write.
+    Anywhere,
+}
+
+impl WriteReach {
+    /// The root the write stays under, where the execution knows one.
+    #[must_use]
+    pub const fn root(self) -> Option<Root> {
+        match self {
+            Self::From(address) | Self::Between { start: address, .. } => Some(address.root()),
+            Self::Within(root) => Some(root),
+            Self::Anywhere => None,
+        }
+    }
+
+    /// The address the write starts from, where the execution knows one.
+    #[must_use]
+    pub const fn address(self) -> Option<Address> {
+        match self {
+            Self::From(address) => Some(address),
+            Self::Between { .. } | Self::Within(_) | Self::Anywhere => None,
+        }
+    }
+
+    /// The bytes the write may reach, from the lowest up to the offset past
+    /// the highest where that is known, when the execution keeps them
+    /// ([`Self::Between`]).
+    #[must_use]
+    pub const fn between(self) -> Option<(Address, Option<i64>)> {
+        match self {
+            Self::Between { start, end } => Some((start, end)),
+            Self::From(_) | Self::Within(_) | Self::Anywhere => None,
+        }
     }
 }
 
@@ -705,9 +973,10 @@ impl<'a> WritePath<'a> {
 pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     /// Checks a possible write whose complete physical footprint is unavailable.
     ///
-    /// `pointer` and `len` preserve independently known inputs; they do not
-    /// describe a checked linear range when direction, layout or placement is
-    /// unresolved. A known empty write does not invoke this method. The default
+    /// `reach` and `len` preserve independently known inputs: where the
+    /// write starts, or the root it stays under, and how many bytes it
+    /// writes. They do not describe a checked linear range when direction,
+    /// layout or placement is unresolved. A known empty write does not invoke this method. The default
     /// permits ordinary conservative value execution. A source-effect audit
     /// can refuse rather than treating unknown writes as evaluated effects,
     /// or admit one where its `path` shows the path may write none of the
@@ -721,7 +990,7 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     fn check_unresolved_write(
         &self,
         _path: &mut WritePath<'_>,
-        _pointer: Option<Address>,
+        _reach: WriteReach,
         _len: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
         Ok(())
@@ -740,7 +1009,7 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
     ///
     /// Returns the semantic reason the configured policy cannot admit them.
     fn check_unresolved_data_write(&self, path: &mut WritePath<'_>) -> Result<(), MemoryRefusal> {
-        self.check_unresolved_write(path, None, None)
+        self.check_unresolved_write(path, WriteReach::Anywhere, None)
     }
 
     /// Checks alias authority for an exact numeric write span.
@@ -757,7 +1026,7 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
         address: Address,
         len: usize,
     ) -> Result<(), MemoryRefusal> {
-        self.check_unresolved_write(path, Some(address), Some(len))
+        self.check_unresolved_write(path, WriteReach::From(address), Some(len))
     }
 
     /// Applies an established protection change to exactly one declared
@@ -798,6 +1067,27 @@ pub trait MemoryWriteGuard: fmt::Debug + Send + Sync {
         address: Address,
         len: usize,
     ) -> Result<(), MemoryRefusal>;
+
+    /// Checks fresh pages over the known whole `len` bytes at `address`, as a
+    /// mapping the kernel places there makes them (`mmap` with `MAP_FIXED`,
+    /// `munmap`): what they held goes, code among it, so the host learns of
+    /// it as of a write, but whatever protection they had admits it.
+    ///
+    /// Judged as a write by default ([`Self::check_write`]), which refuses
+    /// what a write would; a host that judges a write by the protection of
+    /// the pages it lands in judges a mapping apart.
+    ///
+    /// # Errors
+    ///
+    /// Returns the semantic reason this execution cannot follow the change.
+    fn check_mapping(
+        &self,
+        sources: &mut InstructionSources,
+        address: Address,
+        len: usize,
+    ) -> Result<(), MemoryRefusal> {
+        self.check_write(sources, address, len)
+    }
 }
 
 /// Checks unresolved physical aliases before the guard sees a placed write.
@@ -819,7 +1109,7 @@ pub fn check_write(
     match address.root() {
         Root::Number => guard.check_numeric_write(&mut path, address, len)?,
         Root::Opaque { .. } | Root::StackDerived { .. } => {
-            guard.check_unresolved_write(&mut path, Some(address), Some(len))?;
+            guard.check_unresolved_write(&mut path, WriteReach::From(address), Some(len))?;
         }
         _ => {}
     }
@@ -836,33 +1126,29 @@ mod tests {
     /// piece of a span reads what holds there, and the storage's own
     /// permissions where nothing was installed. Every byte any change covered
     /// stays changed, even once a later change restores what it was. At a
-    /// join, only permissions both paths hold over the same range stay in
-    /// force, while every changed byte stays changed.
+    /// join, what both paths hold over a range stays in force alone, and a
+    /// range they hold apart holds each way either holds, every changed byte
+    /// staying changed; narrowing a range to one way decides it again, and
+    /// ranges in a row holding the same are one.
     #[test]
     fn a_protection_change_holds_over_exactly_the_bytes_it_names() {
         let at = |offset| Address::new(Root::Symbol, offset, PointerSize::Bit64);
-        let rw = InstructionPermissions {
-            writable: true,
-            executable: false,
-        };
-        let rx = InstructionPermissions {
-            writable: false,
-            executable: true,
-        };
+        let rw = InstructionPermissions::readable(true, false);
+        let rx = InstructionPermissions::readable(false, true);
         let mut history = InstructionSources::default();
         assert!(!history.protection_changed(at(0x2000), 0x1000));
         history.set_permissions(at(0x2000), 0x1000, rw);
         history.set_permissions(at(0x2400), 0x100, rx);
-        assert_eq!(history.permissions(at(0x23ff)), Some(rw));
-        assert_eq!(history.permissions(at(0x2400)), Some(rx));
-        assert_eq!(history.permissions(at(0x2500)), Some(rw));
-        assert_eq!(history.permissions(at(0x3000)), None);
+        assert_eq!(history.permissions(at(0x23ff)), InForce::from(Some(rw)));
+        assert_eq!(history.permissions(at(0x2400)), InForce::from(Some(rx)));
+        assert_eq!(history.permissions(at(0x2500)), InForce::from(Some(rw)));
+        assert_eq!(history.permissions(at(0x3000)), InForce::OWN);
         assert_eq!(
             history.permissions_over(at(0x1ff0), 0x420),
             vec![
-                (at(0x1ff0), 0x10, None),
-                (at(0x2000), 0x400, Some(rw)),
-                (at(0x2400), 0x10, Some(rx)),
+                (at(0x1ff0), 0x10, InForce::OWN),
+                (at(0x2000), 0x400, InForce::from(rw)),
+                (at(0x2400), 0x10, InForce::from(rx)),
             ]
         );
         assert!(history.protection_changed(at(0x2fff), 1));
@@ -872,13 +1158,97 @@ mod tests {
         let mut other = InstructionSources::default();
         other.set_permissions(at(0x2000), 0x1000, rw);
         other.set_permissions(at(0x5000), 0x10, rx);
-        let joined = history.union(&other);
-        assert_eq!(joined.permissions(at(0x2000)), None);
-        assert_eq!(joined.permissions(at(0x5000)), None);
+        let mut joined = history.union(&other);
+        let either = InForce::from(rw).union(InForce::from(rx));
+        assert_eq!(joined.permissions(at(0x2000)), InForce::from(rw));
+        assert_eq!(joined.permissions(at(0x2400)), either);
+        assert_eq!(joined.permissions(at(0x2500)), InForce::from(rw));
+        assert_eq!(
+            joined.permissions(at(0x5000)),
+            InForce::OWN.union(InForce::from(rx))
+        );
+        assert_eq!(joined.permissions(at(0x3000)), InForce::OWN);
+        assert_eq!(
+            joined.permissions_over(at(0x23f0), 0x20),
+            vec![
+                (at(0x23f0), 0x10, InForce::from(rw)),
+                (at(0x2400), 0x10, either)
+            ]
+        );
         assert!(joined.protection_changed(at(0x2400), 1));
         assert!(joined.protection_changed(at(0x5008), 1));
+        assert!(joined.undecided_permissions());
+        assert_eq!(history.union(&other), other.union(&history));
+
+        // Narrowed to the ways one side held, the join holds what it does.
+        joined.narrow_permissions(at(0x2480), InForce::from(rx));
+        joined.narrow_permissions(at(0x5008), InForce::OWN);
+        assert!(!joined.undecided_permissions());
+        assert_eq!(
+            joined.permissions_over(at(0x1000), 0x5000),
+            history.permissions_over(at(0x1000), 0x5000)
+        );
+        let mut decided = other.union(&history);
+        decided.narrow_permissions(at(0x2400), InForce::from(rw));
+        assert_eq!(
+            decided.permissions_over(at(0x2000), 0x1000),
+            vec![(at(0x2000), 0x1000, InForce::from(rw))]
+        );
         let same = other.union(&other.clone());
-        assert_eq!(same.permissions(at(0x2000)), Some(rw));
+        assert_eq!(same.permissions(at(0x2000)), InForce::from(Some(rw)));
+
+        // A way taken over a range paths that met hold apart holds over all
+        // of it, as each of them held one way throughout; where the paths cut
+        // their ranges apart, each range is taken apart. Here one path held
+        // rx then rw over two bytes, the other rw then rx.
+        let mut changed = InstructionSources::default();
+        changed.set_permissions(at(0x8000), 0x10, rx);
+        let mut whole = changed.union(&InstructionSources::default());
+        whole.narrow_permissions(at(0x8008), InForce::from(rx));
+        assert_eq!(
+            whole.permissions_over(at(0x8000), 0x10),
+            vec![(at(0x8000), 0x10, InForce::from(rx))]
+        );
+        let mut crossed = InstructionSources::default();
+        crossed.set_permissions(at(0x8000), 1, rx);
+        crossed.set_permissions(at(0x8001), 1, rw);
+        let mut other = InstructionSources::default();
+        other.set_permissions(at(0x8000), 1, rw);
+        other.set_permissions(at(0x8001), 1, rx);
+        let mut crossed = crossed.union(&other);
+        assert_eq!(
+            crossed.permissions_over(at(0x8000), 2),
+            vec![(at(0x8000), 1, either), (at(0x8001), 1, either)]
+        );
+        crossed.narrow_permissions(at(0x8000), InForce::from(rx));
+        assert_eq!(crossed.permissions(at(0x8001)), either);
+    }
+
+    /// **A protection change reaching its root's last offset holds there.**
+    /// A block whose size the run does not know is protected from its start
+    /// to the end of its root: the change holds at its far bytes and the last
+    /// one, a span from inside it to the end reads it in force throughout,
+    /// and a later change over the block's start keeps it past that.
+    #[test]
+    fn a_protection_change_to_the_end_of_its_root_holds() {
+        let at = |offset| Address::new(Root::Heap(1), offset, PointerSize::Bit64);
+        let none = InstructionPermissions::NO_ACCESS;
+        let rw = InstructionPermissions::readable(true, false);
+        let whole = at(0).linear_prefix_len(usize::MAX);
+        let mut history = InstructionSources::default();
+        history.set_permissions(at(0), u64::try_from(whole).unwrap_or(u64::MAX), none);
+        assert_eq!(history.permissions(at(0x10000)), InForce::from(Some(none)));
+        assert_eq!(history.permissions(at(i64::MAX)), InForce::from(Some(none)));
+        assert_eq!(
+            history.permissions_over(at(i64::MAX - 1), 2),
+            vec![(at(i64::MAX - 1), 2, InForce::from(none))]
+        );
+        assert!(history.protection_changed(at(i64::MAX), 1));
+
+        history.set_permissions(at(0), 0x1000, rw);
+        assert_eq!(history.permissions(at(0xfff)), InForce::from(Some(rw)));
+        assert_eq!(history.permissions(at(0x1000)), InForce::from(Some(none)));
+        assert_eq!(history.permissions(at(i64::MAX)), InForce::from(Some(none)));
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub struct EntrySite<'a, T: Target> {
 }
 
 /// What control entering a block meets of code a write changed
-/// ([`ExecutionHost::entered_code_change`](crate::analysis::execution::ExecutionHost::entered_code_change)).
+/// ([`ExecutionHost::entered_code_change`](crate::analysis::execution::CodeRelifter::entered_code_change)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnteredCode {
     /// Nothing it runs on the way changed.

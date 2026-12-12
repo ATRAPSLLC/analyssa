@@ -6,7 +6,8 @@ use crate::{
     analysis::{
         context::AnalysisContext,
         execution::{
-            Completion, ExecutionHost, ObservationSizeRefusal, Root, StaticExecution, Value,
+            CallResolver, CodeRelifter, Completion, ExecutionHost, ObservationSizeRefusal,
+            ProcessEnvironment, Root, StaticExecution, Value,
             edges::{
                 EdgeAllowance, EdgeByteRequest, EdgeObservationPlan, EdgeRecords,
                 EdgeRequestLimits, EdgeScalarRequest, EdgeSite,
@@ -16,7 +17,7 @@ use crate::{
             state::State,
             value::Address,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
         verifier::VerifyLevel,
     },
     ir::{
@@ -27,28 +28,13 @@ use crate::{
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
-struct Image;
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (0x1000..0x1100).contains(&address).then_some(ImageRegion {
-            start: 0x1000,
-            end: 0x1100,
-            mutability: Mutability::Writable,
-        })
-    }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn image() -> BytesImage {
+    BytesImage::new()
+        .with_unread_span(0x1000, 0x100, Mutability::Writable)
+        .with_number_offset(0)
 }
 fn limits() -> EdgeRequestLimits {
     EdgeRequestLimits {
@@ -127,7 +113,8 @@ fn actual_diamond_edges_capture_after_phi_and_before_join() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&body, &context)
         .with_edge_observations(&plan, 6)
         .run();
@@ -159,7 +146,8 @@ fn output_overflow_preserves_execution_and_is_explicit() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let baseline = StaticExecution::new(&body, &context).run();
     for cap in [0, 5, 6] {
         let mut facts = StaticExecution::new(&body, &context)
@@ -217,7 +205,8 @@ fn duplicate_requests_use_maximum_and_input_bounds_precede_normalization() {
         },
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&body, &context)
         .with_edge_observations(&plan, 3)
         .run();
@@ -262,7 +251,8 @@ fn cancellation_and_incomplete_paths_withhold_edge_records() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let cancel = || true;
     let mut facts = StaticExecution::new(&body, &context)
         .with_edge_observations(&plan, 3)
@@ -334,7 +324,14 @@ fn repeated_visits_never_strengthen_unknown_or_conflicting_prefixes() {
                 },
                 1,
             );
-            records.observe(&plan, &body, (1, 3), &state, &context, &mut allowance);
+            records.observe(
+                &plan,
+                &body,
+                (1, 3),
+                (&state, &()),
+                &context,
+                &mut allowance,
+            );
         }
         let records = records.into_observations();
         assert_eq!(records.len(), 1);
@@ -344,12 +341,74 @@ fn repeated_visits_never_strengthen_unknown_or_conflicting_prefixes() {
     }
 }
 
+/// A host that knows a method begins at its one address.
+struct CodeAt(u64);
+impl CallResolver<MockTarget> for CodeAt {
+    fn method_at(&self, address: u64) -> Option<u32> {
+        (address == self.0).then_some(1)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for CodeAt {}
+
+impl CodeRelifter<MockTarget> for CodeAt {}
+
+/// **A pointer naming code shows no prefix on an edge.** The edge's pointer
+/// holds the entry of a method the host knows: the prefix shows nothing and
+/// names no address. The control: a host that knows no method there sees
+/// the bytes.
+#[test]
+fn a_pointer_naming_code_shows_no_prefix_on_an_edge() {
+    let (body, pointer, _) = diamond();
+    let plan = EdgeObservationPlan::new(
+        &[request(&body, 1, 3, pointer, 4)],
+        MACHINE.ptr_size,
+        limits(),
+    )
+    .unwrap();
+    let context = AnalysisContext::new(MACHINE);
+    let entry = Address::new(Root::Symbol, 0x1000, MACHINE.ptr_size);
+    let stack = Address::new(Root::Stack, -8, MACHINE.ptr_size);
+    let mut memory = Memory::default();
+    memory.store_bytes(entry, &[0x55, 0x48, 0x89, 0xe5]);
+    let frame = Frame::enter_at(&body, 0, 0, stack, vec![], MACHINE.ptr_size);
+    let mut state = State::new(frame);
+    *state.memory_mut() = memory;
+    state
+        .frame_mut()
+        .unwrap()
+        .define(pointer, Value::Addr(entry), 1);
+    let observe = |host: &dyn ExecutionHost<MockTarget>| {
+        let mut records = EdgeRecords::default();
+        let mut allowance = EdgeAllowance::new(16);
+        records.observe(
+            &plan,
+            &body,
+            (1, 3),
+            (&state, host),
+            &context,
+            &mut allowance,
+        );
+        records.into_observations().remove(0).prefixes.remove(0)
+    };
+    let code = observe(&CodeAt(0x1000));
+    assert!(code.bytes.is_empty());
+    assert!(code.address.is_none());
+    let data = observe(&());
+    assert_eq!(data.bytes, [0x55, 0x48, 0x89, 0xe5], "the control");
+    assert_eq!(data.address, Some(entry));
+}
+
 struct Host<'a>(&'a SsaFunction<MockTarget>);
-impl ExecutionHost<MockTarget> for Host<'_> {
+impl CallResolver<MockTarget> for Host<'_> {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 1).then_some(self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host<'_> {}
+
+impl CodeRelifter<MockTarget> for Host<'_> {}
 #[test]
 fn entered_call_observations_keep_the_actual_producer_domain() {
     let (body, pointer, condition) = diamond();
@@ -376,7 +435,8 @@ fn entered_call_observations_keep_the_actual_producer_domain() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let host = Host(&body);
     let mut facts = StaticExecution::new(&caller, &context)
         .with_host(&host)
@@ -442,7 +502,8 @@ fn actual_loop_repeats_meet_and_release_discarded_payload() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&body, &context)
         .with_edge_observations(&plan, 3)
         .run();
@@ -491,7 +552,8 @@ fn equal_target_unknown_branch_has_one_edge_without_condition_refinement() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&body, &context)
         .with_edge_observations(&plan, 3)
         .run();
@@ -513,7 +575,8 @@ fn a_plan_for_an_equal_but_different_body_does_not_bind_by_local_coordinates() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&other, &context)
         .with_edge_observations(&plan, 3)
         .run();
@@ -566,7 +629,8 @@ fn target_phi_chooses_distinct_pointer_payloads() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&body, &context)
         .with_edge_observations(&plan, 6)
         .run();
@@ -627,7 +691,8 @@ fn an_incomplete_sibling_withholds_a_previously_observed_edge() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&body, &context)
         .with_edge_observations(&plan, 3)
         .run();
@@ -640,7 +705,7 @@ struct TailHost<'a> {
     leaf: &'a SsaFunction<MockTarget>,
     wrapper: &'a SsaFunction<MockTarget>,
 }
-impl ExecutionHost<MockTarget> for TailHost<'_> {
+impl CallResolver<MockTarget> for TailHost<'_> {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         match method {
             1 => Some(self.leaf),
@@ -649,6 +714,10 @@ impl ExecutionHost<MockTarget> for TailHost<'_> {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for TailHost<'_> {}
+
+impl CodeRelifter<MockTarget> for TailHost<'_> {}
 #[test]
 fn tail_callee_edges_do_not_populate_retired_caller_observations() {
     let (body, pointer, condition) = diamond();
@@ -685,7 +754,8 @@ fn tail_callee_edges_do_not_populate_retired_caller_observations() {
         limits(),
     )
     .unwrap();
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&root, &context)
         .with_host(&host)
         .with_transitive_call_observations(2)
@@ -739,6 +809,7 @@ fn a_raise_is_no_edge_its_block_takes() {
         handler_range: BlockRange::new(1, 2),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     let requests = [EdgeScalarRequest {
         body: &body,
@@ -903,7 +974,8 @@ fn scalar_unknown_visits_are_sticky_and_wide_payload_release_shares_byte_allowan
         )
         .is_err()
     );
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let address = Address::new(Root::Symbol, 0x1000, MACHINE.ptr_size);
     for maximum in [15, 16] {
         for schedule in [
@@ -925,7 +997,14 @@ fn scalar_unknown_visits_are_sticky_and_wide_payload_release_shares_byte_allowan
                     Value::Const(ConstValue::of_lane(128, bits).unwrap())
                 });
                 state.frame_mut().unwrap().define(scalar, value, 1);
-                records.observe(&plan, &body, (0, 1), &state, &context, &mut allowance);
+                records.observe(
+                    &plan,
+                    &body,
+                    (0, 1),
+                    (&state, &()),
+                    &context,
+                    &mut allowance,
+                );
                 let expected = usize::from(visit == 0 && pattern.is_some() && maximum == 16) * 16;
                 assert_eq!(records.payload_bytes_within(16, &|| false), Ok(expected));
                 if expected == 16 {
@@ -945,7 +1024,14 @@ fn scalar_unknown_visits_are_sticky_and_wide_payload_release_shares_byte_allowan
                 );
             }
             assert_eq!(allowance.exhausted, schedule[0].is_some() && maximum == 15);
-            records.observe(&plan, &body, (1, 2), &state, &context, &mut allowance);
+            records.observe(
+                &plan,
+                &body,
+                (1, 2),
+                (&state, &()),
+                &context,
+                &mut allowance,
+            );
             let expected = if allowance.exhausted { 0 } else { 3 };
             assert_eq!(records.payload_bytes_within(3, &|| false), Ok(expected));
             if expected == 3 {

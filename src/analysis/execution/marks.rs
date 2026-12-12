@@ -382,7 +382,14 @@ impl<'a, T: Target> Marker<'a, T> {
             | SsaOp::VectorBroadcastLoad { addr, .. } => Some(*addr),
             _ => None,
         };
-        if addressed.is_some_and(|addr| state.marks(addr).is_some()) {
+        if addressed.is_some_and(|addr| state.marks(addr).is_some())
+            && !self.findings.has(
+                site.0,
+                site.1,
+                site.2,
+                FindingKind::Unwritten(UnwrittenUseKind::Address),
+            )
+        {
             self.record(
                 site,
                 UnwrittenUseKind::Address,

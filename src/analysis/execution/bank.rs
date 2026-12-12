@@ -4,9 +4,11 @@ use std::{collections::BTreeMap, fmt, mem, rc::Rc};
 
 use crate::{
     analysis::execution::{
+        access::Numbers,
         renaming::{Rename, Renaming},
         returning::ReturnBinding,
-        value::Value,
+        span::Span,
+        value::{Root, Value},
     },
     ir::{CallInputKey, integer::IntegerBits},
     pointer::PointerSize,
@@ -98,6 +100,24 @@ pub enum Placement {
 }
 
 impl Placement {
+    /// The span of a location holding a result spanning `span`
+    /// ([`Self::place`]): the result's own where the location is the result
+    /// or its sign extension, where it is zero-extended the result's where
+    /// every number it holds is one both widths keep alike, and none where
+    /// the location's upper bits are unstated or it holds no part of the
+    /// result.
+    #[must_use]
+    pub fn span(self, span: Option<Span>) -> Option<Span> {
+        match self {
+            Self::Whole | Self::Extended { signed: true, .. } => span,
+            Self::Extended {
+                bits,
+                signed: false,
+            } => span.and_then(|span| span.converted(bits)),
+            Self::Low { .. } | Self::Failure { .. } => None,
+        }
+    }
+
     /// Returns the value of a location of `layout` that holds `result` as
     /// this placement states.
     ///
@@ -259,6 +279,26 @@ impl<T: Target> Rename for Bank<T> {
 }
 
 impl<T: Target> Bank<T> {
+    /// The heap objects an entry of `left` or `right` holds an address into
+    /// that the same entry of `joined`, their join, does not.
+    pub fn heap_roots_lost(left: &Self, right: &Self, joined: &Self) -> Vec<Root> {
+        let mut lost = Vec::new();
+        for side in [left, right] {
+            for (key, entry) in side.values.iter() {
+                if let Some(root) = entry.value.heap_root()
+                    && joined
+                        .values
+                        .get(key)
+                        .and_then(|kept| kept.value.heap_root())
+                        != Some(root)
+                {
+                    lost.push(root);
+                }
+            }
+        }
+        lost
+    }
+
     /// Bounds inline entry storage, including layout facts and tree-node overhead.
     pub fn entry_bytes() -> usize {
         mem::size_of::<Entry<T>>()
@@ -329,8 +369,10 @@ impl<T: Target> Bank<T> {
         Some(restated.map_or_else(|| entry.value.clone(), Value::Const))
     }
 
-    /// Retains only facts established on both paths, joining their actual values.
-    pub fn join(&self, other: &Self) -> Self {
+    /// Retains only facts established on both paths, joining their actual
+    /// values as the program's `numbers` join one value on two paths
+    /// ([`Numbers::join`]).
+    pub fn join(&self, other: &Self, numbers: Numbers<'_>) -> Self {
         if Rc::ptr_eq(&self.values, &other.values) {
             return self.clone();
         }
@@ -342,7 +384,7 @@ impl<T: Target> Bank<T> {
                 if left.representation != right.representation {
                     return None;
                 }
-                let value = left.value.join(&right.value);
+                let value = numbers.join(&left.value, &right.value);
                 (value != Value::Unknown).then_some((
                     *key,
                     Entry {
@@ -362,13 +404,17 @@ impl<T: Target> Bank<T> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        analysis::execution::{
-            bank::{Bank, MachineOutput, Placement},
-            value::Value,
+        analysis::{
+            AnalysisContext,
+            execution::{
+                access::Numbers,
+                bank::{Bank, MachineOutput, Placement},
+                value::{Address, Root, Value},
+            },
         },
         ir::{CallInputKey, ConstValue, integer::IntegerBits},
         target::Target,
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{BytesImage, MACHINE, MockTarget, MockType},
     };
 
     /// The cell value a 64-bit location holds after a call returning `result`.
@@ -492,5 +538,54 @@ mod tests {
             ),
             Value::Unknown
         );
+    }
+
+    /// **A register two paths published joins as the program's numbers join
+    /// one value.** An address held as the number naming it on one path and
+    /// as the address on the other is that address; two addresses under the
+    /// image's symbols are an address under them at an offset nobody knows;
+    /// a number and a heap address are no value the register holds. The
+    /// oracle is [`Numbers::join`], which a value an activation holds joins
+    /// by.
+    #[test]
+    fn a_register_two_paths_published_joins_as_their_numbers_join() {
+        let image = BytesImage::new().with_number_offset(0);
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
+        let numbers = Numbers::new(&context);
+        let layout = MockTarget::type_layout(&MockType::U64, MACHINE.ptr_size).unwrap();
+        let key = CallInputKey::new(0);
+        let published = |value: Value<MockTarget>| {
+            let mut bank = Bank::<MockTarget>::default();
+            bank.publish(key, value, layout, MACHINE.ptr_size);
+            bank
+        };
+        let at = |root, offset| Value::Addr(Address::new(root, offset, MACHINE.ptr_size));
+        for (left, right, joined) in [
+            (
+                Value::Const(ConstValue::U64(0x2000)),
+                at(Root::Symbol, 0x2000),
+                Some(at(Root::Symbol, 0x2000)),
+            ),
+            (
+                at(Root::Symbol, 0x2000),
+                at(Root::Symbol, 0x2008),
+                Some(Value::Within {
+                    root: Root::Symbol,
+                    width: MACHINE.ptr_size,
+                }),
+            ),
+            (
+                Value::Const(ConstValue::U64(0x2000)),
+                at(Root::Heap(0), 0),
+                None,
+            ),
+        ] {
+            let bank = published(left.clone()).join(&published(right.clone()), numbers);
+            assert_eq!(
+                bank.get(key, layout, MACHINE.ptr_size),
+                joined,
+                "{left:?} {right:?}"
+            );
+        }
     }
 }

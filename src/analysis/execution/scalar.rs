@@ -12,14 +12,20 @@ use crate::{
     analysis::{
         consts::{Destination, FoldedResults, Machine, OperandLayout, TypeQueries},
         execution::{
-            alignment::{CongruenceLookup, StackCongruences},
+            alignment::{CongruenceLookup, RootCongruences},
+            parse_coerced_f64, parse_coerced_i64,
+            span::Span,
             types::OperationLayout,
             value::{Address, Root, Value},
         },
         image::ImageData,
     },
     ir::{
-        evaluation::Evaluation, integer::IntegerBits, ops::SsaOp, value::ConstValue,
+        FloatBits,
+        evaluation::Evaluation,
+        integer::{IntegerBits, IntegerType},
+        ops::SsaOp,
+        value::ConstValue,
         variable::SsaVarId,
     },
     pointer::PointerSize,
@@ -50,6 +56,12 @@ impl NumberOffset<'_> {
     }
 }
 
+/// Target-erased string-pool lookup passed into [`Scalar`].
+pub trait StringResolver {
+    /// Resolves a string-pool identifier to its UTF-8 text.
+    fn resolve_string(&self, id: u32) -> Option<&str>;
+}
+
 /// Evaluates pure operations as one machine computes them.
 #[derive(Clone, Copy)]
 pub struct Scalar<'a> {
@@ -64,6 +76,19 @@ pub struct Scalar<'a> {
     number_offset: NumberOffset<'a>,
     /// Path-local projection from a live allocation to physical bits.
     heap_address_bits: Option<&'a dyn Fn(Address) -> Option<u64>>,
+    /// Path-local judgment of the addresses that are never null
+    /// ([`Memory::never_null`](crate::analysis::execution::memory::Memory::never_null)).
+    never_null: Option<&'a dyn Fn(Address) -> bool>,
+    /// The bits of one value another is, by their definitions: for `base`
+    /// and `piece`, the mask `m` where `piece` is `base & m` in `base`'s
+    /// width ([`Self::with_pieces`]).
+    pieces: Option<&'a dyn Fn(SsaVarId, SsaVarId) -> Option<u128>>,
+    /// The path's spans of its values ([`Self::with_spans`]).
+    spans: Option<&'a dyn Fn(SsaVarId) -> Option<Span>>,
+    /// Optional host string-pool lookup (`ConstValue::String(id) -> &str`).
+    resolve_string: Option<&'a dyn StringResolver>,
+    /// Whether arithmetic and comparison operations coerce numeric strings.
+    coerces_numeric_strings: bool,
 }
 
 impl<'a> Scalar<'a> {
@@ -76,6 +101,11 @@ impl<'a> Scalar<'a> {
             congruences: None,
             number_offset: NumberOffset::Unknown,
             heap_address_bits: None,
+            never_null: None,
+            pieces: None,
+            spans: None,
+            resolve_string: None,
+            coerces_numeric_strings: false,
         }
     }
 
@@ -100,14 +130,17 @@ impl<'a> Scalar<'a> {
             congruences: self.congruences,
             number_offset: self.number_offset,
             heap_address_bits: self.heap_address_bits,
+            never_null: self.never_null,
+            pieces: self.pieces,
+            spans: self.spans,
+            resolve_string: self.resolve_string,
+            coerces_numeric_strings: self.coerces_numeric_strings,
         }
     }
 
-    /// Borrows path-local stack evidence for a pure evaluation, before mutating state.
-    pub fn with_stack_congruences<'state>(
-        self,
-        state: &'state dyn StackCongruences,
-    ) -> Scalar<'state>
+    /// Borrows the low bits a path knows of its roots' bases for a pure
+    /// evaluation, before mutating state.
+    pub fn with_root_congruences<'state>(self, state: &'state dyn RootCongruences) -> Scalar<'state>
     where
         'a: 'state,
     {
@@ -117,6 +150,11 @@ impl<'a> Scalar<'a> {
             congruences: Some(CongruenceLookup(state)),
             number_offset: self.number_offset,
             heap_address_bits: self.heap_address_bits,
+            never_null: self.never_null,
+            pieces: self.pieces,
+            spans: self.spans,
+            resolve_string: self.resolve_string,
+            coerces_numeric_strings: self.coerces_numeric_strings,
         }
     }
 
@@ -134,6 +172,100 @@ impl<'a> Scalar<'a> {
             congruences: self.congruences,
             number_offset: self.number_offset,
             heap_address_bits: Some(lookup),
+            never_null: self.never_null,
+            pieces: self.pieces,
+            spans: self.spans,
+            resolve_string: self.resolve_string,
+            coerces_numeric_strings: self.coerces_numeric_strings,
+        }
+    }
+
+    /// Borrows the path's judgment of the addresses that are never null, so
+    /// that an address compared with zero is known unequal to it.
+    pub fn with_never_null<'path>(self, never_null: &'path dyn Fn(Address) -> bool) -> Scalar<'path>
+    where
+        'a: 'path,
+    {
+        Scalar {
+            machine: self.machine,
+            operation: self.operation,
+            congruences: self.congruences,
+            number_offset: self.number_offset,
+            heap_address_bits: self.heap_address_bits,
+            never_null: Some(never_null),
+            pieces: self.pieces,
+            spans: self.spans,
+            resolve_string: self.resolve_string,
+            coerces_numeric_strings: self.coerces_numeric_strings,
+        }
+    }
+
+    /// Borrows which values are bits of which, by their definitions, so
+    /// that a value less the bits of it a mask keeps (`x - (x & m)`) is the
+    /// value with those bits cleared, `x & !m`: `pieces(base, piece)` gives
+    /// the mask where `piece` is `base & m`.
+    pub fn with_pieces<'body>(
+        self,
+        pieces: &'body dyn Fn(SsaVarId, SsaVarId) -> Option<u128>,
+    ) -> Scalar<'body>
+    where
+        'a: 'body,
+    {
+        Scalar {
+            machine: self.machine,
+            operation: self.operation,
+            congruences: self.congruences,
+            number_offset: self.number_offset,
+            heap_address_bits: self.heap_address_bits,
+            never_null: self.never_null,
+            pieces: Some(pieces),
+            spans: self.spans,
+            resolve_string: self.resolve_string,
+            coerces_numeric_strings: self.coerces_numeric_strings,
+        }
+    }
+
+    /// Borrows the path's spans of its values: an equality one side's known
+    /// bits admit no number of the other side's span of is false
+    /// ([`Span::apart`]).
+    pub fn with_spans<'path>(self, spans: &'path dyn Fn(SsaVarId) -> Option<Span>) -> Scalar<'path>
+    where
+        'a: 'path,
+    {
+        Scalar {
+            machine: self.machine,
+            operation: self.operation,
+            congruences: self.congruences,
+            number_offset: self.number_offset,
+            heap_address_bits: self.heap_address_bits,
+            never_null: self.never_null,
+            pieces: self.pieces,
+            spans: Some(spans),
+            resolve_string: self.resolve_string,
+            coerces_numeric_strings: self.coerces_numeric_strings,
+        }
+    }
+
+    /// Supplies a host string-pool lookup and numeric-string coercion policy.
+    pub fn with_string_environment<'host>(
+        self,
+        resolve_string: Option<&'host dyn StringResolver>,
+        coerces_numeric_strings: bool,
+    ) -> Scalar<'host>
+    where
+        'a: 'host,
+    {
+        Scalar {
+            machine: self.machine,
+            operation: self.operation,
+            congruences: self.congruences,
+            number_offset: self.number_offset,
+            heap_address_bits: self.heap_address_bits,
+            never_null: self.never_null,
+            pieces: self.pieces,
+            spans: self.spans,
+            resolve_string,
+            coerces_numeric_strings,
         }
     }
 
@@ -254,6 +386,45 @@ impl<'a> Scalar<'a> {
     ) -> Value<T> {
         let dest = dest.into();
         let dest_width = dest.bits;
+        // A value less the bits of it a mask keeps is the value with them
+        // cleared: evaluated as that mask is, whatever the value holds.
+        if let SsaOp::Sub {
+            dest: defined,
+            left,
+            right,
+            ..
+        } = op
+            && dest.lanes.is_none()
+            && let Some(bits) = dest_width
+            && let Some(mask) = self.pieces.and_then(|pieces| pieces(*left, *right))
+            && let Some(kept) = IntegerType::new(bits, false)
+                .map(|integer| integer.mask() & !mask)
+                .and_then(|kept| ConstValue::of_lane(bits, kept))
+        {
+            let cleared = SsaOp::And {
+                dest: *defined,
+                left: *left,
+                right: SsaVarId::PLACEHOLDER,
+                flags: None,
+            };
+            // Through `dyn`, so that evaluating the mask instantiates no
+            // evaluation of its own.
+            let operand: &dyn Fn(SsaVarId) -> Value<T> = &|var| {
+                if var.is_placeholder() {
+                    Value::Const(kept.clone())
+                } else {
+                    value(var)
+                }
+            };
+            let layout: &dyn Fn(SsaVarId) -> OperandLayout = &|var| {
+                if var.is_placeholder() {
+                    OperandLayout::Register(dest)
+                } else {
+                    layout_for(var)
+                }
+            };
+            return self.evaluate_with_operand_layouts(&cleared, dest, operand, layout);
+        }
         if let Some(address) = self.masked_stack_address(op, dest, &value, &layout_for) {
             return Value::Addr(address);
         }
@@ -340,6 +511,15 @@ impl<'a> Scalar<'a> {
             }
             SsaOp::Ceq { left, right, .. } => {
                 let (lhs, rhs) = (value(*left), value(*right));
+                if let (Some(l_str), Some(r_str)) = (self.string_text(&lhs), self.string_text(&rhs))
+                {
+                    if l_str == r_str {
+                        return Value::Const(ConstValue::from_bool(true));
+                    }
+                    if !self.coerces_numeric_strings || !l_str.eq_ignore_ascii_case(r_str) {
+                        return Value::Const(ConstValue::from_bool(false));
+                    }
+                }
                 match (lhs, rhs) {
                     (Value::Addr(lhs), Value::Addr(rhs))
                         if lhs.root() == rhs.root()
@@ -347,12 +527,45 @@ impl<'a> Scalar<'a> {
                     {
                         Value::Const(ConstValue::from_bool(lhs.offset() == rhs.offset()))
                     }
-                    (lhs, rhs) => self.fold_resolved(
+                    (lhs, rhs) => match self
+                        .against_null(op, &lhs, &rhs)
+                        .or_else(|| self.apart((*left, &lhs), (*right, &rhs), &layout_for))
+                    {
+                        Some(decided) => Value::Const(ConstValue::from_bool(decided)),
+                        None => self.fold_resolved(
+                            op,
+                            dest,
+                            [Some((*left, lhs)), Some((*right, rhs))],
+                            &layout_for,
+                        ),
+                    },
+                }
+            }
+            SsaOp::Clt { left, right, .. } | SsaOp::Cgt { left, right, .. } => {
+                let (lhs, rhs) = (value(*left), value(*right));
+                match self.against_null(op, &lhs, &rhs) {
+                    Some(decided) => Value::Const(ConstValue::from_bool(decided)),
+                    None => self.fold_resolved(
                         op,
                         dest,
                         [Some((*left, lhs)), Some((*right, rhs))],
                         &layout_for,
                     ),
+                }
+            }
+            // An address and'ed or or'ed with itself (`test p, p`) is itself,
+            // so asking its result asks the address.
+            SsaOp::And { left, right, .. } | SsaOp::Or { left, right, .. } if left == right => {
+                let held = value(*left);
+                if matches!(held, Value::Addr(_) | Value::Within { .. }) {
+                    held
+                } else {
+                    self.fold_resolved(
+                        op,
+                        dest,
+                        [Some((*left, held.clone())), Some((*right, held))],
+                        &layout_for,
+                    )
                 }
             }
             SsaOp::Xor { left, right, .. } => {
@@ -456,7 +669,10 @@ impl<'a> Scalar<'a> {
     fn constant<T: Target>(self, constant: &ConstValue<T>, dest: Destination) -> Value<T> {
         match constant {
             ConstValue::Symbol(symbol) => T::execution_address(symbol, self.machine.ptr_size)
-                .map_or(Value::Unknown, Value::Addr),
+                .map_or_else(
+                    || Value::Const(ConstValue::Symbol(symbol.clone())),
+                    Value::Addr,
+                ),
             other => self
                 .machine
                 .normalize_literal(other.clone(), dest)
@@ -501,6 +717,36 @@ impl<'a> Scalar<'a> {
                 )
                 .map_or(Value::Unknown, Value::Const)
         })
+    }
+
+    /// The flags value `op` defines in `flags`, `width` bits wide, as the
+    /// operation states each flag from its operands and result under the
+    /// machine's conventions ([`FlagConventions::stated_word`]), from what
+    /// `value` knows of them: `add ebx, ebx` of a known buffer leaves a known
+    /// carry. `None` where it settles no flag.
+    ///
+    /// [`FlagConventions::stated_word`]: crate::analysis::flags::FlagConventions::stated_word
+    pub fn flags_word<T: Target>(
+        self,
+        op: &SsaOp<T>,
+        flags: SsaVarId,
+        width: u32,
+        value: impl Fn(SsaVarId) -> Value<T>,
+        layout_for: impl Fn(SsaVarId) -> OperandLayout,
+    ) -> Option<Value<T>> {
+        let bits = |variable| {
+            let layout = layout_for(variable);
+            match value(variable) {
+                Value::Const(constant) => self.machine.constant_integer_bits(&constant, layout),
+                Value::Integer(partial) => partial.bits(),
+                Value::Addr(address) => self
+                    .numeric_constant(Value::<T>::Addr(address), layout, op)
+                    .and_then(|constant| self.machine.constant_integer_bits(&constant, layout)),
+                _ => None,
+            }
+        };
+        let word = self.machine.flags.stated_word(op, flags, width, bits)?;
+        Some(Value::partial_integer(word, false))
     }
 
     /// Retains partial scalar integer facts without revisiting SSA definitions.
@@ -629,6 +875,60 @@ impl<'a> Scalar<'a> {
         })
     }
 
+    /// `Some(false)` where `left` and `right` are known to differ: one side's
+    /// known bits admit no number the other side spans ([`Span::apart`]).
+    fn apart<T: Target>(
+        self,
+        left: (SsaVarId, &Value<T>),
+        right: (SsaVarId, &Value<T>),
+        layout_for: &impl Fn(SsaVarId) -> OperandLayout,
+    ) -> Option<bool> {
+        let spans = self.spans?;
+        let facts = |(var, value): (SsaVarId, &Value<T>)| {
+            (
+                value.known_bits(layout_for(var), self.machine, |address, width| {
+                    self.congruences?.low_bits(address, width)
+                }),
+                spans(var),
+            )
+        };
+        Span::apart(facts(left), facts(right)).then_some(false)
+    }
+
+    /// What a comparison `op` of `left` with `right` gives where it asks
+    /// whether an address is null: an address that is never null
+    /// ([`Self::with_never_null`]) compared with zero is unequal to it, and
+    /// above it unsigned. `None` where it asks nothing of the kind.
+    fn against_null<T: Target>(
+        self,
+        op: &SsaOp<T>,
+        left: &Value<T>,
+        right: &Value<T>,
+    ) -> Option<bool> {
+        let never_null = |held: &Value<T>| {
+            matches!(held, Value::Addr(address)
+                if address.never_null()
+                    || self.never_null.is_some_and(|never_null| never_null(*address)))
+        };
+        let zero = |held: &Value<T>| held.constant().is_some_and(ConstValue::is_zero);
+        let (below, above) = match op {
+            SsaOp::Ceq { .. } => {
+                return ((never_null(left) && zero(right)) || (zero(left) && never_null(right)))
+                    .then_some(false);
+            }
+            SsaOp::Clt { unsigned: true, .. } => (left, right),
+            SsaOp::Cgt { unsigned: true, .. } => (right, left),
+            _ => return None,
+        };
+        if zero(below) && never_null(above) {
+            Some(true)
+        } else if never_null(below) && zero(above) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Preserves a stack coordinate for a fully typed low-bit mask: exactly
     /// where the stack's low bits justify it, and otherwise as the base of the
     /// realigned frame ([`Address::realigned`]).
@@ -737,7 +1037,50 @@ impl<'a> Scalar<'a> {
                 };
                 ConstValue::of_lane(width.bits(), width.mask_unsigned_128(numeric))
             }
-            value => value.into_constant(),
+            value => {
+                let constant = value.into_constant()?;
+                if self.coerces_numeric_strings
+                    && let Some(text) = match &constant {
+                        ConstValue::DecryptedString(s) => Some(s.as_ref()),
+                        ConstValue::String(id) => self
+                            .resolve_string
+                            .and_then(|resolver| resolver.resolve_string(*id)),
+                        _ => None,
+                    }
+                {
+                    let trimmed = text.trim_start();
+                    let is_hex = trimmed.starts_with("0x")
+                        || trimmed.starts_with("0X")
+                        || trimmed.starts_with("-0x")
+                        || trimmed.starts_with("-0X")
+                        || trimmed.starts_with("+0x")
+                        || trimmed.starts_with("+0X");
+                    let looks_float = !is_hex
+                        && (trimmed.contains('.')
+                            || trimmed.contains('e')
+                            || trimmed.contains('E'));
+                    if matches!(layout, OperandLayout::Float(_)) || looks_float {
+                        return parse_coerced_f64(text)
+                            .map(|f| ConstValue::Float(FloatBits::from(f)));
+                    }
+                    return parse_coerced_i64(text).map(ConstValue::I64);
+                }
+                Some(constant)
+            }
+        }
+    }
+
+    /// Resolves a string constant (`DecryptedString` or `String(id)` via host lookup).
+    fn string_text<'b, T: Target>(&self, value: &'b Value<T>) -> Option<&'b str>
+    where
+        'a: 'b,
+    {
+        match value.constant()? {
+            ConstValue::DecryptedString(s) => Some(s.as_ref()),
+            ConstValue::String(id) => self
+                .resolve_string
+                .and_then(|resolver| resolver.resolve_string(*id)),
+            _ => None,
         }
     }
 
@@ -998,32 +1341,24 @@ mod tests {
     use super::*;
     use crate::{
         PointerSize,
-        analysis::{execution::StackCongruence, image::ImageRegion},
+        analysis::{
+            execution::{KernelError, RootCongruence},
+            range::IntervalRange,
+        },
         ir::{
             float::{FloatBits, FloatExceptionLayout, FloatExceptions, FloatFormat},
             integer::{IntegerBits, IntegerType},
             ops::{FlagsMask, VectorExtendInLaneData},
             value::DecryptedArrayData,
         },
-        target::Endianness,
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{BytesImage, MACHINE, MockTarget, MockType},
     };
 
     /// An image that states only the loader's number-to-symbol mapping.
-    struct Offset(Option<i64>);
-
-    impl ImageData for Offset {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-        fn region(&self, _: u64) -> Option<ImageRegion> {
-            None
-        }
-        fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-            None
-        }
-        fn number_offset(&self) -> Option<i64> {
-            self.0
+    fn offset(offset: Option<i64>) -> BytesImage {
+        match offset {
+            Some(offset) => BytesImage::new().with_number_offset(offset),
+            None => BytesImage::new(),
         }
     }
 
@@ -2270,13 +2605,69 @@ mod tests {
         assert_eq!(value.integer_bits(), IntegerBits::new(128, ends, 0));
         assert!(value.may_reference_stack());
     }
+    /// Every root's base lies at the start of a page.
+    struct Paged;
+
+    impl RootCongruences for Paged {
+        fn root_congruence(&self, _: Root) -> Option<RootCongruence> {
+            RootCongruence::from_low_bits(12, 0)
+        }
+    }
+
+    /// **An equality spans settle is decided.** A failed system call's
+    /// result, -4095 to -1, equals no address at the start of a page: its
+    /// bits from 12 up all set, and its span, decide it false, either way
+    /// round. A span reaching -4096 admits the page at the top of the
+    /// address space, and so does no span at all: neither is decided.
+    #[test]
+    fn an_equality_spans_settle_is_decided() {
+        let failure = KernelError::Negated.returned::<MockTarget>(PointerSize::Bit64);
+        let page = Value::Addr(Address::new(
+            Root::Opaque {
+                activation: 0,
+                value: var(9),
+                run: 1,
+            },
+            0,
+            PointerSize::Bit64,
+        ));
+        let wide = Destination {
+            bits: Some(64),
+            integer: true,
+            integer_type: IntegerType::new(64, true),
+            ..Destination::default()
+        };
+        for (low, decided) in [(Some(-4095), true), (Some(-4096), false), (None, false)] {
+            let span = low.map(|low| Span::numbers(IntervalRange::new(Some(low), Some(-1))));
+            let spans = |value: SsaVarId| span.filter(|_| value == var(1));
+            let scalar = SCALAR.with_root_congruences(&Paged).with_spans(&spans);
+            for (left, right) in [(1, 2), (2, 1)] {
+                let op = SsaOp::Ceq {
+                    dest: var(0),
+                    left: var(left),
+                    right: var(right),
+                    signaling: false,
+                };
+                let values = known(&[(1, failure.clone()), (2, page.clone())]);
+                let equal = scalar.evaluate_with_operand_layouts(&op, None, values, |_| {
+                    OperandLayout::Register(wide)
+                });
+                assert_eq!(
+                    equal == Value::Const(ConstValue::from_bool(false)),
+                    decided,
+                    "{low:?} {left}: {equal:?}"
+                );
+            }
+        }
+    }
+
     /// Supplies a root contract without asserting the absolute physical base.
     struct RootLowBits;
 
-    impl StackCongruences for RootLowBits {
-        fn stack_congruence(&self, root: Root) -> Option<StackCongruence> {
+    impl RootCongruences for RootLowBits {
+        fn root_congruence(&self, root: Root) -> Option<RootCongruence> {
             if root == Root::Stack {
-                StackCongruence::from_low_bits(4, 8)
+                RootCongruence::from_low_bits(4, 8)
             } else {
                 None
             }
@@ -2298,7 +2689,7 @@ mod tests {
             integer_type: IntegerType::new(64, true),
             ..Destination::default()
         };
-        let scalar = SCALAR.with_stack_congruences(&RootLowBits);
+        let scalar = SCALAR.with_root_congruences(&RootLowBits);
         let values = || known(&[(1, stack(-8)), (2, Value::Const(ConstValue::I64(-16)))]);
         assert_eq!(
             scalar.evaluate_with_operand_layouts(&op, wide, values(), |_| OperandLayout::Register(
@@ -2472,7 +2863,7 @@ mod tests {
                 )
                 .unwrap();
                 let result = Scalar::new(machine)
-                    .with_image(Some(&Offset(mapping)))
+                    .with_image(Some(&offset(mapping)))
                     .evaluate_with_operand_layouts(
                         &op,
                         dest,
@@ -2553,7 +2944,7 @@ mod tests {
             ),
         ] {
             let result = Scalar::new(MACHINE)
-                .with_image(Some(&Offset(mapping)))
+                .with_image(Some(&offset(mapping)))
                 .evaluate_with_operand_layouts(
                     &op,
                     native,
@@ -2586,7 +2977,7 @@ mod tests {
     /// A mapped narrowing conversion computes bytes while whole-word conversions keep identity.
     #[test]
     fn mapped_address_conversion_truncates_known_bits_and_preserves_whole_word_identity() {
-        let image = Offset(Some(-0x400000));
+        let image = offset(Some(-0x400000));
         let scalar = Scalar::new(MACHINE).with_image(Some(&image));
         let native = Destination {
             bits: Some(64),

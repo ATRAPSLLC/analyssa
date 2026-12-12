@@ -66,6 +66,41 @@ impl Unwritten {
         self.ranges.is_none() && self.marks.is_none()
     }
 
+    /// Whether any byte of `root` is known never written.
+    #[must_use]
+    pub fn has_root(&self, root: Root) -> bool {
+        self.ranges
+            .as_ref()
+            .is_some_and(|roots| roots.contains_key(&root))
+            || self.marks.as_ref().is_some_and(|marks| {
+                marks
+                    .range((root, i64::MIN)..=(root, i64::MAX))
+                    .next()
+                    .is_some()
+            })
+    }
+
+    /// Whether any byte in `first..=last` of `root` is known never written.
+    #[must_use]
+    pub fn overlaps_inclusive(&self, root: Root, first: i64, last: i64) -> bool {
+        if first > last {
+            return false;
+        }
+        let range_hit = self
+            .ranges
+            .as_ref()
+            .and_then(|roots| roots.get(&root))
+            .is_some_and(|ranges| match last.checked_add(1) {
+                Some(end) => ranges.overlaps(first..end),
+                None => ranges.overlaps(first..i64::MAX) || ranges.contains(i64::MAX),
+            });
+        range_hit
+            || self
+                .marks
+                .as_ref()
+                .is_some_and(|marks| marks.range((root, first)..=(root, last)).next().is_some())
+    }
+
     /// The roots holding some never-written bit, each once, in order.
     #[must_use]
     pub fn roots(&self) -> Vec<Root> {

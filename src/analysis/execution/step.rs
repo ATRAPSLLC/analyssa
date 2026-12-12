@@ -26,9 +26,12 @@ use crate::{
         consts::{Destination, FoldedResults, OperandLayout},
         context::AnalysisContext,
         execution::{
-            MemoryWriteGuard,
+            MemoryWriteGuard, WriteReach,
             access::{Access, AccessError, WritePreflight},
+            alignment::{CongruenceLookup, RootCongruence},
             atomic::Atomics,
+            dependence::Dependence,
+            escapes::Escapes,
             facts::{
                 ArgumentBytes, ExtentSource, ObjectKind, Observations, ReplacementProof,
                 StorageObject,
@@ -39,7 +42,7 @@ use crate::{
             marks::Marker,
             memory::{Memory, MemoryRefusal, Through, WriteSite},
             provenance::{Provenance, Served},
-            scalar::Scalar,
+            scalar::{Scalar, StringResolver},
             state::State,
             trace::{StoredValue, Trace},
             types::{OperationLayout, TypeLayouts},
@@ -49,10 +52,11 @@ use crate::{
         },
         inactive,
     },
+    interrupt::Probe,
     ir::{
         evaluation::Evaluation,
         function::SsaFunction,
-        integer::{BitWidth, IntegerType},
+        integer::{BitWidth, IntegerBits, IntegerType},
         lanes::VectorConst,
         ops::{
             AccessPermission, AccessQualifiers, AtomicOrdering, BarrierOp, CompareBlkData,
@@ -82,6 +86,16 @@ pub enum Stop {
     /// ([`FindingKind::ReadOnlyWrite`]). Where a handler may receive the
     /// raise, the path before the store is among the raises.
     Faulted,
+    /// The instruction at the activation's position reaches bytes, the `len`
+    /// from `address`, over which paths that met hold different permissions
+    /// it fares differently under: the path stands before it, as it was, to
+    /// be split into one for each way.
+    Split {
+        /// The first byte.
+        address: Address,
+        /// How many.
+        len: u64,
+    },
     /// A memory contract was unavailable.
     Refused(MemoryRefusal),
     /// At the block's terminator, which is not run.
@@ -100,6 +114,8 @@ pub enum Stop {
     CodeChanged(usize),
     /// The allowance for non-control instructions was consumed.
     Limited,
+    /// Execution was interrupted by the host via [`AnalysisContext::interrupt`].
+    Cancelled,
 }
 
 /// What one run of a block executed.
@@ -218,6 +234,15 @@ pub struct Raised<T: Target> {
     pub at: usize,
 }
 
+/// Adapter exposing an [`ExecutionHost`]'s string pool through [`StringResolver`].
+struct HostStrings<'a, T: Target>(&'a dyn ExecutionHost<T>);
+
+impl<T: Target> StringResolver for HostStrings<'_, T> {
+    fn resolve_string(&self, id: u32) -> Option<&str> {
+        self.0.resolve_string(id)
+    }
+}
+
 /// Runs instructions of one function.
 pub struct Stepper<'a, T: Target> {
     /// The function.
@@ -236,6 +261,8 @@ pub struct Stepper<'a, T: Target> {
     /// Where an instruction that may raise records the path before it,
     /// where a handler may receive the raise.
     raises: Option<&'a RefCell<Vec<Raised<T>>>>,
+    /// Cooperative interrupt probe inherited from the analysis context.
+    probe: Probe<'a>,
 }
 
 impl<'a, T: Target> Stepper<'a, T> {
@@ -249,6 +276,7 @@ impl<'a, T: Target> Stepper<'a, T> {
             layouts: None,
             marker: None,
             raises: None,
+            probe: Probe::of(context.interrupt()),
         }
     }
 
@@ -440,6 +468,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                 state.memory_mut().set_through(Through {
                     reads,
                     writes: None,
+                    storing: None,
                 });
             }
             let Some(first) =
@@ -451,6 +480,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                 state.memory_mut().set_through(Through {
                     reads,
                     writes: None,
+                    storing: None,
                 });
             }
             let second = match (&right_pointer, &value) {
@@ -523,6 +553,105 @@ impl<'a, T: Target> Stepper<'a, T> {
             .map_or_else(OperandLayout::default, OperandLayout::from_type_layout)
     }
 
+    /// The mask `m` where `piece` is `base & m` in `base`'s width, by their
+    /// definitions: `piece` is reached from `base` through constant masks,
+    /// truncations, zero extensions and copies, each keeping some of its
+    /// bits and clearing the rest. `None` where `piece` is `base` itself or
+    /// no such chain defines it.
+    ///
+    /// A fact of the body, true on every path and every visit: a variable
+    /// has one definition, `base`'s dominates `piece`'s, and both stand
+    /// wherever the two are read together.
+    fn piece(&self, base: SsaVarId, piece: SsaVarId) -> Option<u128> {
+        // A value with no integer width is a pointer, as wide as one.
+        let width = |value| {
+            self.variable_layout(value)
+                .map(|layout| layout.bit_width().unwrap_or(self.access.ptr_size().bits()))
+        };
+        let low = |bits| IntegerType::new(bits, false).map(IntegerType::mask);
+        let mut mask = low(width(base)?)?;
+        let mut at = piece;
+        // Each step reads one definition further from `piece`; definitions
+        // other than phis form no cycle, and the count bounds a malformed
+        // body's.
+        for _ in 0..self.ssa.var_id_bound() {
+            if at == base {
+                return (at != piece).then_some(mask);
+            }
+            let definition = self.ssa.get_definition(at)?;
+            at = match definition {
+                SsaOp::And { .. } => {
+                    let (operand, kept) = self.masked_by(definition)?;
+                    mask &= kept;
+                    operand
+                }
+                SsaOp::IntConv {
+                    dest,
+                    operand,
+                    unsigned,
+                    overflow_check: false,
+                    ..
+                } => {
+                    let (from, to) = (width(*operand)?, width(*dest)?);
+                    if to <= from {
+                        mask &= low(to)?;
+                    } else if *unsigned {
+                        mask &= low(from)?;
+                    } else {
+                        return None;
+                    }
+                    *operand
+                }
+                SsaOp::Copy { src, .. } => *src,
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    /// The operand `op` masks and the bits it keeps, where it is `x & c` or
+    /// `c & x` of a constant `c` the body defines.
+    fn masked_by(&self, op: &SsaOp<T>) -> Option<(SsaVarId, u128)> {
+        let SsaOp::And { left, right, .. } = op else {
+            return None;
+        };
+        let constant = |value| {
+            self.ssa
+                .get_var_constant(value)?
+                .scalar_integer_pattern(self.access.ptr_size())
+                .map(|(pattern, _)| pattern)
+        };
+        match (constant(*left), constant(*right)) {
+            (_, Some(kept)) => Some((*left, kept)),
+            (Some(kept), None) => Some((*right, kept)),
+            (None, None) => None,
+        }
+    }
+
+    /// What `op` states of the low bits of the address it defines, where it
+    /// masks an address: a constant mask (`x & c`), or the value less the
+    /// bits of it a mask keeps (`x - (x & m)`, [`Self::piece`]). The low
+    /// bits the result is known in from the lowest up: those the mask
+    /// clears, and those of the address its root's own alignment fixes and
+    /// the mask keeps.
+    fn masked_congruence(&self, op: &SsaOp<T>, state: &State<T>) -> Option<RootCongruence> {
+        let (base, kept) = match op {
+            SsaOp::And { .. } => self.masked_by(op)?,
+            SsaOp::Sub { left, right, .. } => (*left, !self.piece(*left, *right)?),
+            _ => return None,
+        };
+        let address = state.value(base).address()?;
+        let width = address.pointer_size().bits();
+        let held = CongruenceLookup(state)
+            .low_bits(address, width)
+            .or_else(|| IntegerBits::unknown(width))?;
+        let kept = kept & IntegerType::new(width, false)?.mask();
+        let masked = held.and(IntegerBits::constant(width, kept)?)?;
+        let known = (masked.zeros() | masked.ones()) | !masked.mask();
+        let bits = (!known).trailing_zeros().min(width);
+        RootCongruence::from_low_bits(bits, masked.ones() & IntegerType::new(bits, false)?.mask())
+    }
+
     /// Runs a block without collecting replacement evidence in unit fixtures.
     #[cfg(test)]
     pub fn run(&self, state: &mut State<T>, trace: &mut Trace, allowance: usize) -> (Stop, Ran) {
@@ -550,6 +679,9 @@ impl<'a, T: Target> Stepper<'a, T> {
         let mut ran = 0usize;
         let mut spanned = 0usize;
         let stop = loop {
+            if self.probe.interrupted_at(ran) {
+                break Stop::Cancelled;
+            }
             let Some(instruction) = instructions.get(position.next) else {
                 break Stop::Terminator;
             };
@@ -644,6 +776,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                 layouts: self.layouts,
                 marker: self.marker,
                 raises: self.raises,
+                probe: self.probe,
             };
             let control = if matches!(
                 op,
@@ -666,12 +799,24 @@ impl<'a, T: Target> Stepper<'a, T> {
                 SsaOp::SystemOp(data)
                     if matches!(data.kind, SystemOpKind::Trap { op, .. } if op != TrapOp::SoftwareInterrupt)
             ) {
-                operator.scalar.control(
-                    op,
-                    operator.destination(op),
-                    |var| state.value(var),
-                    |var| operator.operand_layout(var),
-                )
+                let host_strings = self.host.map(HostStrings);
+                let coerces = self.host.is_some_and(
+                    crate::analysis::execution::ProcessEnvironment::coerces_numeric_strings,
+                );
+                operator
+                    .scalar
+                    .with_string_environment(
+                        host_strings
+                            .as_ref()
+                            .map(|resolver| resolver as &dyn StringResolver),
+                        coerces,
+                    )
+                    .control(
+                        op,
+                        operator.destination(op),
+                        |var| state.value(var),
+                        |var| operator.operand_layout(var),
+                    )
             } else {
                 None
             };
@@ -719,8 +864,73 @@ impl<'a, T: Target> Stepper<'a, T> {
                         addr,
                         value_type,
                         access,
+                    } if observed.needs_replacement_evidence(*dest) => {
+                        let proof = if access.address_space.is_none()
+                            && !access.volatile
+                            && state
+                                .value(*addr)
+                                .address()
+                                .and_then(|address| state.managed_cell_get(address))
+                                .is_some()
+                        {
+                            Some(ReplacementProof::Completed)
+                        } else {
+                            operator.access.read_proof(
+                                state,
+                                &state.value(*addr),
+                                value_type,
+                                *access,
+                            )
+                        };
+                        observed.replacement(*dest, proof);
                     }
-                    | SsaOp::VectorLoad {
+                    SsaOp::LoadStaticField { dest, access, .. }
+                        if !op.runs_initializer()
+                            && !access.volatile
+                            && observed.needs_replacement_evidence(*dest) =>
+                    {
+                        observed.replacement(*dest, Some(ReplacementProof::Completed));
+                    }
+                    SsaOp::ArrayLength { dest, array }
+                        if observed.needs_replacement_evidence(*dest) =>
+                    {
+                        let proof = state
+                            .value(*array)
+                            .address()
+                            .and_then(|address| state.managed_array_len(address))
+                            .map(|_| ReplacementProof::Completed);
+                        observed.replacement(*dest, proof);
+                    }
+                    SsaOp::LoadElement {
+                        dest, array, index, ..
+                    } if observed.needs_replacement_evidence(*dest) => {
+                        let proof = state
+                            .value(*array)
+                            .address()
+                            .zip(
+                                state
+                                    .value(*index)
+                                    .integer()
+                                    .and_then(|n| usize::try_from(n).ok()),
+                            )
+                            .and_then(|(address, idx)| state.managed_array_get(address, idx))
+                            .map(|_| ReplacementProof::Completed);
+                        observed.replacement(*dest, proof);
+                    }
+                    SsaOp::LoadField {
+                        dest,
+                        object,
+                        field,
+                        access,
+                    } if !access.volatile && observed.needs_replacement_evidence(*dest) => {
+                        let proof = state
+                            .value(*object)
+                            .address()
+                            .and_then(|address| state.managed_field_get(address, field))
+                            .map(|_| ReplacementProof::Completed);
+                        observed.replacement(*dest, proof);
+                    }
+                    SsaOp::VectorLoad {
                         dest,
                         addr,
                         vector_type: value_type,
@@ -803,6 +1013,8 @@ impl<'a, T: Target> Stepper<'a, T> {
                     &control_results,
                     Some((Evaluation::Unknown | Evaluation::Unsupported, _))
                 ) || self.reaches_unknown_address(op, state));
+            // The raises before this instruction, which a split leaves.
+            let raised = self.raises.map(|raises| raises.borrow().len());
             if let Some(raises) = self.raises
                 && may_raise
             {
@@ -813,22 +1025,35 @@ impl<'a, T: Target> Stepper<'a, T> {
                 });
             }
             // A store into the image faults where the image may not be
-            // written: where a handler may receive the raise, it raises from
-            // the path as it stands before the store.
-            let before_store = (self.raises.is_some()
-                && !may_raise
-                && self.stores_image(op, state))
-            .then(|| Raised {
-                state: state.clone(),
-                trace: trace.clone(),
-                at: position.next,
-            });
+            // written, and a load where the path left no read permission:
+            // where a handler may receive the raise, it raises from the path
+            // as it stands before the access.
+            let before_store = (self.raises.is_some() && !may_raise && self.may_fault(op, state))
+                .then(|| Raised {
+                    state: state.clone(),
+                    trace: trace.clone(),
+                    at: position.next,
+                });
+            // Where paths that met hold different permissions somewhere, an
+            // access the ways in force fare differently under splits the path
+            // there, which runs it again as it stood before it.
+            let effects = op.effects();
+            let before_split = ((effects.reads_memory() || effects.writes_memory())
+                && state.memory().instruction_sources().undecided_permissions())
+            .then(|| (state.clone(), trace.clone()));
             if let Some(uses) = &mut trace.uses {
                 uses.begin();
             }
             let generation = state.memory().instruction_sources().generation();
             let provenance = Provenance::new(self.ssa, operator.access);
             provenance.before(op, state);
+            let width_of = |value| {
+                operator
+                    .variable_layout(value)
+                    .and_then(TypeLayout::bit_width)
+            };
+            let escapes = Escapes::before(op, state, width_of);
+            state.begin_operation(op);
             let executed = match control {
                 Some((outcome, stack_bits)) => {
                     self.execute_control(op, state, trace, outcome, stack_bits);
@@ -843,13 +1068,65 @@ impl<'a, T: Target> Stepper<'a, T> {
                 },
             };
             state.memory_mut().set_through(Through::default());
+            state.end_operation(op);
+            // A span carried through arithmetic holds where the operation did
+            // not wrap at its width ([`Span::within`]); a pointer's offsets
+            // wrap with no integer width.
+            if let Some((dest, span)) = state
+                .frame()
+                .and_then(|frame| frame.carried_span(op, width_of))
+                && let Some(span) = match width_of(dest) {
+                    Some(bits) => span.within(bits),
+                    None => span.root().is_some().then_some(span),
+                }
+                && let Some(frame) = state.frame_mut()
+            {
+                frame.set_span(dest, Some(span));
+            }
             ran = ran.saturating_add(1);
+            let undecided = match &executed {
+                Err(AccessError::Refused(reason @ MemoryRefusal::UndecidedProtection { .. })) => {
+                    Some(*reason)
+                }
+                _ => state
+                    .memory()
+                    .refusal()
+                    .filter(|reason| matches!(reason, MemoryRefusal::UndecidedProtection { .. })),
+            };
+            if let (
+                Some(MemoryRefusal::UndecidedProtection { address, len }),
+                Some((before, traced)),
+            ) = (undecided, before_split)
+            {
+                *state = before;
+                *trace = traced;
+                if let (Some(raises), Some(raised)) = (self.raises, raised) {
+                    raises.borrow_mut().truncate(raised);
+                }
+                break Stop::Split { address, len };
+            }
             position.next = position.next.saturating_add(1);
             if state.identity_exhausted() {
                 break Stop::IdentityExhausted;
             }
             if self.layouts.is_some_and(TypeLayouts::is_unsupported) {
                 break Stop::UnsupportedType;
+            }
+            // A load the program makes from storage left without read
+            // permission faults its path; a model's read is refused, as the
+            // routine may hand it to the kernel and fail rather than fault.
+            if matches!(
+                executed,
+                Err(AccessError::Refused(MemoryRefusal::NotReadable))
+            ) && op.as_call().is_none()
+            {
+                state
+                    .memory()
+                    .record(FindingKind::UnreadableRead, None, None);
+                if let (Some(raises), Some(before)) = (self.raises, before_store) {
+                    raises.borrow_mut().push(before);
+                }
+                break Stop::Faulted;
             }
             if let Some((reason, address, len)) = state.memory().fault() {
                 let kind = if reason == MemoryRefusal::Unmapped {
@@ -868,7 +1145,9 @@ impl<'a, T: Target> Stepper<'a, T> {
                 Err(AccessError::Refused(reason)) => break Stop::Refused(reason),
                 Err(AccessError::Exhausted(exhaustion)) => break Stop::Exhausted(exhaustion),
             };
+            provenance.spans(op, state);
             provenance.after(op, state);
+            escapes.after(op, state, operator.access.ptr_size().bits(), width_of);
             if let Some(marker) = self.marker {
                 let loaded = reads.value.and_then(|(slot, defined)| {
                     reads
@@ -1029,6 +1308,13 @@ impl<'a, T: Target> Stepper<'a, T> {
                     || (data.left_access.permission == AccessPermission::Current
                         && data.right_access.permission == AccessPermission::Current)
             }
+            SsaOp::LoadStaticField { access, .. } if !op.runs_initializer() => !access.volatile,
+            SsaOp::LoadField { access, .. } => !access.volatile,
+            SsaOp::LoadElement { .. }
+            | SsaOp::ArrayLength { .. }
+            | SsaOp::LoadLocalAddr { .. }
+            | SsaOp::NewArr { .. }
+            | SsaOp::AllocObj { .. } => true,
             _ => false,
         };
         if effects.volatile
@@ -1266,22 +1552,42 @@ impl<'a, T: Target> Stepper<'a, T> {
     }
 
     /// Whether `op` stores through an address it knows exactly in the
-    /// image, where the machine may fault the store.
-    fn stores_image(&self, op: &SsaOp<T>, state: &State<T>) -> bool {
+    /// image or in bytes a protection change the path made covered, or loads
+    /// through one the path left without read permission: where the machine
+    /// may fault the access.
+    fn may_fault(&self, op: &SsaOp<T>, state: &State<T>) -> bool {
         let mut stores = false;
         op.for_each_addressed_access_by(
             |_| None,
             |access| {
+                let exact = self.exact_address(state, access.addr);
+                let bytes = access
+                    .width_bits
+                    .map_or(1, |bits| usize::try_from(bits.div_ceil(8)).unwrap_or(1));
                 stores |= access.writes
-                    && self
-                        .exact_address(state, access.addr)
-                        .is_some_and(|address| address.image_address().is_some());
+                    && exact.is_some_and(|address| {
+                        address.image_address().is_some()
+                            || state
+                                .memory()
+                                .instruction_sources()
+                                .protection_changed(address, u64::try_from(bytes).unwrap_or(1))
+                    });
+                stores |= access.reads
+                    && exact.is_some_and(|address| state.memory().unreadable(address, bytes));
             },
         );
+        // A scatter's elements land anywhere about its base: in the image,
+        // or in its root where a protection change covered any of it.
         if let SsaOp::VectorScatter { base, .. } = op {
-            stores |= self
-                .exact_address(state, *base)
-                .is_some_and(|address| address.image_address().is_some());
+            stores |= self.exact_address(state, *base).is_some_and(|address| {
+                let root = address.root();
+                let lowest = if root.unsigned_offsets() { 0 } else { i64::MIN };
+                address.image_address().is_some()
+                    || state.memory().instruction_sources().protection_changed(
+                        Address::new(root, lowest, address.pointer_size()),
+                        u64::MAX,
+                    )
+            });
         }
         stores
     }
@@ -1413,10 +1719,11 @@ impl<'a, T: Target> Stepper<'a, T> {
             .into());
         }
         if space.is_some() {
-            if !self
-                .access
-                .admit_unresolved_write(state.memory_mut(), None, Some(bytes))
-            {
+            if !self.access.admit_unresolved_write(
+                state.memory_mut(),
+                WriteReach::Anywhere,
+                Some(bytes),
+            ) {
                 return Err(state
                     .memory()
                     .refusal()
@@ -1524,10 +1831,11 @@ impl<'a, T: Target> Stepper<'a, T> {
             }));
         }
         if !destination_supported {
-            if !self
-                .access
-                .admit_unresolved_write(state.memory_mut(), None, Some(len))
-            {
+            if !self.access.admit_unresolved_write(
+                state.memory_mut(),
+                WriteReach::Anywhere,
+                Some(len),
+            ) {
                 return Err(state
                     .memory()
                     .refusal()
@@ -1907,13 +2215,214 @@ impl<'a, T: Target> Stepper<'a, T> {
                 state.define(*dest, value);
                 return Ok(reads);
             }
-            SsaOp::CallClobber { outputs, machine } => {
+            SsaOp::CallClobber {
+                outputs, machine, ..
+            } => {
                 state.define_call_outputs(
                     outputs,
                     machine.as_deref(),
                     |output| self.variable_layout(output),
                     self.access.ptr_size(),
                 )?;
+            }
+            SsaOp::LoadLocalAddr { dest, local_index } => {
+                let held = state
+                    .local_cell_address(u32::from(*local_index), self.access.ptr_size())
+                    .map_or(Value::Unknown, Value::Addr);
+                state.define(*dest, held);
+            }
+            SsaOp::LoadStaticField {
+                dest,
+                field,
+                access,
+            } if !op.runs_initializer() && !access.volatile => {
+                let held = state.static_field(field);
+                state.define(*dest, held);
+            }
+            SsaOp::StoreStaticField {
+                field,
+                value,
+                access,
+            } if !op.runs_initializer() && !access.volatile => {
+                let stored = state.value(*value);
+                if stored.may_reference_stack() {
+                    state.memory_mut().escape_stack();
+                    state.memory_mut().clobber();
+                }
+                state.set_static_field(field.clone(), stored);
+                trace.taint();
+            }
+            SsaOp::NewArr { dest, length, .. } => {
+                let held = state
+                    .value(*length)
+                    .integer()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|len| *len <= self.access.buffer_limit())
+                    .and_then(|len| state.allocate_managed_array(len))
+                    .map_or_else(
+                        || {
+                            trace.taint();
+                            Value::Unknown
+                        },
+                        Value::Addr,
+                    );
+                state.define(*dest, held);
+            }
+            SsaOp::ArrayLength { dest, array } => {
+                let len = state
+                    .value(*array)
+                    .address()
+                    .and_then(|address| state.managed_array_len(address))
+                    .and_then(|n| i64::try_from(n).ok());
+                let held = match len {
+                    Some(n) => {
+                        let bits = self
+                            .variable_layout(*dest)
+                            .and_then(TypeLayout::integer_conversion_type);
+                        let constant = match bits {
+                            Some(int) => ConstValue::integer(int.bits(), int.signed(), n)
+                                .unwrap_or(ConstValue::I64(n)),
+                            None => ConstValue::I64(n),
+                        };
+                        Value::Const(constant)
+                    }
+                    None => {
+                        trace.taint();
+                        Value::Unknown
+                    }
+                };
+                state.define(*dest, held);
+            }
+            SsaOp::LoadElement {
+                dest, array, index, ..
+            } => {
+                let held = state
+                    .value(*array)
+                    .address()
+                    .zip(
+                        state
+                            .value(*index)
+                            .integer()
+                            .and_then(|n| usize::try_from(n).ok()),
+                    )
+                    .and_then(|(address, idx)| state.managed_array_get(address, idx));
+                match held {
+                    Some(val) => {
+                        state.define(*dest, val);
+                    }
+                    None => {
+                        trace.taint();
+                        state.define(*dest, Value::Unknown);
+                    }
+                }
+            }
+            SsaOp::StoreElement {
+                array,
+                index,
+                value,
+                ..
+            } => {
+                trace.taint();
+                if let Some(address) = state.value(*array).address() {
+                    let stored = state.value(*value);
+                    match state
+                        .value(*index)
+                        .integer()
+                        .and_then(|n| usize::try_from(n).ok())
+                    {
+                        Some(idx) => {
+                            if !state.managed_array_set(address, idx, stored) {
+                                state.clobber_managed_array(address);
+                            }
+                        }
+                        None => state.clobber_managed_array(address),
+                    }
+                }
+            }
+            SsaOp::AllocObj { dest, .. } => {
+                let held = state
+                    .allocate_managed_object()
+                    .map_or(Value::Unknown, Value::Addr);
+                state.define(*dest, held);
+            }
+            SsaOp::LoadField {
+                dest,
+                object,
+                field,
+                access,
+            } if !access.volatile => {
+                let held = state
+                    .value(*object)
+                    .address()
+                    .and_then(|address| state.managed_field_get(address, field));
+                match held {
+                    Some(val) => {
+                        state.define(*dest, val);
+                    }
+                    None => {
+                        trace.taint();
+                        state.define(*dest, Value::Unknown);
+                    }
+                }
+            }
+            SsaOp::StoreField {
+                object,
+                field,
+                value,
+                access,
+            } if !access.volatile => {
+                trace.taint();
+                let obj = state.value(*object);
+                let stored = state.value(*value);
+                let stored_managed = obj.address().is_some_and(|address| {
+                    state.managed_field_set(address, field.clone(), stored.clone())
+                });
+                if !stored_managed || obj.may_reference_stack() || stored.may_reference_stack() {
+                    if obj.may_reference_stack() || stored.may_reference_stack() {
+                        state.memory_mut().escape_stack();
+                    }
+                    state.memory_mut().clobber();
+                }
+            }
+            SsaOp::LoadIndirect {
+                dest,
+                addr,
+                access: space,
+                ..
+            } if space.address_space.is_none()
+                && !space.volatile
+                && state
+                    .value(*addr)
+                    .address()
+                    .and_then(|address| state.managed_cell_get(address))
+                    .is_some() =>
+            {
+                if let Some(held) = state
+                    .value(*addr)
+                    .address()
+                    .and_then(|address| state.managed_cell_get(address))
+                {
+                    state.define(*dest, held);
+                }
+            }
+            SsaOp::StoreIndirect {
+                addr,
+                value,
+                access: space,
+                ..
+            } if space.address_space.is_none()
+                && !space.volatile
+                && state
+                    .value(*addr)
+                    .address()
+                    .and_then(|address| state.managed_cell_get(address))
+                    .is_some() =>
+            {
+                if let Some(address) = state.value(*addr).address() {
+                    let stored = state.value(*value);
+                    let _ = state.managed_cell_set(address, stored);
+                    trace.taint();
+                }
             }
             SsaOp::LoadIndirect {
                 dest,
@@ -2323,10 +2832,26 @@ impl<'a, T: Target> Stepper<'a, T> {
                                 None
                             }
                         };
+                        let never_null = |address| state.memory().never_null(address);
+                        let pieces = |base, piece| self.piece(base, piece);
+                        let spans = |value| state.frame().and_then(|frame| frame.span(value));
+                        let host_strings = self.host.map(HostStrings);
+                        let coerces = self.host.is_some_and(
+                            crate::analysis::execution::ProcessEnvironment::coerces_numeric_strings,
+                        );
                         let held = self
                             .scalar
-                            .with_stack_congruences(&*state)
+                            .with_root_congruences(&*state)
                             .with_heap_address_bits(&heap_bits)
+                            .with_never_null(&never_null)
+                            .with_pieces(&pieces)
+                            .with_spans(&spans)
+                            .with_string_environment(
+                                host_strings
+                                    .as_ref()
+                                    .map(|resolver| resolver as &dyn StringResolver),
+                                coerces,
+                            )
                             .evaluate_with_operand_layouts(
                                 op,
                                 self.destination(op),
@@ -2334,8 +2859,17 @@ impl<'a, T: Target> Stepper<'a, T> {
                                 |var| self.operand_layout(var),
                             );
                         state.define(dest, held);
+                        // An address the run names for want of computing
+                        // it keeps the alignment the mask gave it.
+                        if let Some(root @ Root::Opaque { value, .. }) =
+                            state.value(dest).address().map(|address| address.root())
+                            && value == dest
+                            && let Some(congruence) = self.masked_congruence(op, state)
+                        {
+                            state.memory_mut().align(root, congruence);
+                        }
                     }
-                    self.define_rest_unknown(op, state);
+                    self.define_rest(op, state);
                     return Ok(reads);
                 }
                 let vector_write = VectorWrites::new(self.access)
@@ -2352,9 +2886,11 @@ impl<'a, T: Target> Stepper<'a, T> {
                         .into_iter()
                         .all(|write| write == WritePreflight::Unrelated)
                     && !matches!(op, SsaOp::SystemOp(data) if matches!(data.kind, SystemOpKind::Barrier(_)))
-                    && !self
-                        .access
-                        .admit_unresolved_write(state.memory_mut(), None, None)
+                    && !self.access.admit_unresolved_write(
+                        state.memory_mut(),
+                        WriteReach::Anywhere,
+                        None,
+                    )
                 {
                     return Err(state
                         .memory()
@@ -2378,6 +2914,7 @@ impl<'a, T: Target> Stepper<'a, T> {
                 }
                 if effects.writes_memory() {
                     state.memory_mut().clobber();
+                    state.clobber_all_managed();
                     trace.taint();
                 }
                 let _ = op.try_for_each_def(|def| {
@@ -2426,25 +2963,25 @@ impl<'a, T: Target> Stepper<'a, T> {
             _ => return,
         };
         let uses = op.uses();
-        let seen: Vec<(usize, Option<ArgumentBytes>)> = pointers
-            .iter()
-            .filter_map(|pointer| {
-                let argument = uses.iter().position(|used| used == pointer)?;
-                // A pointer this visit does not know the place of says nothing
-                // either way: one into the stack at an offset paths with
-                // different counts merged away, or into storage no root names.
-                let value = state.value(*pointer);
-                let address = self.access.address_of(&value, None)?;
-                if matches!(
-                    address.root(),
-                    Root::StackDerived { .. } | Root::Opaque { .. }
-                ) {
-                    return None;
-                }
+        let mut seen: Vec<(usize, Option<ArgumentBytes>)> = Vec::new();
+        for pointer in pointers {
+            let Some(argument) = uses.iter().position(|used| used == pointer) else {
+                continue;
+            };
+            // A pointer depending on the launch, or bytes that do, are no
+            // fact of the program: the visit records nothing for it.
+            let moving = state.dependence(*pointer) != Dependence::Fixed;
+            let visit = |value: &Value<T>| {
                 let stated = |address| state.proven_object(address);
-                let bytes = self
-                    .access
-                    .written_prefix(state.memory(), &value, stated)
+                self.access
+                    .written_prefix(state.memory(), value, stated)
+                    .filter(|(address, bytes, _)| {
+                        !moving
+                            && state
+                                .memory()
+                                .launch_read(*address, bytes.len(), Dependence::Fixed)
+                                == Dependence::Fixed
+                    })
                     .map(|(address, bytes, bound)| ArgumentBytes {
                         argument,
                         address,
@@ -2452,11 +2989,82 @@ impl<'a, T: Target> Stepper<'a, T> {
                         bytes,
                         bound,
                         allocated_at: state.memory().allocation_site(address.root()),
-                    });
-                Some((argument, bytes))
-            })
-            .collect();
+                    })
+            };
+            let value = state.value(*pointer);
+            let placed = self.access.address_of(&value, None).filter(|address| {
+                !matches!(
+                    address.root(),
+                    Root::StackDerived { .. } | Root::Opaque { .. }
+                )
+            });
+            // A pointer naming code shows the program's code, no data: the
+            // visit records nothing for it.
+            if placed.is_some_and(|address| self.host.is_some_and(|host| host.names_code(address)))
+            {
+                seen.push((argument, None));
+                continue;
+            }
+            if placed.is_some() {
+                seen.push((argument, visit(&value)));
+                continue;
+            }
+            // A pointer this visit cannot place may read anything, unless the
+            // paths that met keep the offsets it may lie at, all within one
+            // object: then it reads at each of them, each a visit of its own.
+            // Each reads the same memory, so each sees what the visit at the
+            // lowest sees from its own offset on, and the walk joins them to
+            // that visit where every offset lies within the bytes it sees
+            // ([`ArgumentBytes::walked`]), and to nothing otherwise.
+            let lowest = state
+                .frame()
+                .and_then(|frame| frame.span(*pointer))
+                .and_then(|span| {
+                    let root = span.root()?;
+                    let (low, high) = span.bounds()?;
+                    let width = self.access.ptr_size();
+                    let object = state.proven_object(Address::new(root, low, width))?;
+                    let end = object
+                        .start
+                        .checked_add(i64::try_from(object.bytes).ok()?)?;
+                    let across = usize::try_from(high.checked_sub(low)?).ok()?;
+                    (low >= object.start && high < end)
+                        .then(|| visit(&Value::Addr(Address::new(root, low, width))))
+                        .flatten()
+                        .filter(|lowest| across < lowest.bytes.len())
+                });
+            seen.push((argument, lowest));
+        }
         observed.use_site(site, seen);
+    }
+
+    /// Defines every value `op` defines besides its primary destination, its
+    /// result defined already: its flags as the operation states them from
+    /// its operands and result ([`Scalar::flags_word`]), where that settles
+    /// any, and anything else unknown.
+    fn define_rest(&self, op: &SsaOp<T>, state: &mut State<T>) {
+        let word = op.flags_dest().and_then(|flags| {
+            let width = self.operand_layout(flags).scalar_integer()?.bits();
+            let word = self.scalar.flags_word(
+                op,
+                flags,
+                width,
+                |variable| state.value(variable),
+                |variable| self.operand_layout(variable),
+            )?;
+            Some((flags, word))
+        });
+        let primary = op.dest();
+        let _ = op.try_for_each_def(|def| {
+            if Some(def) == primary {
+                return Ok(());
+            }
+            let value = match &word {
+                Some((flags, word)) if *flags == def => word.clone(),
+                _ => Value::Unknown,
+            };
+            state.define(def, value).then_some(()).ok_or(())
+        });
     }
 
     /// Defines every value `op` defines besides its primary destination as
@@ -2617,7 +3225,7 @@ impl<'a, T: Target> Stepper<'a, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::process;
+    use std::{borrow::Cow, process};
 
     use super::*;
     use crate::{
@@ -2639,7 +3247,7 @@ mod tests {
         },
         pointer::PointerSize,
         target::Endianness,
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{BytesImage, MACHINE, MockTarget, MockType},
     };
 
     /// Where [`Zeros`] starts.
@@ -2661,10 +3269,10 @@ mod tests {
             })
         }
 
-        fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        fn bytes(&self, address: u64, len: usize) -> Option<Cow<'_, [u8]>> {
             const BYTES: [u8; 16] = [0; 16];
             self.region(address)?;
-            BYTES.get(..len)
+            BYTES.get(..len).map(Cow::Borrowed)
         }
 
         fn number_offset(&self) -> Option<i64> {
@@ -2834,25 +3442,10 @@ mod tests {
     }
 
     /// Accessible guard storage used by the empty-transfer fixtures.
-    struct Guard;
-
-    impl ImageData for Guard {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-        fn region(&self, at: u64) -> Option<ImageRegion> {
-            (at == 0x1000).then_some(ImageRegion {
-                start: 0x1000,
-                end: 0x1001,
-                mutability: Mutability::Writable,
-            })
-        }
-        fn bytes(&self, _at: u64, _len: usize) -> Option<&[u8]> {
-            None
-        }
-        fn number_offset(&self) -> Option<i64> {
-            Some(0)
-        }
+    fn guard() -> BytesImage {
+        BytesImage::new()
+            .with_unread_span(0x1000, 1, Mutability::Writable)
+            .with_number_offset(0)
     }
 
     /// Runs block 0 of `ssa` from its start, with `bound` values.
@@ -2861,7 +3454,8 @@ mod tests {
         bound: Vec<(SsaVarId, Value<MockTarget>)>,
         trace: &mut Trace,
     ) -> (State<MockTarget>, Stop, usize) {
-        let context = AnalysisContext::new(MACHINE).with_image(&Guard);
+        let image = guard();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let mut state = State::new(
             Frame::enter_at(
                 ssa,
@@ -3013,6 +3607,101 @@ mod tests {
             .unwrap_or_else(|| abort(()));
         assert!(matches!(address.root(), Root::Opaque { .. }));
         assert_eq!(state.memory().known_run(address, 1, None), [0]);
+    }
+
+    /// **A value less the bits of it a mask keeps has those bits clear.**
+    /// UPX's loader rounds an address read from a file down to its page:
+    /// `x - zext(trunc32(x) & 0xfff)`, with `x` a parameter the run cannot
+    /// compute. The difference, an address the run names, has its low twelve
+    /// bits clear, as `x & !0xfff` does; the same subtraction of the bits of
+    /// another value, `x + 1`, knows none of its bits.
+    #[test]
+    fn a_value_less_the_bits_of_it_a_mask_keeps_has_those_bits_clear() {
+        for other in [false, true] {
+            let (mut builder, _, parameter) = with_inputs();
+            let difference = builder
+                .in_block(0, |b| {
+                    let one = b.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(1))?;
+                    let next = b.add(SsaDefSpec::tmp(MockType::U64), parameter, one)?;
+                    let masked = if other { next } else { parameter };
+                    let low = b.conv(
+                        SsaDefSpec::tmp(MockType::U32),
+                        masked,
+                        MockType::U32,
+                        false,
+                        true,
+                    )?;
+                    let page =
+                        b.const_value(SsaDefSpec::tmp(MockType::U32), ConstValue::U32(0xfff))?;
+                    let offset = b.and(SsaDefSpec::tmp(MockType::U32), low, page)?;
+                    let wide = b.conv(
+                        SsaDefSpec::tmp(MockType::U64),
+                        offset,
+                        MockType::U64,
+                        false,
+                        true,
+                    )?;
+                    let difference = b.sub(SsaDefSpec::tmp(MockType::U64), parameter, wide)?;
+                    b.ret(Some(difference))?;
+                    Ok(difference)
+                })
+                .unwrap_or_else(abort);
+            let ssa = builder.finish().unwrap_or_else(abort);
+            let (state, _, _) = run(&ssa, vec![], &mut Trace::new());
+            let address = state
+                .value(difference)
+                .address()
+                .unwrap_or_else(|| abort(()));
+            let low = CongruenceLookup(&state)
+                .low_bits(address, 64)
+                .map(|bits| bits.zeros() & 0xfff);
+            if other {
+                assert_ne!(low, Some(0xfff), "{:?}", state.value(difference));
+            } else {
+                assert_eq!(low, Some(0xfff), "{:?}", state.value(difference));
+            }
+        }
+    }
+
+    /// **A number less the bits of it a mask keeps has those bits clear.**
+    /// `x - (x & 0xff)` of a 32-bit parameter the run cannot compute knows
+    /// its low eight bits clear; the same subtraction of the bits of `x + 1`
+    /// knows none.
+    #[test]
+    fn a_number_less_the_bits_of_it_a_mask_keeps_has_those_bits_clear() {
+        for other in [false, true] {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+            let number = builder.function_mut().create_variable(
+                VariableOrigin::Argument(0),
+                0,
+                DefSite::entry(),
+                MockType::U32,
+            );
+            let difference = builder
+                .in_block(0, |b| {
+                    let one = b.const_value(SsaDefSpec::tmp(MockType::U32), ConstValue::U32(1))?;
+                    let next = b.add(SsaDefSpec::tmp(MockType::U32), number, one)?;
+                    let masked = if other { next } else { number };
+                    let low =
+                        b.const_value(SsaDefSpec::tmp(MockType::U32), ConstValue::U32(0xff))?;
+                    let offset = b.and(SsaDefSpec::tmp(MockType::U32), masked, low)?;
+                    let difference = b.sub(SsaDefSpec::tmp(MockType::U32), number, offset)?;
+                    b.ret(Some(difference))?;
+                    Ok(difference)
+                })
+                .unwrap_or_else(abort);
+            let ssa = builder.finish().unwrap_or_else(abort);
+            let (state, _, _) = run(&ssa, vec![], &mut Trace::new());
+            let low = state
+                .value(difference)
+                .integer_bits()
+                .map(|bits| bits.zeros() & 0xff);
+            if other {
+                assert_ne!(low, Some(0xff), "{:?}", state.value(difference));
+            } else {
+                assert_eq!(low, Some(0xff), "{:?}", state.value(difference));
+            }
+        }
     }
 
     /// Unmodelled memory effects can follow or publish any stack-derived operand.

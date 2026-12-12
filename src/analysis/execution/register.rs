@@ -8,6 +8,7 @@ use crate::{
     },
     ir::{
         function::Widening,
+        integer::IntegerType,
         ops::{SsaOp, VectorShuffleSelector},
         value::ConstValue,
         variable::SsaVarId,
@@ -67,6 +68,11 @@ pub fn view<T: Target>(
     bit_offset: u32,
     machine: Machine,
 ) -> Option<Value<T>> {
+    // A register whose layout nothing states still holds what a constant
+    // states of itself: its width and signedness are its bits'.
+    let source = source
+        .filter(|layout| !layout.is_unknown())
+        .or_else(|| own_layout(value, machine));
     let (source, destination) = source.zip(T::type_layout(target, machine.ptr_size))?;
     if bit_offset == 0 {
         read_known(value, source, target, destination, machine)
@@ -75,6 +81,17 @@ pub fn view<T: Target>(
     } else {
         lane(value, source, target, destination, bit_offset, machine)
     }
+}
+
+/// The layout an integer constant states of itself: its own width and
+/// signedness. `None` for any other value, whose bits only a stated layout
+/// tells.
+fn own_layout<T: Target>(value: &Value<T>, machine: Machine) -> Option<TypeLayout> {
+    let Value::Const(constant) = value else {
+        return None;
+    };
+    let bits = constant.bit_width(machine.ptr_size)?;
+    IntegerType::new(bits, constant.is_signed()).map(TypeLayout::integer)
 }
 
 /// Reads the bits of the integer `value` that begin `bit_offset` bits past
@@ -363,10 +380,12 @@ fn evaluate<T: Target>(
 mod tests {
     use super::*;
     use crate::{
+        analysis::execution::value::{Address, Root},
         ir::{
             exception::HandlerKind, float::FloatFormat, integer::IntegerBits, lanes::VectorConst,
         },
         pointer::PointerSize,
+        target::{TargetManaged, TargetSymbols, TargetTypes, TargetVectors},
         testing::{MACHINE, MockTarget, MockType},
     };
 
@@ -382,60 +401,35 @@ mod tests {
         Vector(VectorShape),
     }
 
-    impl Target for ViewTarget {
+    impl TargetTypes for ViewTarget {
         type TypeRef = ();
-        type MethodRef = ();
-        type FieldRef = ();
-        type SigRef = ();
-        type SymbolRef = ();
-        type ExceptionKind = ();
-        type Type = ViewType;
-        type OriginalInstruction = ();
-        type LocalSignature = ();
-        type VariableFacts = ();
-        type InstructionFacts = ();
-        type FunctionFacts = ();
-        type Capability = ();
 
-        fn ptr_bytes(&self) -> u32 {
-            8
-        }
-        fn synthetic_instruction() {}
-        fn unknown_type() -> ViewType {
-            ViewType::Unknown
-        }
-        fn is_integer(_: &ViewType) -> bool {
-            false
-        }
-        fn is_floating(ty: &ViewType) -> bool {
-            matches!(ty, ViewType::Float(_))
-        }
-        fn is_signed(_: &ViewType) -> bool {
-            false
-        }
-        fn is_pointer(_: &ViewType) -> bool {
-            false
-        }
-        fn is_reference(_: &ViewType) -> bool {
-            false
-        }
-        fn is_unknown(ty: &ViewType) -> bool {
-            matches!(ty, ViewType::Unknown)
-        }
-        fn bit_width(ty: &ViewType) -> Option<u32> {
-            match ty {
-                ViewType::Unknown => None,
-                ViewType::Float(format) => Some(format.bits()),
-                ViewType::Vector(shape) => Some(shape.total_bits),
-            }
-        }
-        fn float_format(ty: &ViewType) -> Option<FloatFormat> {
-            if let ViewType::Float(format) = ty {
-                Some(*format)
-            } else {
-                None
-            }
-        }
+        type MethodRef = ();
+
+        type FieldRef = ();
+
+        type SigRef = ();
+
+        type SymbolRef = ();
+
+        type ExceptionKind = ();
+
+        type Type = ViewType;
+
+        type OriginalInstruction = ();
+
+        type LocalSignature = ();
+
+        type VariableFacts = ();
+
+        type InstructionFacts = ();
+
+        type FunctionFacts = ();
+
+        type Capability = ();
+    }
+
+    impl TargetVectors for ViewTarget {
         fn vector_shape(ty: &ViewType) -> Option<VectorShape> {
             if let ViewType::Vector(shape) = ty {
                 Some(*shape)
@@ -443,20 +437,85 @@ mod tests {
                 None
             }
         }
+
         fn vector_type(shape: VectorShape) -> Option<ViewType> {
             Some(ViewType::Vector(shape))
         }
+    }
+
+    impl TargetManaged for ViewTarget {}
+
+    impl TargetSymbols for ViewTarget {}
+
+    impl Target for ViewTarget {
+        fn ptr_bytes(&self) -> u32 {
+            8
+        }
+
+        fn synthetic_instruction() {}
+
+        fn unknown_type() -> ViewType {
+            ViewType::Unknown
+        }
+
+        fn is_integer(_: &ViewType) -> bool {
+            false
+        }
+
+        fn is_floating(ty: &ViewType) -> bool {
+            matches!(ty, ViewType::Float(_))
+        }
+
+        fn is_signed(_: &ViewType) -> bool {
+            false
+        }
+
+        fn is_pointer(_: &ViewType) -> bool {
+            false
+        }
+
+        fn is_reference(_: &ViewType) -> bool {
+            false
+        }
+
+        fn is_unknown(ty: &ViewType) -> bool {
+            matches!(ty, ViewType::Unknown)
+        }
+
+        fn bit_width(ty: &ViewType) -> Option<u32> {
+            match ty {
+                ViewType::Unknown => None,
+                ViewType::Float(format) => Some(format.bits()),
+                ViewType::Vector(shape) => Some(shape.total_bits),
+            }
+        }
+
+        fn float_format(ty: &ViewType) -> Option<FloatFormat> {
+            if let ViewType::Float(format) = ty {
+                Some(*format)
+            } else {
+                None
+            }
+        }
+
         fn type_layout(ty: &ViewType, ptr_size: PointerSize) -> Option<TypeLayout> {
             Some(TypeLayout::of::<Self>(ty, ptr_size))
         }
+
         fn instruction_mnemonic(_: &()) -> &'static str {
             "test"
         }
+
         fn instruction_rva(_: &()) -> u64 {
             0
         }
+
         fn handler_kind(_: &()) -> HandlerKind {
             HandlerKind::Catch
+        }
+
+        fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+            false
         }
     }
 
@@ -582,6 +641,35 @@ mod tests {
                 .and_then(|value| value.constant().and_then(|value| value.as_u64_bits()));
             assert_eq!(actual, Some(bits), "{target:?} at {offset}");
         }
+    }
+
+    /// **A register whose layout nothing states still holds what a constant
+    /// states of itself.** A callee returns a pointer-width word it read
+    /// untyped, `42` as a `u64`: its result register's layout is unknown,
+    /// and read as a 64-bit or 32-bit integer it is still 42. A value that
+    /// states no bits of its own (an address) stays unread.
+    #[test]
+    fn a_constant_held_under_no_stated_layout_reads_at_its_own_width() {
+        let unknown = TypeLayout::of::<MockTarget>(&MockTarget::unknown_type(), MACHINE.ptr_size);
+        let value = Value::<MockTarget>::Const(ConstValue::U64(42));
+        for source in [None, Some(unknown)] {
+            for target in [MockType::U64, MockType::U32] {
+                assert_eq!(
+                    read(&value, source, &target, MACHINE)
+                        .constant()
+                        .and_then(ConstValue::as_u64_bits),
+                    Some(42),
+                    "{source:?} as {target:?}"
+                );
+            }
+        }
+        let address =
+            Value::<MockTarget>::Addr(Address::new(Root::Symbol, 0x1000, MACHINE.ptr_size));
+        assert!(
+            read(&address, Some(unknown), &MockType::U64, MACHINE)
+                .constant()
+                .is_none()
+        );
     }
 
     /// Partial integer reads retain known low bits and their possible stack provenance.

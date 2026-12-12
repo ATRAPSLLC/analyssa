@@ -11,11 +11,11 @@ use crate::{
         cfg::SsaCfg,
         context::AnalysisContext,
         execution::{
-            ObservationSizeRefusal, access::Access, edgescalar::ScalarLayout, facts::WrittenRanges,
-            state::State, value::Address,
+            ExecutionHost, ObservationSizeRefusal, access::Access, edgescalar::ScalarLayout,
+            facts::WrittenRanges, state::State, value::Address,
         },
     },
-    graph::{NodeId, RootedGraph, algorithms::compute_dominators},
+    graph::NodeId,
     ir::{
         function::SsaFunction, instruction::InstrId, ops::SsaOp, value::ConstValue,
         variable::SsaVarId,
@@ -75,9 +75,7 @@ impl EdgeSite {
                 false_target,
                 ..
             } => *true_target == to || *false_target == to,
-            SsaOp::Switch {
-                targets, default, ..
-            } => *default == to || targets.contains(&to),
+            SsaOp::Switch { cases, default, .. } => *default == to || cases.has_target(to),
             _ => false,
         };
         if !transfers || body.block(to).is_none() {
@@ -224,7 +222,6 @@ impl<'a, T: Target> EdgeObservationPlan<'a, T> {
             ptr_size,
             bodies: BTreeMap::new(),
         };
-        let mut dominators = BTreeMap::new();
         let mut layouts = BTreeMap::new();
         for request in requests() {
             let body = request.body;
@@ -285,11 +282,7 @@ impl<'a, T: Target> EdgeObservationPlan<'a, T> {
                 return Err(Error::new("edge value has no recorded SSA definition"));
             }
             if !target_phi {
-                let key = ptr::from_ref(body).addr();
-                let tree = dominators.entry(key).or_insert_with(|| {
-                    let cfg = SsaCfg::from_ssa(body);
-                    compute_dominators(&cfg, cfg.entry())
-                });
+                let tree = SsaCfg::from_ssa(body).dominators();
                 if !tree.dominates(
                     NodeId::new(definition.block()),
                     NodeId::new(request.site.from),
@@ -334,13 +327,35 @@ impl<'a, T: Target> EdgeObservationPlan<'a, T> {
         self.ptr_size
     }
 
+    /// Every value this plan reads of `body` as control leaves a block, by
+    /// that block: the scalars and pointers it observes on the edges out of
+    /// it. A value read there must still be held when control gets there,
+    /// though no instruction reads it.
+    pub fn reads(&self, body: &SsaFunction<T>) -> Vec<(usize, SsaVarId)> {
+        let Some(requests) = self.of(body) else {
+            return Vec::new();
+        };
+        requests
+            .sites
+            .iter()
+            .flat_map(|(&(from, _), site)| {
+                site.prefixes
+                    .keys()
+                    .chain(site.scalars.keys())
+                    .map(move |value| (from, *value))
+            })
+            .collect()
+    }
+
+    /// The requests this plan holds of `body`, the very body it was made of.
+    fn of(&self, body: &SsaFunction<T>) -> Option<&BodyRequests<'a, T>> {
+        self.bodies
+            .get(&ptr::from_ref(body).addr())
+            .filter(|requests| ptr::eq(requests.body, body))
+    }
+
     fn requests(&self, body: &SsaFunction<T>, from: usize, to: usize) -> Option<&SiteRequests> {
-        let requests = self.bodies.get(&ptr::from_ref(body).addr())?;
-        if !ptr::eq(requests.body, body) {
-            return None;
-        }
-        let record = requests.sites.get(&(from, to))?;
-        Some(record)
+        self.of(body)?.sites.get(&(from, to))
     }
 }
 
@@ -413,13 +428,15 @@ impl<T: Target> Default for EdgeRecords<T> {
 }
 
 impl<T: Target> EdgeRecords<T> {
-    /// Meets the admitted transfer against its actual state after parallel phis.
+    /// Meets the admitted transfer against its actual state after parallel
+    /// phis, `host` saying which pointers name code, whose bytes no prefix
+    /// shows ([`CallResolver::names_code`](crate::analysis::execution::CallResolver::names_code)).
     pub fn observe(
         &mut self,
         plan: &EdgeObservationPlan<'_, T>,
         body: &SsaFunction<T>,
         edge: (usize, usize),
-        state: &State<T>,
+        (state, host): (&State<T>, &dyn ExecutionHost<T>),
         context: &AnalysisContext<'_>,
         allowance: &mut EdgeAllowance,
     ) {
@@ -471,9 +488,11 @@ impl<T: Target> EdgeRecords<T> {
         }
         let mut prefixes = Vec::with_capacity(requests.prefixes.len());
         for (&pointer, &maximum_bytes) in &requests.prefixes {
+            // A pointer naming code shows the program's code, no data.
             let address = frame
                 .held_value(pointer)
-                .and_then(|value| access.address_of(value, None));
+                .and_then(|value| access.address_of(value, None))
+                .filter(|address| !host.names_code(*address));
             let bytes = if !allowance.exhausted
                 && let Some(address) = address
             {

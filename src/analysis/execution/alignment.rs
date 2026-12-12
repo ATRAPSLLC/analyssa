@@ -1,4 +1,5 @@
-//! Explicit low-bit stack contracts without changing physical address identities.
+//! Known low bits of a root's base, without changing physical address
+//! identities.
 
 use std::{fmt, num::NonZeroU8, ops::Range};
 
@@ -14,7 +15,7 @@ use crate::{
 /// It names one realignment, the mask of the stack pointer standing `at`
 /// relative to entry, and holds for the addresses under that realigned base
 /// alone. It promises what a stack extent does
-/// ([`ExecutionHost::stack_extent`](crate::analysis::execution::ExecutionHost::stack_extent)):
+/// ([`ExecutionHost::stack_extent`](crate::analysis::execution::ProcessEnvironment::stack_extent)):
 /// backing and ordinary write permission until the activation returns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RealignedExtent {
@@ -24,21 +25,23 @@ pub struct RealignedExtent {
     pub range: Range<i64>,
 }
 
-/// Known low bits of a physical stack pointer or stack object's base.
+/// Known low bits of a root's base: the physical stack pointer at entry, a
+/// heap block its allocator places on a page or at an alignment, or the
+/// address an activation named by masking an address it does not know.
 ///
 /// A value with `k` known bits and residue `r` satisfies `pointer mod 2^k = r`.
 /// This supplies no absolute high bits, allocation extent, lifetime, readability
 /// or writability. A host explicitly declares an entry-pointer contract; the
 /// executor translates it into the existing root's coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StackCongruence {
+pub struct RootCongruence {
     /// Nonzero number of low bits described by the contract, at most 128.
     bits: NonZeroU8,
     /// Known low-bit pattern in the physical address space.
     residue: u128,
 }
 
-impl StackCongruence {
+impl RootCongruence {
     /// Creates a nonempty low-bit contract with a representable residue.
     ///
     /// Returns `None` for zero or more than 128 bits, or a residue outside the
@@ -93,12 +96,11 @@ impl StackCongruence {
     /// bits: the root base's residue moved by the address's offset, every
     /// higher bit unknown.
     ///
-    /// `None` for an address of another root, or a width the address is
-    /// narrower than.
+    /// `None` for an address of an absolute root ([`Root::is_absolute`]),
+    /// whose offset is its number and whose base has no bits to know, or a
+    /// width the address is narrower than.
     pub fn low_bits(self, address: Address, width: u32) -> Option<IntegerBits> {
-        if !matches!(address.root(), Root::Stack | Root::StackFrame(_))
-            || width > address.pointer_size().bits()
-        {
+        if address.root().is_absolute() || width > address.pointer_size().bits() {
             return None;
         }
         let mask = IntegerType::new(self.known_bits().min(width), false).map(IntegerType::mask)?;
@@ -111,9 +113,7 @@ impl StackCongruence {
 
     /// Clears justified physical low bits while retaining the same root-relative identity.
     pub fn masked(self, address: Address, mask: u128) -> Option<Address> {
-        if !matches!(address.root(), Root::Stack | Root::StackFrame(_))
-            || self.known_bits() > address.pointer_size().bits()
-        {
+        if address.root().is_absolute() || self.known_bits() > address.pointer_size().bits() {
             return None;
         }
         let target = address.pointer_size().mask_unsigned_128(u128::MAX);
@@ -133,38 +133,38 @@ impl StackCongruence {
     }
 }
 
-/// Looks up an already established contract for a live concrete stack root.
-pub trait StackCongruences {
+/// Looks up the low bits already established of a root's base.
+pub trait RootCongruences {
     /// Returns root-base low bits without making a new entry assumption.
-    fn stack_congruence(&self, root: Root) -> Option<StackCongruence>;
+    fn root_congruence(&self, root: Root) -> Option<RootCongruence>;
 }
 
-/// Borrows path-local stack evidence for one pure scalar evaluation.
+/// Borrows path-local low-bit evidence for one pure scalar evaluation.
 #[derive(Clone, Copy)]
 pub struct CongruenceLookup<'a>(
-    /// The live path whose stack roots supply the evidence.
-    pub &'a dyn StackCongruences,
+    /// The live path whose roots supply the evidence.
+    pub &'a dyn RootCongruences,
 );
 
 impl CongruenceLookup<'_> {
     /// Returns an address's low bits only under existing low-bit evidence for its root.
     pub fn low_bits(self, address: Address, width: u32) -> Option<IntegerBits> {
         self.0
-            .stack_congruence(address.root())?
+            .root_congruence(address.root())?
             .low_bits(address, width)
     }
 
     /// Returns a root-relative masking result only under existing low-bit evidence.
     pub fn masked(self, address: Address, mask: u128) -> Option<Address> {
         self.0
-            .stack_congruence(address.root())?
+            .root_congruence(address.root())?
             .masked(address, mask)
     }
 }
 
 impl fmt::Debug for CongruenceLookup<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("StackCongruences")
+        formatter.write_str("RootCongruences")
     }
 }
 
@@ -180,7 +180,7 @@ mod tests {
             let modulus = 1u128.checked_shl(bits).unwrap();
             let fact_mask = modulus.checked_sub(1).unwrap();
             for residue in 0..modulus {
-                let proof = StackCongruence::from_low_bits(bits, residue).unwrap();
+                let proof = RootCongruence::from_low_bits(bits, residue).unwrap();
                 for offset in [
                     -257i64, -129, -33, -16, -9, -8, -1, 0, 1, 8, 15, 16, 31, 127, 255,
                 ] {
@@ -214,26 +214,26 @@ mod tests {
     /// Joining loses divergent low bits and never promotes a weaker fact.
     #[test]
     fn congruence_meet_and_entry_mapping_preserve_only_shared_bits() {
-        let a = StackCongruence::from_low_bits(4, 8).unwrap();
+        let a = RootCongruence::from_low_bits(4, 8).unwrap();
         assert_eq!(a.meet(a), Some(a));
         assert_eq!(
-            a.meet(StackCongruence::from_low_bits(3, 0).unwrap()),
-            StackCongruence::from_low_bits(3, 0)
+            a.meet(RootCongruence::from_low_bits(3, 0).unwrap()),
+            RootCongruence::from_low_bits(3, 0)
         );
         assert_eq!(
-            a.meet(StackCongruence::from_low_bits(4, 12).unwrap()),
-            StackCongruence::from_low_bits(2, 0)
+            a.meet(RootCongruence::from_low_bits(4, 12).unwrap()),
+            RootCongruence::from_low_bits(2, 0)
         );
-        assert_eq!(a.meet(StackCongruence::from_low_bits(4, 9).unwrap()), None);
+        assert_eq!(a.meet(RootCongruence::from_low_bits(4, 9).unwrap()), None);
         let entry = Address::new(Root::Stack, -24, PointerSize::Bit64);
         let base = a.at_root(entry).unwrap();
-        assert_eq!(base, StackCongruence::from_low_bits(4, 0).unwrap());
-        assert!(StackCongruence::from_low_bits(0, 0).is_none());
-        assert!(StackCongruence::from_low_bits(129, 0).is_none());
-        assert!(StackCongruence::from_low_bits(4, 16).is_none());
+        assert_eq!(base, RootCongruence::from_low_bits(4, 0).unwrap());
+        assert!(RootCongruence::from_low_bits(0, 0).is_none());
+        assert!(RootCongruence::from_low_bits(129, 0).is_none());
+        assert!(RootCongruence::from_low_bits(4, 16).is_none());
         assert!(a.at_root(Address::of_root(Root::Number)).is_none());
         assert!(
-            StackCongruence::from_low_bits(16, 0)
+            RootCongruence::from_low_bits(16, 0)
                 .unwrap()
                 .at_root(Address::new(Root::Stack, 0, PointerSize::Bit8))
                 .is_none()
@@ -242,7 +242,7 @@ mod tests {
     /// Null-producing and nonalignment masks cannot manufacture a private stack identity.
     #[test]
     fn masks_reject_zero_arbitrary_roots_and_unrepresentable_wide_offsets() {
-        let proof = StackCongruence::from_low_bits(4, 8).unwrap();
+        let proof = RootCongruence::from_low_bits(4, 8).unwrap();
         for width in [
             PointerSize::Bit8,
             PointerSize::Bit16,
@@ -254,13 +254,16 @@ mod tests {
             let target = width.mask_unsigned_128(u128::MAX);
             assert!(proof.masked(address, 0).is_none());
             assert!(proof.masked(address, target ^ 10).is_none());
-            assert!(
-                proof
-                    .masked(Address::new(Root::Number, 0, width), target ^ 15)
-                    .is_none()
-            );
+            for root in [Root::Number, Root::Symbol] {
+                assert!(
+                    proof
+                        .masked(Address::new(root, 0, width), target ^ 15)
+                        .is_none()
+                );
+                assert!(proof.low_bits(Address::new(root, 0, width), 4).is_none());
+            }
         }
-        let proof = StackCongruence::from_low_bits(4, 1).unwrap();
+        let proof = RootCongruence::from_low_bits(4, 1).unwrap();
         assert!(
             proof
                 .masked(

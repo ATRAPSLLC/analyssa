@@ -5,6 +5,7 @@ use crate::{
         budget::{Budget, Exhaustion},
         consts::{OperandLayout, PredicateMask},
         execution::{
+            WriteReach,
             access::{Access, AccessError, WritePreflight},
             memory::MemoryRefusal,
             state::State,
@@ -180,10 +181,11 @@ impl<'a> VectorWrites<'a> {
             .into());
         }
         if space.is_some() {
-            if !self
-                .access
-                .admit_unresolved_write(state.memory_mut(), None, Some(extent))
-            {
+            if !self.access.admit_unresolved_write(
+                state.memory_mut(),
+                WriteReach::Anywhere,
+                Some(extent),
+            ) {
                 return Err(state
                     .memory()
                     .refusal()
@@ -220,7 +222,7 @@ impl<'a> VectorWrites<'a> {
                 _ => {
                     if !self.access.admit_unresolved_write(
                         state.memory_mut(),
-                        Some(base),
+                        WriteReach::From(base),
                         Some(extent),
                     ) {
                         return Err(state
