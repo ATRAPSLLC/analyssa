@@ -144,7 +144,7 @@ report crate-paths \
 # helpers skip the def-site and use-index maintenance the editor performs.
 report editor-boundary \
     "SSA passes must mutate through SsaFunction::edit/SsaEditor only" \
-    "$(find src/passes -maxdepth 1 -type f -name '*.rs' | LC_ALL=C sort | xargs awk '
+    "$(find src/passes -type f -name '*.rs' | LC_ALL=C sort | xargs awk '
         BEGIN {
             n = split("ssa.replace_uses_checked( ssa.propagate_copies( ssa.nop_copy_defining( " \
                       "ssa.replace_instruction_op( ssa.remove_instruction( ssa.repair_ssa( " \
@@ -334,7 +334,7 @@ def_site_bodies="$(rust_sources src | xargs awk '
             name = line; sub(/^.*fn /, "", name); sub(/[(<].*$/, "", name)
         }
         if (index($0, ".def_site()")) defsite = 1
-        if (index($0, ".instruction(")) instr = 1
+        if (index($0, ".instruction(") || index($0, ".instructions().get(") || index($0, ".instructions_mut().get(")) instr = 1
     }
     END { flush() }
 ')"

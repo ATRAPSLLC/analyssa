@@ -11,14 +11,14 @@
 #   scripts/check.sh all            every gate that currently exists
 #   scripts/check.sh release-gate   the stable-only subset (no nightly, no coverage)
 #
-# Gates: fmt clippy test doc doctest deny coverage release conventions fuzz
+# Gates: fmt clippy test benches doc doctest deny coverage release conventions fuzz
 
 set -euo pipefail
 
 readonly REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-readonly ALL_GATES=(fmt clippy test doc doctest deny coverage release conventions fuzz)
+readonly ALL_GATES=(fmt clippy test benches doc doctest deny coverage release conventions fuzz)
 
 # The subset a stock stable toolchain can run: no nightly rustfmt, no cargo-deny,
 # no cargo-llvm-cov. Still blocks a broken --all-features build and a failing
@@ -44,6 +44,14 @@ gate_test() {
     # actually be exercised.
     cargo test
     cargo test --all-features
+}
+
+gate_benches() {
+    # Each bench once, as criterion runs one under `cargo test`: a bench that
+    # panics or no longer builds its subject fails here, where clippy only
+    # compiles it. Its own gate because the benches build and run their
+    # largest subjects, minutes beside the test gate.
+    cargo test --all-features --bench '*'
 }
 
 gate_doc() {
