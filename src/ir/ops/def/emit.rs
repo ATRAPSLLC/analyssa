@@ -1106,12 +1106,12 @@ impl<T: Target> Emit<T> for SsaOp<T> {
                 }
                 Self::Switch {
                     value,
-                    targets,
+                    cases,
                     default,
                 } => {
                     Emit::emit(&81u16, writer)?;
                     Emit::emit(value, writer)?;
-                    Emit::emit(targets, writer)?;
+                    Emit::emit(cases, writer)?;
                     Emit::emit(default, writer)?;
                     Ok(())
                 }
@@ -1146,18 +1146,29 @@ impl<T: Target> Emit<T> for SsaOp<T> {
                     // A return handing back registers has its own tag, so a
                     // reader cannot take it for one handing back none.
                     let target = transfer.as_ref().and_then(|transfer| transfer.target);
+                    let stack = transfer.as_ref().and_then(|transfer| transfer.stack);
                     let handover = transfer
                         .as_ref()
                         .filter(|transfer| !transfer.handover.is_empty());
-                    let tag = match (target.is_some(), handover) {
-                        (false, None) => 83u16,
-                        (true, None) => 214u16,
-                        (_, Some(_)) => 216u16,
+                    // A return reading its address at a stated stack pointer
+                    // has a tag of its own, every part of the transfer after.
+                    let tag = match (target.is_some(), stack.is_some(), handover) {
+                        (_, true, _) => 220u16,
+                        (false, false, None) => 83u16,
+                        (true, false, None) => 214u16,
+                        (_, false, Some(_)) => 216u16,
                     };
                     Emit::emit(&tag, writer)?;
                     Emit::emit(value, writer)?;
                     Emit::emit(state, writer)?;
-                    if let Some(transfer) = handover {
+                    if let Some(stack) = &stack {
+                        Emit::emit(&target, writer)?;
+                        Emit::emit(stack, writer)?;
+                        let handover = transfer
+                            .as_ref()
+                            .map_or(&[][..], |transfer| &transfer.handover[..]);
+                        Emit::emit(handover, writer)?;
+                    } else if let Some(transfer) = handover {
                         Emit::emit(&target, writer)?;
                         Emit::emit(&transfer.handover, writer)?;
                     } else if let Some(target) = &target {
@@ -1319,6 +1330,28 @@ impl<T: Target> Emit<T> for SsaOp<T> {
                     Emit::emit(dest, writer)?;
                     writer.metadata(MetadataRef::TypeRef(elem_type))?;
                     Emit::emit(length, writer)?;
+                    Ok(())
+                }
+                Self::AllocObj { dest, class } => {
+                    Emit::emit(&220u16, writer)?;
+                    Emit::emit(dest, writer)?;
+                    writer.metadata(MetadataRef::TypeRef(class))?;
+                    Ok(())
+                }
+                Self::ArrayFill { array, elements } => {
+                    Emit::emit(&221u16, writer)?;
+                    Emit::emit(array, writer)?;
+                    Emit::emit(elements, writer)?;
+                    Ok(())
+                }
+                Self::MonitorEnter { object } => {
+                    Emit::emit(&222u16, writer)?;
+                    Emit::emit(object, writer)?;
+                    Ok(())
+                }
+                Self::MonitorExit { object } => {
+                    Emit::emit(&223u16, writer)?;
+                    Emit::emit(object, writer)?;
                     Ok(())
                 }
                 Self::CastClass {
@@ -1693,9 +1726,18 @@ impl<T: Target> Emit<T> for SsaOp<T> {
                     Emit::emit(access, writer)?;
                     Ok(())
                 }
-                Self::CallClobber { outputs, machine } => {
+                Self::CallClobber {
+                    outputs,
+                    machine,
+                    callee_defined,
+                } => {
                     let keyed = machine.as_deref().is_some_and(|values| !values.is_empty());
-                    Emit::emit(&(if keyed { 213u16 } else { 175u16 }), writer)?;
+                    if *callee_defined {
+                        Emit::emit(&221u16, writer)?;
+                        Emit::emit(&keyed, writer)?;
+                    } else {
+                        Emit::emit(&(if keyed { 213u16 } else { 175u16 }), writer)?;
+                    }
                     Emit::emit(outputs, writer)?;
                     if let Some(machine) = machine.as_deref().filter(|_| keyed) {
                         Emit::emit(machine, writer)?;
@@ -2070,12 +2112,6 @@ impl<T: Target> Emit<T> for SsaOp<T> {
                     Emit::emit(dest, writer)?;
                     Emit::emit(size, writer)?;
                     Emit::emit(zeroed, writer)?;
-                    Ok(())
-                }
-                Self::Phi { dest, operands } => {
-                    Emit::emit(&203u16, writer)?;
-                    Emit::emit(dest, writer)?;
-                    Emit::emit(operands, writer)?;
                     Ok(())
                 }
                 Self::VectorSlice {

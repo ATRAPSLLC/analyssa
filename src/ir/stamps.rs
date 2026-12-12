@@ -11,12 +11,10 @@
 
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     fmt,
     ops::{Deref, DerefMut},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// How many stamps a thread takes from the shared counter at a time, so that
@@ -36,6 +34,11 @@ thread_local! {
 pub struct Stamp(u64);
 
 impl Stamp {
+    /// The stamp a part an analysis does not read carries in its read state
+    /// ([`FunctionState::read`]): no write takes it, as the counter would
+    /// have to pass every other stamp first.
+    const UNREAD: Self = Self(u64::MAX);
+
     /// A stamp no write has taken.
     #[must_use]
     pub fn fresh() -> Self {
@@ -58,15 +61,133 @@ impl Stamp {
 /// has made, so an analysis that records the state it was computed on knows
 /// whether the function it is asked about is still that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FunctionState([Stamp; 16]);
+pub struct FunctionState([Stamp; Part::COUNT]);
 
 impl FunctionState {
-    /// The state of a function whose parts carry `stamps`.
+    /// The state of a function whose parts carry `stamps`, in the order of
+    /// [`Part`].
     #[must_use]
-    pub const fn of(stamps: [Stamp; 16]) -> Self {
+    pub const fn of(stamps: [Stamp; Part::COUNT]) -> Self {
         Self(stamps)
     }
+
+    /// The state of the parts `reads` names, the others left out: two states
+    /// the same in every part an analysis reads are one state to it.
+    #[must_use]
+    pub fn read(&self, reads: PartSet) -> ReadState {
+        let mut stamps = [Stamp::UNREAD; Part::COUNT];
+        for (index, (read, stamp)) in stamps.iter_mut().zip(self.0).enumerate() {
+            if reads.contains_index(index) {
+                *read = stamp;
+            }
+        }
+        ReadState(stamps)
+    }
 }
+
+/// A stamped part of a function, in the order [`FunctionState::of`] takes
+/// their stamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    /// The blocks and their instructions.
+    Blocks,
+    /// The variable table.
+    Variables,
+    /// The variable id allocator.
+    VariableAllocator,
+    /// The instruction id allocator.
+    InstructionAllocator,
+    /// What the host knows about the function.
+    Facts,
+    /// Where each instruction came from.
+    Provenance,
+    /// The machine the function computes on.
+    Machine,
+    /// The versions of each origin.
+    OriginVersions,
+    /// The type of each origin.
+    OriginTypes,
+    /// How many arguments it takes.
+    ArgumentCount,
+    /// How many locals it has.
+    LocalCount,
+    /// How many locals it had as lifted.
+    OriginalLocalCount,
+    /// The types its locals had as lifted.
+    OriginalLocalTypes,
+    /// Its exception handlers.
+    ExceptionHandlers,
+    /// Which values were renamed together.
+    RenameGroups,
+    /// What kind of function it is.
+    Kind,
+    /// What the host knows about each value ([`crate::facts::VariableFacts`]),
+    /// stamped apart from the rest of the variable table: an analysis that
+    /// reads no value's facts holds while they change.
+    VariableFacts,
+}
+
+impl Part {
+    /// How many parts a function has.
+    pub const COUNT: usize = Self::VariableFacts as usize + 1;
+}
+
+/// The parts of a function an analysis reads: its answers hold while those
+/// parts stand, whatever happens to the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PartSet(u32);
+
+impl PartSet {
+    /// Every part: answers that hold only while the whole function stands.
+    pub const ALL: Self = Self((1 << Part::COUNT) - 1);
+    /// No part: answers that hold whatever the function is, because they
+    /// carry what they depend on in their own key.
+    pub const NONE: Self = Self(0);
+    /// The parts a function's control flow is read off: its blocks, whose
+    /// terminators transfer control, and its exception handlers, whose
+    /// regions a throw leaves for. The edges between the blocks, their
+    /// dominators and the function's entry points read nothing else.
+    pub const CONTROL_FLOW: Self = Self::of(&[Part::Blocks, Part::ExceptionHandlers]);
+    /// Every part but what the host knows about each value
+    /// ([`Part::VariableFacts`]): what the function computes. An analysis of
+    /// the code - its def-use, memory, points-to, ranges, frame - reads no
+    /// value's facts, so it holds while the host records them.
+    pub const COMPUTATION: Self = Self::ALL.without(Part::VariableFacts);
+
+    /// The set of `parts`.
+    #[must_use]
+    pub const fn of(parts: &[Part]) -> Self {
+        let mut bits = 0u32;
+        let mut rest = parts;
+        while let [part, tail @ ..] = rest {
+            bits |= 1 << *part as u32;
+            rest = tail;
+        }
+        Self(bits)
+    }
+
+    /// Whether `part` is in the set.
+    #[must_use]
+    pub const fn contains(self, part: Part) -> bool {
+        self.0 & (1 << part as u32) != 0
+    }
+
+    /// The set without `part`.
+    #[must_use]
+    pub const fn without(self, part: Part) -> Self {
+        Self(self.0 & !(1 << part as u32))
+    }
+
+    /// Whether the part at `index`, in the order of [`Part`], is in the set.
+    const fn contains_index(self, index: usize) -> bool {
+        index < Part::COUNT && self.0 & (1 << index) != 0
+    }
+}
+
+/// A function's state as an analysis reads it: the stamps of the parts it
+/// reads ([`FunctionState::read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadState([Stamp; Part::COUNT]);
 
 /// A part of a function with the stamp of the write that last changed it:
 /// reading it is a plain borrow, writing it takes a fresh stamp, and a clone
@@ -115,6 +236,15 @@ impl<V> Stamped<V> {
         changed
     }
 
+    /// Releases the capacity the part holds past its contents
+    /// ([`Reclaim`]). What it holds is unchanged, so it keeps its stamp.
+    pub fn reclaim(&mut self)
+    where
+        V: Reclaim,
+    {
+        self.value.reclaim();
+    }
+
     /// The part, read by value.
     #[must_use]
     pub const fn held(&self) -> V
@@ -125,17 +255,32 @@ impl<V> Stamped<V> {
     }
 }
 
+/// A part that can release the capacity it holds past its contents. What it
+/// holds is the same afterwards, so releasing it is no write
+/// ([`Stamped::reclaim`]).
+pub trait Reclaim {
+    /// Releases the capacity held past the contents.
+    fn reclaim(&mut self);
+}
+
+impl<X> Reclaim for Vec<X> {
+    fn reclaim(&mut self) {
+        self.shrink_to_fit();
+    }
+}
+
+impl<K, V: Reclaim> Reclaim for BTreeMap<K, V> {
+    fn reclaim(&mut self) {
+        self.values_mut().for_each(Reclaim::reclaim);
+    }
+}
+
 impl<V: Clone> Clone for Stamped<V> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
             stamp: self.stamp,
         }
-    }
-
-    fn clone_from(&mut self, source: &Self) {
-        self.value.clone_from(&source.value);
-        self.stamp = source.stamp;
     }
 }
 
@@ -179,53 +324,6 @@ impl<V: serde::Serialize> serde::Serialize for Stamped<V> {
 impl<'de, V: serde::Deserialize<'de>> serde::Deserialize<'de> for Stamped<V> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         V::deserialize(deserializer).map(Self::new)
-    }
-}
-
-/// Answers an analysis keeps with a function between questions, as of the
-/// key they were found under: the function's [`FunctionState`], and
-/// whatever else they depend on. A question under another key starts them
-/// over, so an answer kept is the answer for the function as it stands.
-///
-/// One store serves a function and every copy of it ([`Clone`]): a copy at
-/// the same state reads what the function found, and the function what the
-/// copy did. Where another reader failed holding the store, nothing kept is
-/// trusted: a question then starts from nothing, and nothing it finds is
-/// kept.
-pub struct Kept<K, V> {
-    /// The answers and the key they were found under.
-    kept: Arc<Mutex<Option<(K, V)>>>,
-}
-
-impl<K: PartialEq, V: Default> Kept<K, V> {
-    /// `read` over the answers kept under `key`, started over where those
-    /// kept are another key's.
-    pub fn read<R>(&self, key: K, read: impl FnOnce(&mut V) -> R) -> R {
-        let Ok(mut kept) = self.kept.lock() else {
-            return read(&mut V::default());
-        };
-        if !kept.as_ref().is_some_and(|(at, _)| *at == key) {
-            *kept = None;
-        }
-        let (_, answers) = kept.get_or_insert_with(|| (key, V::default()));
-        read(answers)
-    }
-}
-
-impl<K, V> Default for Kept<K, V> {
-    fn default() -> Self {
-        Self {
-            kept: Arc::new(Mutex::new(None)),
-        }
-    }
-}
-
-impl<K, V> Clone for Kept<K, V> {
-    /// The same store.
-    fn clone(&self) -> Self {
-        Self {
-            kept: Arc::clone(&self.kept),
-        }
     }
 }
 

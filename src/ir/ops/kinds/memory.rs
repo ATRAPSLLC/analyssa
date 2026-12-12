@@ -146,6 +146,8 @@ pub enum Locality {
     NonTemporal,
 }
 
+crate::heap_free!(Locality);
+
 /// The payload of [`SsaOp::CompareBlk`]: two blocks compared element by
 /// element, from `left` and `right`, while the elements agree as
 /// `while_equal` says and fewer than `count` were compared (x86 `repe cmps`,
@@ -234,6 +236,8 @@ pub struct AccessQualifiers {
     /// [`Machine::misaligned`]: crate::analysis::Machine::misaligned
     pub required: Option<NonZeroU8>,
 }
+
+crate::heap_free!(AccessQualifiers);
 
 impl AccessQualifiers {
     /// The target's default space at the running code's permission, with no

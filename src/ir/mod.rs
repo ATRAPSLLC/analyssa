@@ -47,6 +47,7 @@ pub mod block;
 /// Canonical visitation of operation content.
 pub mod content;
 pub mod division;
+pub mod elements;
 pub mod evaluation;
 pub mod exception;
 pub mod float;
@@ -63,18 +64,20 @@ mod shared;
 mod sm3;
 mod sm4;
 mod stamps;
+pub mod store;
 pub mod value;
 pub mod variable;
 pub mod varstore;
 
 pub use block::{BlockProvenance, ReplaceResult, SsaBlock};
+pub use elements::{ElementTable, ElementTableError};
 pub use evaluation::{ArithmeticTrap, Evaluation};
 pub use exception::{
     BlockRange, ClauseLayout, ClausePart, ExceptionBlocks, ExceptionTableError, HandlerKind,
     LaidOutHandler, SsaExceptionHandler,
 };
 pub use function::{
-    CheckedReplaceResult, FunctionKind, MethodPurity, ReplacementSkipReason, ReturnInfo,
+    CheckedReplaceResult, FunctionKind, MethodPurity, ReplacementSkipReason, Restating, ReturnInfo,
     SkippedReplacement, SsaBlockBuilder, SsaDefSpec, SsaEditOptions, SsaEditReport, SsaEditScope,
     SsaEditor, SsaFunction, SsaFunctionBuilder, TrivialPhiOptions, VariableRemap,
 };
@@ -99,6 +102,7 @@ pub use self::{
         AccessMode, BinaryOpInfo, BinaryOpKind, CallAccess, CallData, CallEffects, CallInput,
         CallInputKey, CallLocation, CallMemory, CallOutput, CallResult, CallTermination, Callee,
         Capture, CmpKind, FlagCondition, FlagsMask, FrameOrigin, PointeeExtent, PointerReach,
-        ReturnTransfer, RuntimeValueKind, SsaOp, StagedValue, UnaryOpInfo, UnaryOpKind,
+        ReturnTransfer, RuntimeValueKind, SsaOp, StagedValue, SwitchCases, UnaryOpInfo,
+        UnaryOpKind,
     },
 };

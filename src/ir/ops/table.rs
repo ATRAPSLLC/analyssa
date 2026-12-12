@@ -43,7 +43,8 @@ use std::{fmt, marker::PhantomData};
 use crate::ir::ops::kinds::{
     BarrierOp, BcdAdjustKind, BreakpointOp, CacheMaintenanceOp, CarrylessPart, CrcPolynomial,
     HardwareEngineOp, HintOp, HypervisorOp, InterruptReturnOp, MachineStateOp, MemoryTagKind,
-    PacKind, ScalarCipherKind, SysRegOp, SystemTransactionKind, TlbMaintenanceOp, TrapOp,
+    PacKind, ScalarCipherKind, SysRegOp, SystemTransactionKind, ThreadContextOp, TlbMaintenanceOp,
+    TrapOp,
 };
 
 /// The contract shared by every operation-kind enum in the taxonomy.
@@ -171,10 +172,11 @@ macro_rules! op_kind_table {
 }
 
 op_kind_table!(CacheMaintenanceOp, 11, with_mnemonic);
-op_kind_table!(TlbMaintenanceOp, 17, with_mnemonic);
+op_kind_table!(TlbMaintenanceOp, 25, with_mnemonic);
 op_kind_table!(BarrierOp, 8, with_mnemonic);
 op_kind_table!(HypervisorOp, 21, with_mnemonic);
 op_kind_table!(HardwareEngineOp, 12, with_mnemonic);
+op_kind_table!(ThreadContextOp, 2, with_mnemonic);
 op_kind_table!(InterruptReturnOp, 7, with_mnemonic);
 op_kind_table!(BreakpointOp, 4, with_mnemonic);
 op_kind_table!(TrapOp, 15, with_mnemonic);
@@ -235,6 +237,7 @@ fn all_tables() -> Vec<TableInfo> {
         table_info::<BarrierOp>(),
         table_info::<HypervisorOp>(),
         table_info::<HardwareEngineOp>(),
+        table_info::<ThreadContextOp>(),
         table_info::<InterruptReturnOp>(),
         table_info::<BreakpointOp>(),
         table_info::<TrapOp>(),

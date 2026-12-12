@@ -96,6 +96,8 @@ pub struct Computation {
     pub lanes: Option<LaneControl>,
 }
 
+crate::heap_free!(Computation);
+
 #[cfg(feature = "serde")]
 pub fn flag_absent(value: &bool) -> bool {
     !*value

@@ -325,6 +325,24 @@ impl<T> VarMap<T> {
         replaced
     }
 
+    /// Returns `var`'s entry, creating it from `make` when it has none.
+    ///
+    /// `None` only for [`SsaVarId::PLACEHOLDER`], which is not a variable and
+    /// takes no entry; `make` is then not called.
+    pub fn get_or_insert_with(
+        &mut self,
+        var: SsaVarId,
+        make: impl FnOnce() -> T,
+    ) -> Option<&mut T> {
+        if var.is_placeholder() {
+            return None;
+        }
+        if !self.contains(var) {
+            self.insert(var, make());
+        }
+        self.get_mut(var)
+    }
+
     /// Inserts `value` only when `var` has no entry yet.
     pub fn or_insert(&mut self, var: SsaVarId, value: T) {
         if !self.contains(var) {
@@ -543,7 +561,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for VarMap<T> {
 }
 
 /// Low id bits that select a slot inside one [`SharedVarMap`] page.
-const SHARED_PAGE_BITS: u32 = 5;
+const SHARED_PAGE_BITS: u32 = 4;
 
 /// Slots one [`SharedVarMap`] page holds.
 const SHARED_PAGE_SLOTS: usize = 1_usize.wrapping_shl(SHARED_PAGE_BITS);
@@ -562,9 +580,10 @@ type SharedPage<T> = [Option<T>; SHARED_PAGE_SLOTS];
 /// highest id held. A map that is copied far more often than it is written -
 /// one activation's values in an execution state that is snapshot at every
 /// block a path reaches - pays that on each copy. This map keeps its slots in
-/// pages of 32 ids behind a shared page table: a clone
-/// shares the table and every page, and the first write after it copies the
-/// table and the one page it lands in. A read finds its entry by two indexes.
+/// pages of 16 ids behind a shared page table: a clone shares the table and
+/// every page, and the first write after it copies the table and the one
+/// page it lands in, small enough that a write copies little beside the slot
+/// it writes. A read finds its entry by two indexes.
 ///
 /// The rules are [`VarMap`]'s. The ids below the count the map was made for
 /// are paged, and a page is made only when an id in it is written; an id at or
@@ -707,6 +726,65 @@ impl<T: Clone> SharedVarMap<T> {
         }
     }
 
+    /// Drops the entries whose ids `keep` refuses, asking it once of each id
+    /// held, and returns whether any was dropped.
+    ///
+    /// Copies the page table, each page an entry is dropped from and the
+    /// ordered part only where an entry leaves it: a map that keeps every
+    /// entry still shares all it shared. A page left with no entry is let go.
+    pub fn retain(&mut self, mut keep: impl FnMut(SsaVarId) -> bool) -> bool {
+        let held = self.len;
+        for number in 0..self.pages.len() {
+            let Some(page) = self.pages.get(number).and_then(Option::as_ref) else {
+                continue;
+            };
+            let first = number.wrapping_shl(SHARED_PAGE_BITS);
+            // The slots of the page whose entries leave, one bit each.
+            let leaving = page
+                .iter()
+                .enumerate()
+                .filter(|(slot, entry)| {
+                    entry.is_some() && !keep(SsaVarId::from_index(first | slot))
+                })
+                .fold(0_u32, |leaving, (slot, _)| {
+                    leaving | 1_u32.wrapping_shl(u32::try_from(slot).unwrap_or(0))
+                });
+            if leaving == 0 {
+                continue;
+            }
+            let Some(entry) = Arc::make_mut(&mut self.pages).get_mut(number) else {
+                continue;
+            };
+            if let Some(page) = entry {
+                let slots = Arc::make_mut(page);
+                for (slot, held) in slots.iter_mut().enumerate() {
+                    if leaving & 1_u32.wrapping_shl(u32::try_from(slot).unwrap_or(0)) != 0 {
+                        *held = None;
+                    }
+                }
+                if slots.iter().all(Option::is_none) {
+                    *entry = None;
+                }
+            }
+            let left = usize::try_from(leaving.count_ones()).unwrap_or(0);
+            self.len = self.len.saturating_sub(left);
+        }
+        let leaving: Vec<SsaVarId> = self
+            .beyond
+            .keys()
+            .copied()
+            .filter(|var| !keep(*var))
+            .collect();
+        if !leaving.is_empty() {
+            let beyond = Arc::make_mut(&mut self.beyond);
+            for var in &leaving {
+                beyond.remove(var);
+            }
+            self.len = self.len.saturating_sub(leaving.len());
+        }
+        self.len != held
+    }
+
     /// Whether this map and `other` share every page and their ordered part:
     /// one is an unwritten copy of the other, and they hold the same entries.
     #[must_use]
@@ -716,18 +794,71 @@ impl<T: Clone> SharedVarMap<T> {
             && Arc::ptr_eq(&self.beyond, &other.beyond)
     }
 
-    /// Returns the map holding, for every id this map or `other` holds, the
-    /// entry `combine` gives it, or `None` as soon as `combine` gives none.
+    /// Whether `each` accepts every id this map or `other` holds outside the
+    /// pages and the ordered part the two share, visiting them in ascending
+    /// id order and stopping at the first it refuses. Nothing is allocated,
+    /// and an id held in both maps may be visited twice.
     ///
-    /// `combine` must give an id both maps hold equal that same entry: a page
-    /// both maps still share, and an ordered part they share, is shared by
-    /// the result without being read, so joining a map with a copy of itself
-    /// passes over its page table and makes no page.
+    /// A page both maps share holds the same entries in each, so a test
+    /// that accepts any id two maps hold alike accepts it unread, as
+    /// [`Self::union_with`] shares such a page unread.
+    pub fn all_unshared(&self, other: &Self, mut each: impl FnMut(SsaVarId) -> bool) -> bool {
+        if self.shares(other) {
+            return true;
+        }
+        if self.dense != other.dense {
+            return self.iter().chain(other.iter()).all(|(var, _)| each(var));
+        }
+        let count = self.pages.len().max(other.pages.len());
+        for number in 0..count {
+            let left = self.pages.get(number).and_then(Option::as_ref);
+            let right = other.pages.get(number).and_then(Option::as_ref);
+            if let (Some(left), Some(right)) = (left, right)
+                && Arc::ptr_eq(left, right)
+            {
+                continue;
+            }
+            let held = |side: Option<&Arc<SharedPage<T>>>, slot: usize| {
+                side.and_then(|page| page.get(slot))
+                    .is_some_and(Option::is_some)
+            };
+            let first = number.wrapping_shl(SHARED_PAGE_BITS);
+            for slot in 0..SHARED_PAGE_SLOTS {
+                if (held(left, slot) || held(right, slot))
+                    && !each(SsaVarId::from_index(first | slot))
+                {
+                    return false;
+                }
+            }
+        }
+        Arc::ptr_eq(&self.beyond, &other.beyond)
+            || self
+                .beyond
+                .keys()
+                .chain(other.beyond.keys())
+                .all(|var| each(*var))
+    }
+
+    /// Returns the map holding, for every id this map or `other` holds, the
+    /// entry `combine` gives it from the entries the two maps hold of it, or
+    /// `None` as soon as `combine` gives none.
+    ///
+    /// An id both maps hold equal keeps that entry, `combine` not asked: a
+    /// page both maps still share, and an ordered part they share, is shared
+    /// by the result without being read, so joining a map with a copy of
+    /// itself passes over its page table and makes no page. A page whose every
+    /// entry `combine` gives as one map's page holds it is that page, shared,
+    /// and where every page is one map's and the two share their ordered
+    /// part, so is the page table: the union shares with that map
+    /// ([`Self::shares`]) and the next union with it reads nothing.
     pub fn union_with(
         &self,
         other: &Self,
-        mut combine: impl FnMut(SsaVarId) -> Option<T>,
-    ) -> Option<Self> {
+        mut combine: impl FnMut(SsaVarId, Option<&T>, Option<&T>) -> Option<T>,
+    ) -> Option<Self>
+    where
+        T: PartialEq,
+    {
         if self.shares(other) {
             return Some(self.clone());
         }
@@ -735,7 +866,10 @@ impl<T: Clone> SharedVarMap<T> {
         if self.dense != other.dense {
             for (var, _) in self.iter().chain(other.iter()) {
                 if joined.get(var).is_none() {
-                    let entry = combine(var)?;
+                    let entry = match (self.get(var), other.get(var)) {
+                        (Some(left), Some(right)) if left == right => left.clone(),
+                        (left, right) => combine(var, left, right)?,
+                    };
                     joined.insert(var, entry);
                 }
             }
@@ -743,6 +877,8 @@ impl<T: Clone> SharedVarMap<T> {
         }
         let count = self.pages.len().max(other.pages.len());
         let mut pages = Vec::with_capacity(count);
+        // Whether every page so far is this map's, or `other`'s.
+        let (mut mine, mut theirs) = (true, true);
         for number in 0..count {
             let left = self.pages.get(number).and_then(Option::as_ref);
             let right = other.pages.get(number).and_then(Option::as_ref);
@@ -751,19 +887,45 @@ impl<T: Clone> SharedVarMap<T> {
                 (None, None) => None,
                 _ => {
                     let first = number.wrapping_shl(SHARED_PAGE_BITS);
-                    let held = |side: Option<&Arc<SharedPage<T>>>, slot: usize| {
-                        side.and_then(|page| page.get(slot))
-                            .is_some_and(Option::is_some)
-                    };
                     let mut page: SharedPage<T> = array::from_fn(|_| None);
+                    // Whether every entry is the one this page or the other holds.
+                    let (mut as_left, mut as_right) = (left.is_some(), right.is_some());
                     for (slot, entry) in page.iter_mut().enumerate() {
-                        if held(left, slot) || held(right, slot) {
-                            *entry = Some(combine(SsaVarId::from_index(first | slot))?);
+                        let held = left
+                            .and_then(|page| page.get(slot))
+                            .and_then(Option::as_ref);
+                        let theirs = right
+                            .and_then(|page| page.get(slot))
+                            .and_then(Option::as_ref);
+                        match (held, theirs) {
+                            (Some(left), Some(right)) if left == right => {
+                                *entry = Some(left.clone());
+                            }
+                            (None, None) => {}
+                            _ => {
+                                let combined =
+                                    combine(SsaVarId::from_index(first | slot), held, theirs)?;
+                                as_left &= held == Some(&combined);
+                                as_right &= theirs == Some(&combined);
+                                *entry = Some(combined);
+                            }
                         }
                     }
-                    page.iter().any(Option::is_some).then(|| Arc::new(page))
+                    match (left, right) {
+                        (Some(left), _) if as_left => Some(Arc::clone(left)),
+                        (_, Some(right)) if as_right => Some(Arc::clone(right)),
+                        _ => page.iter().any(Option::is_some).then(|| Arc::new(page)),
+                    }
                 }
             };
+            let same = |side: &Self| match (side.pages.get(number).and_then(Option::as_ref), &page)
+            {
+                (Some(held), Some(page)) => Arc::ptr_eq(held, page),
+                (None, None) => true,
+                _ => false,
+            };
+            mine &= same(self);
+            theirs &= same(other);
             if let Some(page) = &page {
                 joined.len = joined
                     .len
@@ -771,14 +933,26 @@ impl<T: Clone> SharedVarMap<T> {
             }
             pages.push(page);
         }
+        let shared_beyond = Arc::ptr_eq(&self.beyond, &other.beyond);
+        // Every page one map's, and the ordered part shared: the union is
+        // that map.
+        if shared_beyond && mine && self.pages.len() == count {
+            return Some(self.clone());
+        }
+        if shared_beyond && theirs && other.pages.len() == count {
+            return Some(other.clone());
+        }
         joined.pages = Arc::new(pages);
-        if Arc::ptr_eq(&self.beyond, &other.beyond) {
+        if shared_beyond {
             joined.len = joined.len.saturating_add(self.beyond.len());
             joined.beyond = Arc::clone(&self.beyond);
         } else {
             for var in self.beyond.keys().chain(other.beyond.keys()) {
                 if joined.get(*var).is_none() {
-                    let entry = combine(*var)?;
+                    let entry = match (self.beyond.get(var), other.beyond.get(var)) {
+                        (Some(left), Some(right)) if left == right => left.clone(),
+                        (left, right) => combine(*var, left, right)?,
+                    };
                     joined.insert(*var, entry);
                 }
             }
@@ -823,7 +997,133 @@ impl<T: Clone + PartialEq> PartialEq for SharedVarMap<T> {
     }
 }
 
+impl<T: Clone> SharedVarMap<T> {
+    /// Returns `true` when both maps hold the same keys and `predicate` holds
+    /// for every pair of values on pages not already shared by pointer.
+    ///
+    /// Pages shared by [`Arc::ptr_eq`] are assumed reflexive under `predicate`
+    /// and skipped in constant time.
+    pub fn all_entries_match(
+        &self,
+        other: &Self,
+        mut predicate: impl FnMut(&T, &T) -> bool,
+    ) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if self.dense != other.dense {
+            return self
+                .iter()
+                .zip(other.iter())
+                .all(|((lk, lv), (rk, rv))| lk == rk && predicate(lv, rv));
+        }
+        if !Arc::ptr_eq(&self.beyond, &other.beyond) {
+            if self.beyond.len() != other.beyond.len() {
+                return false;
+            }
+            if !self
+                .beyond
+                .iter()
+                .zip(other.beyond.iter())
+                .all(|((lk, lv), (rk, rv))| lk == rk && predicate(lv, rv))
+            {
+                return false;
+            }
+        }
+        if Arc::ptr_eq(&self.pages, &other.pages) {
+            return true;
+        }
+        let count = self.pages.len().max(other.pages.len());
+        (0..count).all(|number| {
+            let left = self.pages.get(number).and_then(Option::as_ref);
+            let right = other.pages.get(number).and_then(Option::as_ref);
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    Arc::ptr_eq(left, right)
+                        || left.iter().zip(right.iter()).all(|pair| match pair {
+                            (Some(lv), Some(rv)) => predicate(lv, rv),
+                            (None, None) => true,
+                            _ => false,
+                        })
+                }
+                (Some(page), None) | (None, Some(page)) => page.iter().all(Option::is_none),
+                (None, None) => true,
+            }
+        })
+    }
+}
+
 impl<T: Clone + Eq> Eq for SharedVarMap<T> {}
+
+/// Resolves chained `(old, new)` substitutions into their terminal targets.
+///
+/// A key on a cycle maps to nothing, since substituting along it would only
+/// move its value round the cycle, and a key whose chain enters one resolves
+/// to the key it enters at.
+///
+/// # Arguments
+///
+/// * `pairs` - `(old, new)` pairs, possibly chained.
+///
+/// # Returns
+///
+/// Each `old` not on a cycle with the end of its chain.
+#[must_use]
+pub fn resolve_chains<K>(pairs: &[(K, K)]) -> BTreeMap<K, K>
+where
+    K: Copy + Ord,
+{
+    /// How far the resolution has come with a key.
+    enum Walked<K> {
+        /// On the walk being made, at this position of it.
+        Open(usize),
+        /// Its chain ends at this, not on a cycle.
+        Ends(K),
+        /// It lies on a cycle.
+        Cycle,
+    }
+    let direct: BTreeMap<K, K> = pairs.iter().copied().collect();
+    let mut walked: BTreeMap<K, Walked<K>> = BTreeMap::new();
+    let mut path: Vec<K> = Vec::new();
+    for &start in direct.keys() {
+        if walked.contains_key(&start) {
+            continue;
+        }
+        path.clear();
+        let mut at = start;
+        // Where the keys on the walk end, and from which position on the walk
+        // they lie on a cycle instead.
+        let (end, cycle_from) = loop {
+            match walked.get(&at) {
+                Some(Walked::Ends(end)) => break (*end, path.len()),
+                Some(Walked::Cycle) => break (at, path.len()),
+                Some(Walked::Open(position)) => break (at, *position),
+                None => {}
+            }
+            let Some(&next) = direct.get(&at) else {
+                break (at, path.len());
+            };
+            walked.insert(at, Walked::Open(path.len()));
+            path.push(at);
+            at = next;
+        };
+        for (position, key) in path.iter().enumerate() {
+            let state = if position < cycle_from {
+                Walked::Ends(end)
+            } else {
+                Walked::Cycle
+            };
+            walked.insert(*key, state);
+        }
+    }
+    walked
+        .into_iter()
+        .filter_map(|(key, state)| match state {
+            Walked::Ends(end) => Some((key, end)),
+            Walked::Open(_) | Walked::Cycle => None,
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1056,6 +1356,35 @@ mod tests {
         assert!(!same(&map, &model));
     }
 
+    /// **An entry asked for is made once.** A far id's entry is made by the
+    /// first ask and held beyond the slots, a second ask finds it without
+    /// making another, and the placeholder takes none.
+    #[test]
+    fn an_entry_asked_for_is_made_once() {
+        let far = SsaVarId::from_index(3_000_000_000);
+        let mut map: VarMap<u32> = VarMap::new(4);
+        if let Some(entry) = map.get_or_insert_with(far, || 7) {
+            *entry += 1;
+        }
+        assert_eq!(
+            map.get_or_insert_with(far, || unreachable!("made once"))
+                .copied(),
+            Some(8)
+        );
+        assert_eq!(map.len(), 1);
+        assert!(map.slots.is_empty(), "a far id sizes no slots");
+        assert!(
+            map.get_or_insert_with(SsaVarId::PLACEHOLDER, || unreachable!("no entry"))
+                .is_none()
+        );
+        assert_eq!(
+            map.get_or_insert_with(SsaVarId::from_index(2), || 3)
+                .copied(),
+            Some(3)
+        );
+        assert_eq!(map.len(), 2);
+    }
+
     /// An id at or above the count is held beyond the slots, one entry each,
     /// and the slots are not sized by it. The control is an id inside the
     /// count, which takes a slot.
@@ -1202,19 +1531,180 @@ mod tests {
             !Arc::ptr_eq(&map.pages, &copy.pages),
             "a write copies the table"
         );
-        let page = |of: &SharedVarMap<u32>, number: usize| {
+        // The page the id `index` lies in.
+        let page = |of: &SharedVarMap<u32>, index: usize| {
             of.pages
-                .get(number)
+                .get(index >> SHARED_PAGE_BITS)
                 .and_then(Option::clone)
                 .unwrap_or_else(|| process::abort())
         };
         assert!(Arc::ptr_eq(&page(&map, 0), &page(&copy, 0)));
-        assert!(Arc::ptr_eq(&page(&map, 21), &page(&copy, 21)));
-        assert!(!Arc::ptr_eq(&page(&map, 1), &page(&copy, 1)));
+        assert!(Arc::ptr_eq(&page(&map, 700), &page(&copy, 700)));
+        assert!(!Arc::ptr_eq(&page(&map, 32), &page(&copy, 32)));
         assert_eq!(map.get(SsaVarId::from_index(33)), None);
         assert_eq!(copy.get(SsaVarId::from_index(33)), Some(&2));
         assert_eq!(copy.get(SsaVarId::from_index(32)), Some(&1));
         assert_eq!((map.len(), copy.len()), (4, 5));
+    }
+
+    /// **A map drops what it no longer keeps, copying only the pages an
+    /// entry leaves.** A map refusing nothing still shares its table with
+    /// its copy. Dropping one entry of a page copies that page, a page left
+    /// empty is let go, an untouched page is still shared, and an id in the
+    /// ordered part leaves it. The oracle: the map then equals one made with
+    /// only the kept entries.
+    #[test]
+    fn a_retained_map_copies_only_the_pages_an_entry_leaves() {
+        let mut map: SharedVarMap<u32> = SharedVarMap::new(1024);
+        for index in [0, 1, 40, 700, 4096] {
+            map.insert(SsaVarId::from_index(index), 1);
+        }
+        let mut copy = map.clone();
+        let mut asked = Vec::new();
+        assert!(!copy.retain(|var| {
+            asked.push(var.index());
+            true
+        }));
+        assert_eq!(asked, [0, 1, 40, 700, 4096], "each id is asked once");
+        assert!(copy.shares(&map), "keeping every entry copies nothing");
+
+        assert!(copy.retain(|var| ![1, 40, 4096].contains(&var.index())));
+        // The page the id `index` lies in, where one is held.
+        let page = |of: &SharedVarMap<u32>, index: usize| {
+            of.pages
+                .get(index >> SHARED_PAGE_BITS)
+                .and_then(Option::clone)
+        };
+        let (kept, untouched) = (
+            page(&copy, 0).unwrap_or_else(|| process::abort()),
+            page(&copy, 700).unwrap_or_else(|| process::abort()),
+        );
+        assert!(!Arc::ptr_eq(
+            &kept,
+            &page(&map, 0).unwrap_or_else(|| process::abort())
+        ));
+        assert!(Arc::ptr_eq(
+            &untouched,
+            &page(&map, 700).unwrap_or_else(|| process::abort())
+        ));
+        assert!(page(&copy, 40).is_none(), "an emptied page is let go");
+        let mut only: SharedVarMap<u32> = SharedVarMap::new(1024);
+        for index in [0, 700] {
+            only.insert(SsaVarId::from_index(index), 1);
+        }
+        assert_eq!(copy, only);
+        assert_eq!(copy.len(), 2);
+        assert_eq!(map.len(), 5, "the original keeps what it held");
+    }
+
+    /// **A union is the map it joins to, page by page.** Two maps share
+    /// one page and differ on two others. Where `combine` gives every entry
+    /// of a page as one map holds it, the union holds that map's page, not a
+    /// copy, and a page `combine` changes is made anew. Where every page is
+    /// one map's, the union is that map ([`SharedVarMap::shares`]), which
+    /// the next union reads nothing of. The oracle: the entries the union
+    /// holds are what `combine` gives either way.
+    #[test]
+    fn a_union_is_the_map_it_joins_to_page_by_page() {
+        let mut left: SharedVarMap<u32> = SharedVarMap::new(1024);
+        for index in [0, 40, 80] {
+            left.insert(SsaVarId::from_index(index), 1);
+        }
+        let mut right = left.clone();
+        right.insert(SsaVarId::from_index(40), 2);
+        right.insert(SsaVarId::from_index(80), 3);
+        right.insert(SsaVarId::from_index(81), 3);
+        // The page the id `index` lies in.
+        let page = |of: &SharedVarMap<u32>, index: usize| {
+            of.pages
+                .get(index >> SHARED_PAGE_BITS)
+                .and_then(Option::clone)
+                .unwrap_or_else(|| process::abort())
+        };
+        // The larger entry: the page of 40 joins to the right's 2, that of 80
+        // to its 3s.
+        let larger = |_, mine: Option<&u32>, theirs: Option<&u32>| mine.max(theirs).copied();
+        let union = left
+            .union_with(&right, larger)
+            .unwrap_or_else(|| process::abort());
+        assert!(union.shares(&right), "every page the right's");
+        assert!(union.all_unshared(&right, |_| false));
+        assert_eq!(union, right);
+        // Every entry the left's: the union is the left map.
+        let mut altered = left.clone();
+        altered.insert(SsaVarId::from_index(40), 9);
+        let union = left
+            .union_with(&altered, |_, mine, _| mine.copied())
+            .unwrap_or_else(|| process::abort());
+        assert!(union.shares(&left), "every page the left's");
+        assert_eq!(union, left);
+        // The smaller held entry: the page of 40 joins to the left's 1; that
+        // of 80 holds the left's 1 and the right's lone 3, which neither
+        // page holds both.
+        let smaller = |_, mine: Option<&u32>, theirs: Option<&u32>| match (mine, theirs) {
+            (Some(mine), Some(theirs)) => Some(*mine.min(theirs)),
+            (mine, theirs) => mine.or(theirs).copied(),
+        };
+        let union = left
+            .union_with(&right, smaller)
+            .unwrap_or_else(|| process::abort());
+        assert!(!union.shares(&left) && !union.shares(&right));
+        assert!(Arc::ptr_eq(&page(&union, 0), &page(&left, 0)));
+        assert!(Arc::ptr_eq(&page(&union, 40), &page(&left, 40)));
+        assert!(!Arc::ptr_eq(&page(&union, 80), &page(&left, 80)));
+        assert!(!Arc::ptr_eq(&page(&union, 80), &page(&right, 80)));
+        let expected: Vec<(usize, u32)> = vec![(0, 1), (40, 1), (80, 1), (81, 3)];
+        assert_eq!(
+            union
+                .iter()
+                .map(|(var, entry)| (var.index(), *entry))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(union.len(), 4);
+    }
+
+    /// **A union keeps an entry both maps hold equal without asking.** Two
+    /// maps made apart hold one id on a page and a far id in the ordered
+    /// part equal, another id apart, one the second alone, and a far one
+    /// the first alone; made for the
+    /// same count and for two counts, `combine` is asked only of the ids
+    /// they hold apart, each with the entries the two hold of it, and the
+    /// union holds the equal entries as they are.
+    #[test]
+    fn a_union_keeps_equal_entries_without_asking() {
+        for (mine, theirs) in [(1024, 1024), (1024, 16)] {
+            let (mut left, mut right): (SharedVarMap<u32>, SharedVarMap<u32>) =
+                (SharedVarMap::new(mine), SharedVarMap::new(theirs));
+            for map in [&mut left, &mut right] {
+                map.insert(SsaVarId::from_index(3), 7);
+                map.insert(SsaVarId::from_index(FAR), 9);
+            }
+            left.insert(SsaVarId::from_index(4), 1);
+            right.insert(SsaVarId::from_index(4), 2);
+            right.insert(SsaVarId::from_index(5), 6);
+            left.insert(SsaVarId::from_index(FAR + 1), 8);
+            let mut asked = Vec::new();
+            let union = left
+                .union_with(&right, |var, held, other| {
+                    asked.push((var.index(), held.copied(), other.copied()));
+                    Some(0)
+                })
+                .unwrap_or_else(|| process::abort());
+            asked.sort_unstable();
+            assert_eq!(
+                asked,
+                vec![
+                    (4, Some(1), Some(2)),
+                    (5, None, Some(6)),
+                    (FAR + 1, Some(8), None)
+                ],
+                "{mine} {theirs}"
+            );
+            assert_eq!(union.get(SsaVarId::from_index(3)), Some(&7));
+            assert_eq!(union.get(SsaVarId::from_index(FAR)), Some(&9));
+            assert_eq!(union.get(SsaVarId::from_index(4)), Some(&0));
+        }
     }
 
     /// **A union reads only the pages its maps do not share.** The union of
@@ -1240,18 +1730,19 @@ mod tests {
             Some(map.get(var).copied().unwrap_or(0) + copy.get(var).copied().unwrap_or(0))
         };
         let union = map
-            .union_with(&copy, |var| sum(var, &mut reads))
+            .union_with(&copy, |var, _, _| sum(var, &mut reads))
             .unwrap_or_else(|| process::abort());
         assert_eq!(reads, vec![32, 33], "only the written page is read");
-        let page = |of: &SharedVarMap<u32>, number: usize| {
+        // The page the id `index` lies in.
+        let page = |of: &SharedVarMap<u32>, index: usize| {
             of.pages
-                .get(number)
+                .get(index >> SHARED_PAGE_BITS)
                 .and_then(Option::clone)
                 .unwrap_or_else(|| process::abort())
         };
         assert!(Arc::ptr_eq(&page(&map, 0), &page(&union, 0)));
-        assert!(Arc::ptr_eq(&page(&map, 21), &page(&union, 21)));
-        assert!(!Arc::ptr_eq(&page(&copy, 1), &page(&union, 1)));
+        assert!(Arc::ptr_eq(&page(&map, 700), &page(&union, 700)));
+        assert!(!Arc::ptr_eq(&page(&copy, 32), &page(&union, 32)));
         assert!(Arc::ptr_eq(&map.beyond, &union.beyond));
         let mut expected: SharedVarMap<u32> = SharedVarMap::new(1024);
         for (var, _) in map.iter().chain(copy.iter()) {
@@ -1263,14 +1754,14 @@ mod tests {
         }
         assert_eq!(union, expected);
         assert_eq!(union.len(), 6);
-        assert!(map.union_with(&copy, |_| None).is_none());
+        assert!(map.union_with(&copy, |_, _, _| None).is_none());
         assert!(
-            map.union_with(&map.clone(), |_| None).is_some(),
+            map.union_with(&map.clone(), |_, _, _| None).is_some(),
             "nothing read"
         );
         let other: SharedVarMap<u32> = SharedVarMap::new(16);
         let unequal = map
-            .union_with(&other, |var| map.get(var).copied())
+            .union_with(&other, |_, held, _| held.copied())
             .unwrap_or_else(|| process::abort());
         assert_eq!(
             unequal.iter().collect::<Vec<_>>(),
@@ -1313,6 +1804,34 @@ mod tests {
         assert_ne!(map, other);
         other.insert(SsaVarId::from_index(3), 4);
         assert_eq!(map, other);
+    }
+
+    /// A test over two maps reads only what they do not share: a page both
+    /// still share is passed over unread, and the first id refused ends it.
+    #[test]
+    fn a_test_over_two_maps_reads_only_the_entries_they_do_not_share() {
+        let mut first = SharedVarMap::new(128);
+        for index in [1, 40, 70] {
+            first.insert(SsaVarId::from_index(index), index);
+        }
+        let mut second = first.clone();
+        second.insert(SsaVarId::from_index(41), 41);
+        second.insert(SsaVarId::from_index(500), 500);
+        let mut visited = Vec::new();
+        assert!(first.all_unshared(&second, |var| {
+            visited.push(var.index());
+            true
+        }));
+        // The pages of 1 and 70 are shared and unread; 40 and 41 are in a
+        // page only one map wrote since, and 500 is in the ordered part.
+        assert_eq!(visited, [40, 41, 500]);
+        let mut stopped = Vec::new();
+        assert!(!first.all_unshared(&second, |var| {
+            stopped.push(var.index());
+            var.index() != 41
+        }));
+        assert_eq!(stopped, [40, 41]);
+        assert!(first.all_unshared(&first.clone(), |_| false));
     }
 
     /// Maps of one count compare page by page: a copy differs only by what

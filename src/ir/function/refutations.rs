@@ -27,6 +27,8 @@ use std::{fmt, hash::Hasher};
 
 use rustc_hash::{FxHashMap, FxHasher};
 
+use crate::ir::{function::PartSet, store::Analysis};
+
 /// How a search that settled nothing ended, with the steps it spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsettled {
@@ -117,16 +119,26 @@ impl Refutation {
     }
 }
 
-/// The refutations of a function's searches, by the question each answered.
+/// The refutations of a function's searches, by the question each answered,
+/// as the function and its copies keep them
+/// ([`AnalysisStore`](crate::ir::store::AnalysisStore)).
 ///
 /// A question is the pass's own fingerprint of what it asks and of whatever
 /// else its answer depends on beyond the blocks it reads: the shape of the
 /// control flow, the test asked about. One refutation is kept per question,
-/// the latest.
+/// the latest. Each records a fingerprint of the blocks it read, which its
+/// pass checks before reusing it, so they are kept whatever else of the
+/// function changes.
 #[derive(Debug, Clone, Default)]
 pub struct Refutations {
     /// Each question's refutation.
     by_question: FxHashMap<u128, Refutation>,
+}
+
+impl Analysis for Refutations {
+    type Kept = Self;
+    type Key = ();
+    const READS: PartSet = PartSet::NONE;
 }
 
 impl Refutations {
@@ -266,12 +278,13 @@ mod tests {
     /// refutations out.
     #[test]
     fn a_refutation_leaves_the_function_reading_as_it_did() {
-        let mut function: SsaFunction<MockTarget> = SsaFunction::new(1, 2);
+        let function: SsaFunction<MockTarget> = SsaFunction::new(1, 2);
         let before = format!("{function:?}");
-        function
-            .refutations_mut()
-            .record(7, Refutation::new([0, 3], 42, Unsettled::Refuted(5)));
-        assert_eq!(function.refutations().len(), 1);
+        function.record_refutation(7, Refutation::new([0, 3], 42, Unsettled::Refuted(5)));
+        assert_eq!(
+            function.refutation(7).map(|known| known.content()),
+            Some(42)
+        );
         assert_eq!(format!("{function:?}"), before);
     }
 

@@ -1,7 +1,7 @@
 //! Creating variables.
 
 use crate::{
-    facts::Derivation,
+    facts::{Derivation, Join},
     ir::{
         function::editor::SsaEditor,
         variable::{DefSite, SsaVarId, VariableOrigin},
@@ -39,6 +39,22 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     ) -> SsaVarId {
         self.ssa
             .create_variable(origin, version, def_site, var_type)
+    }
+
+    /// Creates a variable that joins `parents` (e.g. a phi node), propagating
+    /// host variable facts from the joined parents.
+    #[must_use]
+    pub fn create_variable_joined(
+        &mut self,
+        parents: &[SsaVarId],
+        origin: VariableOrigin,
+        version: u32,
+        def_site: DefSite,
+        var_type: T::Type,
+        cause: Join,
+    ) -> SsaVarId {
+        self.ssa
+            .create_variable_joined(parents, origin, version, def_site, var_type, cause)
     }
 
     /// Creates a variable for a value that is no existing value under a new
@@ -105,5 +121,36 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     ) -> SsaVarId {
         self.ssa
             .derive_variable_for_origin(parent, origin, version, def_site, cause)
+    }
+
+    /// Creates a variable of `var_type` that stands for `parent`, carrying
+    /// the host's facts across as `cause` says
+    /// ([`SsaFunction::create_variable_derived`](crate::ir::function::SsaFunction::create_variable_derived)):
+    /// a value computed again on a rerouted path, a phi re-expressed as a
+    /// plain value.
+    ///
+    /// # Arguments
+    ///
+    /// * `parent` - The value the new one stands for.
+    /// * `origin` - Source-level origin the new variable descends from.
+    /// * `version` - SSA version number for that origin.
+    /// * `def_site` - Location where the caller will place the definition.
+    /// * `var_type` - The type the new value carries.
+    /// * `cause` - What derived it.
+    ///
+    /// # Returns
+    ///
+    /// The new variable's id.
+    pub fn derive_variable(
+        &mut self,
+        parent: SsaVarId,
+        origin: VariableOrigin,
+        version: u32,
+        def_site: DefSite,
+        var_type: T::Type,
+        cause: Derivation,
+    ) -> SsaVarId {
+        self.ssa
+            .create_variable_derived(parent, origin, version, def_site, var_type, cause)
     }
 }

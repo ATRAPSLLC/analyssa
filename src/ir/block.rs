@@ -45,7 +45,7 @@ use crate::{
     BitSet,
     ir::{
         instruction::SsaInstruction,
-        ops::SsaOp,
+        ops::{SsaOp, SsaSuccessors},
         phi::{PhiNode, PhiOperand},
         shared::Shared,
         variable::SsaVarId,
@@ -699,11 +699,35 @@ impl<T: Target> SsaBlock<T> {
     /// record could last place it.
     #[must_use]
     pub fn passed_on(&self, successor: usize) -> Vec<u64> {
+        let mut on = self.passed_on_every_way();
+        on.extend(self.provenance.passed_on(successor));
+        on.sort_unstable();
+        on.dedup();
+        on
+    }
+
+    /// The host blocks every way out of the block runs through with nothing
+    /// of them left to execute, ascending: those the record passes on every
+    /// edge out, and those it passes on an edge to a block that is no
+    /// successor of this one any more ([`Self::passed_on`]).
+    ///
+    /// They lie ahead of whatever the block still runs, however it leaves:
+    /// by a branch, and also by a return, which enters no block that would
+    /// name them. A dead delay slot a branch was folded past is one: its
+    /// rows are gone, but the block runs through its bytes on the way out.
+    #[must_use]
+    pub fn passed_on_every_way(&self) -> Vec<u64> {
         let successors = self.successors();
-        let mut on = self.provenance.passed_on(successor);
-        for edge in self.provenance.passed_edges().flatten() {
-            if edge != successor && !successors.contains(&edge) {
-                on.extend(self.provenance.passed_on(edge));
+        let mut on: Vec<u64> = Vec::new();
+        for edge in self.provenance.passed_edges() {
+            if edge.is_none_or(|edge| !successors.contains(&edge)) {
+                on.extend(
+                    self.provenance
+                        .passed
+                        .iter()
+                        .filter(|(known, _)| *known == edge)
+                        .flat_map(|(_, hosts)| hosts.iter().copied()),
+                );
             }
         }
         on.sort_unstable();
@@ -786,9 +810,9 @@ impl<T: Target> SsaBlock<T> {
     /// - Switch: all case targets plus default
     /// - Return/Throw/etc: no successors
     #[must_use]
-    pub fn successors(&self) -> Vec<usize> {
+    pub fn successors(&self) -> SsaSuccessors {
         self.control_terminator()
-            .map_or_else(Vec::new, SsaOp::successors)
+            .map_or_else(SsaSuccessors::new, SsaOp::successors)
     }
 
     /// Calls `f` for every successor block index of this block, without
@@ -867,11 +891,9 @@ impl<T: Target> SsaBlock<T> {
                     *true_target = target;
                     *false_target = target;
                 }
-                SsaOp::Switch {
-                    targets, default, ..
-                } => {
+                SsaOp::Switch { cases, default, .. } => {
                     *default = target;
-                    for t in targets.iter_mut() {
+                    for t in cases.targets_mut() {
                         *t = target;
                     }
                 }
@@ -1159,6 +1181,19 @@ impl<T: Target> SsaBlock<T> {
         let phi_defs = self.phi_nodes.iter().map(PhiNode::result);
         let instr_defs = self.instructions.iter().filter_map(SsaInstruction::def);
         phi_defs.chain(instr_defs)
+    }
+
+    /// The last position from `from` on at which a row defining `value`
+    /// still precedes every row here reading it: the first such reader's,
+    /// else the terminator's, else the end.
+    #[must_use]
+    pub fn ahead_of_readers(&self, value: SsaVarId, from: usize) -> usize {
+        self.instructions
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, row)| row.is_terminator() || row.uses().contains(&value))
+            .map_or(self.instructions.len(), |(at, _)| at)
     }
 
     /// Returns all variables used in this block.
@@ -1601,6 +1636,24 @@ mod tests {
             .provenance_mut()
             .pass_through_on(7, &host(&[0x70]));
         assert_eq!(branching.passed_on(6), [0x70]);
+        assert_eq!(branching.passed_on_every_way(), [0x70], "the stale edge's");
+
+        // Every way out, a return included, runs past what every edge does,
+        // and not past what the edge to a successor alone does.
+        let mut leaving = block_ending_in_a_computation();
+        leaving.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 6 }));
+        leaving.provenance_mut().pass_through_on(6, &host(&[0x60]));
+        leaving.provenance_mut().pass_through(&host(&[0x50]));
+        assert_eq!(leaving.passed_on_every_way(), [0x50]);
+        assert_eq!(leaving.passed_on(6), [0x50, 0x60]);
+        let mut returning = block_ending_in_a_computation();
+        returning.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        returning.provenance_mut().pass_through(&host(&[0x50]));
+        assert_eq!(
+            returning.passed_on_every_way(),
+            [0x50],
+            "a return's way out"
+        );
     }
 
     /// A block's record travels with its clones, and a cleared block stands
@@ -1734,5 +1787,33 @@ mod tests {
         let mut block = block_of(vec![SsaOp::Nop, SsaOp::Nop]);
         block.settle_terminator();
         assert_eq!(op_names(&block), ["Nop", "Nop"]);
+    }
+
+    /// **A definition placed as late as its readers allow goes right ahead
+    /// of the first of them from where it may start**, else of the
+    /// terminator, else at the end: a reader before `from` does not hold it
+    /// back, and a `from` past the end is the end.
+    #[test]
+    fn ahead_of_readers_is_the_first_reader_from_where_it_may_start() {
+        let value = SsaVarId::from_index(0);
+        let other = SsaVarId::from_index(1);
+        let read = |read| SsaOp::Copy {
+            dest: SsaVarId::from_index(2),
+            src: read,
+        };
+        let block = block_of(vec![
+            read(value),
+            SsaOp::Nop,
+            read(other),
+            read(value),
+            SsaOp::returns(None),
+        ]);
+        assert_eq!(block.ahead_of_readers(value, 0), 0);
+        assert_eq!(block.ahead_of_readers(value, 1), 3);
+        assert_eq!(block.ahead_of_readers(value, 4), 4, "the terminator");
+        assert_eq!(block.ahead_of_readers(other, 3), 4, "no reader left");
+        assert_eq!(block.ahead_of_readers(value, 9), 5, "past the end");
+        let open = block_of(vec![SsaOp::Nop, read(other)]);
+        assert_eq!(open.ahead_of_readers(value, 0), 2, "no terminator");
     }
 }

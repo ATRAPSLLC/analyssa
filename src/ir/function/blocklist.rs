@@ -24,9 +24,10 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    ir::{block::SsaBlock, ops::OperandRole, variable::SsaVarId},
+    ir::{
+        block::SsaBlock, ops::OperandRole, stamps::Reclaim, variable::SsaVarId, varstore::VarMap,
+    },
     target::Target,
-    vartables::VarTable,
 };
 
 /// The blocks of an [`SsaFunction`](crate::ir::function::SsaFunction), indexed by block id.
@@ -58,17 +59,6 @@ impl<T: Target> BlockList<T> {
         Self {
             blocks,
             instruction_defined: OnceLock::new(),
-        }
-    }
-
-    /// Releases the spare capacity of the list and of every block in it.
-    ///
-    /// The blocks are unchanged, so what [`Self::defined_at`] has learned
-    /// still holds and is kept.
-    pub fn shrink_to_fit(&mut self) {
-        self.blocks.shrink_to_fit();
-        for block in self.blocks.iter_mut() {
-            block.shrink_to_fit();
         }
     }
 
@@ -114,15 +104,21 @@ impl<T: Target> DerefMut for BlockList<T> {
     }
 }
 
+/// Releases the spare capacity of the list and of every block in it. The
+/// blocks are unchanged, so what [`BlockList::defined_at`] has learned still
+/// holds and is kept.
+impl<T: Target> Reclaim for BlockList<T> {
+    fn reclaim(&mut self) {
+        self.blocks.shrink_to_fit();
+        for block in &mut self.blocks {
+            block.shrink_to_fit();
+        }
+    }
+}
+
 impl<T: Target> Clone for BlockList<T> {
     fn clone(&self) -> Self {
         Self::from_blocks(self.blocks.clone())
-    }
-
-    /// Reuses the existing allocations, as [`Vec::clone_from`] does.
-    fn clone_from(&mut self, source: &Self) {
-        self.blocks.clone_from(&source.blocks);
-        self.instruction_defined = OnceLock::new();
     }
 }
 
@@ -166,7 +162,7 @@ where
 /// than once. [`SsaVarId::PLACEHOLDER`] is not a variable and has no entry.
 pub struct InstructionDefSites {
     /// The `(block, instruction)` of each variable's first definition.
-    sites: VarTable<Option<(usize, usize)>>,
+    sites: VarMap<(usize, usize)>,
 }
 
 impl InstructionDefSites {
@@ -175,16 +171,14 @@ impl InstructionDefSites {
     /// [`var_id_bound`](crate::ir::function::SsaFunction::var_id_bound).
     #[must_use]
     pub fn of<T: Target>(blocks: &[SsaBlock<T>], bound: usize) -> Self {
-        let mut sites = VarTable::new(bound);
+        let mut sites = VarMap::new(bound);
         for (block_idx, block) in blocks.iter().enumerate() {
             for (instr_idx, instr) in block.instructions().iter().enumerate() {
                 instr.op().visit_operands(|role, var| {
                     if matches!(role, OperandRole::Use) {
                         return;
                     }
-                    if let Some(slot @ None) = sites.entry(var) {
-                        *slot = Some((block_idx, instr_idx));
-                    }
+                    sites.or_insert(var, (block_idx, instr_idx));
                 });
             }
         }
@@ -194,7 +188,7 @@ impl InstructionDefSites {
     /// Returns where `var` is first defined by an instruction, if anywhere.
     #[must_use]
     pub fn get(&self, var: SsaVarId) -> Option<(usize, usize)> {
-        self.sites.get(var).copied().flatten()
+        self.sites.get(var).copied()
     }
 }
 

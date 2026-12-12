@@ -9,7 +9,9 @@
 //! address along.
 
 use crate::{
+    analysis::{Machine, bits::KnownBits},
     ir::{
+        function::SsaFunction,
         ops::{
             SsaOp,
             kinds::{AccessQualifiers, CompareBlkData},
@@ -150,6 +152,17 @@ impl<T: Target> SsaOp<T> {
             Self::CompareBlk(data) => Some(&mut data.backward),
             _ => None,
         }
+    }
+
+    /// The results a read this operation makes moves the bytes it reads
+    /// into, where its access names no single value
+    /// ([`AddressedAccess::value`]): each of its results, as a structure
+    /// load's segments are; none of a scan's or a comparison's, which read
+    /// elements only to compare them: their counts, flags and next
+    /// addresses are no bytes read.
+    pub fn read_into(&self) -> impl Iterator<Item = SsaVarId> {
+        let compares = matches!(self, Self::ScanBlk { .. } | Self::CompareBlk(_));
+        self.defs().filter(move |_| !compares)
     }
 
     /// Visits the qualifiers of every memory access this operation makes
@@ -467,10 +480,14 @@ impl<T: Target> SsaOp<T> {
             }
             SsaOp::ScanBlk {
                 address, access, ..
-            }
-            | SsaOp::LoadBlk {
-                address, access, ..
             } => visit(read(*access, *address, None, None)),
+            // A block read keeps the last element it reads.
+            SsaOp::LoadBlk {
+                value,
+                address,
+                access,
+                ..
+            } => visit(read(*access, *address, Some(*value), None)),
 
             // A state image moves at the address its first input is, as many
             // bytes as its layout holds where the layout fixes them.
@@ -514,17 +531,353 @@ impl<T: Target> SsaOp<T> {
     }
 }
 
+/// The bytes a block or object operation reaches through each address it
+/// names ([`SsaOp::for_each_addressed_access`]), as the bits the function
+/// settles of its size, its element and its direction state them
+/// ([`KnownBits`]).
+///
+/// A block reaches its size in bytes, or its count of elements, from its
+/// address up; from its last element down where its direction flag is set
+/// (`rep movs` after `std`); and either way where no bit settles the flag
+/// ([`Self::extent`]). A size no bits settle reaches from the address up
+/// without end, and anywhere where the block may walk down. An object
+/// reaches its type's bytes, which the operation does not state, from its
+/// address up. A size of zero reaches nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockReach {
+    /// How many bytes it moves, where a constant states them.
+    pub bytes: Option<u64>,
+    /// The bytes it moves at once, where it states them: an element of a
+    /// block.
+    pub element: Option<u64>,
+    /// Whether it walks from high addresses to low; `None` where either.
+    pub down: Option<bool>,
+}
+
+impl BlockReach {
+    /// What `op` reaches through each address it names, by what the
+    /// definitions of `ssa`, the function it is in, settle of its size and
+    /// direction ([`KnownBits`]): a constant, or a field written and read
+    /// back whatever its container held - x86's direction flag, stated clear
+    /// at the function's entry and read out of the flags' state register.
+    /// `None` for an operation that is no block or object operation.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The function `op` is in.
+    /// * `op` - The operation.
+    /// * `machine` - The target the function runs on, whose rules its
+    ///   values' bits follow.
+    #[must_use]
+    pub fn of<T: Target>(ssa: &SsaFunction<T>, op: &SsaOp<T>, machine: Machine) -> Option<Self> {
+        let known = |value: SsaVarId| KnownBits::settled(ssa, value, machine);
+        let down = |backward: Option<SsaVarId>| match backward {
+            None => Some(false),
+            Some(flag) => known(flag).map(|flag| flag != 0),
+        };
+        let elements = |count: SsaVarId, element_bytes: u32| {
+            known(count).and_then(|count| count.checked_mul(u64::from(element_bytes)))
+        };
+        let (bytes, element, down) = match op {
+            SsaOp::CopyBlk {
+                size,
+                element_bytes,
+                backward,
+                ..
+            } => (
+                known(*size),
+                Some(u64::from(*element_bytes)),
+                down(*backward),
+            ),
+            SsaOp::InitBlk {
+                size,
+                value,
+                backward,
+                ..
+            } => (
+                known(*size),
+                ssa.bit_width(*value)
+                    .map(|bits| u64::from(bits / 8))
+                    .filter(|bytes| *bytes > 0),
+                down(*backward),
+            ),
+            SsaOp::ScanBlk {
+                count,
+                element_bytes,
+                backward,
+                ..
+            }
+            | SsaOp::LoadBlk {
+                count,
+                element_bytes,
+                backward,
+                ..
+            } => (
+                elements(*count, *element_bytes),
+                Some(u64::from(*element_bytes)),
+                down(*backward),
+            ),
+            SsaOp::CompareBlk(data) => (
+                elements(data.count, data.element_bytes),
+                Some(u64::from(data.element_bytes)),
+                down(data.backward),
+            ),
+            // `memmove` reaches its whole extent whichever way it copies.
+            SsaOp::MoveBlk { size, .. } => (known(*size), Some(1), Some(false)),
+            SsaOp::LoadObj { .. }
+            | SsaOp::StoreObj { .. }
+            | SsaOp::InitObj { .. }
+            | SsaOp::CopyObj { .. } => (None, None, Some(false)),
+            _ => return None,
+        };
+        Some(Self {
+            bytes,
+            element,
+            down,
+        })
+    }
+
+    /// Whether it reaches no byte: a size of zero.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes == Some(0)
+    }
+
+    /// Whether it reaches exactly its extent: its size and its direction
+    /// are constants.
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        self.bytes.is_some() && self.down.is_some()
+    }
+
+    /// The bytes it reaches through an address, from the address: the first
+    /// and how many from it on, `None` for no end. From the address up;
+    /// walking down, from its last element down, which ends at the element
+    /// the address names; either way, both. `None` where it may reach
+    /// anywhere: walking down, or either way, a size no bits settle, and
+    /// walking down a size that states no element.
+    #[must_use]
+    pub fn extent(&self) -> Option<(i64, Option<u64>)> {
+        if self.is_empty() {
+            return Some((0, Some(0)));
+        }
+        let signed = |bytes: u64| i64::try_from(bytes).ok();
+        match (self.down, self.bytes) {
+            (Some(false), bytes) => Some((0, bytes)),
+            (Some(true), Some(bytes)) => self
+                .element
+                .and_then(|element| signed(element)?.checked_sub(signed(bytes)?))
+                .map(|start| (start, Some(bytes))),
+            (None, Some(bytes)) => self.element.and_then(|element| {
+                let start = signed(element)?.checked_sub(signed(bytes)?)?;
+                Some((start, bytes.checked_mul(2)?.checked_sub(element)))
+            }),
+            (_, None) => None,
+        }
+    }
+
+    /// The elements it moves one after another, where its extent is a
+    /// whole number of them ([`Self::extent`]): the first's byte from the
+    /// address, an element's bytes and how many. `None` where it states no
+    /// element, where its extent has no end or is none, and where the
+    /// extent ends inside an element (an upward fill ending after a prefix
+    /// of its last).
+    #[must_use]
+    pub fn elements(&self) -> Option<(i64, u64, u64)> {
+        let (first, bytes) = self.extent()?;
+        let (bytes, element) = (bytes?, self.element.filter(|element| *element > 0)?);
+        let count = bytes
+            .checked_div(element)
+            .filter(|_| bytes.is_multiple_of(element))?;
+        Some((first, element, count))
+    }
+
+    /// Where an address stepped through the block an element at a time
+    /// lies once the block stops, from where it started: the least and the
+    /// greatest displacement, from none to past its last element, the way
+    /// it walks. `None` where no bits settle its size.
+    #[must_use]
+    pub fn stepped(&self) -> Option<(i64, i64)> {
+        let bytes = i64::try_from(self.bytes?).ok()?;
+        Some(match self.down {
+            Some(false) => (0, bytes),
+            Some(true) => (bytes.checked_neg()?, 0),
+            None => (bytes.checked_neg()?, bytes),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU16;
 
     use super::*;
     use crate::{
-        ir::ops::{
-            AccessPermission, AtomicAccessWidth, AtomicOrdering, AtomicRmwOp, VectorSegmentLayout,
+        ir::{
+            ConstValue,
+            function::{SsaBlockBuilder, SsaDefSpec, SsaFunctionBuilder},
+            ops::{
+                AccessPermission, AtomicAccessWidth, AtomicOrdering, AtomicRmwOp,
+                VectorSegmentLayout,
+            },
+            variable::{DefSite, VariableOrigin},
         },
-        testing::{MockTarget, MockType},
+        testing::{MACHINE, MockTarget, MockType},
     };
+
+    /// **A block reaches its elements the way it walks.** Four 8-byte
+    /// elements reach 32 bytes from the address up, from 24 below it down
+    /// to its own element walking down, and both ways where the direction
+    /// is unknown; an address stepped through them stops anywhere from none
+    /// to past the last, that way. A size of zero reaches nothing, a size no
+    /// constant states reaches up without end or, walking down, anywhere,
+    /// and a fill ending inside its last element is no whole elements.
+    #[test]
+    fn a_block_reaches_its_elements_the_way_it_walks() {
+        let block = |bytes: Option<u64>, element: u64, down: Option<bool>| BlockReach {
+            bytes,
+            element: Some(element),
+            down,
+        };
+        let up = block(Some(32), 8, Some(false));
+        assert_eq!(up.extent(), Some((0, Some(32))));
+        assert_eq!(up.elements(), Some((0, 8, 4)));
+        assert_eq!(up.stepped(), Some((0, 32)));
+        assert!(up.is_exact());
+        let down = block(Some(32), 8, Some(true));
+        assert_eq!(down.extent(), Some((-24, Some(32))));
+        assert_eq!(down.elements(), Some((-24, 8, 4)));
+        assert_eq!(down.stepped(), Some((-32, 0)));
+        let either = block(Some(32), 8, None);
+        assert_eq!(either.extent(), Some((-24, Some(56))));
+        assert_eq!(either.elements(), Some((-24, 8, 7)));
+        assert_eq!(either.stepped(), Some((-32, 32)));
+        assert!(!either.is_exact());
+        let empty = block(Some(0), 8, Some(true));
+        assert!(empty.is_empty());
+        assert_eq!(empty.stepped(), Some((0, 0)));
+        let unsized_up = block(None, 8, Some(false));
+        assert_eq!(unsized_up.extent(), Some((0, None)));
+        assert_eq!(unsized_up.elements(), None);
+        assert_eq!(unsized_up.stepped(), None);
+        assert_eq!(block(None, 8, Some(true)).extent(), None);
+        let partial = block(Some(30), 8, Some(false));
+        assert_eq!(partial.extent(), Some((0, Some(30))));
+        assert_eq!(partial.elements(), None);
+    }
+
+    /// **A block reads its size and direction through their bits.** x86's
+    /// direction flag is stated clear at the function's entry by writing
+    /// its bit into the flags' state register, and a string operation reads
+    /// it back out: `((state & !(1 << 10)) | (0 << 10)) >> 10 & 1 > 0`,
+    /// false whatever the state held, and the count `(state & 0) | 28`,
+    /// 28, are what the copy reaches by ([`KnownBits`]): 28 bytes up, every
+    /// one of them. The control reads the bit straight out of the state the
+    /// function was entered with, which may be either.
+    #[test]
+    fn a_block_reads_its_size_and_direction_through_their_bits() {
+        let reach = |stated: bool| {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+            let state = builder.function_mut().create_variable(
+                VariableOrigin::EntryLiveIn,
+                0,
+                DefSite::entry(),
+                MockType::U32,
+            );
+            let (copy, count) = builder
+                .in_block(0, |block| {
+                    let word = |block: &mut SsaBlockBuilder<'_, MockTarget>, value: u32| {
+                        block.emit_def(SsaDefSpec::tmp(MockType::U32), |dest| SsaOp::Const {
+                            dest,
+                            value: ConstValue::U32(value),
+                        })
+                    };
+                    let and = |block: &mut SsaBlockBuilder<'_, MockTarget>,
+                               left: SsaVarId,
+                               right: SsaVarId| {
+                        block.emit_def(SsaDefSpec::tmp(MockType::U32), |dest| SsaOp::And {
+                            dest,
+                            left,
+                            right,
+                            flags: None,
+                        })
+                    };
+                    let or = |block: &mut SsaBlockBuilder<'_, MockTarget>,
+                              left: SsaVarId,
+                              right: SsaVarId| {
+                        block.emit_def(SsaDefSpec::tmp(MockType::U32), |dest| SsaOp::Or {
+                            dest,
+                            left,
+                            right,
+                            flags: None,
+                        })
+                    };
+                    let flags = if stated {
+                        let keep = word(block, !(1 << 10))?;
+                        let kept = and(block, state, keep)?;
+                        let clear = word(block, 0)?;
+                        or(block, kept, clear)?
+                    } else {
+                        state
+                    };
+                    let ten = word(block, 10)?;
+                    let moved =
+                        block.emit_def(SsaDefSpec::tmp(MockType::U32), |dest| SsaOp::Shr {
+                            dest,
+                            value: flags,
+                            amount: ten,
+                            unsigned: true,
+                            flags: None,
+                        })?;
+                    let one = word(block, 1)?;
+                    let bit = and(block, moved, one)?;
+                    let zero = word(block, 0)?;
+                    let backward =
+                        block.emit_def(SsaDefSpec::tmp(MockType::I1), |dest| SsaOp::Cgt {
+                            dest,
+                            left: bit,
+                            right: zero,
+                            unsigned: true,
+                            signaling: false,
+                        })?;
+                    let none = word(block, 0)?;
+                    let cleared = and(block, state, none)?;
+                    let bytes = word(block, 28)?;
+                    let count = or(block, cleared, bytes)?;
+                    Ok((
+                        SsaOp::CopyBlk {
+                            dest_addr: state,
+                            src_addr: state,
+                            size: count,
+                            backward: Some(backward),
+                            dest_access: AccessQualifiers::FLAT,
+                            src_access: AccessQualifiers::FLAT,
+                            element_bytes: 4,
+                        },
+                        count,
+                    ))
+                })
+                .unwrap();
+            let ssa = builder.function_mut().clone();
+            assert_eq!(ssa.const_u64(count), None, "no constant states the count");
+            BlockReach::of(&ssa, &copy, MACHINE)
+        };
+        let stated = reach(true);
+        assert_eq!(
+            stated,
+            Some(BlockReach {
+                bytes: Some(28),
+                element: Some(4),
+                down: Some(false),
+            })
+        );
+        assert!(stated.is_some_and(|reach| reach.is_exact()));
+        assert_eq!(
+            reach(false).map(|reach| (reach.bytes, reach.down)),
+            Some((Some(28), None)),
+            "control: the flag as the function was entered with it"
+        );
+    }
 
     /// Collects the accesses `op` performs.
     fn accesses(op: &SsaOp<MockTarget>) -> Vec<AddressedAccess> {

@@ -340,7 +340,10 @@ impl fmt::Display for NumericOp {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use crate::{
         PointerSize,
@@ -351,12 +354,12 @@ mod tests {
     /// Nonnumeric host identities are refused before unrestricted cloning or equality.
     #[test]
     fn numeric_adapters_do_not_copy_or_compare_opaque_host_metadata() {
-        let calls = Rc::new(Cell::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         for value in [
-            ConstValue::<DefaultTarget>::Type(EqualityProbe::new(Rc::clone(&calls))),
-            ConstValue::MethodHandle(EqualityProbe::new(Rc::clone(&calls))),
-            ConstValue::FieldHandle(EqualityProbe::new(Rc::clone(&calls))),
-            ConstValue::Symbol(EqualityProbe::new(Rc::clone(&calls))),
+            ConstValue::<DefaultTarget>::Type(EqualityProbe::new(Arc::clone(&calls))),
+            ConstValue::MethodHandle(EqualityProbe::new(Arc::clone(&calls))),
+            ConstValue::FieldHandle(EqualityProbe::new(Arc::clone(&calls))),
+            ConstValue::Symbol(EqualityProbe::new(Arc::clone(&calls))),
         ] {
             for op in [
                 NumericOp::Add,
@@ -374,6 +377,6 @@ mod tests {
                 assert!(op.evaluate_unary(&value, PointerSize::Bit64).is_none());
             }
         }
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

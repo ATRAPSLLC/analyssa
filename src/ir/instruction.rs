@@ -38,7 +38,11 @@ use serde::{Deserialize, Serialize};
 pub use crate::ir::identity::InstrId;
 use crate::{
     facts::{InstructionFacts, Rewrite},
-    ir::{identity::Identity, ops::SsaOp, variable::SsaVarId},
+    ir::{
+        identity::Identity,
+        ops::{SsaOp, SsaUses},
+        variable::SsaVarId,
+    },
     target::Target,
 };
 
@@ -79,6 +83,80 @@ pub enum InstructionRole {
     /// - **A save is no argument.** A store into the area a call reads its
     ///   stack arguments from would be read, and the role says it is not.
     Save,
+    /// A store that stages a call's stack arguments: the value it writes is
+    /// one the call reads from there as an argument, and the call names it
+    /// among its operands, as an argument or a staged value
+    /// ([`CallData::staged`](crate::ir::ops::CallData::staged)).
+    ///
+    /// The value is handed to that call, as one passed in a register is, and
+    /// is kept nowhere the function or another call may read it, so the store
+    /// itself lets no address escape: the call's use of the value decides
+    /// that. The address of a local an i386 caller pushes for
+    /// `RegQueryValueExW` reaches the local through the call that takes it,
+    /// which states what it writes there and that it keeps nothing.
+    ///
+    /// # Host obligations
+    ///
+    /// - **The call names the value.** Declare the role only on a store whose
+    ///   value the call reading it from the stack lists among its arguments or
+    ///   staged values, directly or through a phi joining the values the ways
+    ///   into its block staged alike.
+    /// - **Nothing else reads it.** Declare it only where nothing in the
+    ///   function reads what it stored before the stack pointer rises past
+    ///   it, and no other call reads it as its arguments: a push a pop reads
+    ///   is the function's own, and a variadic prologue's pushes, which its
+    ///   `va_list` walks, are its own too.
+    /// - **An argument is no save.** A store the function restores from is a
+    ///   [`Self::Save`], never this.
+    Argument,
+    /// An operation the machine's register conventions make, which the
+    /// program wrote nowhere: a value narrower than the register it is
+    /// written to, widened to the register's width as the architecture always
+    /// widens such a write - zero-extended (x86-64's 32-bit writes, AArch64's
+    /// `W` registers) or sign-extended (MIPS64's and RV64's words) - or the
+    /// parts of a register pair, or of a record returned in registers, widened,
+    /// shifted and joined into the value they hold together (x86's `edx:eax`),
+    /// or such a value split into its registers' parts.
+    ///
+    /// The program chose no extension or shift there, so the operation states
+    /// nothing of its values' signs, where one the program chose (`movzx`,
+    /// `uxtb`, `sxtw`, `shr`) does. An analysis that reads an operation's sign
+    /// as the program's reads none of these.
+    ///
+    /// # Host obligations
+    ///
+    /// - **The machine's, never the program's.** Declare the role only on an
+    ///   operation every write of that width to that register makes, whichever
+    ///   instruction writes it, or every join or split of that pair or record.
+    RegisterConvention,
+    /// The operation whose result is the stack pointer from here on: the
+    /// adjustment a push, a pop, a frame's allocation or its release makes, or
+    /// a copy into the stack pointer (`mov esp, ebp`).
+    ///
+    /// Memory below that value past the platform's red zone
+    /// ([`Machine::red_zone`](crate::analysis::Machine::red_zone)) is no
+    /// longer the function's: the platform may write it at any moment (an
+    /// interrupt, a signal handler, an exception dispatched on the stack). A
+    /// value stored into a cell the stack pointer rises past, and not read
+    /// before, is lost there, so the store is dead: the push of `push 0x64;
+    /// pop edi` is read by its pop and by nothing after it. A cell the stack
+    /// pointer descends past again is a new allocation, which a later store
+    /// writes anew.
+    ///
+    /// # Host obligations
+    ///
+    /// - **The stack grows downward**, as
+    ///   [`VariableRole::EntryStackPointer`](crate::ir::variable::VariableRole::EntryStackPointer)
+    ///   states.
+    /// - **The result is the stack pointer.** Declare the role only on the
+    ///   operation whose result the stack pointer holds from this instruction
+    ///   on, never on one that computes a value the stack pointer takes later.
+    /// - **The red zone is the platform's**, stated on the machine.
+    /// - **The program reads nothing released.** Declare the role in no
+    ///   function an access of which reads its frame below the stack pointer
+    ///   past the red zone: the ABI makes that memory unreliable, and an
+    ///   obfuscator may still rely on it.
+    StackPointer,
 }
 
 /// An SSA instruction wrapping a decomposed operation and original host instruction.
@@ -272,6 +350,16 @@ impl<T: Target> SsaInstruction<T> {
         &self.original
     }
 
+    /// States which instruction this one stands for: `original`, the host's
+    /// record of the instruction it was lifted from.
+    ///
+    /// # Arguments
+    ///
+    /// * `original` - The instruction this one does the work of.
+    pub fn set_original(&mut self, original: T::OriginalInstruction) {
+        self.original = original;
+    }
+
     /// Returns the decomposed SSA operation.
     #[must_use]
     pub const fn op(&self) -> &SsaOp<T> {
@@ -439,9 +527,10 @@ impl<T: Target> SsaInstruction<T> {
         self.op.is_pure()
     }
 
-    /// Returns the SSA variables used (read) by this instruction.
+    /// Returns the SSA variables used (read) by this instruction
+    /// ([`SsaUses`]).
     #[must_use]
-    pub fn uses(&self) -> Vec<SsaVarId> {
+    pub fn uses(&self) -> SsaUses {
         self.op.uses()
     }
 
@@ -550,7 +639,7 @@ mod tests {
     use super::*;
     use crate::{
         ir::{exception::HandlerKind, ops::SsaOp, value::ConstValue},
-        target::Target,
+        target::{Target, TargetManaged, TargetSymbols, TargetTypes, TargetVectors},
         testing::{MockTarget, MockType},
     };
 
@@ -560,62 +649,101 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct AnsweringTarget;
 
-    impl Target for AnsweringTarget {
+    impl TargetTypes for AnsweringTarget {
         type TypeRef = u32;
+
         type MethodRef = u32;
+
         type FieldRef = u32;
+
         type SigRef = u32;
+
         type SymbolRef = u32;
+
         type ExceptionKind = ();
+
         type Type = MockType;
+
         type OriginalInstruction = ();
+
         type LocalSignature = ();
+
         type VariableFacts = ();
+
         type InstructionFacts = ();
+
         type FunctionFacts = ();
+
         type Capability = ();
+    }
+
+    impl TargetVectors for AnsweringTarget {}
+
+    impl TargetManaged for AnsweringTarget {
+        fn arithmetic_result_type() -> Option<MockType> {
+            Some(MockType::I64)
+        }
+    }
+
+    impl TargetSymbols for AnsweringTarget {}
+
+    impl Target for AnsweringTarget {
         fn ptr_bytes(&self) -> u32 {
             4
         }
+
         fn synthetic_instruction() {}
+
         fn unknown_type() -> MockType {
             MockType::Unknown
         }
+
         fn instruction_mnemonic(_: &()) -> &'static str {
             "fixture"
         }
+
         fn instruction_rva(_: &()) -> u64 {
             0
         }
+
         fn handler_kind(_: &()) -> HandlerKind {
             HandlerKind::Catch
         }
+
+        fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+            false
+        }
+
         fn is_integer(ty: &MockType) -> bool {
             MockTarget::is_integer(ty)
         }
+
         fn is_floating(ty: &MockType) -> bool {
             MockTarget::is_floating(ty)
         }
+
         fn is_signed(ty: &MockType) -> bool {
             MockTarget::is_signed(ty)
         }
+
         fn is_pointer(ty: &MockType) -> bool {
             MockTarget::is_pointer(ty)
         }
+
         fn is_reference(ty: &MockType) -> bool {
             MockTarget::is_reference(ty)
         }
+
         fn is_unknown(ty: &MockType) -> bool {
             MockTarget::is_unknown(ty)
         }
+
         fn bit_width(ty: &MockType) -> Option<u32> {
             MockTarget::bit_width(ty)
         }
+
         fn result_type_for_const(value: &ConstValue<Self>) -> Option<MockType> {
             matches!(value, ConstValue::I32(_)).then_some(MockType::I32)
-        }
-        fn arithmetic_result_type() -> Option<MockType> {
-            Some(MockType::I64)
         }
     }
 
@@ -639,7 +767,7 @@ mod tests {
         assert!(instr.is_pure());
         assert!(!instr.is_terminator());
         assert!(!instr.may_throw());
-        assert_eq!(instr.uses(), vec![var(0), var(1)]);
+        assert_eq!(instr.uses()[..], [var(0), var(1)]);
         assert_eq!(instr.def(), Some(var(2)));
         assert!(instr.has_def());
         assert!(!instr.has_no_uses());
@@ -671,7 +799,7 @@ mod tests {
         assert!(instr.is_terminator());
         assert_eq!(instr.def(), None);
         assert!(!instr.has_def());
-        assert_eq!(instr.uses(), vec![var(0)]);
+        assert_eq!(instr.uses()[..], [var(0)]);
 
         instr.set_result_type(Some(MockType::Unknown));
         assert_eq!(instr.result_type(), Some(&MockType::Unknown));
@@ -767,7 +895,7 @@ mod tests {
         let mut renamed =
             SsaInstruction::<AnsweringTarget>::synthetic(sum()).with_result_type(MockType::I32);
         renamed.remap_variables_preserving_type(|id| (id == var(0)).then(|| var(5)));
-        assert_eq!(renamed.uses(), vec![var(5), var(1)]);
+        assert_eq!(renamed.uses()[..], [var(5), var(1)]);
         assert_eq!(renamed.result_type(), Some(&MockType::I32));
 
         let mut untyped_fold = SsaInstruction::<AnsweringTarget>::synthetic(sum());

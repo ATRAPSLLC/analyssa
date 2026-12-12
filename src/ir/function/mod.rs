@@ -12,6 +12,7 @@
 //! | `queries` | Read-only analysis: return info, purity, variable tracing |
 //! | `rebuild` | Full SSA reconstruction (Cytron et al. algorithm) after CFG changes |
 //! | `repair` | Lightweight SSA repair for instruction-only passes |
+//! | `table` | The variable table, its values' facts stamped apart; writes that change nothing take no stamp |
 //! | `transforms` | Mutation operations: replace uses, eliminate phis, compact, fold |
 //!
 //! # Structure
@@ -19,7 +20,7 @@
 //! ```text
 //! SsaFunction<T>
 //! ├── blocks: Vec<SsaBlock<T>>           // Basic blocks indexed by ID
-//! ├── variables: Vec<SsaVariable<T>>      // All SSA variables (dense indexing)
+//! ├── variables: VariableTable<T>        // All SSA variables (dense), facts stamped apart
 //! ├── var_allocator: FunctionVarAllocator  // Dense ID allocation
 //! ├── origin_versions: BTreeMap            // Origin → version list mappings
 //! ├── origin_types: BTreeMap              // Origin → canonical type
@@ -58,9 +59,11 @@ mod groups;
 mod kind;
 mod machine;
 mod queries;
+mod reaching;
 mod rebuild;
 mod refutations;
 mod repair;
+mod table;
 mod transforms;
 mod update;
 
@@ -80,32 +83,29 @@ pub use builder::{
 };
 pub use construct::{ConstructionReport, EntryRule, SsaConstructOptions};
 pub use editor::{
-    CheckedReplaceResult, ReplacementSkipReason, SkippedReplacement, SsaEditOptions, SsaEditReport,
-    SsaEditScope, SsaEditor,
+    CheckedReplaceResult, ReplacementSkipReason, Restating, SkippedReplacement, SsaEditOptions,
+    SsaEditReport, SsaEditScope, SsaEditor,
 };
 pub use groups::RenameGroups;
 pub use kind::FunctionKind;
 pub use machine::{MachinePoint, MachineStates, StatedRegister, Widening};
 pub use queries::{
-    AddressTakenSlots, ChainRoots, ExceptionalWeb, MethodPurity, MisplacedDefinition,
-    RecordedDefinition, ReturnInfo, Roots, StorageSlots,
+    AddressTakenSlots, ExceptionalWeb, MethodPurity, MisplacedDefinition, RecordedDefinition,
+    ReturnInfo, StorageSlots,
 };
+pub use reaching::{Asked, Graph, Operand, Scope, Visitor, Walked};
 pub use rebuild::RebuildReport;
 pub use refutations::{Again, Fingerprint, Refutation, Refutations, Unsettled};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-pub use transforms::{CopyPropagationResult, Released, TrivialPhiOptions};
+use table::VariableTable;
+pub use transforms::{CopyPropagationResult, TrivialPhiOptions};
 pub use update::{Reconstruction, ValueUpdate};
 
-pub use crate::ir::stamps::{FunctionState, Kept, Stamp};
+pub use crate::ir::stamps::{FunctionState, Part, PartSet, ReadState, Stamp};
 use crate::{
     Result,
-    analysis::{
-        address::AddressForms,
-        bits::KeptBits,
-        pointsto::SolvedPointsTo,
-        verifier::{SsaVerifier, VerifierError, VerifyLevel},
-    },
+    analysis::verifier::{SsaVerifier, VerifierError, VerifyLevel},
     facts::{Derivation, Join, Rewrite, Substitution, VariableFacts},
     ir::{
         block::SsaBlock,
@@ -115,6 +115,7 @@ use crate::{
         ops::{SsaOp, convert::ConversionIntent},
         phi::{PhiNode, PhiOperand},
         stamps::Stamped,
+        store::AnalysisStore,
         variable::{
             DefSite, FunctionVarAllocator, SsaVarId, SsaVariable, VariableOrigin, VariableRole,
         },
@@ -258,6 +259,31 @@ impl VariableRemap {
         table
             .into_iter()
             .filter_map(|(id, value)| Some((K::from(self.get(id.into())?), value)))
+            .collect()
+    }
+
+    /// Carries a collection of held ids to where their variables ended up,
+    /// dropping each whose variable was removed: a worklist, a set of values a
+    /// caller marked, as [`Self::remap_keys`] carries a table's keys.
+    ///
+    /// # Arguments
+    ///
+    /// * `ids` - The ids, as they were when the record began.
+    ///
+    /// # Returns
+    ///
+    /// The ids the same variables hold now.
+    #[must_use]
+    pub fn remap_ids<K, C>(&self, ids: C) -> C
+    where
+        K: Into<SsaVarId> + From<SsaVarId>,
+        C: IntoIterator<Item = K> + FromIterator<K>,
+    {
+        if self.is_identity() {
+            return ids;
+        }
+        ids.into_iter()
+            .filter_map(|id| Some(K::from(self.get(id.into())?)))
             .collect()
     }
 
@@ -449,7 +475,7 @@ pub struct SsaFunction<T: Target> {
     /// Invariant: `variables[i].id().index() == i` for all entries.
     /// Maintained by `create_variable()` (dense allocation) and
     /// `compact_variables()` / `reindex_variables()` (post-removal repair).
-    variables: Stamped<Vec<SsaVariable<T>>>,
+    variables: VariableTable<T>,
 
     /// Per-function allocator producing dense sequential variable IDs.
     var_allocator: Stamped<FunctionVarAllocator>,
@@ -531,7 +557,7 @@ pub struct SsaFunction<T: Target> {
     /// Per-variable rename group IDs, indexed by `SsaVarId::index()`.
     ///
     /// During SSA construction and rebuild, variables sharing the same rename
-    /// group share a version stack for phi placement and renaming. See the
+    /// group are versions of one variable for phi placement and renaming. See the
     /// [module docs](self) for group assignment rules.
     ///
     /// Group assignment:
@@ -573,56 +599,34 @@ pub struct SsaFunction<T: Target> {
     #[cfg_attr(feature = "serde", serde(skip))]
     variable_remap: VariableRemap,
 
-    /// The searches passes ran over this function to a refutation, so a later
-    /// run answers them without searching again while what they read stands
-    /// ([`Refutations`]).
+    /// The read placeholders construction answered away
+    /// ([`Self::construct_at_boundaries`]): each read a value reached from
+    /// elsewhere, every use of it now names that value, and it stands for no
+    /// value of its own. Entry-defined as it was made, it would otherwise pass
+    /// for a value the caller supplies, which compaction keeps unread; retired,
+    /// compaction removes it ([`Self::is_retired`]).
     ///
-    /// Not state the function reads, and not serialized: it is a cache of
-    /// answers, and a function without it answers the same, only later.
+    /// Renumbered with the variables ([`Self::reassign_dense_ids`]), so it
+    /// names the same placeholders under their new ids; compaction removes the
+    /// ones nothing reads. Not serialized: like [`Self::variable_remap`], it
+    /// describes a span of edits, and a round trip has none behind it.
     #[cfg_attr(feature = "serde", serde(skip))]
-    refutations: Refutations,
+    retired: BTreeSet<SsaVarId>,
 
-    /// The relations the function's points-to constraints were last solved
-    /// to, so the same constraints are not solved again
-    /// ([`SolvedPointsTo`]).
+    /// The analyses the function keeps between questions, each under the
+    /// state of the parts it reads ([`AnalysisStore`]), shared with its
+    /// copies.
     ///
-    /// A cache of answers like [`Self::refutations`], and not serialized for
-    /// the same reason.
+    /// Not state the function reads, and not serialized: answers about the
+    /// function, which a function without them gives the same, only later.
     #[cfg_attr(feature = "serde", serde(skip))]
-    points_to: SolvedPointsTo,
-
-    /// The addresses the function's values were normalized to as of the
-    /// state they were read in ([`AddressForms`]), so a question asked again
-    /// is not walked again.
-    ///
-    /// A cache of answers like [`Self::refutations`], and not serialized for
-    /// the same reason.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    address_forms: AddressForms,
-
-    /// The bits known of the function's values from its own definitions, as
-    /// of the state they were read in ([`KeptBits`]).
-    ///
-    /// A cache of answers like [`Self::refutations`], and not serialized for
-    /// the same reason.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    kept_bits: KeptBits,
-
-    /// The roots of its values' chains of conversions, as of the state they
-    /// were read in ([`Roots`]).
-    ///
-    /// A cache of answers like [`Self::refutations`], and not serialized for
-    /// the same reason.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    roots: Roots,
+    analyses: AnalysisStore,
 }
 
-/// The function as it reads: every field but its [`Refutations`], its
-/// [`SolvedPointsTo`], its [`AddressForms`], its [`KeptBits`] and its
-/// [`Roots`], which are caches of answers
-/// about it and differ with how often a pass asked, not with what the
-/// function is. A rendering is what a host compares to tell whether
-/// a function changed.
+/// The function as it reads: every field but the analyses it keeps
+/// ([`AnalysisStore`]), which are answers about it and differ with how often
+/// a pass asked, not with what the function is. A rendering is what a host
+/// compares to tell whether a function changed.
 impl<T: Target + fmt::Debug> fmt::Debug for SsaFunction<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
@@ -644,11 +648,8 @@ impl<T: Target + fmt::Debug> fmt::Debug for SsaFunction<T> {
             kind,
             edit_dirty,
             variable_remap,
-            refutations: _,
-            points_to: _,
-            address_forms: _,
-            kept_bits: _,
-            roots: _,
+            retired: _,
+            analyses: _,
         } = self;
         f.debug_struct("SsaFunction")
             .field("blocks", blocks)
@@ -694,11 +695,8 @@ impl<T: Target> Clone for SsaFunction<T> {
             kind,
             edit_dirty,
             variable_remap,
-            refutations,
-            points_to,
-            address_forms,
-            kept_bits,
-            roots,
+            retired,
+            analyses,
         } = self;
         Self {
             blocks: blocks.clone(),
@@ -719,77 +717,9 @@ impl<T: Target> Clone for SsaFunction<T> {
             kind: *kind,
             edit_dirty: *edit_dirty,
             variable_remap: variable_remap.clone(),
-            refutations: refutations.clone(),
-            points_to: points_to.clone(),
-            address_forms: address_forms.clone(),
-            kept_bits: kept_bits.clone(),
-            roots: roots.clone(),
+            retired: retired.clone(),
+            analyses: analyses.clone(),
         }
-    }
-
-    /// Overwrites `self` from `source`, **reusing existing allocations**.
-    ///
-    /// The derived `Clone` provides only the default `clone_from`
-    /// (`*self = source.clone()`), which frees and reallocates every `Vec` and
-    /// `BTreeMap` on every call. Callers that snapshot repeatedly into the same
-    /// buffer - the optimization pipeline's per-pass-group rollback point being
-    /// the motivating one - reuse capacity instead. The bulk of a function, its
-    /// blocks' instructions and phis and its variables' uses, is shared with
-    /// the snapshot rather than copied until one of them writes it.
-    ///
-    /// The exhaustive destructure is deliberate: adding a field to
-    /// [`SsaFunction`] makes this fail to compile rather than silently
-    /// producing a snapshot that is stale in exactly one field, which would be
-    /// a rollback that quietly loses data.
-    fn clone_from(&mut self, source: &Self) {
-        let Self {
-            blocks,
-            variables,
-            var_allocator,
-            instr_allocator,
-            instr_provenance,
-            machine,
-            facts,
-            origin_versions,
-            origin_types,
-            num_args,
-            num_locals,
-            original_num_locals,
-            original_local_types,
-            exception_handlers,
-            rename_groups,
-            kind,
-            edit_dirty,
-            variable_remap,
-            refutations,
-            points_to,
-            address_forms,
-            kept_bits,
-            roots,
-        } = source;
-        self.blocks.clone_from(blocks);
-        self.variables.clone_from(variables);
-        self.var_allocator.clone_from(var_allocator);
-        self.instr_allocator.clone_from(instr_allocator);
-        self.instr_provenance.clone_from(instr_provenance);
-        self.facts.clone_from(facts);
-        self.origin_versions.clone_from(origin_versions);
-        self.origin_types.clone_from(origin_types);
-        self.num_args = *num_args;
-        self.num_locals = *num_locals;
-        self.original_num_locals = *original_num_locals;
-        self.original_local_types.clone_from(original_local_types);
-        self.exception_handlers.clone_from(exception_handlers);
-        self.rename_groups.clone_from(rename_groups);
-        self.kind = *kind;
-        self.edit_dirty = *edit_dirty;
-        self.variable_remap.clone_from(variable_remap);
-        self.refutations.clone_from(refutations);
-        self.points_to.clone_from(points_to);
-        self.address_forms.clone_from(address_forms);
-        self.kept_bits.clone_from(kept_bits);
-        self.roots.clone_from(roots);
-        self.machine.clone_from(machine);
     }
 }
 
@@ -808,7 +738,7 @@ impl<T: Target> SsaFunction<T> {
     pub fn new(num_args: usize, num_locals: usize) -> Self {
         Self {
             blocks: Stamped::new(BlockList::new()),
-            variables: Stamped::new(Vec::new()),
+            variables: VariableTable::new(Vec::new()),
             var_allocator: Stamped::new(FunctionVarAllocator::new()),
             instr_allocator: Stamped::new(FunctionInstrAllocator::new()),
             instr_provenance: Stamped::new(BTreeMap::new()),
@@ -820,16 +750,13 @@ impl<T: Target> SsaFunction<T> {
             num_locals: Stamped::new(num_locals),
             original_num_locals: Stamped::new(num_locals),
             variable_remap: VariableRemap::default(),
+            retired: BTreeSet::new(),
             original_local_types: Stamped::new(None),
             exception_handlers: Stamped::new(Vec::new()),
             rename_groups: Stamped::new(RenameGroups::default()),
             kind: Stamped::new(FunctionKind::Normal),
             edit_dirty: false,
-            refutations: Refutations::default(),
-            points_to: SolvedPointsTo::default(),
-            address_forms: AddressForms::default(),
-            kept_bits: KeptBits::default(),
-            roots: Roots::default(),
+            analyses: AnalysisStore::default(),
         }
     }
 
@@ -854,7 +781,7 @@ impl<T: Target> SsaFunction<T> {
     ) -> Self {
         Self {
             blocks: Stamped::new(BlockList::with_capacity(block_capacity)),
-            variables: Stamped::new(Vec::with_capacity(var_capacity)),
+            variables: VariableTable::new(Vec::with_capacity(var_capacity)),
             var_allocator: Stamped::new(FunctionVarAllocator::new()),
             instr_allocator: Stamped::new(FunctionInstrAllocator::new()),
             instr_provenance: Stamped::new(BTreeMap::new()),
@@ -866,16 +793,13 @@ impl<T: Target> SsaFunction<T> {
             num_locals: Stamped::new(num_locals),
             original_num_locals: Stamped::new(num_locals),
             variable_remap: VariableRemap::default(),
+            retired: BTreeSet::new(),
             original_local_types: Stamped::new(None),
             exception_handlers: Stamped::new(Vec::new()),
             rename_groups: Stamped::new(RenameGroups::with_capacity(var_capacity)),
             kind: Stamped::new(FunctionKind::Normal),
             edit_dirty: false,
-            refutations: Refutations::default(),
-            points_to: SolvedPointsTo::default(),
-            address_forms: AddressForms::default(),
-            kept_bits: KeptBits::default(),
-            roots: Roots::default(),
+            analyses: AnalysisStore::default(),
         }
     }
 
@@ -1066,15 +990,10 @@ impl<T: Target> SsaFunction<T> {
     /// reallocate it, so call this when the function has stopped changing for
     /// good, or when an edit has shrunk it a great deal.
     pub fn shrink_to_fit(&mut self) {
-        self.blocks.shrink_to_fit();
-        self.variables.shrink_to_fit();
-        for variable in self.variables.iter_mut() {
-            variable.shrink_to_fit();
-        }
-        self.rename_groups.shrink_to_fit();
-        for versions in self.origin_versions.values_mut() {
-            versions.shrink_to_fit();
-        }
+        self.blocks.reclaim();
+        self.variables.reclaim();
+        self.rename_groups.reclaim();
+        self.origin_versions.reclaim();
     }
 
     /// Returns the value the host declared to be the stack pointer on entry.
@@ -1335,6 +1254,52 @@ impl<T: Target> SsaFunction<T> {
         self.variables.get_mut(id.index())
     }
 
+    /// Updates the variable `id` with `update`, which says whether it changed
+    /// it: only a change renews the function's state ([`Self::state`]), so a
+    /// write of what the variable already says is no change of the function.
+    /// [`Self::variable_mut`] renews it whatever the write does.
+    ///
+    /// # Returns
+    ///
+    /// What `update` returned; `false` when there is no variable `id`.
+    pub fn update_variable(
+        &mut self,
+        id: SsaVarId,
+        update: impl FnOnce(&mut SsaVariable<T>) -> bool,
+    ) -> bool {
+        self.variables.modify(id, update)
+    }
+
+    /// Updates every variable with `update`, which says whether it changed the
+    /// one it was handed: only a change renews the function's state
+    /// ([`Self::state`]).
+    ///
+    /// # Returns
+    ///
+    /// How many variables `update` changed.
+    pub fn update_variables(
+        &mut self,
+        mut update: impl FnMut(&mut SsaVariable<T>) -> bool,
+    ) -> usize {
+        self.variables.modify_each(|_, variable| update(variable))
+    }
+
+    /// Updates what the host knows about the variable `id` with `update`,
+    /// which says whether it changed it. A change renews only the part of the
+    /// function's state the values' facts are ([`Part::VariableFacts`]), so an
+    /// analysis that reads no value's facts holds through it.
+    ///
+    /// # Returns
+    ///
+    /// What `update` returned; `false` when there is no variable `id`.
+    pub fn update_variable_facts(
+        &mut self,
+        id: SsaVarId,
+        update: impl FnOnce(&mut T::VariableFacts) -> bool,
+    ) -> bool {
+        self.variables.modify_facts(id, update)
+    }
+
     /// Returns the bit width of variable `id`'s type, when the type has a
     /// fixed one ([`Target::bit_width`]).
     #[must_use]
@@ -1355,7 +1320,7 @@ impl<T: Target> SsaFunction<T> {
     }
 
     /// Returns the lanes of variable `id`'s type, when it is a vector of a
-    /// fixed lane count ([`Target::vector_shape`]).
+    /// fixed lane count ([`TargetVectors::vector_shape`](crate::target::TargetVectors::vector_shape)).
     #[must_use]
     pub fn vector_shape(&self, id: SsaVarId) -> Option<VectorShape> {
         T::vector_shape(self.variable(id)?.var_type())
@@ -1530,6 +1495,7 @@ impl<T: Target> SsaFunction<T> {
             self.exception_handlers.stamp(),
             self.rename_groups.stamp(),
             self.kind.stamp(),
+            self.variables.facts_stamp(),
         ])
     }
 
@@ -1589,13 +1555,10 @@ impl<T: Target> SsaFunction<T> {
             .variable(parent)
             .map(|var| (T::VariableFacts::derive(var.facts(), cause), var.role()));
         let id = self.create_variable(origin, version, def_site, var_type);
-        if let Some((facts, role)) = inherited
-            && let Some(var) = self.variable_mut(id)
-        {
-            var.set_facts(facts);
-            if let Some(role) = role {
-                var.set_role(role);
-            }
+        if let Some((facts, role)) = inherited {
+            self.update_variable(id, |var| {
+                var.set_facts(facts) | role.is_some_and(|role| var.set_role(role))
+            });
         }
         id
     }
@@ -1633,9 +1596,7 @@ impl<T: Target> SsaFunction<T> {
             .collect();
         let joined = T::VariableFacts::join(&mut operands.iter(), cause);
         let id = self.create_variable(origin, version, def_site, var_type);
-        if let Some(var) = self.variable_mut(id) {
-            var.set_facts(joined);
-        }
+        self.update_variable(id, |var| var.set_facts(joined));
         id
     }
 
@@ -1655,43 +1616,60 @@ impl<T: Target> SsaFunction<T> {
     ///
     /// # Returns
     ///
-    /// The number of phi results whose facts were recomputed.
+    /// The number of phi results whose facts the join changed.
     pub fn refresh_phi_facts(&mut self) -> usize {
         if size_of::<T::VariableFacts>() == 0 {
             return 0;
         }
-        let phis: Vec<(SsaVarId, Vec<SsaVarId>)> = self
+        let phis: Vec<(usize, usize)> = self
             .blocks
             .iter()
-            .flat_map(|block| {
-                block.phi_nodes().iter().map(|phi| {
-                    let result = phi.result();
-                    // An operand that is the phi itself says only that the
-                    // value is kept around a loop: `x = phi(7, x)` is 7.
-                    let operands = phi
-                        .operands()
-                        .iter()
-                        .map(PhiOperand::value)
-                        .filter(|value| *value != result)
-                        .collect();
-                    (result, operands)
-                })
-            })
+            .enumerate()
+            .flat_map(|(index, block)| (0..block.phi_nodes().len()).map(move |phi| (index, phi)))
             .collect();
         let mut refreshed = 0usize;
-        for (result, operands) in phis {
-            let facts: Vec<T::VariableFacts> = operands
-                .iter()
-                .filter_map(|operand| self.variable(*operand).map(|var| var.facts().clone()))
-                .collect();
-            let Some(var) = self.variable_mut(result) else {
-                continue;
-            };
-            let joined = var.facts().rejoin(&mut facts.iter(), Join::PlacedPhi);
-            var.set_facts(joined);
-            refreshed = refreshed.saturating_add(1);
+        for (block, phi) in phis {
+            if self.rejoin_phi_facts(block, phi) {
+                refreshed = refreshed.saturating_add(1);
+            }
         }
         refreshed
+    }
+
+    /// Recomputes the host facts of the phi at `phi` in `block` from its
+    /// operands', as [`Self::refresh_phi_facts`] does for every phi, and
+    /// returns whether that changed them: a phi whose facts already are the
+    /// join is left as it is, and the function's state with it.
+    fn rejoin_phi_facts(&mut self, block: usize, phi: usize) -> bool {
+        // An operand that is the phi itself says only that the value is kept
+        // around a loop: `x = phi(7, x)` is 7.
+        let Some((result, operands)) = self
+            .blocks
+            .get(block)
+            .and_then(|block| block.phi_nodes().get(phi))
+            .map(|phi| {
+                let result = phi.result();
+                let operands: Vec<SsaVarId> = phi
+                    .operands()
+                    .iter()
+                    .map(PhiOperand::value)
+                    .filter(|value| *value != result)
+                    .collect();
+                (result, operands)
+            })
+        else {
+            return false;
+        };
+        let operand_facts: Vec<T::VariableFacts> = operands
+            .iter()
+            .filter_map(|operand| self.variable(*operand).map(|var| var.facts().clone()))
+            .collect();
+        self.update_variable_facts(result, |facts| {
+            let joined = facts.rejoin(&mut operand_facts.iter(), Join::PlacedPhi);
+            let changed = *facts != joined;
+            *facts = joined;
+            changed
+        })
     }
 
     /// Types every untyped phi result as the values it merges, and returns how
@@ -1706,11 +1684,8 @@ impl<T: Target> SsaFunction<T> {
     /// width - a conversion chain collapsing through it, a reshape - stopped
     /// there.
     ///
-    /// Integers of one width agree whatever sign their types spell: a value's
-    /// IR type states its width, and its sign is whatever the instruction that
-    /// made it happened to name - a constant `0` and an `add` merged at a loop
-    /// head are one 32-bit integer. Such a phi is typed as the target's unsigned
-    /// integer of that width, the spelling that claims no sign.
+    /// Operands agree as [`Self::agreed_type`] says: integers of one width
+    /// agree whatever sign their types spell.
     ///
     /// Iterated until nothing changes, because phis feed phis: a loop header's
     /// back-edge operand is often another join, typed only once this reaches
@@ -1740,9 +1715,8 @@ impl<T: Target> SsaFunction<T> {
                         };
                         match agreed.as_ref() {
                             None => agreed = Some(ty.clone()),
-                            Some(seen) if seen == ty => {}
-                            Some(seen) => match Self::same_width_integer(seen, ty) {
-                                Some(unsigned) => agreed = Some(unsigned),
+                            Some(seen) => match Self::agreed_type(seen, ty) {
+                                Some(both) => agreed = Some(both),
                                 None => {
                                     conflict = true;
                                     break;
@@ -1760,9 +1734,7 @@ impl<T: Target> SsaFunction<T> {
             }
             settled_total = settled_total.saturating_add(settled.len());
             for (result, ty) in settled {
-                if let Some(variable) = self.variable_mut(result) {
-                    variable.set_type(ty);
-                }
+                self.update_variable(result, |variable| variable.set_type(ty));
             }
         }
     }
@@ -1855,9 +1827,25 @@ impl<T: Target> SsaFunction<T> {
         settled
     }
 
-    /// The unsigned integer type of `left`'s width, when `left` and `right` are
-    /// integers of one width.
-    fn same_width_integer(left: &T::Type, right: &T::Type) -> Option<T::Type> {
+    /// Returns the one type two values of types `left` and `right` merged
+    /// into one variable have, where they agree.
+    ///
+    /// A type agrees with itself. Integers of one width agree whatever sign
+    /// their types spell: a value's IR type states its width, and its sign is
+    /// whatever the instruction that made it happened to name - a constant
+    /// `0` and an `add` merged at a loop head are one 32-bit integer, typed as
+    /// the target's unsigned integer of that width, the spelling that claims
+    /// no sign. Any other two types disagree.
+    ///
+    /// # Arguments
+    ///
+    /// * `left` - One value's type.
+    /// * `right` - The other's.
+    #[must_use]
+    pub fn agreed_type(left: &T::Type, right: &T::Type) -> Option<T::Type> {
+        if left == right {
+            return Some(left.clone());
+        }
         if !(T::is_integer(left) && T::is_integer(right)) {
             return None;
         }
@@ -1886,9 +1874,25 @@ impl<T: Target> SsaFunction<T> {
         let Some(replaced) = self.variable(old_var).map(|var| var.facts().clone()) else {
             return;
         };
-        if let Some(survivor) = self.variable_mut(new_var) {
-            survivor.facts_mut().absorb(&replaced, cause);
+        // A phi survivor is first what its operands agree on, as every repair
+        // leaves it: one an edit session just placed has joined nothing yet,
+        // and absorbing first it would take the replaced value's storage for
+        // its own - a phi of two reads of one slot named after the register
+        // the phi it replaces was in - and keep it through the next join.
+        if size_of::<T::VariableFacts>() != 0
+            && let Some(site) = self.variable(new_var).map(SsaVariable::def_site)
+            && site.is_phi()
+            && let Some(phi) = self
+                .block(site.block())
+                .and_then(|block| block.phi_position(new_var))
+        {
+            self.rejoin_phi_facts(site.block(), phi);
         }
+        self.update_variable_facts(new_var, |facts| {
+            let before = facts.clone();
+            facts.absorb(&replaced, cause);
+            *facts != before
+        });
     }
 
     /// Issues a fresh instruction identity from this function's allocator.
@@ -2063,38 +2067,52 @@ impl<T: Target> SsaFunction<T> {
         self.variable_remap = VariableRemap::identity(self.variables.len());
     }
 
-    /// The searches passes ran over this function to a refutation
-    /// ([`Refutations`]).
+    /// Whether `var` is a read placeholder construction answered away
+    /// ([`Self::construct_at_boundaries`]): a value of its own no longer,
+    /// which no caller supplies, and which compaction removes once nothing
+    /// reads it.
     #[must_use]
-    pub const fn refutations(&self) -> &Refutations {
-        &self.refutations
+    pub fn is_retired(&self, var: SsaVarId) -> bool {
+        self.retired.contains(&var)
     }
 
-    /// The searches passes ran over this function to a refutation, to record
-    /// another in.
-    pub const fn refutations_mut(&mut self) -> &mut Refutations {
-        &mut self.refutations
+    /// Retires `vars`, read placeholders construction answered with the
+    /// values that reach them ([`Self::is_retired`]).
+    fn retire(&mut self, vars: impl IntoIterator<Item = SsaVarId>) {
+        self.retired.extend(vars);
     }
 
-    /// The relations the function's points-to constraints were last solved
-    /// to ([`SolvedPointsTo`]).
+    /// The refutation a search a pass ran over this function recorded for
+    /// `question`, if any ([`Refutations`]): the asking pass checks it still
+    /// reads its blocks as they now are.
     #[must_use]
-    pub const fn solved_points_to(&self) -> &SolvedPointsTo {
-        &self.points_to
+    pub fn refutation(&self, question: u128) -> Option<Refutation> {
+        self.analyses
+            .read::<Refutations, _>(self.state(), (), |kept| kept.get(question).cloned())
     }
 
-    /// The addresses the function's values were normalized to
-    /// ([`AddressForms`]).
-    #[must_use]
-    pub const fn address_forms(&self) -> &AddressForms {
-        &self.address_forms
+    /// Records `refutation` as the answer to `question`, replacing any
+    /// recorded before, with the function and its copies ([`Refutations`]).
+    pub fn record_refutation(&self, question: u128, refutation: Refutation) {
+        self.analyses
+            .read::<Refutations, _>(self.state(), (), |kept| {
+                kept.record(question, refutation);
+            });
     }
 
-    /// The bits known of the function's values from its own definitions
-    /// ([`KeptBits`]).
+    /// The analyses the function keeps between questions
+    /// ([`AnalysisStore`]).
     #[must_use]
-    pub const fn kept_bits(&self) -> &KeptBits {
-        &self.kept_bits
+    pub const fn analyses(&self) -> &AnalysisStore {
+        &self.analyses
+    }
+
+    /// Lets go of every analysis the function keeps: a host handing the
+    /// function on, its passes done, holds no answer nothing will ask again.
+    /// The function's copies keep theirs; asked again, an analysis is found
+    /// again.
+    pub fn release_analyses(&mut self) {
+        self.analyses = AnalysisStore::default();
     }
 
     /// Folds one renumbering into the variable record.
@@ -2114,8 +2132,27 @@ impl<T: Target> SsaFunction<T> {
     ///
     /// Called after operations that modify the variables list (compact, reindex).
     fn rebuild_origin_versions(&mut self) {
-        // Emptied and refilled in place, so the lists keep their allocations: a
-        // repair that removed nothing rebuilds the same registry it started with.
+        // A repair that removed nothing finds the registry it would build, and
+        // leaves it and its stamp alone.
+        let mut seen: BTreeMap<VariableOrigin, usize> = BTreeMap::new();
+        let current = self.variables.iter().all(|var| {
+            let at = seen.entry(var.origin()).or_default();
+            let listed = self
+                .origin_versions
+                .get(&var.origin())
+                .and_then(|versions| versions.get(*at))
+                == Some(&var.id());
+            *at = at.saturating_add(1);
+            listed
+        }) && self.origin_versions.len() == seen.len()
+            && self
+                .origin_versions
+                .iter()
+                .all(|(origin, versions)| seen.get(origin) == Some(&versions.len()));
+        if current {
+            return;
+        }
+        // Emptied and refilled in place, so the lists keep their allocations.
         for versions in self.origin_versions.values_mut() {
             versions.clear();
         }
@@ -2127,6 +2164,27 @@ impl<T: Target> SsaFunction<T> {
         }
         self.origin_versions
             .retain(|_, versions| !versions.is_empty());
+    }
+
+    /// Numbers the function's values in the order `key` puts their variables
+    /// in, those it ranks alike keeping the order they hold: the same
+    /// program, each value under another id.
+    ///
+    /// The move is recorded as a compaction's is
+    /// ([`Self::variable_remap`]), so a host's tables keyed by value id follow
+    /// it as they follow one. An analysis whose answer is a function of the
+    /// program gives the same answer for the renumbered function, its ids
+    /// moved: a host tests that its results do not hang on how the lift
+    /// happened to number the values by asking again after this.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Where each variable goes, smallest first.
+    pub fn renumber_values<K: Ord>(&mut self, key: impl FnMut(&SsaVariable<T>) -> K) {
+        self.variables.sort_by_key(key);
+        let renumbering = self.reassign_dense_ids();
+        self.remap_var_ids_in_blocks(&renumbering);
+        self.rebuild_origin_versions();
     }
 
     /// Reassigns dense variable IDs after variable removal.
@@ -2147,24 +2205,43 @@ impl<T: Target> SsaFunction<T> {
         let bound = self.var_id_bound();
         let mut new_ids: VarMap<SsaVarId> = VarMap::new(bound);
         let mut moved = 0usize;
-        let old_groups = mem::take(&mut self.rename_groups);
+        let old_groups = self.rename_groups.part();
         let count = self.variables.len();
-        *self.var_allocator = FunctionVarAllocator::starting_from(count);
         let mut new_groups = RenameGroups::ungrouped(count);
-        for (index, var) in self.variables.iter_mut().enumerate() {
+        self.variables.modify_each(|index, var| {
             let old_id = var.id();
             let new_id = SsaVarId::from_index(index);
             // Carry over the rename group from the old position
             new_groups.set(new_id, old_groups.get(old_id), count);
             new_ids.insert(old_id, new_id);
-            if old_id != new_id {
-                moved = moved.saturating_add(1);
-                var.set_id(new_id);
+            if old_id == new_id {
+                return false;
             }
-        }
-        *self.rename_groups = new_groups;
+            moved = moved.saturating_add(1);
+            var.set_id(new_id)
+        });
+        // Written only where they differ, so renumbering a table that is
+        // already dense is no write.
+        self.rename_groups.modify(|groups| {
+            let changed = *groups != new_groups;
+            *groups = new_groups;
+            changed
+        });
+        self.var_allocator.modify(|allocator| {
+            let fresh = FunctionVarAllocator::starting_from(count);
+            let changed = *allocator != fresh;
+            *allocator = fresh;
+            changed
+        });
         let renumbering = IdRenumbering { new_ids, moved };
-        self.machine.renumbered(|old| renumbering.survivor(old));
+        self.machine
+            .modify(|machine| machine.renumbered(|old| renumbering.survivor(old)));
+        // A retired placeholder keeps its retirement under its new id; one
+        // removed leaves the set ([`Self::is_retired`]).
+        self.retired = mem::take(&mut self.retired)
+            .into_iter()
+            .filter_map(|old| renumbering.survivor(old))
+            .collect();
         self.record_renumbering(bound, |current| renumbering.survivor(current));
         renumbering
     }
@@ -2656,12 +2733,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::{
+        Error,
         analysis::verifier::VerifierError,
         facts::Derivation,
         ir::{
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
-            function::{SsaConstructOptions, SsaFunction, transforms::Cleanup},
+            function::{
+                Part, PartSet, SsaConstructOptions, SsaEditOptions, SsaFunction,
+                transforms::Cleanup,
+            },
             instruction::SsaInstruction,
             ops::{SsaOp, convert::ConversionIntent},
             phi::PhiNode,
@@ -2669,8 +2750,78 @@ mod tests {
             variable::{DefSite, SsaVarId, VariableOrigin},
             varstore::VarMap,
         },
-        testing::{self, MockTarget, MockType},
+        testing::{self, MockOrigin, MockTarget, MockType},
     };
+
+    /// **A write that changes nothing is no change of the function.** Writing
+    /// a variable's type or facts to what they are, releasing capacity,
+    /// joining phi facts that are joined, re-deriving address-taken flags and
+    /// renumbering a dense table all keep the state, so every answer kept for
+    /// it holds.
+    #[test]
+    fn a_write_that_changes_nothing_keeps_the_state() {
+        let mut ssa = testing::factful_diamond_phi_fixture();
+        let phi = ssa
+            .block(3)
+            .and_then(|block| block.phi_nodes().first())
+            .map(|phi| phi.result())
+            .expect("the fixture merges at B3");
+        ssa.refresh_phi_facts();
+        ssa.refresh_address_taken();
+        let state = ssa.state();
+        let ty = ssa.variable(phi).map(|var| *var.var_type()).expect("phi");
+        assert!(!ssa.update_variable(phi, |var| var.set_type(ty)));
+        let facts = ssa.variable(phi).map(|var| *var.facts()).expect("phi");
+        assert!(!ssa.update_variable_facts(phi, |held| std::mem::replace(held, facts) != *held));
+        ssa.shrink_to_fit();
+        assert_eq!(ssa.state(), state, "capacity is no content");
+        assert_eq!(ssa.refresh_phi_facts(), 0, "joined already");
+        assert_eq!(ssa.state(), state, "a rejoin that changes nothing");
+        ssa.refresh_address_taken();
+        assert_eq!(ssa.state(), state, "flags that stand");
+        assert_eq!(ssa.reindex_variables(), 0);
+        assert_eq!(ssa.state(), state, "a dense table renumbered");
+    }
+
+    /// **What the host knows about a value is a part of its own.** A write of
+    /// a value's facts renews that part alone, so an analysis of the
+    /// computation ([`PartSet::COMPUTATION`]) holds through it; a write to
+    /// the variable itself renews both.
+    #[test]
+    fn a_facts_write_renews_only_the_facts_part() {
+        let mut ssa = testing::factful_diamond_phi_fixture();
+        let value = SsaVarId::from_index(0);
+        let before = ssa.state();
+        assert!(ssa.update_variable_facts(value, |facts| {
+            std::mem::replace(facts, MockOrigin(Some(7))) != *facts
+        }));
+        let facts = ssa.state();
+        assert_ne!(facts, before);
+        assert_eq!(
+            facts.read(PartSet::COMPUTATION),
+            before.read(PartSet::COMPUTATION),
+            "the computation stands"
+        );
+        assert_ne!(
+            facts.read(PartSet::of(&[Part::VariableFacts])),
+            before.read(PartSet::of(&[Part::VariableFacts]))
+        );
+        assert!(ssa.update_variable(value, |var| var.set_type(MockType::I64)));
+        let typed = ssa.state();
+        assert_ne!(
+            typed.read(PartSet::COMPUTATION),
+            facts.read(PartSet::COMPUTATION)
+        );
+        assert_ne!(
+            typed.read(PartSet::of(&[Part::VariableFacts])),
+            facts.read(PartSet::of(&[Part::VariableFacts])),
+            "a write to the variable may write its facts"
+        );
+        assert!(
+            !ssa.update_variable(SsaVarId::from_index(10_000), |_| true),
+            "no variable"
+        );
+    }
 
     /// The diamond fixture's phi left untyped, with its right arm typed `right`.
     fn untyped_diamond(right: MockType) -> (SsaFunction<MockTarget>, SsaVarId) {
@@ -2843,6 +2994,55 @@ mod tests {
         ssa.variable(current).map(|variable| variable.origin())
     }
 
+    /// **Renumbering moves every id and keeps the program.** Three constants,
+    /// numbered last to first: each value holds the other end's id, the
+    /// record says where each went, each definition and the return name the
+    /// value they named, and nothing else moves. The control is the identity
+    /// order, which moves nothing.
+    #[test]
+    fn renumbering_moves_the_ids_and_keeps_the_program() {
+        let mut ssa = constants(3);
+        ssa.reset_variable_remap();
+        ssa.renumber_values(|variable| variable.id());
+        assert!(
+            ssa.variable_remap().is_identity(),
+            "the order they hold moves nothing"
+        );
+
+        ssa.renumber_values(|variable| std::cmp::Reverse(variable.id()));
+        for original in 0..3u16 {
+            let moved = ssa
+                .variable_remap()
+                .get(SsaVarId::from_index(usize::from(original)));
+            assert_eq!(moved, Some(SsaVarId::from_index(usize::from(2 - original))));
+            assert_eq!(
+                origin_of(&ssa, SsaVarId::from_index(usize::from(original))),
+                Some(VariableOrigin::Local(original))
+            );
+        }
+        let block = ssa.block(0).expect("the entry block");
+        for (index, instr) in block.instructions().iter().enumerate() {
+            let named = match instr.op() {
+                SsaOp::Const { dest, .. } => *dest,
+                SsaOp::Return {
+                    value: Some(value), ..
+                } => *value,
+                other => panic!("unexpected {other:?}"),
+            };
+            let expected = VariableOrigin::Local(u16::try_from(index.min(2)).unwrap_or(2));
+            assert_eq!(
+                ssa.variable(named).map(|variable| variable.origin()),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            ssa.variable(SsaVarId::from_index(0))
+                .map(|variable| variable.def_site()),
+            Some(DefSite::instruction(0, 2)),
+            "a value keeps where it is defined"
+        );
+    }
+
     /// Compacting away a dead variable reports where every survivor moved.
     ///
     /// Without the record a caller's `SsaVarId`-keyed table silently re-points:
@@ -2868,6 +3068,68 @@ mod tests {
             Some(SsaVarId::from_index(0))
         );
         assert_eq!(origin_of(&ssa, live), Some(VariableOrigin::Local(1)));
+    }
+
+    /// **An edit session says where it moved the ids its caller held.** The
+    /// repair a session ends with compacts: here it removes the value whose
+    /// definition the session deleted and moves the two after it down. The
+    /// report maps each id as the session found it, and the function's own
+    /// record composes that renumbering onto the one before the session. The
+    /// control: a session that fails moves nothing, in either record.
+    #[test]
+    fn an_edit_session_reports_its_renumbering() {
+        let mut ssa = constants(4);
+        ssa.reset_variable_remap();
+        kill(&mut ssa, SsaVarId::from_index(0));
+        ssa.compact_variables();
+        let held: Vec<SsaVarId> = (0..3).map(SsaVarId::from_index).collect();
+
+        let failed = ssa.edit(SsaEditOptions::new(), |editor| {
+            editor.nop_instruction(0, 1)?;
+            Err(Error::new("refused"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(
+            ssa.variable_remap().get(SsaVarId::from_index(2)),
+            Some(SsaVarId::from_index(1)),
+            "a failed session leaves the record as it was"
+        );
+
+        let report = ssa
+            .edit(SsaEditOptions::new(), |editor| {
+                editor.nop_instruction(0, 1)?;
+                Ok(())
+            })
+            .expect("the session applies");
+
+        let moved: Vec<Option<SsaVarId>> =
+            held.iter().map(|&id| report.variables.get(id)).collect();
+        assert_eq!(
+            moved,
+            vec![
+                None,
+                Some(SsaVarId::from_index(0)),
+                Some(SsaVarId::from_index(1))
+            ],
+            "the session's own renumbering, from the ids held when it began"
+        );
+        let from_reset: Vec<Option<SsaVarId>> = (0..4)
+            .map(|index| ssa.variable_remap().get(SsaVarId::from_index(index)))
+            .collect();
+        assert_eq!(
+            from_reset,
+            vec![
+                None,
+                None,
+                Some(SsaVarId::from_index(0)),
+                Some(SsaVarId::from_index(1))
+            ],
+            "the function's record composes the session onto what came before"
+        );
+        assert_eq!(
+            origin_of(&ssa, SsaVarId::from_index(3)),
+            Some(VariableOrigin::Local(3))
+        );
     }
 
     /// A record no renumbering has moved answers every id as itself, one of a
@@ -3424,6 +3686,7 @@ mod tests {
             handler_range: BlockRange::new(PROTECTED.1, PROTECTED.1 + 1),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
 
         assert!(

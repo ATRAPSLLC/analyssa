@@ -13,12 +13,15 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{
-    ops::{
-        effects::{SsaEffectKind, SsaEffects},
-        native::FlagsMask,
+use crate::{
+    heap::HeapBytes,
+    ir::{
+        ops::{
+            effects::{SsaEffectKind, SsaEffects},
+            native::FlagsMask,
+        },
+        variable::SsaVarId,
     },
-    variable::SsaVarId,
 };
 
 mod crypto;
@@ -37,7 +40,7 @@ pub use self::{
     system::{
         BarrierOp, BreakpointOp, CacheMaintenanceOp, FpuControlKind, HardwareEngineOp, HintOp,
         HypervisorOp, InterruptReturnOp, SysRegOp, SystemOpKind, SystemTransactionKind,
-        TlbMaintenanceOp, TrapOp,
+        ThreadContextOp, TlbMaintenanceOp, TrapOp,
     },
 };
 
@@ -385,6 +388,20 @@ pub struct NativeInstructionMetadata {
     pub address: Option<u64>,
     /// Original encoded bytes when available.
     pub raw_bytes: Vec<u8>,
+}
+
+impl HeapBytes for NativeInstructionMetadata {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            architecture,
+            address,
+            raw_bytes,
+        } = self;
+        architecture
+            .heap_bytes()
+            .saturating_add(address.heap_bytes())
+            .saturating_add(raw_bytes.heap_bytes())
+    }
 }
 
 impl NativeInstructionMetadata {

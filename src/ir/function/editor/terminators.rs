@@ -106,8 +106,8 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             return Err(Error::new(format!("block B{block_idx} has no terminator")));
         };
 
-        let before: Vec<usize> = block.successors();
-        let after: Vec<usize> = new_op.successors();
+        let before = block.successors();
+        let after = new_op.successors();
 
         // The whole justification for staying at `InstructionsOnly` is that this
         // edit only *removes* edges: removing paths can only increase dominance,

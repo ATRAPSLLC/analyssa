@@ -1,12 +1,13 @@
 //! One operand policy for the boxed-payload [`SsaOp`](crate::ir::ops::def::SsaOp) variants.
 //!
-//! Forty-five `SsaOp` variants carry a boxed payload whose whole operand
-//! storage is an `outputs` list and an `inputs` list. The policy over those two
-//! lists is fixed: `outputs` are the operation's definitions, `inputs` are its
-//! uses, definitions are visited first, `outputs[0]` is the primary
-//! destination, and the stack effect is `(inputs.len(), outputs.len())`.
+//! Ten `SsaOp` variants carry a boxed payload whose whole operand storage is
+//! an `outputs` list and an `inputs` list. The policy over those two lists is
+//! fixed: `outputs` are the operation's definitions, `inputs` are its uses,
+//! definitions are visited first, and `outputs[0]` is the primary
+//! destination; the stack effect, which counts the walk, is then
+//! `(inputs.len(), outputs.len())`.
 //!
-//! That policy lives here, in the three bodies of the blanket
+//! That policy lives here, in the two bodies of the blanket
 //! `impl<P: KindedPayload> KindedOperands for P`, and nowhere else. A blanket
 //! impl cannot be specialised, so no payload type can give an input a `Def`
 //! role or reverse the ordering, and [`KindedPayload`] is sealed, so no type
@@ -59,9 +60,9 @@ pub trait KindedPayload: sealed::Sealed {
 /// The operand policy every [`KindedPayload`] obeys.
 ///
 /// Deliberately a blanket impl over `KindedPayload` rather than a per-type one:
-/// the role assignment, the definitions-before-uses ordering and the stack
-/// effect then exist in exactly three function bodies for the whole crate, and
-/// a payload type cannot opt out of any of them.
+/// the role assignment and the definitions-before-uses ordering then exist in
+/// exactly two function bodies for the whole crate, and a payload type cannot
+/// opt out of either.
 pub trait KindedOperands: KindedPayload {
     /// Visits every operand with its role: outputs as [`OperandRole::Def`],
     /// then inputs as [`OperandRole::Use`].
@@ -78,10 +79,6 @@ pub trait KindedOperands: KindedPayload {
     fn visit_mut<F>(&mut self, f: &mut F)
     where
         F: FnMut(OperandRole, &mut SsaVarId);
-
-    /// Returns the operation's stack effect as `(pops, pushes)` -- one pop per
-    /// input consumed, one push per output defined.
-    fn operand_counts(&self) -> (u32, u32);
 }
 
 impl<P: KindedPayload> KindedOperands for P {
@@ -109,14 +106,6 @@ impl<P: KindedPayload> KindedOperands for P {
             f(OperandRole::Use, input);
         }
     }
-
-    fn operand_counts(&self) -> (u32, u32) {
-        // An operand list long enough to truncate would need four billion
-        // entries in one instruction.
-        #[allow(clippy::cast_possible_truncation)]
-        let counts = (self.inputs().len() as u32, self.outputs().len() as u32);
-        counts
-    }
 }
 
 /// Registers payload structs with [`KindedPayload`], and with it the operand
@@ -126,7 +115,7 @@ impl<P: KindedPayload> KindedOperands for P {
 /// expands to a destructuring with no `..`, so a field added to a registered
 /// payload fails to compile here (E0027) until someone decides whether it is an
 /// operand. Registration is what makes a payload usable in the one-line match
-/// arms of `visit_operands`, `visit_operands_mut` and `stack_effect`; a payload
+/// arms of the operand walk; a payload
 /// nobody registers is E0599 at those arms rather than a silent gap.
 ///
 /// Three entry forms:

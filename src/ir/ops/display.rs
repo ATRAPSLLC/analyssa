@@ -650,9 +650,16 @@ where
                 }
                 Ok(())
             }
-            Self::CallClobber { outputs, machine } => {
+            Self::CallClobber {
+                outputs,
+                machine,
+                callee_defined,
+            } => {
                 write_defs(f, outputs)?;
                 write!(f, "call.clobber")?;
+                if *callee_defined {
+                    write!(f, ".callee")?;
+                }
                 if let Some(machine) = machine.as_deref().filter(|values| !values.is_empty()) {
                     write!(f, " [machine ")?;
                     for (index, output) in machine.iter().enumerate() {
@@ -1133,15 +1140,20 @@ where
             }
             Self::Switch {
                 value,
-                targets,
+                cases,
                 default,
             } => {
                 write!(f, "switch {value}, [")?;
-                for (i, t) in targets.iter().enumerate() {
+                let indexed = cases.as_indexed().is_some();
+                for (i, (key, target)) in cases.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "B{t}")?;
+                    if indexed {
+                        write!(f, "B{target}")?;
+                    } else {
+                        write!(f, "{key}: B{target}")?;
+                    }
                 }
                 write!(f, "], B{default}")
             }
@@ -1206,6 +1218,9 @@ where
                 }
                 if let Some(target) = target {
                     write!(f, " [through {target}]")?;
+                }
+                if let Some(stack) = transfer.as_ref().and_then(|transfer| transfer.stack) {
+                    write!(f, " [at {stack}]")?;
                 }
                 if !handover.is_empty() {
                     f.write_str(" [handover ")?;
@@ -1318,6 +1333,10 @@ where
                 elem_type,
                 length,
             } => write!(f, "{dest} = newarr {elem_type}[{length}]"),
+            Self::AllocObj { dest, class } => write!(f, "{dest} = allocobj {class}"),
+            Self::ArrayFill { array, elements } => write!(f, "arrayfill {array}, {elements}"),
+            Self::MonitorEnter { object } => write!(f, "monitorenter {object}"),
+            Self::MonitorExit { object } => write!(f, "monitorexit {object}"),
             Self::CastClass {
                 dest,
                 object,
@@ -1938,16 +1957,6 @@ where
             } => write!(f, "{dest} = fpclassify.{} {operand}", layout.name()),
             Self::Nop => write!(f, "nop"),
             Self::Break(op) => write!(f, "{}", op.mnemonic()),
-            Self::Phi { dest, operands } => {
-                write!(f, "{dest} = phi(")?;
-                for (i, (block, var)) in operands.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "B{block}: {var}")?;
-                }
-                write!(f, ")")
-            }
         }
     }
 }
@@ -2046,10 +2055,10 @@ where
                             bytes,
                         } => format!("frame[{offset}; {bytes}]"),
                         CallLocation::Frame {
-                            origin: FrameOrigin::Alignment,
+                            origin: FrameOrigin::Call,
                             offset,
                             bytes,
-                        } => format!("aligned[{offset}; {bytes}]"),
+                        } => format!("call-frame[{offset}; {bytes}]"),
                     };
                     let mode = match access.access {
                         AccessMode::Read => "reads",

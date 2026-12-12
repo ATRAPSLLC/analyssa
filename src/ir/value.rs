@@ -224,7 +224,7 @@ pub enum ConstValue<T: Target> {
     /// to a number a consumer would have to re-resolve. Equal-symbol subtraction
     /// and XOR establish zero without exposing an address. Displacements and
     /// numeric address projection require the address model and
-    /// [`Target::symbol_address`].
+    /// [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address).
     Symbol(T::SymbolRef),
 
     /// Decrypted array data from deobfuscation.
@@ -635,6 +635,15 @@ impl<T: Target> ConstValue<T> {
     pub fn as_decrypted_string(&self) -> Option<&str> {
         match self {
             Self::DecryptedString(s) => Some(&**s),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw byte slice if this is a byte-element [`Self::DecryptedArray`].
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::DecryptedArray(array) if array.element_size == 1 => Some(array.data.as_slice()),
             _ => None,
         }
     }

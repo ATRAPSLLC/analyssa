@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use crate::{
     BitSet,
-    analysis::cfg::SsaCfg,
     error::{Error, Result},
     ir::{
         block::SsaBlock,
@@ -137,11 +136,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
                 .iter()
                 .position(SsaInstruction::is_terminator)
                 .unwrap_or(entry.instructions().len());
-            for (offset, instr) in rescued.into_iter().enumerate() {
-                entry
-                    .instructions_mut()
-                    .insert(at.saturating_add(offset), instr);
-            }
+            entry.instructions_mut().splice(at..at, rescued);
         }
         for &block_idx in &cleared {
             if let Some(block) = self.ssa.block_mut(block_idx) {
@@ -179,36 +174,85 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         if block_idx == 0 {
             return Err(Error::new("the entry block is always reached"));
         }
-        let cfg = SsaCfg::from_ssa(&self.ssa);
-        if cfg.predecessor_blocks(block_idx).next().is_some() {
+        // Check directly whether any block or exception handler targets `block_idx`
+        // without materializing a full `SsaCfg` on every call.
+        let mut has_pred = self.ssa.exception_handlers().iter().any(|handler| {
+            let enters = handler
+                .handler_range
+                .is_some_and(|range| range.start() == block_idx)
+                || handler
+                    .filter_range
+                    .is_some_and(|range| range.start() == block_idx);
+            enters
+                && handler.protected_range.is_none_or(|protected| {
+                    protected
+                        .iter()
+                        .any(|b| self.ssa.block(b).is_some_and(|blk| !blk.is_empty()))
+                })
+        });
+        if !has_pred {
+            for block in self.ssa.blocks() {
+                block.for_each_successor(|target| {
+                    if target == block_idx {
+                        has_pred = true;
+                    }
+                });
+                if has_pred {
+                    break;
+                }
+            }
+        }
+        if has_pred {
             return Err(Error::new(format!("B{block_idx} still has a predecessor")));
         }
-        drop(cfg);
-        let Some(block) = self.ssa.block_mut(block_idx) else {
+        let Some(block) = self.ssa.block(block_idx) else {
             return Err(Error::new(format!("missing block B{block_idx}")));
         };
         if block.is_empty() {
             return Ok(false);
         }
-        block.clear();
+        // Validate phi constraints and identify only the blocks whose phis
+        // actually reference `block_idx` before mutating anything (preserving
+        // COW sharing on untouched blocks and avoiding partial mutations on error).
         let block_count = self.ssa.block_count();
+        let mut dirty_phi_blocks: Vec<usize> = Vec::new();
         for other in 0..block_count {
-            let Some(block) = self.ssa.block_mut(other) else {
+            let Some(other_block) = self.ssa.block(other) else {
                 continue;
             };
-            for phi in block.phi_nodes_mut() {
-                if phi
-                    .operands()
-                    .iter()
-                    .all(|operand| operand.predecessor() == block_idx)
-                    && !phi.operands().is_empty()
+            let mut touches = false;
+            for phi in other_block.phi_nodes() {
+                if !phi.operands().is_empty()
+                    && phi
+                        .operands()
+                        .iter()
+                        .all(|operand| operand.predecessor() == block_idx)
                 {
                     return Err(Error::new(format!(
                         "B{other} is reached only through B{block_idx}"
                     )));
                 }
-                phi.operands_mut()
-                    .retain(|operand| operand.predecessor() != block_idx);
+                if phi
+                    .operands()
+                    .iter()
+                    .any(|operand| operand.predecessor() == block_idx)
+                {
+                    touches = true;
+                }
+            }
+            if touches {
+                dirty_phi_blocks.push(other);
+            }
+        }
+        if let Some(block) = self.ssa.block_mut(block_idx) {
+            block.clear();
+        }
+        for other in dirty_phi_blocks {
+            if let Some(block) = self.ssa.block_mut(other) {
+                for phi in block.phi_nodes_mut() {
+                    phi.operands_mut()
+                        .retain(|operand| operand.predecessor() != block_idx);
+                }
             }
         }
         self.mark_changed(SsaEditScope::InstructionsOnly);

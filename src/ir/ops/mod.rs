@@ -32,7 +32,7 @@
 //! | Vector | Grouped unary/binary/ternary/compare, load/store, shuffle, reduce, mask ops |
 //! | Native | flag reads/writes, system and compute ops |
 //! | Calls | `Call` (direct, virtual, constrained, indirect: `Callee`) |
-//! | Synthetic | `Phi`, `Copy`, `Pop`, `Nop` |
+//! | Synthetic | `Copy`, `Pop`, `Nop` |
 //!
 //! # Field Naming Conventions
 //!
@@ -49,8 +49,8 @@
 //!
 //! # Module Layout
 //!
-//! [`SsaOp`] has 208 variants, so its surface is split by concern rather than
-//! kept in one file. Every submodule is public and every *type* is re-exported
+//! [`SsaOp`] spans scalar, vector, memory, atomic, managed, and system
+//! operations, so its surface is split by concern rather than kept in one file. Every submodule is public and every *type* is re-exported
 //! here, so the paths callers use for the data model are unchanged; the
 //! inherent `impl SsaOp` blocks live in [`classify`], [`control`] and
 //! [`display`], which a glob cannot re-export and which callers reach through
@@ -65,6 +65,7 @@
 //! | [`table`] | The [`OpKindTable`] contract shared by every kind enum |
 //! | [`effects`] | Effect classification: `effects`, `may_throw`, `is_pure` |
 //! | [`calls`] | What a call does: [`CallEffects`] |
+//! | [`cases`] | Switch case tables: [`SwitchCases`] |
 //! | [`visit`] | Operand and definition access and substitution |
 //! | [`control`] | Terminator and branch-target queries |
 //! | [`classify`] | Taxonomy, similarity tokens, structural views |
@@ -78,13 +79,13 @@
 //!
 //! # The boxed-payload variants
 //!
-//! Forty-six variants carry a `Box<...Data>` whose whole operand storage is an
+//! Ten variants carry a `Box<...Data>` whose whole operand storage is an
 //! `outputs` list and an `inputs` list. What those lists *mean* - `outputs` are
 //! the operation's definitions, `inputs` are its uses, definitions come first,
-//! `outputs[0]` is the primary destination, and the stack effect is
-//! `(inputs.len(), outputs.len())` - is written once, in the blanket
-//! `KindedOperands` impl in the crate-private `operands` module, and the arms in
-//! [`visit`], [`classify`] and [`display`] delegate to it. Restating the policy
+//! and `outputs[0]` is the primary destination - is written once, in the
+//! blanket `KindedOperands` impl in the crate-private `operands` module, and
+//! the operand walk in [`visit`] delegates to it; [`display`] prints the two
+//! lists in that order. Restating the policy
 //! per variant is what let an arm be present and wrong: exhaustiveness forces an
 //! arm to *exist*, and nothing then checks that it assigns the right roles in
 //! the right order.
@@ -109,6 +110,7 @@
 mod operands;
 pub mod access;
 pub mod calls;
+pub mod cases;
 pub mod classify;
 pub mod control;
 pub mod controlled;
@@ -131,6 +133,8 @@ mod tests;
 pub use self::{
     access::*,
     calls::*,
+    cases::*,
+    control::SsaSuccessors,
     controlled::{LaneExecution, LaneOperand},
     convert::*,
     def::*,

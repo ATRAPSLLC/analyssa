@@ -699,8 +699,11 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     /// The predecessor's jump is removed, successor phis are converted into
     /// `Copy` instructions, successor instructions are appended, self-targets
     /// inside the moved instructions are redirected to the predecessor, and
-    /// the successor block is cleared. Phi operands in other blocks that
-    /// referenced the successor are rewritten to the predecessor.
+    /// the successor block is cleared. Phi operands that referenced the
+    /// successor are rewritten to the predecessor, the predecessor's own
+    /// included: where the successor branched back into the predecessor, a
+    /// loop of the two, the predecessor now branches to itself, and its phis
+    /// take that value from itself.
     ///
     /// # Arguments
     ///
@@ -814,10 +817,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
 
         let block_count = self.ssa.block_count();
-        for block_idx in 0..block_count {
-            if block_idx == predecessor_idx || block_idx == successor_idx {
-                continue;
-            }
+        for block_idx in (0..block_count).filter(|block_idx| *block_idx != successor_idx) {
             self.retarget_phi_operands(block_idx, successor_idx, predecessor_idx)?;
         }
 

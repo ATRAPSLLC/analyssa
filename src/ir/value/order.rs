@@ -10,7 +10,7 @@ use crate::{
 
 impl<T: Target> ConstValue<T> {
     /// Whether `self cmp other` holds of two symbols, compared as the
-    /// addresses [`Target::symbol_address`] gives them; `None` unless both
+    /// addresses [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address) gives them; `None` unless both
     /// are symbols with addresses.
     ///
     /// Two addresses of one image move together wherever it lands: equal

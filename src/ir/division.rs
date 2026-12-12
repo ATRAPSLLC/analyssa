@@ -90,6 +90,16 @@ impl DivisionRules {
         remainder_overflow: DivisionFailure::Zero,
     };
 
+    /// Java's and Dalvik's: division by zero raises `ArithmeticException` for
+    /// both quotient and remainder, and the minimum integer divided by minus
+    /// one gives itself with a zero remainder (JLS 15.17.2, 15.17.3).
+    pub const JAVA: Self = Self {
+        quotient_zero: DivisionFailure::Trap,
+        remainder_zero: DivisionFailure::Trap,
+        quotient_overflow: DivisionFailure::Dividend,
+        remainder_overflow: DivisionFailure::Zero,
+    };
+
     /// Unstated exceptional outcomes, including unpredictable instruction results.
     pub const UNSTATED: Self = Self {
         quotient_zero: DivisionFailure::Unknown,

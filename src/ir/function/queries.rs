@@ -36,10 +36,11 @@ use crate::{
     BitSet,
     ir::{
         block::SsaBlock,
-        function::{FunctionState, Kept, SsaFunction},
+        function::{PartSet, SsaFunction},
         instruction::SsaInstruction,
-        ops::{CallTermination, Callee, SsaOp},
+        ops::{CallTermination, Callee, SsaEffectKind, SsaOp},
         phi::{PhiNode, PhiOperand},
+        store::Analysis,
         value::ConstValue,
         variable::{DefSite, SsaVarId, SsaVariable, VariableOrigin},
         varstore::VarSet,
@@ -47,66 +48,37 @@ use crate::{
     target::Target,
 };
 
-/// The value each value's chain of one kind of definition leads back to,
-/// kept with the function as of the state it was read in ([`Kept`]): a
-/// question asked of every value reads each chain once while the function
-/// stands, however long the chain and however many questions reach it.
-#[derive(Default, Clone)]
-pub struct ChainRoots {
-    /// The root of each value read.
-    kept: Kept<FunctionState, FxHashMap<SsaVarId, SsaVarId>>,
+/// The value each value's chain of conversions that keep its bits leads
+/// back to ([`SsaFunction::symbol_of`]), as the function keeps them
+/// ([`AnalysisStore`](crate::ir::store::AnalysisStore)).
+struct SymbolRoots;
+
+impl Analysis for SymbolRoots {
+    type Kept = FxHashMap<SsaVarId, SsaVarId>;
+    type Key = ();
+    const READS: PartSet = PartSet::COMPUTATION;
 }
 
-impl ChainRoots {
-    /// The value `var`'s chain leads back to in `ssa`: each definition
-    /// `link` reads through names the next value, and the first it does not
-    /// is the root. Every value on the way is kept with its root, so a
-    /// chain is read once. A chain that comes back to itself, which no
-    /// well-formed function holds, is rooted where it does.
-    fn root<T: Target>(
-        &self,
-        ssa: &SsaFunction<T>,
-        var: SsaVarId,
-        link: impl Fn(SsaVarId, &SsaOp<T>) -> Option<SsaVarId>,
-    ) -> SsaVarId {
-        self.kept.read(ssa.state(), |roots| {
-            let mut path: Vec<SsaVarId> = Vec::new();
-            let mut on_path: FxHashSet<SsaVarId> = FxHashSet::default();
-            let mut value = var;
-            let root = loop {
-                if let Some(known) = roots.get(&value) {
-                    break *known;
-                }
-                if !on_path.insert(value) {
-                    break value;
-                }
-                path.push(value);
-                match ssa.get_definition(value).and_then(|op| link(value, op)) {
-                    Some(next) => value = next,
-                    None => break value,
-                }
-            };
-            for read in path {
-                roots.insert(read, root);
-            }
-            root
-        })
-    }
+/// The value each value's chain of copies and same-width integer
+/// conversions leads back to ([`SsaFunction::peeled`]), as the function
+/// keeps them.
+struct PeeledRoots;
+
+impl Analysis for PeeledRoots {
+    type Kept = FxHashMap<SsaVarId, SsaVarId>;
+    type Key = ();
+    const READS: PartSet = PartSet::COMPUTATION;
 }
 
-/// The chains of a function's values its questions read through
-/// ([`ChainRoots`]): the conversions that keep a value's bits
-/// ([`SsaFunction::symbol_of`]), the copies and same-width integer
-/// conversions ([`SsaFunction::peeled`]), and every integer conversion
-/// ([`SsaFunction::unconverted`]).
-#[derive(Default, Clone)]
-pub struct Roots {
-    /// Through the conversions that keep a value's bits.
-    symbols: ChainRoots,
-    /// Through copies and same-width integer conversions.
-    peeled: ChainRoots,
-    /// Through copies and every integer conversion.
-    unconverted: ChainRoots,
+/// The value each value's chain of copies and integer conversions of any
+/// widths leads back to ([`SsaFunction::unconverted`]), as the function
+/// keeps them.
+struct UnconvertedRoots;
+
+impl Analysis for UnconvertedRoots {
+    type Kept = FxHashMap<SsaVarId, SsaVarId>;
+    type Key = ();
+    const READS: PartSet = PartSet::COMPUTATION;
 }
 
 /// One handler phi's values, which a host must place in a single storage slot.
@@ -490,6 +462,55 @@ impl MethodPurity {
 }
 
 impl<T: Target> SsaFunction<T> {
+    /// Whether the function calls one that returns twice (`setjmp`): its
+    /// second return resumes code no edge leads to, from whichever later call
+    /// jumps back, and reads the frame as that call leaves it.
+    #[must_use]
+    pub fn calls_returning_twice(&self) -> bool {
+        self.iter_instructions().any(|(_, _, instruction)| {
+            instruction
+                .op()
+                .as_call()
+                .and_then(|call| call.effects.as_ref())
+                .is_some_and(|effects| effects.returns_twice)
+        })
+    }
+
+    /// The value `var`'s chain leads back to: each definition `link` reads
+    /// through names the next value, and the first it does not is the root.
+    /// Every value on the way is kept with its root in `A`'s table, so a
+    /// chain is read once while the function stands, however long and
+    /// however many questions reach it. A chain that comes back to itself,
+    /// which no well-formed function holds, is rooted where it does.
+    fn chain_root<A: Analysis<Kept = FxHashMap<SsaVarId, SsaVarId>, Key = ()>>(
+        &self,
+        var: SsaVarId,
+        link: impl Fn(SsaVarId, &SsaOp<T>) -> Option<SsaVarId>,
+    ) -> SsaVarId {
+        self.analyses().read::<A, _>(self.state(), (), |roots| {
+            let mut path: Vec<SsaVarId> = Vec::new();
+            let mut on_path: FxHashSet<SsaVarId> = FxHashSet::default();
+            let mut value = var;
+            let root = loop {
+                if let Some(known) = roots.get(&value) {
+                    break *known;
+                }
+                if !on_path.insert(value) {
+                    break value;
+                }
+                path.push(value);
+                match self.get_definition(value).and_then(|op| link(value, op)) {
+                    Some(next) => value = next,
+                    None => break value,
+                }
+            };
+            for read in path {
+                roots.insert(read, root);
+            }
+            root
+        })
+    }
+
     /// Returns the argument and local slots this function reads as storage
     /// ([`StorageSlots`]): those a `LoadLocal`, `LoadArg` or an address of
     /// either reads.
@@ -588,22 +609,20 @@ impl<T: Target> SsaFunction<T> {
     /// ordinary value again.
     pub fn refresh_address_taken(&mut self) -> usize {
         let slots = self.address_taken_slots();
-        let num_args = self.num_args();
         let mut marked = 0usize;
-        for variable in self.variables_mut() {
+        self.variables.modify_each_metadata(|_, variable| {
             let taken = match variable.origin() {
                 VariableOrigin::Argument(index) => slots.argument(index),
                 VariableOrigin::Local(index) => slots.local(index),
                 VariableOrigin::Phi | VariableOrigin::EntryLiveIn => false,
             };
             if taken {
-                variable.set_address_taken();
                 marked = marked.saturating_add(1);
+                variable.set_address_taken()
             } else {
-                variable.clear_address_taken();
+                variable.clear_address_taken()
             }
-        }
-        let _ = num_args;
+        });
         marked
     }
 
@@ -837,8 +856,8 @@ impl<T: Target> SsaFunction<T> {
     pub fn largest_switch_target_count(&self) -> Option<usize> {
         self.all_instructions()
             .filter_map(|instr| {
-                if let SsaOp::Switch { targets, .. } = instr.op() {
-                    Some(targets.len())
+                if let SsaOp::Switch { cases, .. } = instr.op() {
+                    Some(cases.len())
                 } else {
                     None
                 }
@@ -860,6 +879,53 @@ impl<T: Target> SsaFunction<T> {
                 SsaOp::Call(call) => call.tail && matches!(call.callee, Callee::Indirect { .. }),
                 _ => false,
             })
+    }
+
+    /// The values formed from the stack pointer the function is entered
+    /// with ([`Self::entry_stack_pointer`]), by index: it, a phi any of whose
+    /// operands is one, and the result of an operation that computes from its
+    /// operands alone ([`SsaOp::computes_from_operands`]) and reads one:
+    /// `sp - n`, a copy of it, the pointer stepped along a loop. A value read
+    /// from memory or handed back by a call is none, whatever address it
+    /// holds: one equal to the entry stack pointer is an address of the
+    /// caller's bytes, not the pointer the function moves. Empty where the
+    /// function states no entry stack pointer.
+    #[must_use]
+    pub fn stack_pointer_values(&self) -> BitSet {
+        let mut values = BitSet::new(self.variable_count());
+        let Some(entry) = self.entry_stack_pointer() else {
+            return values;
+        };
+        // The values formed from each value.
+        let mut formed: FxHashMap<SsaVarId, Vec<SsaVarId>> = FxHashMap::default();
+        for block in self.blocks() {
+            for phi in block.phi_nodes() {
+                for operand in phi.operands() {
+                    formed
+                        .entry(operand.value())
+                        .or_default()
+                        .push(phi.result());
+                }
+            }
+            for instruction in block.instructions() {
+                let op = instruction.op();
+                if let Some(dest) = op.dest().filter(|_| op.computes_from_operands()) {
+                    for used in op.uses() {
+                        formed.entry(used).or_default().push(dest);
+                    }
+                }
+            }
+        }
+        values.insert(entry.index());
+        let mut pending = vec![entry];
+        while let Some(value) = pending.pop() {
+            for &next in formed.get(&value).into_iter().flatten() {
+                if values.insert(next.index()) {
+                    pending.push(next);
+                }
+            }
+        }
+        values
     }
 
     /// The direct calls at which a path through the function ends there:
@@ -998,7 +1064,7 @@ impl<T: Target> SsaFunction<T> {
     /// A flags variable is a *secondary* definition of the operation that produced
     /// it, so it names an operation rather than a value and its own range says
     /// nothing (the range analysis records every secondary definition as `Top`,
-    /// [`crate::passes::ranges`]). The fact a flag test wants is one variable
+    /// [`crate::analysis::ranges`]). The fact a flag test wants is one variable
     /// over, on the same instruction's primary destination.
     ///
     /// One method for every reader of a flag test - the range fixpoint pruning
@@ -1184,22 +1250,19 @@ impl<T: Target> SsaFunction<T> {
     /// constant it converts is.
     #[must_use]
     pub fn symbol_of(&self, var: SsaVarId) -> Option<&ConstValue<T>> {
-        let root = self
-            .roots
-            .symbols
-            .root(self, var, |value: SsaVarId, op: &SsaOp<T>| match op {
-                SsaOp::PtrToInt { operand, .. }
-                | SsaOp::IntToPtr { operand, .. }
-                | SsaOp::Bitcast { operand, .. }
-                | SsaOp::Copy { src: operand, .. }
-                    if self
-                        .bit_width(value)
-                        .is_some_and(|width| self.bit_width(*operand) == Some(width)) =>
-                {
-                    Some(*operand)
-                }
-                _ => None,
-            });
+        let root = self.chain_root::<SymbolRoots>(var, |value: SsaVarId, op: &SsaOp<T>| match op {
+            SsaOp::PtrToInt { operand, .. }
+            | SsaOp::IntToPtr { operand, .. }
+            | SsaOp::Bitcast { operand, .. }
+            | SsaOp::Copy { src: operand, .. }
+                if self
+                    .bit_width(value)
+                    .is_some_and(|width| self.bit_width(*operand) == Some(width)) =>
+            {
+                Some(*operand)
+            }
+            _ => None,
+        });
         match self.get_definition(root)? {
             SsaOp::Const {
                 value: value @ ConstValue::Symbol(_),
@@ -1219,37 +1282,53 @@ impl<T: Target> SsaFunction<T> {
     /// operation reads. A widening or narrowing conversion does change bits - a
     /// zero extension clears the high ones, a truncation drops them - so it is a
     /// different value and the chain stops there, as it does when either width is
-    /// unknown. Each chain is read once while the function stands ([`Roots`]).
+    /// unknown. Each chain is read once while the function stands.
     #[must_use]
     pub fn peeled(&self, var: SsaVarId) -> SsaVarId {
-        self.roots
-            .peeled
-            .root(self, var, |value: SsaVarId, op: &SsaOp<T>| match op {
-                SsaOp::Copy { src, .. } => Some(*src),
-                SsaOp::IntConv { operand, .. }
-                    if self
-                        .bit_width(value)
-                        .is_some_and(|width| self.bit_width(*operand) == Some(width)) =>
-                {
-                    Some(*operand)
-                }
-                _ => None,
-            })
+        self.chain_root::<PeeledRoots>(var, |value: SsaVarId, op: &SsaOp<T>| match op {
+            SsaOp::Copy { src, .. } => Some(*src),
+            SsaOp::IntConv { operand, .. }
+                if self
+                    .bit_width(value)
+                    .is_some_and(|width| self.bit_width(*operand) == Some(width)) =>
+            {
+                Some(*operand)
+            }
+            _ => None,
+        })
     }
 
     /// The value underneath `var`'s copies and integer conversions of any
     /// widths: what the conversions were applied to, which a caller reads
     /// only where it has shown no bit it needs is lost on the way (a shift
     /// amount masked below the narrowest width it crossed). Each chain is
-    /// read once while the function stands ([`Roots`]).
+    /// read once while the function stands.
     #[must_use]
     pub fn unconverted(&self, var: SsaVarId) -> SsaVarId {
-        self.roots
-            .unconverted
-            .root(self, var, |_: SsaVarId, op: &SsaOp<T>| match op {
-                SsaOp::Copy { src, .. } | SsaOp::IntConv { operand: src, .. } => Some(*src),
-                _ => None,
-            })
+        self.chain_root::<UnconvertedRoots>(var, |_: SsaVarId, op: &SsaOp<T>| match op {
+            SsaOp::Copy { src, .. } | SsaOp::IntConv { operand: src, .. } => Some(*src),
+            _ => None,
+        })
+    }
+
+    /// The narrowest width of `var` and of each value on its way to
+    /// [`Self::unconverted`]: the bits every conversion on the way keeps,
+    /// which is all of the value underneath for every value of it that the
+    /// narrowest width holds. `None` where a width on the way is unknown.
+    #[must_use]
+    pub fn unconverted_width(&self, var: SsaVarId) -> Option<u32> {
+        let root = self.unconverted(var);
+        let mut at = var;
+        let mut bits = self.bit_width(at)?;
+        // The way down is the one `unconverted` took, which ends at its root.
+        while at != root {
+            at = match self.get_definition(at)? {
+                SsaOp::Copy { src, .. } | SsaOp::IntConv { operand: src, .. } => *src,
+                _ => return None,
+            };
+            bits = bits.min(self.bit_width(at)?);
+        }
+        Some(bits)
     }
 
     /// Returns [`Self::const_i64`] where it is not negative, as a `u64`.
@@ -1312,19 +1391,53 @@ impl<T: Target> SsaFunction<T> {
     /// is defined by a phi node or not found.
     #[must_use]
     pub fn get_definition(&self, var: SsaVarId) -> Option<&SsaOp<T>> {
-        // Fast path: O(1) through the crate's single guarded def-site dereference.
-        if let Some(recorded) = self.recorded_definition(var) {
-            return Some(recorded.op());
-        }
+        self.get_definition_instruction(var).map(SsaInstruction::op)
+    }
 
-        // The recorded site names no instruction defining it: a phi, an
-        // incoming value, or a stale record. Where an instruction really
-        // defines it, if one does, is in the blocks' own table, built once
-        // until they next change.
-        let (block, instr) = self.blocks.defined_at(var, self.var_id_bound())?;
-        self.block(block)?
-            .instruction(instr)
-            .map(SsaInstruction::op)
+    /// Where the instruction defining a variable stands.
+    ///
+    /// Read where the variable's recorded definition site says, and where its
+    /// first instruction definition stands when that record is stale.
+    ///
+    /// # Arguments
+    ///
+    /// * `var` - The SSA variable to look up.
+    ///
+    /// # Returns
+    ///
+    /// The block and the position in it of the defining instruction, or
+    /// `None` if the variable is defined by a phi node or not found.
+    #[must_use]
+    pub fn definition_position(&self, var: SsaVarId) -> Option<(usize, usize)> {
+        // Fast path: O(1) through the crate's single guarded def-site dereference.
+        match self.recorded_definition(var) {
+            Some(recorded) => Some((recorded.block_index(), recorded.instruction_index())),
+            // The recorded site names no instruction defining it: a phi, an
+            // incoming value, or a stale record. Where an instruction really
+            // defines it, if one does, is in the blocks' own table, built
+            // once until they next change.
+            None => self.blocks.defined_at(var, self.var_id_bound()),
+        }
+    }
+
+    /// The original of the instruction at position `instr` of `block`: what a
+    /// row added to do part of that instruction's work carries, so it stands
+    /// where the work was done rather than at whatever row precedes it.
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - The block holding the instruction.
+    /// * `instr` - The instruction's position in the block.
+    ///
+    /// # Returns
+    ///
+    /// The instruction's original, or [`Target::synthetic_instruction`] where
+    /// there is no instruction at that position.
+    #[must_use]
+    pub fn original_of(&self, block: usize, instr: usize) -> T::OriginalInstruction {
+        self.block(block)
+            .and_then(|block| block.instruction(instr))
+            .map_or_else(T::synthetic_instruction, |row| row.original().clone())
     }
 
     /// Gets the instruction that defines a variable.
@@ -1343,13 +1456,7 @@ impl<T: Target> SsaFunction<T> {
     /// is defined by a phi node or not found.
     #[must_use]
     pub fn get_definition_instruction(&self, var: SsaVarId) -> Option<&SsaInstruction<T>> {
-        // Fast path: O(1) through the crate's single guarded def-site dereference.
-        if let Some(recorded) = self.recorded_definition(var) {
-            return Some(recorded.instruction());
-        }
-
-        // See `get_definition`.
-        let (block, instr) = self.blocks.defined_at(var, self.var_id_bound())?;
+        let (block, instr) = self.definition_position(var)?;
         self.block(block)?.instruction(instr)
     }
 
@@ -1556,7 +1663,6 @@ impl<T: Target> SsaFunction<T> {
                 continue;
             };
             match def {
-                SsaOp::Phi { dest, .. } => return Some(*dest),
                 SsaOp::Rem { left, .. } | SsaOp::And { left, .. } => pending.push(*left),
                 // The right operand is explored once the left one reached no
                 // phi: it goes below the left on the stack.
@@ -1940,18 +2046,6 @@ impl<T: Target> SsaFunction<T> {
                     may_raise |= op.may_throw();
                 }
                 match op {
-                    // Definite writes - impure
-                    SsaOp::StoreField { .. }
-                    | SsaOp::StoreStaticField { .. }
-                    | SsaOp::StoreElement { .. }
-                    | SsaOp::StoreIndirect { .. }
-                    | SsaOp::InitObj { .. }
-                    | SsaOp::InitBlk { .. }
-                    | SsaOp::CopyBlk { .. }
-                    | SsaOp::MoveBlk { .. } => {
-                        has_writes = true;
-                    }
-
                     // Reads from external state
                     SsaOp::LoadField { .. }
                     | SsaOp::LoadStaticField { .. }
@@ -1994,6 +2088,19 @@ impl<T: Target> SsaFunction<T> {
                     | SsaOp::EndFinally
                     | SsaOp::EndFilter { .. } => {
                         has_throws = true;
+                    }
+
+                    // Definite writes - impure: every store, block or object
+                    // write, atomic access and monitor, by what it states it
+                    // does to memory rather than by a list of names. An atomic
+                    // load counts: it orders memory, and what another thread
+                    // stored may be seen past it.
+                    _ if matches!(
+                        op.effects().kind,
+                        SsaEffectKind::Write | SsaEffectKind::ReadWrite
+                    ) || op.effects().is_atomic() =>
+                    {
+                        has_writes = true;
                     }
 
                     // Everything else is either pure or doesn't affect state
@@ -2041,12 +2148,13 @@ mod tests {
         ir::{
             CallData, Callee,
             block::SsaBlock,
+            elements::ElementTable,
             function::{MethodPurity, MisplacedDefinition, SsaFunction},
             instruction::SsaInstruction,
-            ops::SsaOp,
+            ops::{AccessQualifiers, AtomicAccessWidth, AtomicOrdering, SsaOp},
             phi::{PhiNode, PhiOperand},
             value::ConstValue,
-            variable::{DefSite, SsaVarId, VariableOrigin},
+            variable::{DefSite, SsaVarId, VariableOrigin, VariableRole},
         },
         testing::{MockTarget, MockType, function_of},
     };
@@ -2158,6 +2266,12 @@ mod tests {
             "a truncation drops bits"
         );
         assert_eq!(ssa.unconverted(vars[LINKS + 2]), vars[0]);
+        assert_eq!(ssa.unconverted_width(vars[LINKS]), Some(64), "no narrowing");
+        assert_eq!(
+            ssa.unconverted_width(vars[LINKS + 2]),
+            Some(32),
+            "the truncation's width"
+        );
     }
 
     /// **A source chain follows what its step names and ends.** Two copies
@@ -2550,6 +2664,45 @@ mod tests {
         assert_eq!(adds.purity(|_| None), MethodPurity::Pure);
     }
 
+    /// **Every operation that writes memory makes its method impure**, the
+    /// stores no list named included: an atomic store, an object store, an
+    /// array fill and both monitor operations, as a field store does.
+    #[test]
+    fn every_memory_write_makes_a_method_impure() {
+        let writes: [&dyn Fn(SsaVarId, SsaVarId, SsaVarId) -> SsaOp<MockTarget>; 6] = [
+            &|_, a, b| SsaOp::StoreField {
+                object: a,
+                field: 0,
+                value: b,
+                access: AccessQualifiers::FLAT,
+            },
+            &|_, a, b| SsaOp::AtomicStore {
+                addr: a,
+                value: b,
+                value_type: MockType::I32,
+                ordering: AtomicOrdering::Relaxed,
+                width: AtomicAccessWidth::Bits32,
+                access: AccessQualifiers::FLAT,
+            },
+            &|_, a, b| SsaOp::StoreObj {
+                access: AccessQualifiers::FLAT,
+                dest_addr: a,
+                value: b,
+                value_type: 0,
+            },
+            &|_, a, _| SsaOp::ArrayFill {
+                array: a,
+                elements: ElementTable::new(1, vec![7]).expect("one byte"),
+            },
+            &|_, a, _| SsaOp::MonitorEnter { object: a },
+            &|_, a, _| SsaOp::MonitorExit { object: a },
+        ];
+        for write in writes {
+            let method = binary(write);
+            assert_eq!(method.purity(|_| None), MethodPurity::Impure);
+        }
+    }
+
     /// An operation of the traced function, given the variables made so far and
     /// its destination.
     type TracedOp<'o> = &'o dyn Fn(&[SsaVarId], SsaVarId) -> SsaOp<MockTarget>;
@@ -2776,5 +2929,61 @@ mod tests {
             !entered.contains(&returned),
             "a returned value is not entered"
         );
+    }
+
+    /// **The values formed from the entry stack pointer are those computed
+    /// from it.** `sp - n`, a copy of it and a phi it reaches are formed from
+    /// the stack pointer; a value read from memory is not, nor what is
+    /// computed from that alone, nor a phi only it reaches. The control: a
+    /// function stating no entry stack pointer forms none.
+    #[test]
+    fn the_values_formed_from_the_entry_stack_pointer_are_those_computed_from_it() {
+        let types = [MockType::Ptr; 9];
+        let (mut ssa, v) = function_of(&types, |v| {
+            vec![
+                SsaOp::Const {
+                    dest: v[1],
+                    value: ConstValue::I64(0x1000),
+                },
+                SsaOp::LoadIndirect {
+                    dest: v[2],
+                    addr: v[1],
+                    value_type: MockType::Ptr,
+                    access: AccessQualifiers::FLAT,
+                },
+                SsaOp::Sub {
+                    dest: v[3],
+                    left: v[0],
+                    right: v[2],
+                    flags: None,
+                },
+                SsaOp::Copy {
+                    dest: v[4],
+                    src: v[3],
+                },
+                SsaOp::Sub {
+                    dest: v[5],
+                    left: v[2],
+                    right: v[1],
+                    flags: None,
+                },
+            ]
+        });
+        let block = ssa.block_mut(0).expect("the block");
+        for (result, operand) in [(v[6], v[4]), (v[7], v[5])] {
+            let mut phi = PhiNode::new(result, VariableOrigin::Local(0));
+            phi.add_operand(PhiOperand::new(operand, 0));
+            block.add_phi(phi);
+        }
+        let unstated = ssa.stack_pointer_values();
+        assert!(unstated.is_empty(), "the control: no entry stack pointer");
+        if let Some(variable) = ssa.variable_mut(v[0]) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let formed = ssa.stack_pointer_values();
+        let of = |value: SsaVarId| formed.contains(value.index());
+        assert!(of(v[0]) && of(v[3]) && of(v[4]) && of(v[6]));
+        assert!(!of(v[1]) && !of(v[2]), "a constant and a value read");
+        assert!(!of(v[5]) && !of(v[7]), "formed from the value read alone");
     }
 }

@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 
 use crate::{
+    analysis::exceptions::EhDominance,
     error::Result,
     facts::Substitution,
-    graph::algorithms::DominatorTree,
+    graph::{NodeId, algorithms::DominatedRegions},
     ir::{
         function::{
             CopyPropagationResult, Reconstruction, ValueUpdate,
@@ -87,15 +88,17 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     }
 
     /// Replaces instruction uses of `old_var` with `new_var` against a
-    /// caller-supplied dominator tree, skipping the per-call CFG + dominator
-    /// construction that [`replace_uses_checked`](Self::replace_uses_checked)
-    /// performs internally.
+    /// caller-supplied dominance ([`EhDominance`]), skipping the per-call CFG
+    /// and dominance construction that
+    /// [`replace_uses_checked`](Self::replace_uses_checked) performs
+    /// internally.
     ///
     /// Replacing instruction uses never rewrites a terminator, so a single
-    /// dominator tree stays valid across an entire batch of replacements. A
-    /// pass that rewrites many variables (e.g. GVN) should build the tree once
-    /// from [`function`](Self::function) and reuse it here, turning a per-pair
-    /// O(blocks) dominator rebuild into one build for the whole batch.
+    /// dominance stays valid across an entire batch of replacements, what a
+    /// throw in each block reaches included. A pass that rewrites many
+    /// variables (e.g. GVN) should build it once from
+    /// [`function`](Self::function) and reuse it here, turning a per-pair
+    /// O(blocks) rebuild into one build for the whole batch.
     ///
     /// The edit scope is widened to [`SsaEditScope::UsesOnly`] when at least one
     /// operand occurrence is replaced.
@@ -104,8 +107,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     ///
     /// * `old_var` - The variable whose instruction uses are rewritten.
     /// * `new_var` - The variable substituted at each accepted use site.
-    /// * `dominators` - Dominator tree reused across the batch, or `None` to
-    ///   skip cross-block uses that would require one.
+    /// * `dominance` - The function's dominance ([`EhDominance`]) reused
+    ///   across the batch, or `None` to skip cross-block uses that would
+    ///   require it.
     /// * `cause` - What substituted the value; [`Substitution::Host`] for a
     ///   host's own substitution. It reaches the host's facts, which is how a
     ///   host tells a value numbering apart from a copy it forwarded itself.
@@ -117,7 +121,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         &mut self,
         old_var: SsaVarId,
         new_var: SsaVarId,
-        dominators: Option<&DominatorTree>,
+        dominance: Option<&EhDominance>,
         cause: Substitution,
     ) -> CheckedReplaceResult {
         // One `recompute_uses` per edit session, then O(uses) per replacement.
@@ -129,7 +133,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
         let result = self
             .ssa
-            .replace_uses_checked_indexed(old_var, new_var, dominators, None);
+            .replace_uses_checked_indexed(old_var, dominance, &|_| Some(new_var));
         if result.replaced > 0 {
             self.mark_changed(SsaEditScope::UsesOnly);
             // `replace_uses_checked_indexed` moved the rewritten sites between
@@ -140,46 +144,62 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         result
     }
 
-    /// Replaces the uses of `old_var` with `new_var` in the blocks `within`
-    /// alone, after the shared checks: an instruction's use where it lies in
-    /// one, and a phi operand's where its edge leaves one.
+    /// Replaces each use of `old_var` read past one of `regions`' blocks with
+    /// that region's value, after the shared checks.
+    ///
+    /// A use is past a block where the block dominates the one it is read in:
+    /// an instruction's own, and a phi operand's predecessor, on whose edge it
+    /// is read. Where two regions hold a use, the first given decides.
     ///
     /// For a caller that knows two values are one only in part of the
     /// function: a branch on their equality decides they are on the edge it
     /// takes, and in every block that edge dominates. Uses elsewhere keep
     /// `old_var`, which therefore keeps its definition and its facts. The
     /// readers rewritten take in what they read of `old_var`
-    /// ([`crate::ir::function::SsaFunction::substituted_facts`]), but `new_var` takes nothing of
-    /// it, neither its host facts nor its rename group: the two are one value
-    /// only in `within`, and `new_var` is live outside it, at the branch that
-    /// decided the equality if nowhere else. Naming it after `old_var`'s
-    /// storage would name it so where that storage holds another value.
+    /// ([`crate::ir::function::SsaFunction::substituted_facts`]), but no
+    /// region's value takes anything of it, neither its host facts nor its
+    /// rename group: the two are one value only past the region's block, and
+    /// the region's value is live outside it, at the branch that decided the
+    /// equality if nowhere else. Naming it after `old_var`'s storage would
+    /// name it so where that storage holds another value.
+    ///
+    /// The region holding each use is found by a search
+    /// ([`DominatedRegions`]), and `old_var`'s uses are walked once for every
+    /// region: a value found equal to others past many branches costs its
+    /// uses, not its uses once per branch.
     ///
     /// # Arguments
     ///
-    /// * `old_var` - The variable whose uses in `within` are rewritten.
-    /// * `new_var` - The variable substituted at each accepted use site.
-    /// * `within` - Whether the rewrite reaches a block.
-    /// * `dominators` - Dominator tree reused across the batch, or `None` to
-    ///   skip cross-block uses that would require one.
+    /// * `old_var` - The variable whose uses past the regions are rewritten.
+    /// * `regions` - Each region's block and the value read past it, in the
+    ///   order that decides a use two regions hold.
+    /// * `dominance` - The function's dominance ([`EhDominance`]), whose tree
+    ///   places the regions and which checks the replacements.
     ///
     /// # Returns
     ///
     /// The replacement count and the use sites the safety checks skipped.
-    pub fn replace_uses_within(
+    pub fn replace_uses_past(
         &mut self,
         old_var: SsaVarId,
-        new_var: SsaVarId,
-        within: impl Fn(usize) -> bool,
-        dominators: Option<&DominatorTree>,
+        regions: impl IntoIterator<Item = (usize, SsaVarId)>,
+        dominance: &EhDominance,
     ) -> CheckedReplaceResult {
         if !self.uses_indexed {
             self.ssa.recompute_uses();
             self.uses_indexed = true;
         }
-        let result =
-            self.ssa
-                .replace_uses_checked_indexed(old_var, new_var, dominators, Some(&within));
+        let regions = DominatedRegions::new(
+            dominance.tree(),
+            regions
+                .into_iter()
+                .map(|(block, value)| (NodeId::new(block), value)),
+        );
+        let result = self
+            .ssa
+            .replace_uses_checked_indexed(old_var, Some(dominance), &|block| {
+                regions.at(NodeId::new(block)).copied()
+            });
         if result.replaced > 0 {
             self.mark_changed(SsaEditScope::UsesOnly);
             self.uses_indexed = true;

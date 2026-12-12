@@ -46,7 +46,7 @@
 
 use crate::{
     Error, Result,
-    analysis::{SsaCfg, SsaVerifier, VerifierError, VerifyLevel, exceptions::FunctionRoots},
+    analysis::{SsaCfg, SsaVerifier, VerifierError, VerifyLevel},
     ir::{
         function::{
             RebuildReport, SsaFunction, TrivialPhiOptions, VariableRemap, rebuild::SsaRebuilder,
@@ -440,7 +440,10 @@ impl<T: Target> SsaFunction<T> {
             return 0;
         }
 
-        let reachable = FunctionRoots::of(self).live_blocks(&SsaCfg::from_ssa(self));
+        let reachable = {
+            let cfg = SsaCfg::from_ssa(self);
+            cfg.roots().live_blocks(&cfg)
+        };
 
         let mut pruned = 0usize;
         for block_idx in 0..block_count {
@@ -470,6 +473,7 @@ mod tests {
     use super::*;
     use crate::{
         ir::{
+            SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
@@ -652,6 +656,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -871,7 +876,7 @@ mod tests {
                 },
                 SsaOp::Switch {
                     value: state,
-                    targets: vec![3, 4, 5],
+                    cases: SwitchCases::dense(vec![3, 4, 5]),
                     default: 3,
                 },
             ],

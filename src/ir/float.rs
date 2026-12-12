@@ -255,6 +255,8 @@ impl FloatExceptions {
     }
 }
 
+crate::heap_free!(FloatExceptions);
+
 /// Writes the flags' names joined by `|` in bit order (`inexact|invalid`), or
 /// `none` for the empty set.
 impl fmt::Display for FloatExceptions {
@@ -670,6 +672,22 @@ impl FloatRules {
         nan_encoding: NanEncoding::Ieee,
     };
 
+    /// Java's and Dalvik's: a conversion to an integer saturates and gives
+    /// zero of a NaN (JLS 5.1.3), no mode flushes subnormals (every Java
+    /// float operation is strict since 17), and the NaN an operation gives is
+    /// left unstated, as the language leaves its bits to the runtime.
+    pub const JAVA: Self = Self {
+        out_of_range: Some(OutOfRangeConversion::Saturate { nan_maximum: false }),
+        default_nan: None,
+        nan_conversion: None,
+        nan_operands: None,
+        extended_nan_operands: None,
+
+        program_flushes_subnormals: false,
+
+        nan_encoding: NanEncoding::Ieee,
+    };
+
     /// Whether a value of `format` computed of `values` is one the flush
     /// mode the program may set leaves alone: none of them subnormal, or no
     /// flush mode reaching the format ([`Self::program_flushes_subnormals`]).
@@ -922,6 +940,8 @@ pub enum FloatFormat {
     /// IEEE 754 binary128.
     Quad = 5,
 }
+
+crate::heap_free!(FloatFormat);
 
 /// The format's code.
 impl From<FloatFormat> for u8 {
@@ -1257,6 +1277,8 @@ pub struct FloatBits {
     /// The bits, low half first.
     bits: [u64; 2],
 }
+
+crate::heap_free!(FloatBits);
 
 /// Applies `$body` with `$float` bound to the `rustc_apfloat` type of
 /// `$format`, one of the formats [`FloatBits`] holds.
@@ -4991,6 +5013,43 @@ mod tests {
         assert_eq!(
             FloatClassLayout::X87.class(extended(0x0000_8000_0000_0000_0001)),
             c3 | c2
+        );
+    }
+
+    /// **Java converts to an integer by saturating**: a NaN gives zero, a
+    /// value past either end the nearest integer the width holds, and an
+    /// in-range value its truncation.
+    #[test]
+    fn java_conversion_saturates_and_gives_zero_of_a_nan() {
+        let rule = FloatRules::JAVA.out_of_range.expect("Java states it");
+        let single = |value: f32| {
+            FloatBits::new(FloatFormat::Single, u128::from(value.to_bits())).expect("single")
+        };
+        let double = |value: f64| {
+            FloatBits::new(FloatFormat::Double, u128::from(value.to_bits())).expect("double")
+        };
+        assert_eq!(rule.convert(single(f32::NAN), 32, true), Some(0));
+        assert_eq!(
+            rule.convert(single(1e20), 32, true),
+            Some(u128::from(i32::MAX.cast_unsigned()))
+        );
+        assert_eq!(
+            rule.convert(single(f32::NEG_INFINITY), 32, true),
+            Some(u128::from(i32::MIN.cast_unsigned()))
+        );
+        assert_eq!(
+            rule.convert(single(-7.9), 32, true),
+            Some(u128::from((-7i32).cast_unsigned()))
+        );
+        assert_eq!(rule.convert(double(f64::NAN), 64, true), Some(0));
+        assert_eq!(
+            rule.convert(double(1e300), 64, true),
+            Some(u128::from(i64::MAX.cast_unsigned()))
+        );
+        let java = FloatRules::JAVA;
+        assert!(
+            !java.program_flushes_subnormals,
+            "no mode flushes subnormals"
         );
     }
 }

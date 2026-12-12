@@ -285,6 +285,54 @@ impl IntegerBits {
         }
     }
 
+    /// The least number from `bound` up that these bits admit, read unsigned
+    /// in the low `width` bits: `None` where none is, or `bound` lies past
+    /// the width.
+    ///
+    /// `bound` itself where its known bits agree; otherwise the number that
+    /// keeps `bound`'s bits above the lowest place a bit clear in `bound`
+    /// may be set without contradicting a known bit above it, sets that
+    /// bit, and holds only the known ones below it.
+    #[must_use]
+    pub const fn least_at_least(self, bound: u128) -> Option<u128> {
+        let all = self.mask();
+        let (zeros, ones) = (self.zeros(), self.ones());
+        if bound & !all != 0 {
+            return None;
+        }
+        if bound & zeros == 0 && bound & ones == ones {
+            return Some(bound);
+        }
+        let mut place = 0;
+        while place < self.width() {
+            let bit = 1_u128 << place;
+            // The bits above `place`, kept from `bound`, contradict no
+            // known bit.
+            let above = all & !(bit | bit.wrapping_sub(1));
+            let kept = bound & above;
+            if bound & bit == 0
+                && zeros & bit == 0
+                && kept & zeros == 0
+                && ones & above & !kept == 0
+            {
+                return Some(kept | bit | (ones & bit.wrapping_sub(1)));
+            }
+            place = place.saturating_add(1);
+        }
+        None
+    }
+
+    /// Whether a number from `low` to `high`, both read unsigned in the low
+    /// `width` bits, is one these bits admit.
+    #[must_use]
+    pub const fn admits_between(self, low: u128, high: u128) -> bool {
+        low <= high
+            && match self.least_at_least(low) {
+                Some(least) => least <= high,
+                None => false,
+            }
+    }
+
     /// What is known of a value once `value cmp bound` is known to hold:
     /// these facts with those the comparison adds, `None` when no value these
     /// facts admit satisfies it.
@@ -439,6 +487,44 @@ mod tests {
 
     use super::IntegerBits;
     use crate::ir::ops::CmpKind;
+
+    /// **The least admitted number from a bound is the first a count from
+    /// it meets.** Every pattern of known bits at six bits wide, from every
+    /// bound in and past the width: the least number from the bound these
+    /// bits admit is the first number a count from the bound reaches whose
+    /// bits agree with every known one, and a range admits a number exactly
+    /// where it holds one such.
+    #[test]
+    fn the_least_admitted_number_from_a_bound_is_the_first_a_count_meets() {
+        let width = 6;
+        let admits =
+            |zeros: u128, ones: u128, value: u128| value & zeros == 0 && value & ones == ones;
+        for zeros in 0..64_u128 {
+            for ones in (0..64_u128).filter(|ones| ones & zeros == 0) {
+                let Some(bits) = IntegerBits::new(width, zeros, ones) else {
+                    panic!("{zeros:#b} {ones:#b}");
+                };
+                for bound in 0..70_u128 {
+                    let first = (bound..64).find(|value| admits(zeros, ones, *value));
+                    assert_eq!(
+                        bits.least_at_least(bound),
+                        first,
+                        "{zeros:#b} {ones:#b} {bound}"
+                    );
+                }
+                for low in 0..64_u128 {
+                    for high in low.saturating_sub(1)..64 {
+                        let held = (low..=high).any(|value| admits(zeros, ones, value));
+                        assert_eq!(
+                            bits.admits_between(low, high),
+                            held,
+                            "{zeros:#b} {ones:#b} {low} {high}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// An abstract bit's independently enumerated concrete values.
     fn allowed(state: u8) -> &'static [bool] {

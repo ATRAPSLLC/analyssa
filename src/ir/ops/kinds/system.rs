@@ -587,6 +587,27 @@ pub enum TlbMaintenanceOp {
     /// Order earlier unordered invalidations before later references to the
     /// translation structures (RISC-V `sfence.inval.ir`).
     OrderAfterInvalidation,
+    /// Invalidate the entries of the set the index register selects that match
+    /// the current address-space identifier (MIPS `tlbinv`).
+    InvalidateSetByContext,
+    /// Invalidate every entry of the set the index register selects (MIPS
+    /// `tlbinvf`).
+    InvalidateSet,
+    /// Probe the guest TLB for a matching entry (MIPS `tlbgp`).
+    ProbeGuest,
+    /// Read the guest TLB entry the guest index register selects (MIPS `tlbgr`).
+    ReadEntryGuest,
+    /// Write the guest TLB entry the guest index register selects (MIPS
+    /// `tlbgwi`).
+    WriteEntryIndexedGuest,
+    /// Write the guest TLB entry the guest random register selects (MIPS
+    /// `tlbgwr`).
+    WriteEntryRandomGuest,
+    /// Invalidate the guest TLB entries of the indexed set that match the
+    /// guest's address-space identifier (MIPS `tlbginv`).
+    InvalidateSetByContextGuest,
+    /// Invalidate every guest TLB entry of the indexed set (MIPS `tlbginvf`).
+    InvalidateSetGuest,
 }
 
 impl TlbMaintenanceOp {
@@ -616,6 +637,14 @@ impl TlbMaintenanceOp {
             Self::InvalidateNestedUnordered => "tlb.invalidate.nested.unordered",
             Self::OrderBeforeInvalidation => "tlb.order.writes",
             Self::OrderAfterInvalidation => "tlb.order.invalidations",
+            Self::InvalidateSetByContext => "tlb.invalidate.set.context",
+            Self::InvalidateSet => "tlb.invalidate.set",
+            Self::ProbeGuest => "tlb.probe.guest",
+            Self::ReadEntryGuest => "tlb.read.guest",
+            Self::WriteEntryIndexedGuest => "tlb.write.indexed.guest",
+            Self::WriteEntryRandomGuest => "tlb.write.random.guest",
+            Self::InvalidateSetByContextGuest => "tlb.invalidate.set.context.guest",
+            Self::InvalidateSetGuest => "tlb.invalidate.set.guest",
         }
     }
 
@@ -640,6 +669,14 @@ impl TlbMaintenanceOp {
             Self::InvalidateNestedUnordered => "tlb.invalidate.nested.unordered",
             Self::OrderBeforeInvalidation => "tlb.order.writes",
             Self::OrderAfterInvalidation => "tlb.order.invalidations",
+            Self::InvalidateSetByContext => "tlb.invalidate.set.context",
+            Self::InvalidateSet => "tlb.invalidate.set",
+            Self::ProbeGuest => "tlb.probe.guest",
+            Self::ReadEntryGuest => "tlb.read.guest",
+            Self::WriteEntryIndexedGuest => "tlb.write.indexed.guest",
+            Self::WriteEntryRandomGuest => "tlb.write.random.guest",
+            Self::InvalidateSetByContextGuest => "tlb.invalidate.set.context.guest",
+            Self::InvalidateSetGuest => "tlb.invalidate.set.guest",
         }
     }
 
@@ -664,6 +701,14 @@ impl TlbMaintenanceOp {
             Self::InvalidateNestedUnordered => "system.tlb.invalidate.nested.unordered",
             Self::OrderBeforeInvalidation => "system.tlb.order.writes",
             Self::OrderAfterInvalidation => "system.tlb.order.invalidations",
+            Self::InvalidateSetByContext => "system.tlb.invalidate.set.context",
+            Self::InvalidateSet => "system.tlb.invalidate.set",
+            Self::ProbeGuest => "system.tlb.probe.guest",
+            Self::ReadEntryGuest => "system.tlb.read.guest",
+            Self::WriteEntryIndexedGuest => "system.tlb.write.indexed.guest",
+            Self::WriteEntryRandomGuest => "system.tlb.write.random.guest",
+            Self::InvalidateSetByContextGuest => "system.tlb.invalidate.set.context.guest",
+            Self::InvalidateSetGuest => "system.tlb.invalidate.set.guest",
         }
     }
 }
@@ -755,6 +800,58 @@ impl BarrierOp {
             Self::ClearExclusive => "system.barrier.clrex",
             Self::ErrorSync => "system.barrier.esb",
             Self::ClearBranchHistory => "system.barrier.clrbhb",
+        }
+    }
+}
+
+/// Multithreading operation on the thread contexts of a processor, named by
+/// [`SystemOpKind::ThreadContext`] (the MIPS MT extension).
+///
+/// One variant per operation, so the family reconstructs the instruction's
+/// own mnemonic rather than a representative one standing for the class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[repr(u16)]
+#[derive(IntoPrimitive, TryFromPrimitive)]
+pub enum ThreadContextOp {
+    /// Start a free thread context at an address, with one of its general
+    /// registers set (MIPS `fork`).
+    Fork,
+    /// Suspend, reschedule or end the current thread context on a qualifier,
+    /// reading which qualifiers hold (MIPS `yield`).
+    Yield,
+}
+
+impl ThreadContextOp {
+    /// Returns the IR name of this thread-context operation, such as `thread.fork`.
+    ///
+    /// The name is the operation's words in the IR naming grammar: lowercase words joined
+    /// by `.`, the same on every architecture, and different for every operation. It
+    /// carries no operand width.
+    /// Distinct from [`Self::mnemonic`], the SSA display spelling.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fork => "thread.fork",
+            Self::Yield => "thread.yield",
+        }
+    }
+
+    /// Returns the canonical assembler mnemonic for this operation.
+    #[must_use]
+    pub const fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Fork => "thread.fork",
+            Self::Yield => "thread.yield",
+        }
+    }
+
+    /// Returns the stable display / fingerprint key for this operation.
+    #[must_use]
+    pub const fn kind_str(self) -> &'static str {
+        match self {
+            Self::Fork => "system.thread.fork",
+            Self::Yield => "system.thread.yield",
         }
     }
 }
@@ -1812,6 +1909,9 @@ pub enum SystemOpKind {
     /// engine driven by implicit pointer/count registers, writing its output
     /// buffer to memory. Named by its [`HardwareEngineOp`].
     HardwareEngine(HardwareEngineOp),
+    /// Multithreading on the processor's thread contexts (MIPS MT `fork`,
+    /// `yield`), named by its [`ThreadContextOp`].
+    ThreadContext(ThreadContextOp),
     /// Hardware transactional-memory control (AArch64 TME `tstart`/`tcommit`/
     /// `tcancel`/`ttest`, x86 TSX `xbegin`/`xend`/`xabort`/`xtest`), named by
     /// its [`SystemTransactionKind`], which is their only home.
@@ -1824,6 +1924,8 @@ pub enum SystemOpKind {
     /// `endbr64` from instruction padding.
     Hint(HintOp),
 }
+
+crate::heap_free!(SystemOpKind);
 
 /// The hardware transactional-memory operation carried by
 /// [`SystemOpKind::Transaction`].
@@ -1944,7 +2046,9 @@ impl SystemOpKind {
             Self::Transaction(op) => op.effects(),
             Self::Hint(op) => op.effects(),
             Self::CacheMaintenance(op) => op.effects(),
-            Self::TlbMaintenance(_) | Self::HardwareEngine(_) => {
+            // Starting or suspending a thread context changes processor state,
+            // like a TLB write.
+            Self::TlbMaintenance(_) | Self::HardwareEngine(_) | Self::ThreadContext(_) => {
                 SsaEffects::new(SsaEffectKind::Write, false)
             }
             // `serialize`, `mcommit` and `pcommit` order execution and stores:
@@ -1999,6 +2103,7 @@ impl SystemOpKind {
             Self::MachineState(op) => op.kind_str(),
             Self::Hypervisor(op) => op.kind_str(),
             Self::HardwareEngine(op) => op.kind_str(),
+            Self::ThreadContext(op) => op.kind_str(),
             Self::Transaction(op) => op.kind_str(),
             Self::Hint(op) => op.kind_str(),
         }
@@ -2028,6 +2133,7 @@ impl SystemOpKind {
             Self::MachineState(_) => SystemOpFamily::MachineState,
             Self::Hypervisor(_) => SystemOpFamily::Hypervisor,
             Self::HardwareEngine(_) => SystemOpFamily::HardwareEngine,
+            Self::ThreadContext(_) => SystemOpFamily::ThreadContext,
             Self::Transaction(_) => SystemOpFamily::Transaction,
             Self::Hint(_) => SystemOpFamily::Hint,
         }
@@ -2082,6 +2188,9 @@ impl SystemOpKind {
                 SystemOpFamily::HardwareEngine => {
                     expanded.extend(HardwareEngineOp::all().map(Self::HardwareEngine));
                 }
+                SystemOpFamily::ThreadContext => {
+                    expanded.extend(ThreadContextOp::all().map(Self::ThreadContext));
+                }
                 SystemOpFamily::Transaction => {
                     expanded.extend(SystemTransactionKind::all().map(Self::Transaction));
                 }
@@ -2134,6 +2243,8 @@ enum SystemOpFamily {
     Hypervisor,
     /// [`SystemOpKind::HardwareEngine`].
     HardwareEngine,
+    /// [`SystemOpKind::ThreadContext`].
+    ThreadContext,
     /// [`SystemOpKind::Transaction`].
     Transaction,
     /// [`SystemOpKind::Hint`].
@@ -2146,7 +2257,7 @@ impl SystemOpFamily {
     /// The array length is the pin: a family added to the enum and not to this
     /// list is a type error, not a silently unexpanded branch of
     /// [`SystemOpKind::identities`].
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::CpuId,
         Self::Timestamp,
         Self::ReadPerfCounter,
@@ -2161,6 +2272,7 @@ impl SystemOpFamily {
         Self::MachineState,
         Self::Hypervisor,
         Self::HardwareEngine,
+        Self::ThreadContext,
         Self::Transaction,
         Self::Hint,
     ];

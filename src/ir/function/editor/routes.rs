@@ -5,7 +5,7 @@ use crate::{
     analysis::cfg::SsaCfg,
     error::{Error, Result},
     facts::Derivation,
-    graph::{NodeId, algorithms::compute_dominators},
+    graph::NodeId,
     ir::{
         block::{BlockProvenance, SsaBlock},
         function::editor::{SsaEditScope, SsaEditor},
@@ -196,7 +196,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         let arm = via.unwrap_or(through);
         let before = {
             let cfg = SsaCfg::from_ssa(&self.ssa);
-            compute_dominators(&cfg, NodeId::new(0))
+            cfg.dominators()
         };
         // The ways into `through` before the edges join them.
         let entered: Vec<usize> = self
@@ -279,7 +279,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
         if !rejoined.is_empty() {
             let cfg = SsaCfg::from_ssa(&self.ssa);
-            let dominators = compute_dominators(&cfg, NodeId::new(0));
+            let dominators = cfg.dominators();
             let beneath: Vec<usize> = (0..self.ssa.block_count())
                 .filter(|block| dominators.dominates(NodeId::new(through), NodeId::new(*block)))
                 .collect();
@@ -522,7 +522,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
         if !carried.is_empty() {
             let cfg = SsaCfg::from_ssa(&self.ssa);
-            let dominators = compute_dominators(&cfg, NodeId::new(0));
+            let dominators = cfg.dominators();
             let beneath: Vec<usize> = (0..self.ssa.block_count())
                 .filter(|index| dominators.dominates(NodeId::new(split), NodeId::new(*index)))
                 .collect();

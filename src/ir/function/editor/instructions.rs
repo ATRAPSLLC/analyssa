@@ -75,9 +75,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         self.ssa
             .replace_instruction_op(block_idx, instr_idx, new_op);
         for dest in defs {
-            if let Some(var) = self.ssa.variable_mut(dest) {
-                var.set_def_site(DefSite::instruction(block_idx, instr_idx));
-            }
+            self.ssa.update_variable(dest, |var| {
+                var.set_def_site(DefSite::instruction(block_idx, instr_idx))
+            });
         }
         self.mark_changed(SsaEditScope::InstructionsOnly);
         Ok(())
@@ -123,9 +123,8 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         {
             instr.set_result_type(Some(dest_type.clone()));
         }
-        if let Some(var) = self.ssa.variable_mut(dest) {
-            var.set_type(dest_type);
-        }
+        self.ssa
+            .update_variable(dest, |var| var.set_type(dest_type));
         Ok(())
     }
 

@@ -24,12 +24,15 @@
 //! static, runtime state the host names, such as a last-error slot), and any
 //! memory the program has let escape ([`Escaped`](CallLocation::Escaped)).
 
+use std::ops::Range;
+
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::{
     encoder::{ContentWriter, Emit},
+    heap::HeapBytes,
     ir::{
         content::ContentSink,
         ops::{
@@ -88,6 +91,20 @@ pub enum PointeeExtent {
         /// The bytes one element takes.
         element_bytes: u32,
     },
+    /// As many elements as the integer argument `index` points at holds,
+    /// `count_bytes` wide, when the call begins, each `element_bytes` wide:
+    /// `accept`'s `addr` covers `*addrlen` bytes, a `socklen_t` its third
+    /// argument points at. The count is memory's, so only a run that knows
+    /// what the argument points at knows it, and nothing bounds the reach
+    /// where it does not.
+    ThroughArgument {
+        /// The argument pointing at the count, by position.
+        index: u32,
+        /// The width of the count it points at, in bytes.
+        count_bytes: u8,
+        /// The bytes one element takes.
+        element_bytes: u32,
+    },
     /// One object of a record the declaration lays out, `bytes` long:
     /// `stat`'s buffer is one `struct stat`. An object, not a count of
     /// bytes: what it holds is the record's members.
@@ -102,14 +119,16 @@ pub enum PointeeExtent {
 
 impl PointeeExtent {
     /// This extent at a call passing `args`: one an argument counts is as
-    /// many bytes as that argument holds where it is a constant,
+    /// many bytes as that argument holds where every bit of it is settled,
     /// `memcpy(dst, src, 208)`'s 208, and stays counted by the argument where
-    /// it is none. Any other extent is its own.
+    /// it is not. Any other extent is its own, one whose count is read
+    /// through an argument included: no value of the call's states it.
     ///
     /// # Arguments
     ///
     /// * `args` - The call's arguments, by position.
-    /// * `constant` - The unsigned constant a value is, where it is one.
+    /// * `constant` - The unsigned number a value always is, where it always
+    ///   is one.
     #[must_use]
     pub fn at_call(self, args: &[SsaVarId], constant: impl Fn(SsaVarId) -> Option<u64>) -> Self {
         match self {
@@ -122,7 +141,10 @@ impl PointeeExtent {
                 .and_then(|count| constant(*count))
                 .and_then(|count| count.checked_mul(u64::from(element_bytes)))
                 .map_or(self, Self::Bytes),
-            Self::Bytes(_) | Self::Object { .. } | Self::Unbounded => self,
+            Self::Bytes(_)
+            | Self::ThroughArgument { .. }
+            | Self::Object { .. }
+            | Self::Unbounded => self,
         }
     }
 
@@ -137,6 +159,15 @@ impl PointeeExtent {
                 element_bytes,
             } => moved(index).map_or(Self::Unbounded, |index| Self::InArgument {
                 index,
+                element_bytes,
+            }),
+            Self::ThroughArgument {
+                index,
+                count_bytes,
+                element_bytes,
+            } => moved(index).map_or(Self::Unbounded, |index| Self::ThroughArgument {
+                index,
+                count_bytes,
                 element_bytes,
             }),
             Self::Bytes(_) | Self::Object { .. } | Self::Unbounded => self,
@@ -157,17 +188,26 @@ pub struct PointerReach {
     pub extent: PointeeExtent,
 }
 
+crate::heap_free!(
+    PointerReach,
+    PointeeExtent,
+    FrameOrigin,
+    AccessMode,
+    CallTermination
+);
+
 /// The point a [`CallLocation::Frame`] is measured from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum FrameOrigin {
     /// The stack pointer the function was entered with.
     Entry,
-    /// The value the function's one stack alignment leaves
-    /// ([`AddressWalk::frame_anchor`](crate::analysis::address::AddressWalk::frame_anchor)): how far that lies
-    /// below entry is no number, and every byte below it has an exact offset
-    /// from it. A function with no single alignment places nothing here.
-    Alignment,
+    /// The stack pointer the call is made with, the call's stack input
+    /// ([`CallData::stack_input`]): where a function aligned its stack on the
+    /// way, how far that lies below entry is no number, and every byte above
+    /// it still has an exact offset from it, however many alignments the
+    /// function made. A call that passes no stack input places nothing here.
+    Call,
 }
 
 /// Memory a call reads or writes.
@@ -210,6 +250,18 @@ pub enum CallLocation<T: Target> {
     },
 }
 
+impl<T: Target> HeapBytes for CallLocation<T>
+where
+    T::FieldRef: HeapBytes,
+{
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Field(field) => field.heap_bytes(),
+            Self::Pointee { .. } | Self::Escaped | Self::Frame { .. } => 0,
+        }
+    }
+}
+
 /// One location a call touches, and how.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(
@@ -225,6 +277,16 @@ pub struct CallAccess<T: Target> {
     pub location: CallLocation<T>,
     /// What the call does to it.
     pub access: AccessMode,
+}
+
+impl<T: Target> HeapBytes for CallAccess<T>
+where
+    T::FieldRef: HeapBytes,
+{
+    fn heap_bytes(&self) -> usize {
+        let Self { location, access } = self;
+        location.heap_bytes().saturating_add(access.heap_bytes())
+    }
 }
 
 /// The memory a call may touch.
@@ -243,6 +305,18 @@ pub enum CallMemory<T: Target> {
     /// Exactly these locations, and nothing else. An empty list is a call
     /// that touches no memory.
     Only(Vec<CallAccess<T>>),
+}
+
+impl<T: Target> HeapBytes for CallMemory<T>
+where
+    T::FieldRef: HeapBytes,
+{
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Unknown => 0,
+            Self::Only(accesses) => accesses.heap_bytes(),
+        }
+    }
 }
 
 /// Whether control comes back from a call.
@@ -276,6 +350,15 @@ pub enum Capture {
     /// callee only reads with `va_arg` is reached while it runs, whatever it
     /// does with its other arguments.
     AnyBut(Vec<u32>),
+}
+
+impl HeapBytes for Capture {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Nothing | Self::Any => 0,
+            Self::AnyBut(arguments) => arguments.heap_bytes(),
+        }
+    }
 }
 
 impl Capture {
@@ -359,6 +442,13 @@ pub struct CallEffects<T: Target> {
     /// Which pointers it was given it may keep past the call, which makes
     /// whatever they point to escape.
     pub captures: Capture,
+    /// The argument its result points into, where it returns an address in
+    /// what it was handed: `memcpy`'s destination, `fgets`' buffer,
+    /// `strtok_r`'s string. The address is one of the bytes it reaches
+    /// through the argument, or just past them (`memccpy`'s). Returning it
+    /// is not keeping it: the address goes where the result goes, and no
+    /// further.
+    pub result_into: Option<u32>,
     /// Whether control comes back.
     pub termination: CallTermination,
     /// Whether control can come back more than once (`setjmp`, `vfork`).
@@ -381,6 +471,38 @@ pub struct CallEffects<T: Target> {
     pub reaches: Vec<PointerReach>,
 }
 
+impl<T: Target> HeapBytes for CallEffects<T>
+where
+    T::FieldRef: HeapBytes,
+{
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            memory,
+            world,
+            calls_back,
+            captures,
+            result_into,
+            termination,
+            returns_twice,
+            may_throw,
+            reaches,
+        } = self;
+        [
+            memory.heap_bytes(),
+            world.heap_bytes(),
+            calls_back.heap_bytes(),
+            captures.heap_bytes(),
+            result_into.heap_bytes(),
+            termination.heap_bytes(),
+            returns_twice.heap_bytes(),
+            may_throw.heap_bytes(),
+            reaches.heap_bytes(),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
+}
+
 impl<T: Target> CallEffects<T> {
     /// What a call nobody described may do: anything.
     #[must_use]
@@ -390,6 +512,7 @@ impl<T: Target> CallEffects<T> {
             world: true,
             calls_back: true,
             captures: Capture::Any,
+            result_into: None,
             termination: CallTermination::MayNotReturn,
             returns_twice: false,
             may_throw: true,
@@ -406,6 +529,7 @@ impl<T: Target> CallEffects<T> {
             world: false,
             calls_back: false,
             captures: Capture::Nothing,
+            result_into: None,
             termination: CallTermination::Returns,
             returns_twice: false,
             may_throw: false,
@@ -420,8 +544,9 @@ impl<T: Target> CallEffects<T> {
     /// argument list says where each went. Memory reached through an argument
     /// no longer passed is no longer reached, since the callee is not handed
     /// the pointer, and neither is its reach; an extent counted by one is no
-    /// longer bounded; and an argument the call did not keep is the same
-    /// argument at its new position.
+    /// longer bounded; an argument the call did not keep is the same
+    /// argument at its new position; and a result points into no argument
+    /// the call no longer passes.
     #[must_use]
     pub fn moved(mut self, moved: impl Fn(u32) -> Option<u32>) -> Self {
         if let CallMemory::Only(accesses) = &mut self.memory {
@@ -447,6 +572,7 @@ impl<T: Target> CallEffects<T> {
         });
         self.reaches.sort_unstable();
         self.reaches.dedup();
+        self.result_into = self.result_into.and_then(&moved);
         self.captures = self.captures.moved(moved);
         self
     }
@@ -506,6 +632,98 @@ impl<T: Target> CallEffects<T> {
             accesses.push(CallAccess { location, access });
         }
         self
+    }
+
+    /// Restates `bytes` of the caller's frame, measured from `origin`, as
+    /// accessed as `access`, or as untouched for `None`. Each frame access of
+    /// that origin keeps only its bytes outside them, and a span adjoining
+    /// another of the same access joins it. Memory nobody described stays
+    /// so. Whether the accesses changed.
+    ///
+    /// Where a value the call comes to be passed lies
+    /// ([`CallData::promote`]), the bytes are the callee's own: it writes
+    /// them ([`AccessMode::Write`]), and their staging is none of its reads,
+    /// the call carrying the value, as for a call staged with the value from
+    /// the start. Where a caller reads the words it passed after the call as
+    /// it left them, they are untouched.
+    pub fn restate_frame(
+        &mut self,
+        origin: FrameOrigin,
+        bytes: Range<i64>,
+        access: Option<AccessMode>,
+    ) -> bool {
+        let CallMemory::Only(accesses) = &mut self.memory else {
+            return false;
+        };
+        if bytes.start >= bytes.end {
+            return false;
+        }
+        let span = |range: Range<i64>, access: AccessMode| CallAccess {
+            location: CallLocation::Frame {
+                origin,
+                offset: range.start,
+                bytes: range.end.abs_diff(range.start),
+            },
+            access,
+        };
+        let mut restated: Vec<CallAccess<T>> = Vec::with_capacity(accesses.len().saturating_add(2));
+        let mut owned = access.map(|access| span(bytes.clone(), access));
+        for access in accesses.iter().cloned() {
+            let CallLocation::Frame {
+                origin: held,
+                offset,
+                bytes: held_bytes,
+            } = access.location
+            else {
+                restated.push(access);
+                continue;
+            };
+            let end =
+                i64::try_from(held_bytes).map_or(i64::MAX, |held| offset.saturating_add(held));
+            if held != origin || end <= bytes.start || offset >= bytes.end {
+                restated.push(access);
+                continue;
+            }
+            if offset < bytes.start {
+                restated.push(span(offset..bytes.start, access.access));
+            }
+            restated.extend(owned.take());
+            if end > bytes.end {
+                restated.push(span(bytes.end..end, access.access));
+            }
+        }
+        restated.extend(owned);
+        let mut joined: Vec<CallAccess<T>> = Vec::with_capacity(restated.len());
+        for access in restated {
+            if let (
+                Some(CallAccess {
+                    location:
+                        CallLocation::Frame {
+                            origin: last_origin,
+                            offset: last_offset,
+                            bytes: last_bytes,
+                        },
+                    access: last_access,
+                }),
+                CallLocation::Frame {
+                    origin: next_origin,
+                    offset: next_offset,
+                    bytes: next_bytes,
+                },
+            ) = (joined.last_mut(), &access.location)
+                && *last_origin == *next_origin
+                && *last_access == access.access
+                && i64::try_from(*last_bytes)
+                    .is_ok_and(|held| last_offset.saturating_add(held) == *next_offset)
+            {
+                *last_bytes = last_bytes.saturating_add(*next_bytes);
+                continue;
+            }
+            joined.push(access);
+        }
+        let changed = joined != *accesses;
+        *accesses = joined;
+        changed
     }
 
     /// Returns the locations the call touches, when it is known to touch no
@@ -759,6 +977,8 @@ pub struct StagedValue {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize), serde(transparent))]
 pub struct CallInputKey(u32);
 
+crate::heap_free!(CallInputKey);
+
 impl CallInputKey {
     /// Returns the opaque key whose identity is `value` in the host's namespace.
     #[must_use]
@@ -775,9 +995,10 @@ impl CallInputKey {
 
 /// What a return states for static execution alone, beside what it returns
 /// ([`SsaOp::Return`]): the value it
-/// transfers control through and the registers it hands its caller. A host
+/// transfers control through, the stack pointer it reads it at, and the
+/// registers it hands its caller. A host
 /// done executing a function releases both before it renders it
-/// ([`SsaFunction::release_execution_operands`](crate::ir::function::SsaFunction::release_execution_operands)).
+/// ([`SsaFunction::release_execution_operands`](crate::passes::memory::release_execution_operands)).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ReturnTransfer {
@@ -789,6 +1010,14 @@ pub struct ReturnTransfer {
     /// the executor checks in memory, or the function's source states none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub target: Option<SsaVarId>,
+    /// The stack pointer the return reads the address it transfers through
+    /// at, where the architecture returns through a word on the stack (x86's
+    /// `ret`). Where it is the one the function was entered with, the return
+    /// goes back to its caller; code that took its own return address off
+    /// the stack returns through the word an enclosing activation was
+    /// entered with, back past the activations between (UPX's decompressor).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stack: Option<SsaVarId>,
     /// The machine registers the return leaves its caller, each under a key
     /// the host defines, where the code follows no convention that says
     /// which the caller reads: code recovered at run time hands back every
@@ -804,14 +1033,16 @@ impl ReturnTransfer {
     pub fn through(target: SsaVarId) -> Box<Self> {
         Box::new(Self {
             target: Some(target),
+            stack: None,
             handover: Box::default(),
         })
     }
 
-    /// Whether it states nothing: no target and no register.
+    /// Whether it states nothing: no target, no stack pointer and no
+    /// register.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.target.is_none() && self.handover.is_empty()
+        self.target.is_none() && self.stack.is_none() && self.handover.is_empty()
     }
 }
 
@@ -952,6 +1183,41 @@ impl<T: Target> CallData<T> {
         let staged = self.staged.remove(at);
         self.args.push(staged.value);
         Some(staged.value)
+    }
+
+    /// The stack pointer the call is made with, where the host passes it
+    /// ([`TargetSymbols::call_stack_input`](crate::target::TargetSymbols::call_stack_input)): the last input under that key, as a
+    /// repeated key's last occurrence supplies its slot.
+    #[must_use]
+    pub fn stack_input(&self) -> Option<SsaVarId> {
+        let key = T::call_stack_input()?;
+        self.implicit_inputs
+            .iter()
+            .rev()
+            .find(|input| input.key == key)
+            .map(|input| input.value)
+    }
+
+    /// The implicit inputs the call hands its callee: every one but the
+    /// stack position it is made at ([`TargetSymbols::call_stack_input`](crate::target::TargetSymbols::call_stack_input)), which is
+    /// where the callee's stack begins, not a value it is handed.
+    pub fn handed_inputs(&self) -> impl Iterator<Item = &CallInput> + '_ {
+        let stack = T::call_stack_input();
+        self.implicit_inputs
+            .iter()
+            .filter(move |input| Some(input.key) != stack)
+    }
+
+    /// The values the call hands its callee, once per operand: the function
+    /// pointer an indirect call calls through, its arguments and its handed
+    /// implicit inputs ([`Self::handed_inputs`]). Its staged values are not
+    /// among them: no callee is yet known to read one.
+    pub fn handed(&self) -> impl Iterator<Item = SsaVarId> + '_ {
+        self.callee
+            .fptr()
+            .into_iter()
+            .chain(self.args.iter().copied())
+            .chain(self.handed_inputs().map(|input| input.value))
     }
 
     /// Whether the call reads `value` only as a staged one: staged, and
@@ -1201,6 +1467,7 @@ impl<T: Target> Emit<T> for CallEffects<T> {
             world,
             calls_back,
             captures,
+            result_into,
             termination,
             returns_twice,
             may_throw,
@@ -1210,6 +1477,7 @@ impl<T: Target> Emit<T> for CallEffects<T> {
         Emit::emit(world, writer)?;
         Emit::emit(calls_back, writer)?;
         Emit::emit(captures, writer)?;
+        Emit::emit(result_into, writer)?;
         Emit::emit(termination, writer)?;
         Emit::emit(returns_twice, writer)?;
         Emit::emit(may_throw, writer)?;
@@ -1274,7 +1542,7 @@ impl<T: Target> Emit<T> for CallLocation<T> {
             } => {
                 let tag: u16 = match origin {
                     FrameOrigin::Entry => 3,
-                    FrameOrigin::Alignment => 4,
+                    FrameOrigin::Call => 4,
                 };
                 Emit::emit(&tag, writer)?;
                 Emit::emit(offset, writer)?;
@@ -1355,6 +1623,17 @@ impl<T: Target> Emit<T> for PointeeExtent {
                 Emit::emit(bytes, writer)?;
                 Ok(())
             }
+            Self::ThroughArgument {
+                index,
+                count_bytes,
+                element_bytes,
+            } => {
+                Emit::emit(&4u16, writer)?;
+                Emit::emit(index, writer)?;
+                Emit::emit(count_bytes, writer)?;
+                Emit::emit(element_bytes, writer)?;
+                Ok(())
+            }
         }
     }
 }
@@ -1392,6 +1671,99 @@ mod tests {
         assert_eq!(unknown_count.at_call(&args, constant), unknown_count);
         let object = PointeeExtent::Object { bytes: 144 };
         assert_eq!(object.at_call(&args, constant), object);
+    }
+
+    /// **The bytes of a value a call comes to be passed are the callee's.**
+    /// o32's `_start` stages `__libc_start_main`'s last three arguments at
+    /// 16 to 28 above its stack pointer, which the lift states updated until
+    /// the declaration promotes them; promoted one by one, they read as the
+    /// one written span a call staged with them from the start states, the
+    /// home area included, and the bytes past them stay updated. Other
+    /// memory, the other origin's frame, and memory nobody described are
+    /// left as they were. Words the caller reads after the call as it left
+    /// them are restated untouched.
+    #[test]
+    fn a_promoted_values_bytes_are_the_callees_own() {
+        let frame = |origin: FrameOrigin, offset: i64, bytes: u64, access: AccessMode| CallAccess {
+            location: CallLocation::Frame {
+                origin,
+                offset,
+                bytes,
+            },
+            access,
+        };
+        let call = |offset: i64, bytes: u64, access: AccessMode| {
+            frame(FrameOrigin::Call, offset, bytes, access)
+        };
+        let escaped = CallAccess {
+            location: CallLocation::Escaped,
+            access: AccessMode::Update,
+        };
+        let entry = frame(FrameOrigin::Entry, 16, 4, AccessMode::Update);
+        let mut effects = Effects::unknown();
+        effects.memory = CallMemory::Only(vec![
+            escaped.clone(),
+            call(0, 16, AccessMode::Write),
+            call(16, 16, AccessMode::Update),
+            entry.clone(),
+        ]);
+        effects.restate_frame(FrameOrigin::Call, 16..20, Some(AccessMode::Write));
+        assert_eq!(
+            effects.memory,
+            CallMemory::Only(vec![
+                escaped.clone(),
+                call(0, 20, AccessMode::Write),
+                call(20, 12, AccessMode::Update),
+                entry.clone(),
+            ]),
+            "the first value joins the home area"
+        );
+        effects.restate_frame(FrameOrigin::Call, 24..28, Some(AccessMode::Write));
+        effects.restate_frame(FrameOrigin::Call, 20..24, Some(AccessMode::Write));
+        assert_eq!(
+            effects.memory,
+            CallMemory::Only(vec![
+                escaped.clone(),
+                call(0, 28, AccessMode::Write),
+                call(28, 4, AccessMode::Update),
+                entry.clone(),
+            ]),
+            "in any order, one written span; the bytes past them still updated"
+        );
+        assert!(
+            !effects.restate_frame(FrameOrigin::Call, 4..12, Some(AccessMode::Write)),
+            "restating what it states changes nothing"
+        );
+        assert!(effects.restate_frame(FrameOrigin::Call, 16..24, None));
+        assert_eq!(
+            effects.memory,
+            CallMemory::Only(vec![
+                escaped.clone(),
+                call(0, 16, AccessMode::Write),
+                call(24, 4, AccessMode::Write),
+                call(28, 4, AccessMode::Update),
+                entry.clone(),
+            ]),
+            "words a caller reads after the call as it left them are untouched"
+        );
+        let mut placed_nowhere = Effects::unknown();
+        placed_nowhere.memory = CallMemory::Only(vec![escaped.clone()]);
+        placed_nowhere.restate_frame(FrameOrigin::Entry, -8..-4, Some(AccessMode::Write));
+        assert_eq!(
+            placed_nowhere.memory,
+            CallMemory::Only(vec![
+                escaped,
+                frame(FrameOrigin::Entry, -8, 4, AccessMode::Write)
+            ]),
+            "a value passed is the callee's wherever no access placed it"
+        );
+        let mut unknown = Effects::unknown();
+        assert!(!unknown.restate_frame(FrameOrigin::Call, 16..20, Some(AccessMode::Write)));
+        assert_eq!(unknown, Effects::unknown(), "memory nobody described");
+        let mut empty = Effects::unknown();
+        empty.memory = CallMemory::Only(Vec::new());
+        assert!(!empty.restate_frame(FrameOrigin::Call, 16..16, Some(AccessMode::Write)));
+        assert_eq!(empty.memory, CallMemory::Only(Vec::new()), "no bytes");
     }
 
     /// **A declared reach holds beside memory nobody described, and moves
@@ -1560,8 +1932,10 @@ mod tests {
     /// **Effects follow the arguments they name.** A call whose list loses its
     /// first argument and swaps the others reaches through each where it now
     /// is: the pointee of the dropped argument goes, the one an extent counted
-    /// by a dropped argument is no longer bounded, and an argument the call
-    /// does not keep is still not kept at its new position.
+    /// by a dropped argument is no longer bounded, an argument the call
+    /// does not keep is still not kept at its new position, and its result
+    /// points into the argument it did where that went, and into none once
+    /// that is dropped.
     #[test]
     fn effects_follow_the_arguments_they_name() {
         let pointee = |arg, extent| CallAccess {
@@ -1597,12 +1971,21 @@ mod tests {
                 AccessMode::Read,
             );
         effects.captures = Capture::Any.sparing(1).sparing(0);
+        effects.result_into = Some(2);
         // 0 is dropped, 1 and 2 swap.
-        let moved = effects.moved(|arg| match arg {
+        let swapped = |arg| match arg {
             1 => Some(1),
             2 => Some(0),
             _ => None,
-        });
+        };
+        let dropped = Effects {
+            result_into: Some(0),
+            ..effects.clone()
+        }
+        .moved(swapped);
+        assert_eq!(dropped.result_into, None, "into an argument dropped");
+        let moved = effects.moved(swapped);
+        assert_eq!(moved.result_into, Some(0));
         assert_eq!(
             moved.memory,
             CallMemory::Only(vec![
@@ -1738,12 +2121,12 @@ mod tests {
         .with_effects(CallEffects::pure())
         .made_tail();
         let mut op = SsaOp::from(call.clone());
-        assert_eq!(op.uses(), vec![fptr, argument, hidden, hidden, last]);
+        assert_eq!(op.uses()[..], [fptr, argument, hidden, hidden, last]);
         let replacement = SsaVarId::from_index(19);
         assert_eq!(op.replace_uses(hidden, replacement), 2);
         assert_eq!(
-            op.uses(),
-            vec![fptr, argument, replacement, replacement, last]
+            op.uses()[..],
+            [fptr, argument, replacement, replacement, last]
         );
         assert_eq!(op.dest(), Some(dest));
         let rewritten = op.as_call().expect("a call");
@@ -1758,8 +2141,8 @@ mod tests {
         );
         let shifted = op.remap_variables(|value| Some(SsaVarId::from_index(value.index() + 32)));
         assert_eq!(
-            shifted.uses(),
-            vec![34, 35, 51, 51, 43]
+            shifted.uses()[..],
+            [34, 35, 51, 51, 43]
                 .into_iter()
                 .map(SsaVarId::from_index)
                 .collect::<Vec<_>>()
@@ -1796,13 +2179,13 @@ mod tests {
         assert!(!call.only_stages(hidden));
         assert!(call.only_stages(staged));
         let mut op = SsaOp::from(call.clone());
-        assert_eq!(op.uses(), vec![hidden, hidden, staged]);
+        assert_eq!(op.uses()[..], [hidden, hidden, staged]);
         let mut mutable_uses = Vec::new();
         op.visit_operands_mut(|_, value| mutable_uses.push(*value));
         assert_eq!(mutable_uses, vec![hidden, hidden, staged]);
         let replacement = SsaVarId::from_index(19);
         assert_eq!(op.replace_uses(hidden, replacement), 2);
-        assert_eq!(op.uses(), vec![replacement, replacement, staged]);
+        assert_eq!(op.uses()[..], [replacement, replacement, staged]);
         let redirected = call.redirected(Callee::Direct(10), vec![]);
         assert_eq!(redirected.staged, call.staged);
         assert_eq!(redirected.implicit_inputs, call.implicit_inputs);
@@ -1827,7 +2210,7 @@ mod tests {
             .with_result(key, beside);
         let mut op = SsaOp::from(call.clone());
         assert_eq!(op.defs().collect::<Vec<_>>(), vec![result, beside]);
-        assert_eq!(op.uses(), vec![arg]);
+        assert_eq!(op.uses()[..], [arg]);
         assert!(op.to_string().starts_with("v1, 2:v4 = call"), "{op}");
         assert!(op.replace_def(beside, renamed));
         assert_eq!(
@@ -1849,7 +2232,7 @@ mod tests {
             Some(result),
             vec![CallInput { key, value: beside }],
         );
-        assert_eq!(returned.uses(), vec![result, beside]);
+        assert_eq!(returned.uses()[..], [result, beside]);
         assert!(
             returned.to_string().ends_with("[results 2:v4]"),
             "{returned}"

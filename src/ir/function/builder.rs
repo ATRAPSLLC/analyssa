@@ -19,9 +19,9 @@ use crate::{
         ops::{
             AccessQualifiers, AtomicAccessWidth, AtomicOrdering, AtomicRmwOp, BinaryOpKind,
             BreakpointOp, CallData, Callee, CmpKind, FenceKind, FlagCondition, FlagsMask, SsaOp,
-            UnaryOpKind, VectorBinaryKind, VectorBitmaskKind, VectorCastKind, VectorCompareKind,
-            VectorElement, VectorFaultMode, VectorMaskMode, VectorReduceKind, VectorSegmentLayout,
-            VectorShuffleSelector, VectorTernaryKind, VectorUnaryKind,
+            SwitchCases, UnaryOpKind, VectorBinaryKind, VectorBitmaskKind, VectorCastKind,
+            VectorCompareKind, VectorElement, VectorFaultMode, VectorMaskMode, VectorReduceKind,
+            VectorSegmentLayout, VectorShuffleSelector, VectorTernaryKind, VectorUnaryKind,
         },
         phi::{PhiNode, PhiOperand},
         value::ConstValue,
@@ -507,12 +507,14 @@ impl<'a, T: Target> SsaBlockBuilder<'a, T> {
     pub fn emit_existing_defs(&mut self, op: SsaOp<T>) -> Result<()> {
         let instr_idx = self.next_instruction_index()?;
         for def in op.defs() {
-            let var = self
-                .builder
+            self.builder
                 .function
-                .variable_mut(def)
+                .variable(def)
                 .ok_or_else(|| Error::new(format!("definition {def} is not registered")))?;
-            var.set_def_site(DefSite::instruction(self.block_idx, instr_idx));
+            let site = DefSite::instruction(self.block_idx, instr_idx);
+            self.builder
+                .function
+                .update_variable(def, |var| var.set_def_site(site));
         }
         self.push_instruction(T::synthetic_instruction(), op, None)
     }
@@ -2874,15 +2876,16 @@ impl<'a, T: Target> SsaBlockBuilder<'a, T> {
         })
     }
 
-    /// Emits a switch terminator.
+    /// Emits a switch terminator over `cases`, taking `default` when no key
+    /// matches.
     ///
     /// # Errors
     ///
     /// Returns an error if instruction insertion fails.
-    pub fn switch(&mut self, value: SsaVarId, targets: Vec<usize>, default: usize) -> Result<()> {
+    pub fn switch(&mut self, value: SsaVarId, cases: SwitchCases, default: usize) -> Result<()> {
         self.emit_no_defs(SsaOp::Switch {
             value,
-            targets,
+            cases,
             default,
         })
     }

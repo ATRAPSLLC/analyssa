@@ -107,6 +107,9 @@ impl<T: Target> SsaOp<T> {
                 elem_type: type_ref,
                 ..
             }
+            | Self::AllocObj {
+                class: type_ref, ..
+            }
             | Self::CastClass {
                 target_type: type_ref,
                 ..
@@ -348,6 +351,9 @@ impl<T: Target> SsaOp<T> {
             | Self::Copy { .. }
             | Self::Pop { .. }
             | Self::Throw { .. }
+            | Self::ArrayFill { .. }
+            | Self::MonitorEnter { .. }
+            | Self::MonitorExit { .. }
             | Self::Rethrow
             | Self::EndFinally
             | Self::EndFilter { .. }
@@ -384,8 +390,7 @@ impl<T: Target> SsaOp<T> {
             | Self::FpClassify { .. }
             | Self::FloatFunction(_)
             | Self::FpuControl(_)
-            | Self::LocalAlloc { .. }
-            | Self::Phi { .. } => {}
+            | Self::LocalAlloc { .. } => {}
         }
     }
 }

@@ -30,7 +30,7 @@
 //! | Instruction-only (replace opcodes, substitute uses) | `repair_ssa` |
 //! | CFG-modifying (add/remove blocks, change branches) | `reconstruct_values` for the disturbed values |
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use log::debug;
 
@@ -38,10 +38,7 @@ use crate::{
     Error, Result,
     analysis::cfg::SsaCfg,
     facts::Derivation,
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominators},
-    },
+    graph::{NodeId, algorithms::DominatorTree},
     ir::{
         function::{
             SsaFunction, TrivialPhiOptions,
@@ -277,7 +274,7 @@ struct StandIns {
     /// group asked scanned them all.
     boundary_members: Option<BTreeMap<u32, Vec<(SsaVarId, usize)>>>,
     /// The function's dominator tree, built on first need.
-    dominators: Option<DominatorTree>,
+    dominators: Option<Arc<DominatorTree>>,
 }
 
 impl StandIns {
@@ -393,7 +390,82 @@ impl StandIns {
         }
         let tree = self
             .dominators
-            .get_or_insert_with(|| compute_dominators(&SsaCfg::from_ssa(ssa), NodeId::new(0)));
+            .get_or_insert_with(|| SsaCfg::from_ssa(ssa).dominators());
         tree.dominates(NodeId::new(def_block), NodeId::new(use_block))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+
+    use crate::{
+        ir::{instruction::SsaInstruction, ops::SsaOp},
+        testing,
+    };
+
+    /// `repair_ssa()` preserves Copy-on-Write sharing for unmodified blocks
+    /// (both instructions and phi nodes) while a rollback snapshot clone is
+    /// alive.
+    #[test]
+    fn repair_ssa_preserves_cow_sharing_on_untouched_blocks() {
+        let mut ssa = testing::diamond_phi_fixture();
+        ssa.repair_ssa();
+        assert!(ssa.block_count() >= 2);
+
+        // Take a rollback snapshot (as PassTransaction / SsaEditor do), then
+        // run repair_ssa with no Nops or dirty phis: no block's instruction or
+        // phi slice should be cloned.
+        let snapshot = ssa.clone();
+        let before_instrs: Vec<_> = (0..snapshot.block_count())
+            .map(|i| snapshot.block(i).unwrap().instructions().as_ptr())
+            .collect();
+        let before_phis: Vec<_> = (0..snapshot.block_count())
+            .map(|i| snapshot.block(i).unwrap().phi_nodes().as_ptr())
+            .collect();
+        let state_before = ssa.state();
+
+        ssa.repair_ssa();
+
+        for i in 0..ssa.block_count() {
+            assert!(
+                ptr::eq(
+                    ssa.block(i).unwrap().instructions().as_ptr(),
+                    before_instrs[i]
+                ),
+                "untouched B{i} instructions must keep COW sharing with snapshot"
+            );
+            assert!(
+                ptr::eq(ssa.block(i).unwrap().phi_nodes().as_ptr(), before_phis[i]),
+                "untouched B{i} phi_nodes must keep COW sharing with snapshot"
+            );
+        }
+        assert_eq!(
+            ssa.state(),
+            state_before,
+            "no-op repair_ssa must not bump function state stamps"
+        );
+
+        // Mutate only B0 (insert a Nop), then repair: every other block must
+        // keep sharing its instruction and phi buffers with the snapshot.
+        ssa.block_mut(0)
+            .unwrap()
+            .instructions_mut()
+            .insert(0, SsaInstruction::synthetic(SsaOp::Nop));
+        ssa.repair_ssa();
+
+        for i in 1..ssa.block_count() {
+            assert!(
+                ptr::eq(
+                    ssa.block(i).unwrap().instructions().as_ptr(),
+                    before_instrs[i]
+                ),
+                "stripping a Nop in B0 must not COW-clone untouched B{i} instructions"
+            );
+            assert!(
+                ptr::eq(ssa.block(i).unwrap().phi_nodes().as_ptr(), before_phis[i]),
+                "stripping a Nop in B0 must not COW-clone untouched B{i} phis"
+            );
+        }
     }
 }

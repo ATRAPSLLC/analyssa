@@ -35,7 +35,7 @@ use std::{
 };
 
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ir::{
     identity::InstrId,
@@ -161,7 +161,12 @@ impl Substitutes {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct MachineStates {
-    /// The keys of every register the function's code reads or writes.
+    /// The keys of every register the function's code reads or writes, in
+    /// key order, each once.
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "MachineStates::deserialize_named")
+    )]
     named: Box<[CallInputKey]>,
     /// The function's entry value of each register it reads before
     /// writing, under the register's key.
@@ -187,13 +192,33 @@ impl MachineStates {
         self.states.is_empty() && self.hosts.is_empty() && self.named.is_empty()
     }
 
-    /// Records the registers the function names and its entry values.
+    /// Records the registers the function names and its entry values. The
+    /// names are a set: they are kept in key order, each once, whatever
+    /// order `named` gives them in.
     pub fn set_registers(&mut self, named: Box<[CallInputKey]>, entries: Box<[CallInput]>) {
-        self.named = named;
+        self.named = Self::ordered(named);
         self.entries = entries;
     }
 
-    /// The keys of every register the function's code reads or writes.
+    /// `named` in key order, each key once.
+    fn ordered(named: Box<[CallInputKey]>) -> Box<[CallInputKey]> {
+        let mut named = named.into_vec();
+        named.sort_unstable();
+        named.dedup();
+        named.into_boxed_slice()
+    }
+
+    /// Reads the registers a function names as [`Self::set_registers`]
+    /// records them, in key order, each once.
+    #[cfg(feature = "serde")]
+    fn deserialize_named<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<[CallInputKey]>, D::Error> {
+        Box::<[CallInputKey]>::deserialize(deserializer).map(Self::ordered)
+    }
+
+    /// The keys of every register the function's code reads or writes, in
+    /// key order, each once.
     #[must_use]
     pub fn named(&self) -> &[CallInputKey] {
         &self.named
@@ -248,13 +273,19 @@ impl MachineStates {
     /// Renames every value after a renumbering, by `survivor`: a value's
     /// id after it, or `None` for a value it removed, which no point states
     /// any more.
-    pub fn renumbered(&mut self, survivor: impl Fn(SsaVarId) -> Option<SsaVarId>) {
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed anything: a renumbering that moves no value the
+    /// points state, after no substitution, leaves them as they were.
+    pub fn renumbered(&mut self, survivor: impl Fn(SsaVarId) -> Option<SsaVarId>) -> bool {
         if self.is_empty() {
-            return;
+            return false;
         }
         // Each value is read as its last substitute first: a value a
         // substitution replaced survives no renumbering, its substitute may.
         let substitutes = mem::take(&mut self.substitutes);
+        let mut changed = !substitutes.0.is_empty();
         let rename = |registers: &[StatedRegister]| -> Box<[StatedRegister]> {
             registers
                 .iter()
@@ -268,7 +299,7 @@ impl MachineStates {
                 .collect()
         };
         // An entry value is the register itself, never a narrower one.
-        self.entries = self
+        let entries: Box<[CallInput]> = self
             .entries
             .iter()
             .filter_map(|input| {
@@ -280,15 +311,28 @@ impl MachineStates {
                 })
             })
             .collect();
-        for state in self.states.values_mut().chain(self.hosts.values_mut()) {
-            *state = rename(state);
+        if entries != self.entries {
+            self.entries = entries;
+            changed = true;
         }
-        self.referenced = self
+        for state in self.states.values_mut().chain(self.hosts.values_mut()) {
+            let renamed = rename(state);
+            if renamed != *state {
+                *state = renamed;
+                changed = true;
+            }
+        }
+        let referenced: BTreeSet<SsaVarId> = self
             .states
             .values()
             .chain(self.hosts.values())
             .flat_map(|state| state.iter().map(|register| register.value))
             .collect();
+        if referenced != self.referenced {
+            self.referenced = referenced;
+            changed = true;
+        }
+        changed
     }
 
     /// Drops the points whose instructions are gone: those not in `live`.
@@ -445,6 +489,23 @@ mod tests {
         assert!(states.host_state(0x40, |_| true).is_empty());
     }
 
+    /// **A renumbering that moves nothing is no change.** States renamed by
+    /// a survivor that keeps every id, after no substitution, are what they
+    /// were, and `renumbered` says so; one that moves a stated value, or
+    /// follows a substitution, changes them.
+    #[test]
+    fn a_renumbering_that_moves_nothing_changes_nothing() {
+        let mut states = MachineStates::default();
+        record(&mut states, value(5));
+        let before = states.clone();
+        assert!(!states.renumbered(Some), "every id kept");
+        assert_eq!(states, before);
+        assert!(states.renumbered(|old| Some(if old == value(5) { value(2) } else { old })));
+        assert_ne!(states, before, "a stated value moved");
+        states.substituted(value(2), value(1));
+        assert!(states.renumbered(Some), "a substitution followed");
+    }
+
     #[test]
     fn renumbering_keeps_widenings_and_host_entries() {
         let mut states = MachineStates::default();
@@ -460,6 +521,16 @@ mod tests {
         assert_eq!(states.state(at, MachinePoint::After, |_| true), expected);
         assert_eq!(states.host_state(0x40, |_| true), expected);
         assert_eq!(states.hosts().collect::<Vec<_>>(), vec![0x40]);
+    }
+
+    /// **The registers a function names are a set.** However the lift
+    /// lists them, they are kept in key order, each once.
+    #[test]
+    fn named_registers_are_kept_in_order_each_once() {
+        let mut states = MachineStates::default();
+        let keys = [9, 3, 7, 3, 12, 9].map(CallInputKey::new);
+        states.set_registers(keys.into(), Box::default());
+        assert_eq!(states.named(), [3, 7, 9, 12].map(CallInputKey::new));
     }
 
     #[test]

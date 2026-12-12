@@ -115,15 +115,14 @@ impl Held {
     }
 }
 
-impl<T: Target> SsaOp<T> {
-    /// The rounding mode of the floating-point environment the operation
-    /// rounds by, where it reads one: the `environment` operand of a lane
-    /// operation, a reduction, a vector cast, a float conversion or an
-    /// integer-to-float conversion. `None` for an operation that states its
-    /// rounding, rounds nothing, or reads no mode.
-    #[must_use]
-    pub const fn environment(&self) -> Option<SsaVarId> {
-        match self {
+/// The `environment` field of `op`, an [`SsaOp`] or a reference to one, as
+/// the reference `op` is (`Option<&Option<SsaVarId>>` or its `&mut` twin):
+/// the one list of the operations that read the floating-point
+/// environment's rounding mode as an operand, which [`SsaOp::environment`]
+/// and [`SsaOp::environment_mut`] both read.
+macro_rules! environment_field {
+    ($op:expr) => {
+        match $op {
             Self::VectorUnary { environment, .. }
             | Self::VectorBinary { environment, .. }
             | Self::VectorTernary { environment, .. }
@@ -133,8 +132,65 @@ impl<T: Target> SsaOp<T> {
             | Self::VectorPredicatedBinary { environment, .. }
             | Self::VectorPredicatedTernary { environment, .. }
             | Self::FloatConv { environment, .. }
-            | Self::IntToFloat { environment, .. } => *environment,
+            | Self::IntToFloat { environment, .. } => Some(environment),
             _ => None,
+        }
+    };
+}
+
+/// The `format` field of `op`, as the reference `op` is: the one list of the
+/// operations a value names a format of, which [`SsaOp::format_source`] and
+/// [`SsaOp::format_source_mut`] both read.
+macro_rules! format_field {
+    ($op:expr) => {
+        match $op {
+            Self::VectorCast { format, .. } => Some(format),
+            _ => None,
+        }
+    };
+}
+
+impl<T: Target> SsaOp<T> {
+    /// The value this operation spells its one operand as, and that operand:
+    /// a copy, a conversion between an address and an integer or between
+    /// integer widths, a reinterpretation of its bits, or a vector's lanes
+    /// reinterpreted or picked from it alone. Such an operation computes
+    /// nothing with the value: `push rbp` stores the frame pointer as a word,
+    /// `movups` the low lanes of a wider register, and what reads the view
+    /// reads the value. `None` for any other operation.
+    #[must_use]
+    pub const fn view(&self) -> Option<(SsaVarId, SsaVarId)> {
+        match self {
+            Self::Copy { dest, src: operand }
+            | Self::PtrToInt { dest, operand, .. }
+            | Self::IntToPtr { dest, operand, .. }
+            | Self::IntConv { dest, operand, .. }
+            | Self::Bitcast { dest, operand, .. }
+            | Self::VectorReinterpret {
+                dest,
+                value: operand,
+                ..
+            }
+            | Self::VectorShuffle {
+                dest,
+                left: operand,
+                right: None,
+                ..
+            } => Some((*dest, *operand)),
+            _ => None,
+        }
+    }
+
+    /// The rounding mode of the floating-point environment the operation
+    /// rounds by, where it reads one: the `environment` operand of a lane
+    /// operation, a reduction, a vector cast, a float conversion or an
+    /// integer-to-float conversion. `None` for an operation that states its
+    /// rounding, rounds nothing, or reads no mode.
+    #[must_use]
+    pub const fn environment(&self) -> Option<SsaVarId> {
+        match environment_field!(self) {
+            Some(environment) => *environment,
+            None => None,
         }
     }
 
@@ -142,10 +198,17 @@ impl<T: Target> SsaOp<T> {
     /// (FP8's encoding and scale), where it has one.
     #[must_use]
     pub const fn format_source(&self) -> Option<SsaVarId> {
-        match self {
-            Self::VectorCast { format, .. } => *format,
-            _ => None,
+        match format_field!(self) {
+            Some(format) => *format,
+            None => None,
         }
+    }
+
+    /// The `format` operand of an operation a value names a format of
+    /// ([`Self::format_source`]), to restate it; `None` for any other
+    /// operation.
+    pub fn format_source_mut(&mut self) -> Option<&mut Option<SsaVarId>> {
+        format_field!(self)
     }
 
     /// Whether the operation rounds by the floating-point environment's mode
@@ -253,19 +316,7 @@ impl<T: Target> SsaOp<T> {
     /// floating-point environment's mode ([`Self::environment`]), to restate
     /// it; `None` for any other operation.
     pub fn environment_mut(&mut self) -> Option<&mut Option<SsaVarId>> {
-        match self {
-            Self::VectorUnary { environment, .. }
-            | Self::VectorBinary { environment, .. }
-            | Self::VectorTernary { environment, .. }
-            | Self::VectorReduce { environment, .. }
-            | Self::VectorCast { environment, .. }
-            | Self::VectorPredicatedUnary { environment, .. }
-            | Self::VectorPredicatedBinary { environment, .. }
-            | Self::VectorPredicatedTernary { environment, .. }
-            | Self::FloatConv { environment, .. }
-            | Self::IntToFloat { environment, .. } => Some(environment),
-            _ => None,
-        }
+        environment_field!(self)
     }
 
     /// This operation rounding by `rounding` in place of the environment's
@@ -788,7 +839,54 @@ mod tests {
         ConversionDomain::{self, Float, Int, Ptr, Vector},
         *,
     };
-    use crate::testing::{MockTarget, MockType};
+    use crate::{
+        ir::ops::VectorShuffleSelector,
+        testing::{MockTarget, MockType},
+    };
+
+    /// **A view spells its one operand, and computes nothing with it**: a
+    /// copy, each reinterpretation, and a shuffle of one vector name their
+    /// result and operand; a shuffle of two vectors and arithmetic are no
+    /// view.
+    #[test]
+    fn a_view_names_the_value_it_spells_and_its_operand() {
+        let (dest, operand, other) = (
+            SsaVarId::from_index(1),
+            SsaVarId::from_index(2),
+            SsaVarId::from_index(3),
+        );
+        let reinterpreted = |from: MockType, to: MockType| {
+            SsaOp::<MockTarget>::reinterpretation(dest, operand, to, &from)
+        };
+        let shuffle = |right| SsaOp::<MockTarget>::VectorShuffle {
+            dest,
+            left: operand,
+            right,
+            selector: VectorShuffleSelector::Index(other),
+        };
+        for op in [
+            SsaOp::Copy { dest, src: operand },
+            reinterpreted(MockType::Ptr, MockType::U64),
+            reinterpreted(MockType::U64, MockType::Ptr),
+            reinterpreted(MockType::I32, MockType::U32),
+            reinterpreted(MockType::U64, MockType::F64),
+            reinterpreted(MockType::V4I32, MockType::V2F64),
+            shuffle(None),
+        ] {
+            assert_eq!(op.view(), Some((dest, operand)), "{op:?}");
+        }
+        for op in [
+            shuffle(Some(other)),
+            SsaOp::Add {
+                dest,
+                left: operand,
+                right: other,
+                flags: None,
+            },
+        ] {
+            assert_eq!(op.view(), None, "{op:?}");
+        }
+    }
 
     /// A reinterpretation keeps the bits: an address held as a number is a
     /// `ptrtoint`, not a bitcast a type analysis cannot read the address
