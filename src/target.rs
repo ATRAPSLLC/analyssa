@@ -28,20 +28,20 @@ use serde::{Deserialize, Serialize};
 pub use self::layout::{BooleanStorage, StorageLayout, TypeLayout};
 use crate::{
     PointerSize,
-    analysis::{
-        execution::{Address, Root},
-        image::ImageRead,
-    },
+    capability::DeobfuscationCapability,
     encoder::{ContentWriter, Emit},
     facts,
+    image::ImageRead,
     ir::{
         content::ContentSink,
         exception::HandlerKind,
         float::{FloatFormat, FloatRounding},
+        function::SsaFunction,
         integer::IntegerType,
+        ops::CallInputKey,
         value::ConstValue,
     },
-    scheduling::DeobfuscationCapability,
+    model::{Address, LibraryModel, Root},
 };
 
 mod layout;
@@ -327,6 +327,8 @@ pub struct ScalableVectorMaskShape {
     /// Runtime vector-length multiplier for this predicate type.
     pub length_multiplier: VectorLengthMultiplier,
 }
+
+crate::heap_free!(ScalableVectorShape, ScalableVectorMaskShape);
 
 impl ScalableVectorMaskShape {
     /// Creates a scalable vector mask shape when all fields are non-zero.
@@ -946,18 +948,24 @@ impl Endianness {
 /// generic IR types (`ConstValue<T>`, `SsaOp<T>`, `SsaInstruction<T>`,
 /// `SsaFunction<T>`, `MemoryLocation<T>`, …) do not need manual impls. The
 /// implementation cost is negligible for marker-style impls.
-pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
+/// Associated metadata, type, fact, and capability handles for a [`Target`].
+///
+/// Separating the associated-type family from the behavioral methods lets
+/// [`TargetVectors`], [`TargetManaged`], [`TargetSymbols`], and [`Target`]
+/// remain small, cohesive traits while every generic consumer stays bounded by
+/// `<T: Target>`.
+pub trait TargetTypes: Clone + Debug + Eq + Hash + Sized + 'static {
     /// Reference to a user-defined or built-in type in the host's metadata.
-    type TypeRef: Clone + Eq + Hash + Debug;
+    type TypeRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a method in the host's metadata.
-    type MethodRef: Clone + Eq + Hash + Debug;
+    type MethodRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a field in the host's metadata.
-    type FieldRef: Clone + Eq + Hash + Debug;
+    type FieldRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a standalone signature in the host's metadata.
-    type SigRef: Clone + Eq + Hash + Debug;
+    type SigRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a located or named entity in the host's address space - a
     /// function, a global, an import, a metadata member.
@@ -965,22 +973,22 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// Distinct from [`Self::MethodRef`], which names a *callable* and carries
     /// call-site identity: a symbol constant is a **value**, and most of the
     /// things it names are not callable at all.
-    type SymbolRef: Clone + Eq + Hash + Debug;
+    type SymbolRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Host-defined exception-handler kind (e.g. EXCEPTION/FINALLY/FILTER on CIL).
-    type ExceptionKind: Clone + Eq + Debug;
+    type ExceptionKind: Clone + Eq + Debug + Send + Sync;
 
     /// Host's type representation (e.g. `SsaType` for CIL).
-    type Type: Clone + Eq + Hash + Debug;
+    type Type: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Original-instruction breadcrumb retained on each `SsaInstruction` for
     /// debugging and source mapping. Hosts that don't want this can use `()`.
-    type OriginalInstruction: Clone + Debug;
+    type OriginalInstruction: Clone + Debug + Send + Sync;
 
     /// Local-variable signature data preserved through SSA construction. Used
     /// by codegen to recover types that aren't structurally reconstructible
     /// from the SSA op stream.
-    type LocalSignature: Clone + Debug;
+    type LocalSignature: Clone + Debug + Send + Sync;
 
     /// Host data carried on every SSA value, moved with it through
     /// renumbering, derivation, joins and substitution.
@@ -1005,35 +1013,172 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// enum so generic analyssa passes can declare provides/requires using
     /// the shared deobfuscation vocabulary.
     type Capability: Copy + Eq + Hash + Debug + Send + Sync + 'static;
+}
 
-    /// This host's spelling of a shared capability milestone.
-    ///
-    /// A pass written here describes its effect in the shared vocabulary of
-    /// [`DeobfuscationCapability`], because it cannot name a value of a host's
-    /// enum. This is the bridge, and it is what lets such a pass declare what
-    /// it provides at all: without it the declaration can only be made by the
-    /// host, one registration at a time, and a pass whose documentation says it
-    /// provides something can quietly provide nothing.
-    ///
-    /// `None` is the honest answer for a host that does not model the
-    /// milestone: the declaration is then simply absent rather than mapped onto
-    /// a tag that means something else. The default is `None` for every
-    /// milestone, which suits a host that does not run the scheduler.
-    ///
-    /// # Arguments
-    ///
-    /// * `shared` - The milestone, in the shared vocabulary.
-    ///
-    /// # Returns
-    ///
-    /// The host's tag for it, or `None` when the host has none.
-    ///
-    #[must_use]
-    fn capability(shared: DeobfuscationCapability) -> Option<Self::Capability> {
-        let _ = shared;
+/// Fixed and scalable vector/mask type queries for a [`Target`].
+///
+/// All methods default to `None` / `false`, so scalar-only targets need only
+/// `impl TargetVectors for MyTarget {}`.
+pub trait TargetVectors: TargetTypes {
+    /// Returns `true` if `t` is a vector type known to this target.
+    fn is_vector(t: &Self::Type) -> bool {
+        Self::vector_descriptor(t).is_some()
+    }
+
+    /// Returns the target-independent vector shape for `t`, if known.
+    fn vector_shape(_t: &Self::Type) -> Option<VectorShape> {
         None
     }
 
+    /// Returns the scalable vector shape for `t`, if known.
+    fn scalable_vector_shape(_t: &Self::Type) -> Option<ScalableVectorShape> {
+        None
+    }
+
+    /// Returns the fixed or scalable vector descriptor for `t`, if known.
+    fn vector_descriptor(t: &Self::Type) -> Option<VectorDescriptor> {
+        Self::vector_shape(t)
+            .map(VectorDescriptor::Fixed)
+            .or_else(|| Self::scalable_vector_shape(t).map(VectorDescriptor::Scalable))
+    }
+
+    /// Returns the target type for `shape`, if the target supports it.
+    fn vector_type(_shape: VectorShape) -> Option<Self::Type> {
+        None
+    }
+
+    /// Returns the target type for scalable `shape`, if the target supports it.
+    fn scalable_vector_type(_shape: ScalableVectorShape) -> Option<Self::Type> {
+        None
+    }
+
+    /// Returns the scalar lane type for `shape`, if the target supports it.
+    fn vector_lane_type(_shape: VectorShape) -> Option<Self::Type> {
+        None
+    }
+
+    /// Returns the scalar lane type for scalable `shape`, if the target supports it.
+    fn scalable_vector_lane_type(_shape: ScalableVectorShape) -> Option<Self::Type> {
+        None
+    }
+
+    /// Returns the scalar lane type for fixed or scalable `shape`, if supported.
+    fn vector_descriptor_lane_type(shape: VectorDescriptor) -> Option<Self::Type> {
+        match shape {
+            VectorDescriptor::Fixed(shape) => Self::vector_lane_type(shape),
+            VectorDescriptor::Scalable(shape) => Self::scalable_vector_lane_type(shape),
+        }
+    }
+
+    /// Returns the fixed vector mask shape for `t`, if known.
+    fn vector_mask_shape(_t: &Self::Type) -> Option<VectorMaskShape> {
+        None
+    }
+
+    /// Returns the scalable vector mask shape for `t`, if known.
+    fn scalable_vector_mask_shape(_t: &Self::Type) -> Option<ScalableVectorMaskShape> {
+        None
+    }
+
+    /// Returns the fixed or scalable vector mask descriptor for `t`, if known.
+    fn vector_mask_descriptor(t: &Self::Type) -> Option<VectorMaskDescriptor> {
+        Self::vector_mask_shape(t)
+            .map(VectorMaskDescriptor::Fixed)
+            .or_else(|| Self::scalable_vector_mask_shape(t).map(VectorMaskDescriptor::Scalable))
+    }
+
+    /// Returns the target mask type for `shape`, if the target supports it.
+    fn vector_mask_type(_shape: VectorMaskShape) -> Option<Self::Type> {
+        None
+    }
+
+    /// Returns the target scalable mask type for `shape`, if the target supports it.
+    fn scalable_vector_mask_type(_shape: ScalableVectorMaskShape) -> Option<Self::Type> {
+        None
+    }
+
+    /// Returns the target mask type for fixed or scalable `shape`, if supported.
+    fn vector_mask_descriptor_type(shape: VectorMaskDescriptor) -> Option<Self::Type> {
+        match shape {
+            VectorMaskDescriptor::Fixed(shape) => Self::vector_mask_type(shape),
+            VectorMaskDescriptor::Scalable(shape) => Self::scalable_vector_mask_type(shape),
+        }
+    }
+}
+
+/// Managed-runtime (e.g., CIL / JVM) object-model and result-type hooks for a [`Target`].
+///
+/// All methods default to `None`, so native-only targets need only
+/// `impl TargetManaged for MyTarget {}`.
+pub trait TargetManaged: TargetTypes {
+    /// Declaration-order member index of `field` within its parent composite,
+    /// when the host has resolved one.
+    ///
+    /// Field-sensitive analyses (points-to, alias partitioning) use this to keep
+    /// distinct members of the same object disjoint; `None` means the field is
+    /// unresolved and must fall back to the sound whole-object approximation.
+    /// Defaults to `None`, which is exactly that conservative fallback.
+    fn field_member_index(_field: &Self::FieldRef) -> Option<u32> {
+        None
+    }
+
+    /// Result type of a comparison op (`Ceq`, `Clt`, `Cgt`).
+    fn comparison_result_type() -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of plain integer arithmetic ops (`Add`, `Sub`, …, `SizeOf`).
+    ///
+    /// `None` for a host whose arithmetic has its operands' type, which the
+    /// operation alone does not say.
+    fn arithmetic_result_type() -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of `LocalAlloc` and `ArrayLength` ops (CIL: native int).
+    fn native_int_result_type() -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of `Ckfinite` (CIL: F64).
+    fn ckfinite_result_type() -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of `LoadFunctionPtr` / `LoadVirtFunctionPtr` (CIL: native int).
+    fn function_ptr_result_type() -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of object-producing ops (`Box`, `NewObj`, `NewArr`,
+    /// `CastClass`, `IsInst`).
+    fn object_result_type() -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of `UnboxAny` / `LoadObj`: a value-typed view of `r`.
+    fn value_type_from_ref(_r: &Self::TypeRef) -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of `Unbox`: a managed reference (`byref`) to the
+    /// value-typed view of `r`.
+    fn byref_value_type_from_ref(_r: &Self::TypeRef) -> Option<Self::Type> {
+        None
+    }
+
+    /// Result type of `LoadElementAddr`: a managed reference (`byref`) to a
+    /// class-typed element of `r`.
+    fn byref_class_type_from_ref(_r: &Self::TypeRef) -> Option<Self::Type> {
+        None
+    }
+}
+
+/// Symbol, image-mapping, execution-address, and ABI call-stack hooks for a [`Target`].
+///
+/// All methods default to `None` / `false`, so targets without native image
+/// symbols need only `impl TargetSymbols for MyTarget {}`.
+pub trait TargetSymbols: TargetTypes {
     /// The numeric address a symbol denotes, when it has one.
     ///
     /// **Required for numeric analyses not to regress when an address stops
@@ -1110,29 +1255,6 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
         None
     }
 
-    /// Keeps `read` - a load of image data an analysis folded away - with the
-    /// function it was read by.
-    ///
-    /// The default keeps nothing, which is right for a host whose facts
-    /// describe no memory. See [`ImageRead`]
-    /// for why a host that recovers data objects wants it.
-    ///
-    /// # Arguments
-    ///
-    /// * `facts` - The folding function's facts.
-    /// * `read` - What was read, and where.
-    ///
-    /// # Returns
-    ///
-    /// Whether the facts keep anything they did not: a write that changes
-    /// nothing is no change of the function ([`SsaFunction::update_facts`]).
-    ///
-    /// [`SsaFunction::update_facts`]: crate::ir::SsaFunction::update_facts
-    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) -> bool {
-        let _ = (facts, read);
-        false
-    }
-
     /// Keeps that the function reads `len` bytes at `address`, in the host's
     /// symbol space, where the image maps them: storage the loader mapped,
     /// which a read cannot fault on ([`Self::address_mapped`]).
@@ -1182,6 +1304,92 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     ///
     /// * `bytes` - The pointer's width in bytes.
     fn pointer_type(_bytes: u32) -> Option<Self::Type> {
+        None
+    }
+
+    /// The key of the implicit input a host gives a call to carry the stack
+    /// pointer the call is made with, where it knows no depth of the call
+    /// from its caller's entry: execution enters the callee there. It is a
+    /// position on the caller's stack, not a value the callee is handed, so
+    /// no analysis reads it as one
+    /// ([`CallData::handed`](crate::ir::ops::CallData::handed)). The default,
+    /// `None`, is a host that passes no such input.
+    fn call_stack_input() -> Option<CallInputKey> {
+        None
+    }
+}
+
+/// Core target abstraction for target-agnostic SSA IR, analyses, and passes.
+pub trait Target: TargetTypes + TargetVectors + TargetManaged + TargetSymbols {
+    /// This host's spelling of a shared capability milestone.
+    ///
+    /// A pass written here describes its effect in the shared vocabulary of
+    /// [`DeobfuscationCapability`], because it cannot name a value of a host's
+    /// enum. This is the bridge, and it is what lets such a pass declare what
+    /// it provides at all: without it the declaration can only be made by the
+    /// host, one registration at a time, and a pass whose documentation says it
+    /// provides something can quietly provide nothing.
+    ///
+    /// `None` is the honest answer for a host that does not model the
+    /// milestone: the declaration is then simply absent rather than mapped onto
+    /// a tag that means something else. The default is `None` for every
+    /// milestone, which suits a host that does not run the scheduler.
+    ///
+    /// # Arguments
+    ///
+    /// * `shared` - The milestone, in the shared vocabulary.
+    ///
+    /// # Returns
+    ///
+    /// The host's tag for it, or `None` when the host has none.
+    ///
+    #[must_use]
+    fn capability(shared: DeobfuscationCapability) -> Option<Self::Capability> {
+        let _ = shared;
+        None
+    }
+
+    /// Keeps `read` - a load of image data an analysis folded away - with the
+    /// function it was read by.
+    ///
+    /// The default keeps nothing, which is right for a host whose facts
+    /// describe no memory. See [`ImageRead`]
+    /// for why a host that recovers data objects wants it.
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The folding function's facts.
+    /// * `read` - What was read, and where.
+    ///
+    /// # Returns
+    ///
+    /// Whether the facts keep anything they did not: a write that changes
+    /// nothing is no change of the function ([`SsaFunction::update_facts`]).
+    ///
+    /// [`SsaFunction::update_facts`]: crate::ir::SsaFunction::update_facts
+    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) -> bool {
+        let _ = (facts, read);
+        false
+    }
+
+    /// What the function the call at `instruction` of `block` of `ir` calls
+    /// does, as `ir`'s own facts state it: what an analysis under the
+    /// function's own models reads
+    /// ([`AnalysisContext::with_own_models`](crate::analysis::AnalysisContext::with_own_models)).
+    /// The facts travel with the function through every pass, so the model
+    /// answers wherever the call now sits. None by default.
+    ///
+    /// # Arguments
+    ///
+    /// * `ir` - The function the call is in.
+    /// * `block` - The block the call is in.
+    /// * `instruction` - Its index in the block.
+    fn call_model(
+        ir: &SsaFunction<Self>,
+        block: usize,
+        instruction: usize,
+    ) -> Option<LibraryModel> {
+        let _ = (ir, block, instruction);
         None
     }
 
@@ -1354,91 +1562,6 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
         None
     }
 
-    /// Returns `true` if `t` is a vector type known to this target.
-    fn is_vector(t: &Self::Type) -> bool {
-        Self::vector_descriptor(t).is_some()
-    }
-
-    /// Returns the target-independent vector shape for `t`, if known.
-    fn vector_shape(_t: &Self::Type) -> Option<VectorShape> {
-        None
-    }
-
-    /// Returns the scalable vector shape for `t`, if known.
-    fn scalable_vector_shape(_t: &Self::Type) -> Option<ScalableVectorShape> {
-        None
-    }
-
-    /// Returns the fixed or scalable vector descriptor for `t`, if known.
-    fn vector_descriptor(t: &Self::Type) -> Option<VectorDescriptor> {
-        Self::vector_shape(t)
-            .map(VectorDescriptor::Fixed)
-            .or_else(|| Self::scalable_vector_shape(t).map(VectorDescriptor::Scalable))
-    }
-
-    /// Returns the target type for `shape`, if the target supports it.
-    fn vector_type(_shape: VectorShape) -> Option<Self::Type> {
-        None
-    }
-
-    /// Returns the target type for scalable `shape`, if the target supports it.
-    fn scalable_vector_type(_shape: ScalableVectorShape) -> Option<Self::Type> {
-        None
-    }
-
-    /// Returns the scalar lane type for `shape`, if the target supports it.
-    fn vector_lane_type(_shape: VectorShape) -> Option<Self::Type> {
-        None
-    }
-
-    /// Returns the scalar lane type for scalable `shape`, if the target supports it.
-    fn scalable_vector_lane_type(_shape: ScalableVectorShape) -> Option<Self::Type> {
-        None
-    }
-
-    /// Returns the scalar lane type for fixed or scalable `shape`, if supported.
-    fn vector_descriptor_lane_type(shape: VectorDescriptor) -> Option<Self::Type> {
-        match shape {
-            VectorDescriptor::Fixed(shape) => Self::vector_lane_type(shape),
-            VectorDescriptor::Scalable(shape) => Self::scalable_vector_lane_type(shape),
-        }
-    }
-
-    /// Returns the fixed vector mask shape for `t`, if known.
-    fn vector_mask_shape(_t: &Self::Type) -> Option<VectorMaskShape> {
-        None
-    }
-
-    /// Returns the scalable vector mask shape for `t`, if known.
-    fn scalable_vector_mask_shape(_t: &Self::Type) -> Option<ScalableVectorMaskShape> {
-        None
-    }
-
-    /// Returns the fixed or scalable vector mask descriptor for `t`, if known.
-    fn vector_mask_descriptor(t: &Self::Type) -> Option<VectorMaskDescriptor> {
-        Self::vector_mask_shape(t)
-            .map(VectorMaskDescriptor::Fixed)
-            .or_else(|| Self::scalable_vector_mask_shape(t).map(VectorMaskDescriptor::Scalable))
-    }
-
-    /// Returns the target mask type for `shape`, if the target supports it.
-    fn vector_mask_type(_shape: VectorMaskShape) -> Option<Self::Type> {
-        None
-    }
-
-    /// Returns the target scalable mask type for `shape`, if the target supports it.
-    fn scalable_vector_mask_type(_shape: ScalableVectorMaskShape) -> Option<Self::Type> {
-        None
-    }
-
-    /// Returns the target mask type for fixed or scalable `shape`, if supported.
-    fn vector_mask_descriptor_type(shape: VectorMaskDescriptor) -> Option<Self::Type> {
-        match shape {
-            VectorMaskDescriptor::Fixed(shape) => Self::vector_mask_type(shape),
-            VectorMaskDescriptor::Scalable(shape) => Self::scalable_vector_mask_type(shape),
-        }
-    }
-
     /// Mnemonic for the original instruction breadcrumb (e.g. `"add"`, `"ret"`).
     /// Hosts that don't carry a real instruction return a placeholder.
     fn instruction_mnemonic(instr: &Self::OriginalInstruction) -> &'static str;
@@ -1446,16 +1569,24 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// RVA of the original instruction. Hosts without source mapping return 0.
     fn instruction_rva(instr: &Self::OriginalInstruction) -> u64;
 
-    /// Declaration-order member index of `field` within its parent composite,
-    /// when the host has resolved one.
+    /// Whether reaching the static `field` - reading it, writing it, or taking
+    /// its address - may run the initializer of the type that declares it.
     ///
-    /// Field-sensitive analyses (points-to, alias partitioning) use this to keep
-    /// distinct members of the same object disjoint; `None` means the field is
-    /// unresolved and must fall back to the sound whole-object approximation.
-    /// Defaults to `None`, which is exactly that conservative fallback.
-    fn field_member_index(_field: &Self::FieldRef) -> Option<u32> {
-        None
-    }
+    /// A runtime with class initializers runs one on a type's first static
+    /// access, and what it runs can throw: a CIL `ldsfld`, `stsfld` or
+    /// `ldsflda` can raise `TypeInitializationException`, and a JVM `getstatic`
+    /// or `putstatic` an `ExceptionInInitializerError`. A script's global
+    /// (an NSIS `$0`, a PascalScript variable) or a native program's runtime
+    /// cell runs nothing, and an access to one cannot throw.
+    ///
+    /// [`SsaOp::may_throw`](crate::ir::ops::SsaOp::may_throw) reads this for all
+    /// three static operations, and with it their effects, so a managed
+    /// access gets its exceptional edge and a script's keeps its folds.
+    ///
+    /// Required and total, like [`Self::handler_kind`]: only the host knows
+    /// what runtime its fields belong to, and a default would answer for hosts
+    /// that never considered the question.
+    fn static_access_runs_initializer(field: &Self::FieldRef) -> bool;
 
     /// Classifies a host's opaque exception-handler flags.
     ///
@@ -1486,86 +1617,30 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     }
 
     /// Whether a handler of these flags is where the function resumes once a
-    /// handler that runs elsewhere has dealt with the exception, so that its
-    /// entry may lie inside the range it guards.
+    /// handler that runs elsewhere has dealt with the exception: static
+    /// execution enters it as the handler's return, the handler having run on
+    /// the activation's frame.
     ///
-    /// No for the CLR, whose handlers are blocks of their own outside every
-    /// range they guard. A host whose catch handlers are funclets resumes the
-    /// function at a continuation, and that continuation can be code the same
-    /// state still protects: MSVC x64 states one IP-to-state range over the
-    /// calls before and after the point a `catch` returns to, so an exception
-    /// raised after resuming is caught again by the same clause.
+    /// No for the CLR and for ART, whose handlers are code of the function. A
+    /// host whose catch handlers are funclets resumes the function at a
+    /// continuation (MSVC x64). That a continuation may lie inside the range
+    /// it guards the clause states itself
+    /// ([`SsaExceptionHandler::guards_itself`](crate::ir::exception::SsaExceptionHandler::guards_itself)).
     fn handler_resumes_protected(flags: &Self::ExceptionKind) -> bool {
         let _ = flags;
         false
     }
-
-    // Result-type queries used by `SsaOp::infer_result_type` to lift type
-    // inference onto generic `Target`. Each is decomposed per opcode group.
-    // All default to `None` so hosts only implement the queries they have a
-    // useful answer for; test targets can keep every default.
 
     /// Result type for a `Const` op; mapped from the `ConstValue` variant.
     ///
     /// Each of these queries answers what the operation alone determines,
     /// without its function or its operands. A host whose pointer width is
     /// the function's, not the target's, has no answer for a native-width
-    /// value (`NativeInt`, `NativeUInt`, [`Self::native_int_result_type`],
-    /// [`Self::function_ptr_result_type`]) and answers `None`: the producer
+    /// value (`NativeInt`, `NativeUInt`, [`TargetManaged::native_int_result_type`],
+    /// [`TargetManaged::function_ptr_result_type`]) and answers `None`: the producer
     /// states the type, and a rewrite keeps it
     /// ([`SsaInstruction::set_op_preserving_type`](crate::ir::SsaInstruction::set_op_preserving_type)).
     fn result_type_for_const(_value: &ConstValue<Self>) -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of a comparison op (`Ceq`, `Clt`, `Cgt`).
-    fn comparison_result_type() -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of plain integer arithmetic ops (`Add`, `Sub`, …, `SizeOf`).
-    ///
-    /// `None` for a host whose arithmetic has its operands' type, which the
-    /// operation alone does not say.
-    fn arithmetic_result_type() -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of `LocalAlloc` and `ArrayLength` ops (CIL: native int).
-    fn native_int_result_type() -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of `Ckfinite` (CIL: F64).
-    fn ckfinite_result_type() -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of `LoadFunctionPtr` / `LoadVirtFunctionPtr` (CIL: native int).
-    fn function_ptr_result_type() -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of object-producing ops (`Box`, `NewObj`, `NewArr`,
-    /// `CastClass`, `IsInst`).
-    fn object_result_type() -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of `UnboxAny` / `LoadObj`: a value-typed view of `r`.
-    fn value_type_from_ref(_r: &Self::TypeRef) -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of `Unbox`: a managed reference (`byref`) to the
-    /// value-typed view of `r`.
-    fn byref_value_type_from_ref(_r: &Self::TypeRef) -> Option<Self::Type> {
-        None
-    }
-
-    /// Result type of `LoadElementAddr`: a managed reference (`byref`) to a
-    /// class-typed element of `r`.
-    fn byref_class_type_from_ref(_r: &Self::TypeRef) -> Option<Self::Type> {
         None
     }
 

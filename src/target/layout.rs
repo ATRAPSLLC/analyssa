@@ -317,7 +317,7 @@ mod tests {
     use crate::{
         PointerSize,
         ir::{exception::HandlerKind, float::FloatFormat},
-        target::{Target, TypeLayout},
+        target::{Target, TargetManaged, TargetSymbols, TargetTypes, TargetVectors, TypeLayout},
         testing::{MockTarget, MockType},
     };
 
@@ -325,56 +325,93 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct UnboundedTypeHost;
 
-    impl Target for UnboundedTypeHost {
+    impl TargetTypes for UnboundedTypeHost {
         type TypeRef = u32;
+
         type MethodRef = u32;
+
         type FieldRef = u32;
+
         type SigRef = u32;
+
         type SymbolRef = u32;
+
         type ExceptionKind = ();
+
         type Type = MockType;
+
         type OriginalInstruction = ();
+
         type LocalSignature = ();
+
         type VariableFacts = ();
+
         type InstructionFacts = ();
+
         type FunctionFacts = ();
+
         type Capability = ();
+    }
+
+    impl TargetVectors for UnboundedTypeHost {}
+
+    impl TargetManaged for UnboundedTypeHost {}
+
+    impl TargetSymbols for UnboundedTypeHost {}
+
+    impl Target for UnboundedTypeHost {
         fn ptr_bytes(&self) -> u32 {
             8
         }
+
         fn synthetic_instruction() {}
+
         fn unknown_type() -> Self::Type {
             MockType::Unknown
         }
+
         fn is_integer(_: &Self::Type) -> bool {
             panic!("unrestricted integer query")
         }
+
         fn is_floating(_: &Self::Type) -> bool {
             panic!("unrestricted floating query")
         }
+
         fn is_signed(_: &Self::Type) -> bool {
             panic!("unrestricted sign query")
         }
+
         fn is_pointer(_: &Self::Type) -> bool {
             panic!("unrestricted pointer query")
         }
+
         fn is_reference(_: &Self::Type) -> bool {
             panic!("unrestricted reference query")
         }
+
         fn is_unknown(_: &Self::Type) -> bool {
             panic!("unrestricted unknown query")
         }
+
         fn bit_width(_: &Self::Type) -> Option<u32> {
             panic!("unrestricted width query")
         }
+
         fn instruction_mnemonic(_: &()) -> &'static str {
             "test"
         }
+
         fn instruction_rva(_: &()) -> u64 {
             0
         }
+
         fn handler_kind(_: &()) -> HandlerKind {
             HandlerKind::Catch
+        }
+
+        fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+            false
         }
     }
 
