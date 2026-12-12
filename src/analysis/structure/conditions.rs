@@ -2,7 +2,7 @@
 //! selects between.
 
 use crate::{
-    analysis::structure::{Predicate, walk::Structurer},
+    analysis::structure::{Predicate, facts::Arm, walk::Structurer},
     graph::{GraphBase, NodeId, Predecessors, Successors},
 };
 
@@ -80,7 +80,7 @@ impl MergedCondition {
     pub fn merge<G: GraphBase + Successors + Predecessors>(
         walker: &Structurer<'_, G>,
         head: NodeId,
-        arms: &[(NodeId, Vec<usize>)],
+        arms: &[Arm],
         nesting: usize,
     ) -> Option<Self> {
         let (taken, _) = arms.first()?;

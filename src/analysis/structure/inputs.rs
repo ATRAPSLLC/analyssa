@@ -1,8 +1,10 @@
 //! What a recovery reads beyond the graph, sized to the graph it reads.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    rc::Rc,
 };
 
 use crate::{
@@ -11,10 +13,12 @@ use crate::{
         loops::{LoopForest, detect_loops},
         structure::{
             BlockSet, CaseTest, ProtectedRegion,
+            convergence::Continuations,
+            cuts::Cuts,
             options::normalised_region,
             regions::{Attempt, Untried},
             split::{Joins, SplitGraph},
-            walk::recover,
+            walk::{GraphFacts, KeptFacts, recover},
         },
     },
     graph::{
@@ -41,6 +45,10 @@ pub struct Recoveries<'a> {
     probe: Probe<'a>,
     /// Whether the interrupt stopped the search.
     interrupted: Cell<bool>,
+    /// The loop convergences the recoveries share.
+    continuations: Continuations,
+    /// The graph facts the recoveries share.
+    facts: KeptFacts,
 }
 
 impl<'a> Recoveries<'a> {
@@ -53,6 +61,8 @@ impl<'a> Recoveries<'a> {
             refused: Cell::new(false),
             probe,
             interrupted: Cell::new(false),
+            continuations: Continuations::new(budget.limit(Budget::StructureContinuations)),
+            facts: KeptFacts::new(budget.limit(Budget::StructureFactBlocks)),
         }
     }
 
@@ -256,7 +266,7 @@ impl Inputs {
     /// recovery made here left untried.
     pub fn best<G>(
         self,
-        graph: &G,
+        (graph, facts): (&G, &GraphFacts),
         entry: NodeId,
         offer_joins: bool,
         recoveries: &Recoveries<'_>,
@@ -268,14 +278,14 @@ impl Inputs {
         let statements = self.statements.clone();
         let mut best = self
             .clone()
-            .recovered(graph, entry, offer_joins, recoveries);
+            .recovered((graph, facts), entry, offer_joins, recoveries);
         if folds && best.0.untried.fold && best.0.cost(&statements) > (0, 0, 0) && recoveries.more()
         {
             let folding = Self {
                 fold_statements: true,
                 ..self
             };
-            let mut attempt = folding.recovered(graph, entry, offer_joins, recoveries);
+            let mut attempt = folding.recovered((graph, facts), entry, offer_joins, recoveries);
             attempt.0.untried |= best.0.untried;
             if attempt.0.cost(&statements) < best.0.cost(&statements) {
                 best = attempt;
@@ -288,7 +298,7 @@ impl Inputs {
 
     pub fn recovered<G>(
         self,
-        graph: &G,
+        (graph, facts): (&G, &GraphFacts),
         entry: NodeId,
         offer_joins: bool,
         recoveries: &Recoveries<'_>,
@@ -300,9 +310,12 @@ impl Inputs {
         let guarded = self.guarded(node_count);
         let mut inputs = self;
         recoveries.made();
-        let mut best = recover(graph, entry, &inputs);
+        let mut best = recover(graph, entry, &inputs, facts, &recoveries.continuations);
         let mut untried = best.untried;
+        // The graph the recovery stands on, its facts with it: the same nodes
+        // and edges as `graph` until a route or a split replaces it.
         let mut current = SplitGraph::of(graph);
+        let mut current_facts: Option<Rc<GraphFacts>> = None;
         // A jump threaded past a test its condition decides is routed back
         // through the test on the same terms: it is the same program either
         // way, and kept only when it costs a reader less ([`Attempt::cost`]).
@@ -310,11 +323,19 @@ impl Inputs {
             && recoveries.more()
         {
             recoveries.made();
-            let attempt = recover(&rethreaded, entry, &inputs);
+            let rethreaded_facts = recoveries.facts.of(&rethreaded, entry);
+            let attempt = recover(
+                &rethreaded,
+                entry,
+                &inputs,
+                &rethreaded_facts,
+                &recoveries.continuations,
+            );
             untried |= attempt.untried;
             if attempt.cost(&inputs.statements) < best.cost(&inputs.statements) {
                 best = attempt;
                 current = rethreaded;
+                current_facts = Some(rethreaded_facts);
             }
         }
         // Where they are tried ([`Self::route`]), the routes the caller
@@ -325,9 +346,17 @@ impl Inputs {
             && recoveries.more()
         {
             recoveries.made();
-            best = recover(&routed, entry, &inputs);
+            let routed_facts = recoveries.facts.of(&routed, entry);
+            best = recover(
+                &routed,
+                entry,
+                &inputs,
+                &routed_facts,
+                &recoveries.continuations,
+            );
             untried |= best.untried;
             current = routed;
+            current_facts = Some(routed_facts);
         }
         // Where joins are offered (`offer_joins`), each tail the recovery
         // jumped to, or placed again where its arms run on to their region's
@@ -347,39 +376,157 @@ impl Inputs {
         if offer_joins && !tails.is_empty() && recoveries.more() {
             let joining = inputs.joining(&tails, node_count);
             recoveries.made();
-            best = recover(&current, entry, &joining);
+            best = recover(
+                &current,
+                entry,
+                &joining,
+                current_facts.as_deref().unwrap_or(facts),
+                &recoveries.continuations,
+            );
             untried |= best.untried;
             inputs = joining;
         }
         // Each loop entered at more than one block is split on trial, and the
-        // split kept only when the whole recovery needs fewer gotos for it -
-        // counted as C writes them ([`Region::gotos`]): the copies carry every
-        // goto their own structure needs, so splitting a large region can cost
-        // more than the entry it removes - and the statements its copies print
-        // are worth the gotos it saves ([`Inputs::split_pays`]).
+        // split kept only when it pays ([`Self::split_loops`]).
+        let (mut best, current, split_untried) =
+            inputs.split_loops(best, current, entry, &guarded, recoveries);
+        untried |= split_untried;
+        best.untried = untried;
+        (best, current, inputs)
+    }
+
+    /// Splits each loop of `current` entered at more than one block on trial,
+    /// keeping a split only when the whole recovery needs fewer gotos for it -
+    /// counted as C writes them
+    /// ([`Region::gotos`](crate::analysis::structure::regions::Region::gotos)): the copies carry every
+    /// goto their own structure needs, so splitting a large region can cost
+    /// more than the entry it removes - and the statements its copies print
+    /// are worth the gotos it saves ([`Self::split_pays`]). `best` is the
+    /// recovery of `current`; returns the recovery kept, its graph, and what
+    /// the trials left untried.
+    ///
+    /// Loops in different segments of the function ([`Cuts`]) are split
+    /// together and recovered once, each split judged by the gotos the
+    /// recovery writes in its own segment: those kept in the order they were
+    /// found, up to the first that does not pay, which is declined, and the
+    /// rest tried again with it. A function of many loops entered sideways is
+    /// recovered a few times rather than once per loop.
+    pub fn split_loops(
+        &self,
+        mut best: Attempt,
+        mut current: SplitGraph,
+        entry: NodeId,
+        guarded: &BlockSet,
+        recoveries: &Recoveries<'_>,
+    ) -> (Attempt, SplitGraph, Untried) {
+        let mut untried = Untried::default();
         let mut declined = BTreeSet::new();
-        while let Some(split) = current.next(entry, &guarded, &declined) {
-            let Some(candidate) = split.graph else {
-                declined.insert(split.key);
+        while recoveries.more() {
+            let cuts: OnceCell<Cuts> = OnceCell::new();
+            let segment_of =
+                |node: NodeId| cuts.get_or_init(|| Cuts::of(&current, entry)).segment(node);
+            let splits = current.splits(entry, guarded, &declined, &segment_of, None);
+            declined.extend(splits.refused);
+            let Some(graph) = splits.graph else {
+                break;
+            };
+            recoveries.made();
+            let mut attempt = recover(
+                &graph,
+                entry,
+                &self.lifted(&graph),
+                &recoveries.facts.of(&graph, entry),
+                &recoveries.continuations,
+            );
+            untried |= attempt.untried;
+            let kept = match (splits.applied.as_slice(), cuts.get()) {
+                ([_], _) | (_, None) => {
+                    usize::from(self.split_pays(&best, &attempt, &current, &graph))
+                }
+                (applied, Some(cuts)) => {
+                    // The gotos each recovery writes in each segment.
+                    let by_segment = |attempt: &Attempt, original: &dyn Fn(NodeId) -> NodeId| {
+                        let mut counts: BTreeMap<Option<usize>, usize> = BTreeMap::new();
+                        for jump in attempt.structured.root.jumps() {
+                            let segment =
+                                jump.and_then(|target| cuts.jump_segment(original(target)));
+                            let count = counts.entry(segment).or_default();
+                            *count = count.saturating_add(1);
+                        }
+                        counts
+                    };
+                    let before = by_segment(&best, &|node| node);
+                    let after = by_segment(&attempt, &|node| graph.original(node));
+                    let copied = |copies: &Range<usize>| {
+                        copies
+                            .clone()
+                            .map(|node| self.statements.of(graph.original(NodeId::new(node))))
+                            .fold(0usize, usize::saturating_add)
+                    };
+                    if before.get(&None) == after.get(&None) {
+                        applied
+                            .iter()
+                            .position(|split| {
+                                let had = before.get(&split.segment).copied().unwrap_or(0);
+                                let has = after.get(&split.segment).copied().unwrap_or(0);
+                                !had.checked_sub(has).filter(|saved| *saved > 0).is_some_and(
+                                    |saved| {
+                                        copied(&split.copies)
+                                            <= saved.saturating_mul(STATEMENTS_PER_GOTO)
+                                    },
+                                )
+                            })
+                            .unwrap_or(applied.len())
+                    } else {
+                        // Gotos the tree names no block for moved: no segment
+                        // owns them, and the batch is judged as one split.
+                        if self.split_pays(&best, &attempt, &current, &graph) {
+                            applied.len()
+                        } else {
+                            0
+                        }
+                    }
+                }
+            };
+            if kept == splits.applied.len() {
+                attempt.renumber(&|node| graph.original(node));
+                attempt.structured.metrics.split_blocks = graph.copies();
+                best = attempt;
+                current = graph;
                 continue;
+            }
+            if let Some(split) = splits.applied.get(kept) {
+                declined.insert(split.key.clone());
+            }
+            if kept == 0 {
+                continue;
+            }
+            // The splits before the first declined are kept: their graph is
+            // recovered on its own.
+            let Some(prefix) = current
+                .splits(entry, guarded, &declined, &segment_of, Some(kept))
+                .graph
+            else {
+                break;
             };
             if !recoveries.more() {
                 break;
             }
             recoveries.made();
-            let mut attempt = recover(&candidate, entry, &inputs.lifted(&candidate));
-            untried |= attempt.untried;
-            if inputs.split_pays(&best, &attempt, &current, &candidate) {
-                attempt.renumber(&|node| candidate.original(node));
-                attempt.structured.metrics.split_blocks = candidate.copies();
-                best = attempt;
-                current = candidate;
-            } else {
-                declined.insert(split.key);
-            }
+            let mut recovered = recover(
+                &prefix,
+                entry,
+                &self.lifted(&prefix),
+                &recoveries.facts.of(&prefix, entry),
+                &recoveries.continuations,
+            );
+            untried |= recovered.untried;
+            recovered.renumber(&|node| prefix.original(node));
+            recovered.structured.metrics.split_blocks = prefix.copies();
+            best = recovered;
+            current = prefix;
         }
-        best.untried = untried;
-        (best, current, inputs)
+        (best, current, untried)
     }
 
     /// Splits each block `best` still reaches by a goto, where several paths
@@ -478,7 +625,13 @@ impl Inputs {
                                 return Trial::Unsplit;
                             }
                             recoveries.made();
-                            let mut attempt = recover(&candidate, entry, &self.lifted(&candidate));
+                            let mut attempt = recover(
+                                &candidate,
+                                entry,
+                                &self.lifted(&candidate),
+                                &recoveries.facts.of(&candidate, entry),
+                                &recoveries.continuations,
+                            );
                             untried |= attempt.untried;
                             if !self.split_pays(&best, &attempt, &current, &candidate) {
                                 return Trial::Declined;
@@ -746,7 +899,7 @@ impl Inputs {
     /// than the recovery `best` of `current`: it writes fewer gotos, and the
     /// statements its copies add are no more than [`STATEMENTS_PER_GOTO`] for
     /// each goto it saves.
-    fn split_pays(
+    pub fn split_pays(
         &self,
         best: &Attempt,
         attempt: &Attempt,
@@ -770,7 +923,7 @@ impl Inputs {
     /// ends the function exactly as the original does. No copy lies in a
     /// protected region ([`SplitGraph::of`]), so the regions keep their
     /// blocks.
-    fn lifted(&self, split: &SplitGraph) -> Self {
+    pub fn lifted(&self, split: &SplitGraph) -> Self {
         let count = split.node_count();
         let lift = |set: &BlockSet| {
             BlockSet::from_nodes(
@@ -906,10 +1059,28 @@ impl Shape {
     /// anything it did not.
     fn admits(&self, graph: &SplitGraph, decided: &BlockSet, from: NodeId, to: NodeId) -> bool {
         if !self.dominators.is_reachable(to)
-            || (!graph.reaches(from, to)
-                && decided
-                    .iter()
-                    .any(|block| block == from || graph.reaches(block, from)))
+            || (!graph.reaches(from, to) && decided.iter().next().is_some() && {
+                // Single reverse DFS from `from` over predecessors instead of
+                // `|decided|` forward DFS traversals.
+                let mut seen = vec![false; graph.node_count()];
+                let mut stack = vec![from];
+                let mut hit = false;
+                while let Some(node) = stack.pop() {
+                    if decided.contains(node) {
+                        hit = true;
+                        break;
+                    }
+                    let idx = node.index();
+                    if let Some(visited) = seen.get_mut(idx) {
+                        if *visited {
+                            continue;
+                        }
+                        *visited = true;
+                    }
+                    stack.extend(graph.predecessors(node));
+                }
+                hit
+            })
             || self
                 .loops
                 .loops()

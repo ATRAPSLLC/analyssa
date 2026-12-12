@@ -18,14 +18,42 @@ pub struct LoopEnd {
     /// The loop's header, which its `continue` and `break` name.
     header: NodeId,
 
+    /// The latch of a `do`/`while` whose body never placed it, which is
+    /// placed after the body instead ([`Self::unplaced`]).
+    latch: Option<NodeId>,
+
     /// How many `continue`s [`Self::trimmed`] removed.
     pub removed: usize,
+
+    /// How many copies of [`Self::latch`]'s statements [`Self::trimmed`]
+    /// removed with the `continue` after them.
+    pub copies: usize,
 }
 
 impl LoopEnd {
     /// The end of the body of the loop at `header`, nothing removed yet.
     pub const fn new(header: NodeId) -> Self {
-        Self { header, removed: 0 }
+        Self {
+            header,
+            latch: None,
+            removed: 0,
+            copies: 0,
+        }
+    }
+
+    /// The end of the body of the `do`/`while` at `header` whose body never
+    /// placed its latch `latch`, nothing removed yet: every way the body
+    /// reached the latch was from inside a region of its own, which writes
+    /// the latch's statements copied and then `continue`. Placed after the
+    /// body, the latch is what such an arrival in tail position runs on
+    /// into, so [`Self::trimmed`] removes the copy with the `continue`.
+    pub const fn unplaced(header: NodeId, latch: NodeId) -> Self {
+        Self {
+            header,
+            latch: Some(latch),
+            removed: 0,
+            copies: 0,
+        }
     }
 
     /// `body` restated, where it ends `if (c) { .. continue; } break;`, to
@@ -91,7 +119,9 @@ impl LoopEnd {
     }
 
     /// `region` with every `continue` of the loop in tail position removed,
-    /// each counted in [`Self::removed`].
+    /// each counted in [`Self::removed`], and with it the copy of an
+    /// unplaced latch's statements just before it ([`Self::unplaced`]), each
+    /// counted in [`Self::copies`].
     pub fn trimmed(&mut self, region: Region) -> Region {
         /// What is left to do, last first: a region whose tail to trim, or a
         /// region to put back together from what its tail parts became.
@@ -117,6 +147,13 @@ impl LoopEnd {
                 }
                 Step::Visit(Region::Seq(mut regions)) => match regions.pop() {
                     Some(last) => {
+                        if last == Region::Continue(self.header)
+                            && let Some(latch) = self.latch
+                            && regions.last() == Some(&Region::Block(latch))
+                        {
+                            regions.pop();
+                            self.copies = self.copies.saturating_add(1);
+                        }
                         steps.push(Step::Sequence(regions));
                         steps.push(Step::Visit(last));
                     }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    analysis::structure::walk::Structurer,
+    analysis::structure::walk::{LoopFrame, Structurer},
     graph::{GraphBase, NodeId, Predecessors, Successors},
 };
 
@@ -82,10 +82,13 @@ impl Exits {
         // is post-dominated first by blocks of the loop: every way out
         // reaches the first post-dominator past them, where that is a block
         // of every loop around this one. One past an enclosing loop is where
-        // the function goes on after that loop too - `tilde_find_suffix` in
+        // the function goes on after that loop too, and the region resumes
+        // there only where the header itself leaves and no way out goes
+        // round that loop ([`Self::goes_round`]): `tilde_find_suffix` in
         // `which` returns from its inner scan or goes round the outer one,
-        // and both end at its `return` - and resumed there, the way round
-        // the enclosing loop would jump to its header.
+        // and both end at its `return`, but resumed there, the way round the
+        // outer loop would jump to its header. Whether its header tests, or
+        // jumps to a block that does, is one loop, recovered one way.
         let first = walker.facts.post_dominator(header);
         let mut reached = first;
         for _ in 0..walker.facts.node_count {
@@ -96,11 +99,13 @@ impl Exits {
         }
         if let Some(candidate) = reached.filter(|node| {
             !inside(*node)
-                && (reached == first
-                    || walker
-                        .frames
-                        .iter()
-                        .all(|frame| frame.body.contains(node.index())))
+                && walker
+                    .frames
+                    .iter()
+                    .filter(|frame| !frame.body.contains(node.index()))
+                    .all(|frame| {
+                        reached == first && !Self::goes_round(walker, &counts, *node, frame)
+                    })
         }) && (counts
             .keys()
             .any(|&exit| exit == candidate || walker.facts.through_edge_block(exit) == candidate)
@@ -152,6 +157,24 @@ impl Exits {
             .iter()
             .max_by_key(|(node, count)| (**count, Reverse(**node)))
             .map(|(node, _)| *node)
+    }
+
+    /// Whether a way the region leaves by, other than to `candidate` or
+    /// through a block standing for the edge to it, goes on inside `frame`,
+    /// a loop around the region that does not hold `candidate`: round that
+    /// loop, which a region resumed at `candidate` past it reaches only by a
+    /// goto.
+    fn goes_round<G: GraphBase + Successors + Predecessors>(
+        walker: &Structurer<'_, G>,
+        exits: &BTreeMap<NodeId, usize>,
+        candidate: NodeId,
+        frame: &LoopFrame<'_>,
+    ) -> bool {
+        exits.keys().any(|&exit| {
+            exit != candidate
+                && walker.facts.through_edge_block(exit) != candidate
+                && frame.body.contains(exit.index())
+        })
     }
 
     /// Whether the ways the region entered at `header` leaves by, `exits`,

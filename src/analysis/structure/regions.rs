@@ -7,6 +7,8 @@ use std::{
     ops::BitOrAssign,
 };
 
+use smallvec::{SmallVec, smallvec};
+
 use crate::{
     analysis::{
         budget::Exhaustion,
@@ -1074,6 +1076,88 @@ impl Region {
         }
     }
 
+    /// Returns the block control enters this region at, where it starts with
+    /// one: a block, the block a conditional's test starts at
+    /// ([`Predicate::head`]), a loop's header, a switch's head or the first
+    /// block of a protected body.
+    ///
+    /// An empty region and a transfer start with no block of their own: the
+    /// one runs on to what follows it, the other to where it names.
+    #[must_use]
+    pub fn head(&self) -> Option<NodeId> {
+        let mut region = self;
+        loop {
+            match region {
+                Region::Block(node) => return Some(*node),
+                Region::Seq(parts) => {
+                    region = parts.iter().find(|part| **part != Region::Empty)?;
+                }
+                Region::If(inner) => return inner.predicate.head(),
+                Region::Loop(inner) => return Some(inner.header),
+                Region::Switch(inner) => return Some(inner.head),
+                Region::Try(inner) => return Some(inner.entry),
+                Region::Empty
+                | Region::Goto(_)
+                | Region::Break(_)
+                | Region::Continue(_)
+                | Region::SwitchBreak(_) => return None,
+            }
+        }
+    }
+
+    /// Whether control never runs past the end of this region: every end of
+    /// it is a `break`, a goto, a switch's `break`, a `continue` where
+    /// `continue_leaves` counts one, or a block `ends` says ends the
+    /// function, and a conditional ends where each of its two arms does.
+    ///
+    /// A `continue` is implicit at a loop body's tail, so a caller that
+    /// hoists the code after a conditional out of its `else` by what leaves
+    /// does not count one: the hoisting would leave behind a `continue` that
+    /// is no longer at the tail and can no longer be dropped.
+    ///
+    /// # Arguments
+    ///
+    /// * `ends` - Whether a block ends the function: control leaves it for
+    ///   no other block.
+    /// * `continue_leaves` - Whether a `continue` counts as leaving.
+    #[must_use]
+    pub fn leaves(&self, ends: impl Fn(NodeId) -> bool, continue_leaves: bool) -> bool {
+        self.tails().into_iter().all(|tail| match tail {
+            Region::Break(_) | Region::Goto(_) | Region::SwitchBreak(_) => true,
+            Region::Continue(_) => continue_leaves,
+            Region::Block(node) => ends(*node),
+            Region::Empty
+            | Region::Seq(_)
+            | Region::If(_)
+            | Region::Loop(_)
+            | Region::Switch(_)
+            | Region::Try(_) => false,
+        })
+    }
+
+    /// Returns where this region ends: the last part of a sequence, the end
+    /// of each arm of a conditional with two, whatever the depth. A
+    /// conditional with one arm and an empty sequence end in themselves:
+    /// control runs past them.
+    fn tails(&self) -> SmallVec<[&Region; 4]> {
+        let mut tails = SmallVec::new();
+        let mut pending: SmallVec<[&Region; 4]> = smallvec![self];
+        while let Some(region) = pending.pop() {
+            match region {
+                Region::Seq(parts) => match parts.last() {
+                    Some(last) => pending.push(last),
+                    None => tails.push(region),
+                },
+                Region::If(inner) => match &inner.else_branch {
+                    Some(other) => pending.extend([other, &inner.then_branch]),
+                    None => tails.push(region),
+                },
+                other => tails.push(other),
+            }
+        }
+        tails
+    }
+
     /// Returns how many transfers in the tree C can only write as a goto
     /// ([`Self::jumps`]).
     #[must_use]
@@ -1583,19 +1667,23 @@ impl Region {
         rebuilt.pop().unwrap_or(Region::Empty)
     }
 
-    /// Leaves out each `goto` that only runs on to a `goto` to the same
-    /// block: where the statement after a conditional is `goto L`, an arm of
-    /// it ending in `goto L` reaches that by running on, as an arm of an `if`
-    /// nested at its end does. A loop's body, a switch's cases and a
-    /// protected body are tidied within: their ends do not run on to what
-    /// follows them.
+    /// Leaves out each `goto` that only runs on to the block it names: where
+    /// the statement after a conditional is `goto L`, or starts at `L`
+    /// ([`Self::head`]), an arm of it ending in `goto L` reaches `L` by
+    /// running on, as an arm of an `if` nested at its end does. A loop's
+    /// body, a switch's cases and a protected body are tidied within: their
+    /// ends do not run on to what follows them.
     fn drop_onward_gotos(&mut self) {
         let region = mem::replace(self, Region::Empty);
         *self = region.rebuilt(&mut |region| match region {
             Region::Seq(parts) => {
                 let mut kept: Vec<Region> = Vec::with_capacity(parts.len());
                 for part in parts {
-                    if let Region::Goto(target) = part
+                    let onward = match &part {
+                        Region::Goto(target) => Some(*target),
+                        other => other.head(),
+                    };
+                    if let Some(target) = onward
                         && let Some(before) = kept.pop()
                     {
                         kept.push(before.ending_without(target));
@@ -1606,6 +1694,126 @@ impl Region {
             }
             other => other,
         });
+    }
+
+    /// Moves the code between a conditional and a block one of its arms
+    /// jumps to into the other arm, where that arm leaves on every path and
+    /// some by `goto` the block: `if (c) { a; goto L; } b; L: ..` is
+    /// `if (c) { a; } else { b; } L: ..`, the jump become running on, and
+    /// likewise with the arms the other way round. Code a jump lands in is
+    /// left where it is: moved, the jump would enter an arm. Returns whether
+    /// it moved any.
+    ///
+    /// # Arguments
+    ///
+    /// * `labels` - The blocks the tree's jumps land at.
+    fn sink_into_arms(&mut self, labels: &BTreeSet<NodeId>) -> bool {
+        let mut moved = false;
+        let region = mem::replace(self, Region::Empty);
+        *self = region.rebuilt(&mut |region| {
+            let Region::Seq(mut parts) = region else {
+                return region;
+            };
+            let mut at = 0;
+            while at < parts.len() {
+                let Some((home, into_else)) = Self::sinks_to(&parts, at, labels) else {
+                    at = at.saturating_add(1);
+                    continue;
+                };
+                let between: Vec<Region> = parts.drain(at.saturating_add(1)..home).collect();
+                let Some(slot) = parts.get_mut(at) else {
+                    break;
+                };
+                let inner = match mem::replace(slot, Region::Empty) {
+                    Region::If(inner) => inner,
+                    other => {
+                        *slot = other;
+                        break;
+                    }
+                };
+                let IfRegion {
+                    predicate,
+                    then_branch,
+                    else_branch,
+                } = *inner;
+                let sunk = if into_else {
+                    let mut otherwise: Vec<Region> = else_branch.into_iter().collect();
+                    otherwise.extend(between);
+                    IfRegion {
+                        predicate,
+                        then_branch,
+                        else_branch: Some(Region::sequence(otherwise)),
+                    }
+                } else {
+                    let mut taken = vec![then_branch];
+                    taken.extend(between);
+                    IfRegion {
+                        predicate,
+                        then_branch: Region::sequence(taken),
+                        else_branch,
+                    }
+                };
+                let target = parts.get(at.saturating_add(1)).and_then(Region::head);
+                let sunk = Region::If(Box::new(sunk));
+                let sunk = match target {
+                    Some(target) => sunk.ending_without(target),
+                    None => sunk,
+                };
+                if let Some(slot) = parts.get_mut(at) {
+                    *slot = sunk;
+                }
+                moved = true;
+            }
+            Region::sequence(parts)
+        });
+        moved
+    }
+
+    /// Where the conditional at `at` in `parts` has an arm whose code after
+    /// it [`Self::sink_into_arms`] moves into its other arm: the index of the
+    /// part that arm jumps to, and whether the code goes into the `else`.
+    fn sinks_to(parts: &[Region], at: usize, labels: &BTreeSet<NodeId>) -> Option<(usize, bool)> {
+        let Some(Region::If(inner)) = parts.get(at) else {
+            return None;
+        };
+        // The blocks an arm that leaves on every path ends in a goto to.
+        let jumped_to = |arm: &Region| -> BTreeSet<NodeId> {
+            if !arm.leaves(|_| false, true) {
+                return BTreeSet::new();
+            }
+            arm.tails()
+                .into_iter()
+                .filter_map(|tail| match tail {
+                    Region::Goto(target) => Some(*target),
+                    _ => None,
+                })
+                .collect()
+        };
+        let from_then = jumped_to(&inner.then_branch);
+        let from_else = inner
+            .else_branch
+            .as_ref()
+            .map(jumped_to)
+            .unwrap_or_default();
+        if from_then.is_empty() && from_else.is_empty() {
+            return None;
+        }
+        let after = at.saturating_add(1);
+        for (home, part) in parts.iter().enumerate().skip(after.saturating_add(1)) {
+            let Some(target) = part.head() else {
+                continue;
+            };
+            let into_else = from_then.contains(&target);
+            if !into_else && !from_else.contains(&target) {
+                continue;
+            }
+            let mut landed = false;
+            for between in parts.get(after..home).unwrap_or_default() {
+                between.for_each_block(&mut |node| landed |= labels.contains(&node));
+            }
+            return (!landed).then_some((home, into_else));
+        }
+        None
     }
 
     /// This region with a `goto target` it ends in left out, where it ends
@@ -2392,9 +2600,10 @@ impl Structured {
         }
     }
 
-    /// Leaves out each `goto` that only runs on to a `goto` to the same
-    /// block, and states the gotos and labels left: `if (c) { b; goto L; }
-    /// goto L;` is `if (c) b; goto L;`, inside nested `if` arms too. A loop's
+    /// Leaves out each `goto` that only runs on to the block it names, and
+    /// states the gotos and labels left: `if (c) { b; goto L; } goto L;` is
+    /// `if (c) b; goto L;`, and `if (c) { b; goto L; } L: ..` is
+    /// `if (c) b; L: ..`, inside nested `if` arms too. A loop's
     /// body, a switch's cases and a protected body keep a `goto` they end in,
     /// since their ends do not run on to what follows them.
     ///
@@ -2403,6 +2612,27 @@ impl Structured {
     /// compared as the walk wrote them.
     pub fn drop_onward_gotos(&mut self) {
         self.root.drop_onward_gotos();
+        let jumps = self.root.jumps();
+        self.labels = jumps.iter().flatten().copied().collect();
+        self.metrics.gotos = jumps.len();
+    }
+
+    /// Moves the code between a conditional and a block one of its arms
+    /// jumps to into the other arm, wherever that arm leaves on every path
+    /// and some by `goto` the block, until none is left to move, and states
+    /// the gotos and labels left: `if (c) { a; goto L; } b; L: ..` is
+    /// `if (c) { a; } else { b; } L: ..`. Code a jump lands in stays where it
+    /// is, so that no jump enters an arm.
+    ///
+    /// [`structure`](crate::analysis::structure::structure) does this to the
+    /// recovery it keeps, before [`Self::drop_onward_gotos`].
+    pub fn sink_into_arms(&mut self) {
+        loop {
+            let labels: BTreeSet<NodeId> = self.root.jumps().iter().flatten().copied().collect();
+            if !self.root.sink_into_arms(&labels) {
+                break;
+            }
+        }
         let jumps = self.root.jumps();
         self.labels = jumps.iter().flatten().copied().collect();
         self.metrics.gotos = jumps.len();

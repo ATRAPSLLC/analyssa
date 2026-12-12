@@ -3,7 +3,9 @@
 use std::{
     cell::{Cell, OnceCell, RefCell},
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    rc::Rc,
 };
 
 use crate::{
@@ -15,9 +17,9 @@ use crate::{
             StructuredLoop, SwitchCase, SwitchRegion, TryRegion,
             cases::CaseTree,
             conditions::MergedCondition,
-            convergence::Convergence,
+            convergence::{Continuations, Convergence},
             endings::Endings,
-            facts::Facts,
+            facts::{Arm, Facts},
             follow::Exits,
             inputs::{Inputs, STATEMENTS_PER_GOTO},
             loops::{LoopEnd, LoopShape},
@@ -26,28 +28,211 @@ use crate::{
     },
     bitset::BitSet,
     graph::{
-        GraphBase, NodeId, Predecessors, Successors,
-        algorithms::{compute_dominators, compute_post_dominators},
+        Adjacency, GraphBase, NodeId, Predecessors, Successors,
+        algorithms::{
+            DominatorTree, PostDominatorTree, compute_dominators, compute_post_dominators,
+        },
     },
 };
 
-/// Recovers the structure of `graph` from `entry`, which lies inside it.
-pub fn recover<G>(graph: &G, entry: NodeId, inputs: &Inputs) -> Attempt
+/// What a recovery reads of its graph alone, whatever its inputs: dominance,
+/// post-dominance and the natural loops. Built once for a graph that more
+/// than one recovery reads: the variants the search tries of one orientation
+/// all recover the same graph first.
+pub struct GraphFacts {
+    /// Dominance from the entry.
+    dominators: DominatorTree,
+    /// Post-dominance over every path.
+    post_dominators: PostDominatorTree,
+    /// The natural loops.
+    loops: LoopForest,
+    /// Each loop's header, to its index in [`Self::loops`].
+    headers: BTreeMap<NodeId, usize>,
+    /// The convergence of the paths that return, for each set of blocks that
+    /// end the function without returning it was asked for
+    /// ([`Self::returning`]).
+    returning: RefCell<Vec<(BlockSet, Rc<Convergence>)>>,
+}
+
+impl GraphFacts {
+    /// The facts of `graph` entered at `entry`.
+    pub fn of<G>(graph: &G, entry: NodeId) -> Self
+    where
+        G: GraphBase + Successors + Predecessors,
+    {
+        let dominators = compute_dominators(graph, entry);
+        let post_dominators = compute_post_dominators(graph);
+        let loops = detect_loops(graph, &dominators);
+        let headers = loops
+            .loops()
+            .iter()
+            .enumerate()
+            .map(|(index, info)| (info.header, index))
+            .collect();
+        Self {
+            dominators,
+            post_dominators,
+            loops,
+            headers,
+            returning: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Returns the convergence of the paths of `graph`, the graph these are
+    /// the facts of, that return when `no_return` end it without returning
+    /// ([`Convergence::of_function`]): the one built before for the same
+    /// blocks, or one built and kept with these facts.
+    pub fn returning<G: Successors>(&self, graph: &G, no_return: &BlockSet) -> Rc<Convergence> {
+        let mut kept = self.returning.borrow_mut();
+        if let Some((_, convergence)) = kept
+            .iter()
+            .find(|(blocks, _)| blocks.iter().eq(no_return.iter()))
+        {
+            return Rc::clone(convergence);
+        }
+        let convergence = Rc::new(Convergence::of_function(
+            graph,
+            graph.node_count(),
+            no_return,
+        ));
+        kept.push((no_return.clone(), Rc::clone(&convergence)));
+        convergence
+    }
+}
+
+/// The graph facts one structuring has built, kept for its later
+/// recoveries, as many graphs as hold at most
+/// [`Budget::StructureFactBlocks`](crate::analysis::budget::Budget::StructureFactBlocks)
+/// blocks together.
+///
+/// A graph's facts ([`GraphFacts::of`]) read nothing but its entry and each
+/// block's successors, in order. The variants a structuring tries split the
+/// same joins of the same graphs, each with the settings that make it a
+/// variant, and a recovery of a graph whose facts were built before is
+/// answered with those.
+pub struct KeptFacts {
+    /// How many blocks the graphs kept may hold together.
+    capacity: usize,
+
+    /// The graphs kept, the one asked for most recently last, and how many
+    /// blocks they hold.
+    kept: RefCell<(VecDeque<KeptGraph>, usize)>,
+}
+
+/// One graph whose facts are kept, and what they were built from.
+struct KeptGraph {
+    /// A hash of what the facts were built from ([`KeptFacts::fingerprint`]).
+    fingerprint: u64,
+
+    /// The graph's entry.
+    entry: NodeId,
+
+    /// Each block's successors, in order.
+    successors: Adjacency<NodeId>,
+
+    /// The facts.
+    facts: Rc<GraphFacts>,
+}
+
+impl KeptFacts {
+    /// Keeps graphs of at most `capacity` blocks together.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            kept: RefCell::new((VecDeque::new(), 0)),
+        }
+    }
+
+    /// Returns the facts of `graph` entered at `entry` ([`GraphFacts::of`]):
+    /// those kept for a graph with the same entry whose blocks have the same
+    /// successors, or those built and kept.
+    pub fn of<G>(&self, graph: &G, entry: NodeId) -> Rc<GraphFacts>
+    where
+        G: GraphBase + Successors + Predecessors,
+    {
+        let fingerprint = Self::fingerprint(graph, entry);
+        let mut kept = self.kept.borrow_mut();
+        let (graphs, held) = &mut *kept;
+        if let Some(position) = graphs
+            .iter()
+            .position(|kept| kept.fingerprint == fingerprint && kept.built_from(graph, entry))
+            && let Some(found) = graphs.remove(position)
+        {
+            let facts = Rc::clone(&found.facts);
+            graphs.push_back(found);
+            return facts;
+        }
+        let facts = Rc::new(GraphFacts::of(graph, entry));
+        let blocks = graph.node_count();
+        if blocks <= self.capacity {
+            while held.saturating_add(blocks) > self.capacity
+                && let Some(evicted) = graphs.pop_front()
+            {
+                *held = held.saturating_sub(evicted.successors.node_count());
+            }
+            *held = held.saturating_add(blocks);
+            graphs.push_back(KeptGraph {
+                fingerprint,
+                entry,
+                successors: Adjacency::from_rows(blocks, |node, row| {
+                    row.extend(graph.successors(NodeId::new(node)));
+                }),
+                facts: Rc::clone(&facts),
+            });
+        }
+        facts
+    }
+
+    /// A hash of what the facts of `graph` entered at `entry` read: the
+    /// entry, and each block's successors.
+    fn fingerprint<G: GraphBase + Successors>(graph: &G, entry: NodeId) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        entry.hash(&mut hasher);
+        graph.node_count().hash(&mut hasher);
+        for node in 0..graph.node_count() {
+            for successor in graph.successors(NodeId::new(node)) {
+                successor.hash(&mut hasher);
+            }
+            // Where one block's successors end and the next's begin.
+            usize::MAX.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+}
+
+impl KeptGraph {
+    /// Whether these facts were built for a graph entered at `entry` whose
+    /// blocks have the successors they have in `graph`.
+    fn built_from<G: GraphBase + Successors>(&self, graph: &G, entry: NodeId) -> bool {
+        self.entry == entry
+            && self.successors.node_count() == graph.node_count()
+            && (0..graph.node_count()).all(|node| {
+                graph
+                    .successors(NodeId::new(node))
+                    .eq(self.successors.row(node).iter().copied())
+            })
+    }
+}
+
+/// Recovers the structure of `graph` from `entry`, which lies inside it,
+/// reading its `facts` ([`GraphFacts::of`] the same graph and entry), and
+/// asking `continuations` for its loops' convergences.
+pub fn recover<G>(
+    graph: &G,
+    entry: NodeId,
+    inputs: &Inputs,
+    facts: &GraphFacts,
+    continuations: &Continuations,
+) -> Attempt
 where
     G: GraphBase + Successors + Predecessors,
 {
     let node_count = graph.node_count();
     let regions = &inputs.regions;
-    let dominators = compute_dominators(graph, entry);
-    let post_dominators = compute_post_dominators(graph);
-    let returning = (inputs.no_return.count() > 0)
-        .then(|| Convergence::of_function(graph, node_count, &inputs.no_return));
-    let loops = detect_loops(graph, &dominators);
-
-    let mut headers = BTreeMap::new();
-    for (index, info) in loops.loops().iter().enumerate() {
-        headers.insert(info.header, index);
-    }
+    let returning =
+        (inputs.no_return.count() > 0).then(|| facts.returning(graph, &inputs.no_return));
+    let headers = &facts.headers;
 
     // Ascending by size, then by declaration index, and pushed in that
     // order: `Vec::pop` therefore yields the *largest* region first, which
@@ -84,25 +269,26 @@ where
         facts: Facts {
             graph,
             node_count,
+            continuations,
             endings,
-            dominators,
-            post_dominators,
+            dominators: &facts.dominators,
+            post_dominators: &facts.post_dominators,
             returning,
-            loops: &loops,
+            loops: &facts.loops,
             headers,
             regions,
             guarded,
-            condition_only: inputs.condition_only.clone(),
-            condition_expressible: inputs.condition_expressible.clone(),
-            condition_operand: inputs.condition_operand.clone(),
-            edge_blocks: inputs.edge_blocks.clone(),
+            condition_only: &inputs.condition_only,
+            condition_expressible: &inputs.condition_expressible,
+            condition_operand: &inputs.condition_operand,
+            edge_blocks: &inputs.edge_blocks,
             fold_statements: inputs.fold_statements,
             fall_out: inputs.fall_out,
             switch_tails: inputs.switch_tails,
-            case_tests: inputs.case_tests.clone(),
-            preferred_joins: inputs.preferred_joins.clone(),
+            case_tests: &inputs.case_tests,
+            preferred_joins: &inputs.preferred_joins,
             max_depth: inputs.max_depth,
-            statements: inputs.statements.clone(),
+            statements: &inputs.statements,
             reaching: RefCell::default(),
         },
         protected,
@@ -150,10 +336,10 @@ pub struct LoopFrame<'a> {
     /// edges must therefore not be walked as ordinary control flow.
     pub tail: Option<NodeId>,
 
-    /// Post-dominance over the paths that come round the loop again, built
-    /// the first time a branch inside the loop asks for it
+    /// Post-dominance over the paths that come round the loop again, asked
+    /// for the first time a branch inside the loop asks for it
     /// ([`Self::continuation`]).
-    continuation: OnceCell<Convergence>,
+    continuation: OnceCell<Rc<Convergence>>,
 }
 
 /// An arm of a switch before it is placed: where it starts, and what selects
@@ -191,10 +377,16 @@ impl OpenSwitch {
 impl LoopFrame<'_> {
     /// Post-dominance over the paths of `graph`, of `node_count` blocks, that
     /// come round the loop again: what the loop's branches whose arms meet
-    /// only once they have left it meet at.
-    fn continuation<G: Successors>(&self, graph: &G, node_count: usize) -> &Convergence {
+    /// only once they have left it meet at, as `continuations` keeps it for
+    /// the loop.
+    fn continuation<G: Successors>(
+        &self,
+        graph: &G,
+        node_count: usize,
+        continuations: &Continuations,
+    ) -> &Convergence {
         self.continuation
-            .get_or_init(|| Convergence::of_loop(graph, node_count, self.header, self.body))
+            .get_or_init(|| continuations.of_loop(graph, node_count, self.header, self.body))
     }
 
     /// Returns whether `node` belongs to the loop.
@@ -395,6 +587,33 @@ struct OpenLoop<'a> {
     follow: Option<NodeId>,
     /// The scope its body is walked in.
     entered: Entered<'a>,
+}
+
+/// Which of a switch's arms reach a block, walking from their first blocks
+/// ([`Structurer::fall_into`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmReach {
+    /// No arm.
+    None,
+    /// The one arm, by its index among the targets.
+    One(usize),
+    /// More than one.
+    Several,
+}
+
+impl ArmReach {
+    /// Joins `other` into this, reporting whether it moved: one arm joined
+    /// with another is several.
+    fn join(&mut self, other: Self) -> bool {
+        let joined = match (*self, other) {
+            (Self::None, any) | (any, Self::None) => any,
+            (Self::One(one), Self::One(another)) if one == another => Self::One(one),
+            _ => Self::Several,
+        };
+        let moved = joined != *self;
+        *self = joined;
+        moved
+    }
 }
 
 /// Walk state for one function.
@@ -869,7 +1088,7 @@ where
                     for (target, selectors) in &arms {
                         let body = self.goto(*target);
                         cases.push(SwitchCase {
-                            selectors: selectors.clone(),
+                            selectors: selectors.to_vec(),
                             target: *target,
                             body,
                             values: Vec::new(),
@@ -1231,7 +1450,11 @@ where
             && post_dominator.is_none_or(|join| Some(join) == frame.follow || !frame.holds(join))
         {
             if let Some(rejoin) = frame
-                .continuation(self.facts.graph, self.facts.node_count)
+                .continuation(
+                    self.facts.graph,
+                    self.facts.node_count,
+                    self.facts.continuations,
+                )
                 .meet(node)
                 && rejoin != node
                 && !self.visited.contains(rejoin)
@@ -1374,7 +1597,7 @@ where
     fn emit_if(
         &mut self,
         head: NodeId,
-        arms: &[(NodeId, Vec<usize>)],
+        arms: &[Arm],
         follow: Option<NodeId>,
         placed: Placed<'a, G>,
     ) -> Next<'a, G> {
@@ -1436,7 +1659,7 @@ where
             skip_transfer: false,
             scope: Some(scope),
             then: Box::new(move |walk, taken| {
-                if walk.facts.leaves_the_sequence(&taken) {
+                if taken.leaves(|node| walk.facts.successors(node).next().is_none(), false) {
                     walk.metrics.ifs = walk.metrics.ifs.saturating_add(1);
                     let region = Region::If(Box::new(IfRegion {
                         predicate: merged.predicate,
@@ -1505,7 +1728,7 @@ where
         // every way in is placed and arrives some other way - a copy of it
         // ending in the transfer it runs on to, as `argstr`'s loop latch is
         // copied into each arm that reaches it - is code no path runs.
-        let leaves = self.facts.leaves(&region);
+        let leaves = region.leaves(|node| self.facts.successors(node).next().is_none(), true);
         let resume = resume.filter(|join| {
             !leaves
                 || (!self.is_transfer(*join)
@@ -1543,9 +1766,12 @@ where
         // order they came in, each followed by the chain it begins.
         let mut order = Vec::with_capacity(arms.len());
         let mut placed = vec![false; arms.len()];
-        let entered: Vec<bool> = (0..arms.len())
-            .map(|arm| into.contains(&Some(arm)))
-            .collect();
+        let mut entered = vec![false; arms.len()];
+        for next in into.iter().flatten() {
+            if let Some(slot) = entered.get_mut(*next) {
+                *slot = true;
+            }
+        }
         let starts = (0..arms.len()).filter(|arm| !entered.get(*arm).copied().unwrap_or(false));
         for start in starts.chain(0..arms.len()) {
             let mut at = start;
@@ -1639,64 +1865,93 @@ where
         internal: &[NodeId],
     ) -> Vec<Option<usize>> {
         let outer = self.enclosing.last().copied();
-        let reach: Vec<BlockSet> = targets
+        let limit = self.facts.node_count;
+        let is_target = BlockSet::from_nodes(limit, targets.iter().copied());
+        let is_internal = BlockSet::from_nodes(limit, internal.iter().copied());
+        // The one arm whose walk reaches each block, by block: an arm runs
+        // into a target only through blocks no other arm reaches. Each arm
+        // walks from its first block, never into another arm's, and stops
+        // where every arm does, so what reaches a block is joined from what
+        // reaches its predecessors: one walk over the blocks, each changing
+        // at most twice, finds them for every arm at once.
+        let stops = |node: NodeId| {
+            Some(node) == join
+                || Some(node) == outer
+                || node == head
+                || self.visited.contains(node)
+                || self.is_transfer(node)
+        };
+        let mut reached_by: Vec<ArmReach> = vec![ArmReach::None; limit];
+        let mut pending: Vec<NodeId> = Vec::new();
+        for (arm, own) in targets.iter().enumerate() {
+            if !stops(*own)
+                && let Some(slot) = reached_by.get_mut(own.index())
+                && slot.join(ArmReach::One(arm))
+            {
+                pending.push(*own);
+            }
+        }
+        while let Some(node) = pending.pop() {
+            let Some(reach) = reached_by.get(node.index()).copied() else {
+                continue;
+            };
+            for successor in self.facts.successors(node) {
+                if is_target.contains(successor) || stops(successor) {
+                    continue;
+                }
+                if let Some(slot) = reached_by.get_mut(successor.index())
+                    && slot.join(reach)
+                {
+                    pending.push(successor);
+                }
+            }
+        }
+        // The arm that can run into each target: the one arm reaching every
+        // predecessor of it that is neither the dispatch nor a test of
+        // `internal`, where one such predecessor exists.
+        let runs_into: Vec<Option<usize>> = targets
             .iter()
-            .map(|own| {
-                let mut seen = BlockSet::new(self.facts.node_count);
-                let mut stack = vec![*own];
-                while let Some(node) = stack.pop() {
-                    let stops = (node != *own && targets.contains(&node))
-                        || Some(node) == join
-                        || Some(node) == outer
-                        || node == head
-                        || self.visited.contains(node)
-                        || self.is_transfer(node);
-                    if stops || !seen.insert(node) {
+            .map(|into| {
+                if Some(*into) == join
+                    || self.facts.headers.contains_key(into)
+                    || self.protected.contains_key(into)
+                    || self.facts.guarded.contains(*into)
+                {
+                    return None;
+                }
+                let mut runner = None;
+                for predecessor in self
+                    .facts
+                    .graph
+                    .predecessors(*into)
+                    .filter(|predecessor| predecessor.index() < limit)
+                {
+                    if predecessor == head || is_internal.contains(predecessor) {
                         continue;
                     }
-                    stack.extend(self.facts.successors(node));
+                    match reached_by.get(predecessor.index()) {
+                        Some(ArmReach::One(arm)) if runner.is_none_or(|known| known == *arm) => {
+                            runner = Some(*arm);
+                        }
+                        _ => return None,
+                    }
                 }
-                seen
+                runner
             })
             .collect();
-        let limit = self.facts.node_count;
-        (0..targets.len())
-            .map(|arm| {
-                let own = reach.get(arm)?;
-                targets.iter().enumerate().find_map(|(other, into)| {
-                    if other == arm
-                        || Some(*into) == join
-                        || self.facts.headers.contains_key(into)
-                        || self.protected.contains_key(into)
-                        || self.facts.guarded.contains(*into)
-                    {
-                        return None;
-                    }
-                    let mut predecessors = self
-                        .facts
-                        .graph
-                        .predecessors(*into)
-                        .filter(|predecessor| predecessor.index() < limit)
-                        .peekable();
-                    predecessors.peek()?;
-                    let mut reached = false;
-                    for predecessor in predecessors {
-                        if predecessor == head || internal.contains(&predecessor) {
-                            continue;
-                        }
-                        let alone = reach
-                            .iter()
-                            .enumerate()
-                            .all(|(index, set)| index == arm || !set.contains(predecessor));
-                        if !own.contains(predecessor) || !alone {
-                            return None;
-                        }
-                        reached = true;
-                    }
-                    reached.then_some(other)
-                })
-            })
-            .collect()
+        // Each arm runs on into the first target it runs into other than its
+        // own.
+        let mut into: Vec<Option<usize>> = vec![None; targets.len()];
+        for (other, runner) in runs_into.iter().enumerate() {
+            if let Some(arm) = *runner
+                && arm != other
+                && let Some(slot) = into.get_mut(arm)
+                && slot.is_none()
+            {
+                *slot = Some(other);
+            }
+        }
+        into
     }
 
     /// Emits the `switch` a case tree recovered at `head`, and returns the
@@ -1718,11 +1973,16 @@ where
             self.metrics.blocks = self.metrics.blocks.saturating_add(1);
         }
         let join = self.join(head, follow);
+        // Each target's arm, in the order the cases first name it.
         let mut arms: Vec<(NodeId, Vec<i64>)> = Vec::new();
+        let mut arm_of: BTreeMap<NodeId, usize> = BTreeMap::new();
         for (value, target) in tree.cases {
-            match arms.iter_mut().find(|(arm, _)| *arm == target) {
-                Some((_, values)) => values.push(value),
-                None => arms.push((target, vec![value])),
+            let index = *arm_of.entry(target).or_insert_with(|| {
+                arms.push((target, Vec::new()));
+                arms.len().saturating_sub(1)
+            });
+            if let Some((_, values)) = arms.get_mut(index) {
+                values.push(value);
             }
         }
         let scope = Scope {
@@ -1786,7 +2046,7 @@ where
     fn emit_switch(
         &mut self,
         head: NodeId,
-        arms: &[(NodeId, Vec<usize>)],
+        arms: &[Arm],
         follow: Option<NodeId>,
         placed: Placed<'a, G>,
     ) -> Next<'a, G> {
@@ -1801,7 +2061,7 @@ where
             .iter()
             .map(|(target, selectors)| PendingArm {
                 target: *target,
-                selectors: selectors.clone(),
+                selectors: selectors.to_vec(),
                 values: Vec::new(),
                 default: false,
             })
@@ -2061,8 +2321,17 @@ where
             follow,
             entered,
         } = open;
+        // A `do`/`while` tests at its latch, which its body's own walk places
+        // when it gets there. A body whose every way to the latch reached it
+        // from inside a region of its own, by `continue` or by goto, ends
+        // without it.
+        let unplaced = self
+            .frames
+            .last()
+            .and_then(|frame| frame.tail)
+            .filter(|latch| !self.visited.contains(*latch));
         let body = LoopEnd::new(header).hoisted(body);
-        let body = self.drop_trailing_continue(body, header);
+        let body = self.drop_trailing_continue(body, header, unplaced);
         self.frames.pop();
         self.leave(entered);
         let region = Region::Loop(Box::new(LoopRegion {
@@ -2109,8 +2378,10 @@ where
                 else_branch: None,
             }));
         };
-        let (then_leaves, other_leaves) =
-            (self.facts.leaves(&then_branch), self.facts.leaves(&other));
+        let (then_leaves, other_leaves) = (
+            then_branch.leaves(|node| self.facts.successors(node).next().is_none(), true),
+            other.leaves(|node| self.facts.successors(node).next().is_none(), true),
+        );
         if !then_leaves && !other_leaves {
             return Region::If(Box::new(IfRegion {
                 predicate,
@@ -2148,10 +2419,32 @@ where
     /// an `else`, since the missing arm also falls off the end - so
     /// `if (c) { ..; continue; }` at the end of a body loses its `continue`
     /// too. A nested loop's tail belongs to that loop, so the walk stops there.
-    fn drop_trailing_continue(&mut self, body: Region, header: NodeId) -> Region {
-        let mut end = LoopEnd::new(header);
+    ///
+    /// A `do`/`while` latch its body never placed (`unplaced`) is placed last,
+    /// its one home, before anything outside the loop can place it again: a
+    /// way that reached it in tail position, its statements copied and then
+    /// `continue`, now runs on into it, and the copy goes with the
+    /// `continue`.
+    fn drop_trailing_continue(
+        &mut self,
+        body: Region,
+        header: NodeId,
+        unplaced: Option<NodeId>,
+    ) -> Region {
+        let mut end = match unplaced {
+            Some(latch) => LoopEnd::unplaced(header, latch),
+            None => LoopEnd::new(header),
+        };
         let trimmed = end.trimmed(body);
         self.metrics.continues = self.metrics.continues.saturating_sub(end.removed);
-        trimmed
+        self.metrics.replicated_tails = self.metrics.replicated_tails.saturating_sub(end.copies);
+        match unplaced {
+            Some(latch) => {
+                self.visited.insert(latch);
+                self.metrics.blocks = self.metrics.blocks.saturating_add(1);
+                Region::sequence(vec![trimmed, Region::Block(latch)])
+            }
+            None => trimmed,
+        }
     }
 }
