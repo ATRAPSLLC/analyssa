@@ -9,8 +9,9 @@ use analyssa::{
         VerifyLevel,
         context::AnalysisContext,
         execution::{
-            CallModel, CallSite, Completion, ExecutionHost, MachineEffects, MachineOutput,
-            MemoryRefusal, ModelCall, Placement, StaticExecution, Value,
+            CallModel, CallResolver, CallSite, CodeRelifter, Completion, MachineEffects,
+            MachineOutput, MemoryRefusal, ModelCall, Placement, ProcessEnvironment,
+            StaticExecution, Value,
         },
     },
     ir::{
@@ -55,10 +56,11 @@ struct Host {
     duplicate: bool,
     placement: Placement,
 }
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 2).then_some(&self.model)
     }
+
     fn model_machine_effects(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -85,6 +87,10 @@ impl ExecutionHost<MockTarget> for Host {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 /// Hands the model 1 in [`RESULT`] and 7 in [`OTHER`], reads the call's
 /// [`RESULT`] output, and [`OTHER`] where `read_other` says, and returns
 /// their sum with the 1.
@@ -108,6 +114,7 @@ fn program(read_other: bool) -> Result<SsaFunction<MockTarget>> {
                 }]
                 .into_boxed_slice(),
             ),
+            callee_defined: false,
         })?;
         let mut sum = block.add(SsaDefSpec::tmp(MockType::U64), actual, before)?;
         if read_other {
@@ -121,6 +128,7 @@ fn program(read_other: bool) -> Result<SsaFunction<MockTarget>> {
                         }]
                         .into_boxed_slice(),
                     ),
+                    callee_defined: false,
                 })?;
             sum = block.add(SsaDefSpec::tmp(MockType::U64), sum, other)?;
         }
@@ -293,10 +301,11 @@ struct Flagged {
     model: Outcome,
     flagged: bool,
 }
-impl ExecutionHost<MockTarget> for Flagged {
+impl CallResolver<MockTarget> for Flagged {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 2).then_some(&self.model)
     }
+
     fn model_machine_effects(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -322,6 +331,10 @@ impl ExecutionHost<MockTarget> for Flagged {
     }
 }
 
+impl ProcessEnvironment<MockTarget> for Flagged {}
+
+impl CodeRelifter<MockTarget> for Flagged {}
+
 /// **A path reads the outcome its call's model stated where the kernel
 /// reports it.** The program calls [`Outcome`], branches on the call's
 /// failure output, and on the branch it says succeeded copies the result.
@@ -346,6 +359,7 @@ fn a_path_reads_the_outcome_its_model_stated() -> Result<()> {
                     }]
                     .into_boxed_slice(),
                 ),
+                callee_defined: false,
             })?;
         let zero = block.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(0))?;
         block.branch_cmp(failure, zero, CmpKind::Ne, true, 2, 1)?;

@@ -6,10 +6,10 @@ use analyssa::{
         VerifyLevel,
         context::AnalysisContext,
         execution::{
-            ArgumentBindings, CallModel, CallSite, ExecutionHost, LibraryModel, ModelCall,
-            ParameterBindings, StaticExecution, StringUnit, Value,
+            ArgumentBindings, CallModel, CallResolver, CallSite, CodeRelifter, LibraryModel,
+            ModelCall, ParameterBindings, ProcessEnvironment, StaticExecution, StringUnit, Value,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         CallData, Callee,
@@ -18,30 +18,16 @@ use analyssa::{
         variable::{DefSite, VariableOrigin, VariableRole},
     },
     target::{Endianness, Target},
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 const BEFORE: [u8; 8] = [1, 2, 3, 4, 9, 10, 11, 12];
 const WORD: u32 = 0x04030201;
 
-struct Image;
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn region(&self, at: u64) -> Option<ImageRegion> {
-        (0x2000..0x2008).contains(&at).then_some(ImageRegion {
-            start: 0x2000,
-            end: 0x2008,
-            mutability: Mutability::Writable,
-        })
-    }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn cell() -> BytesImage {
+    BytesImage::new()
+        .with_unread_span(0x2000, 8, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 #[derive(Clone, Copy)]
@@ -62,7 +48,7 @@ struct Host {
     leaf: SsaFunction<MockTarget>,
     kind: Kind,
 }
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         match *method {
             1 => Some(&self.wrapper),
@@ -72,11 +58,13 @@ impl ExecutionHost<MockTarget> for Host {
             _ => None,
         }
     }
+
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match (*method, self.kind) {
             (2, Kind::Copy) => Some(&LibraryModel::Copy),
             (2, Kind::String) => Some(&LibraryModel::Length {
                 unit: StringUnit::Byte,
+                bound: None,
             }),
             (2, Kind::NoWrites) => Some(&LibraryModel::NoWrites),
             (2, Kind::Read | Kind::Unknown | Kind::Partial) | (3, _) => Some(self),
@@ -84,6 +72,10 @@ impl ExecutionHost<MockTarget> for Host {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 impl CallModel<MockTarget> for Host {
     fn tracks_all_memory_accesses(&self) -> bool {
         !matches!(self.kind, Kind::Partial)
@@ -214,7 +206,8 @@ fn check(kind: Kind, bytes: usize, value: u64) -> Result<()> {
     };
     let mut machine = MACHINE;
     machine.byte_order = Some(Endianness::Little);
-    let context = AnalysisContext::new(machine).with_image(&Image);
+    let image = cell();
+    let context = AnalysisContext::new(machine).with_image(&image);
     // Inner-body observation records are deliberately absent; actual accesses
     // must still cover the outer call, including nested tail transfers.
     let facts = StaticExecution::new(&root, &context)
@@ -275,13 +268,11 @@ fn nested_alternatives_union_all_accesses() -> Result<()> {
 struct StackHost {
     callee: SsaFunction<MockTarget>,
 }
-impl ExecutionHost<MockTarget> for StackHost {
+impl CallResolver<MockTarget> for StackHost {
     fn body(&self, _: &u32) -> Option<&SsaFunction<MockTarget>> {
         Some(&self.callee)
     }
-    fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
-        Some(0)
-    }
+
     fn parameters(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -302,6 +293,14 @@ impl ExecutionHost<MockTarget> for StackHost {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for StackHost {
+    fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
+        Some(0)
+    }
+}
+
+impl CodeRelifter<MockTarget> for StackHost {}
 
 #[test]
 fn physical_entry_reads_and_promoted_writes_are_inside_the_call_use_scope() -> Result<()> {
@@ -371,16 +370,15 @@ fn no_writes_is_not_a_complete_read_contract() -> Result<()> {
 struct OutgoingStoreHost {
     wrapper: SsaFunction<MockTarget>,
 }
-impl ExecutionHost<MockTarget> for OutgoingStoreHost {
+impl CallResolver<MockTarget> for OutgoingStoreHost {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 1).then_some(&self.wrapper)
     }
+
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 2).then_some(self)
     }
-    fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
-        Some(0)
-    }
+
     fn arguments(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -395,6 +393,14 @@ impl ExecutionHost<MockTarget> for OutgoingStoreHost {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for OutgoingStoreHost {
+    fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
+        Some(0)
+    }
+}
+
+impl CodeRelifter<MockTarget> for OutgoingStoreHost {}
 impl CallModel<MockTarget> for OutgoingStoreHost {
     fn tracks_all_memory_accesses(&self) -> bool {
         true

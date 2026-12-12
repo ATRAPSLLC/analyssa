@@ -860,7 +860,13 @@ fn jump_threading_uses_incoming_phi_values_to_redirect_predecessors() {
 
 #[test]
 fn licm_hoists_loop_invariant_expression_to_preheader() {
-    let mut ssa = SsaFunction::new(0, 5);
+    let mut ssa = SsaFunction::new(1, 5);
+    let argument = ssa.create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::I32,
+    );
     let base = local(&mut ssa, 0, 0);
     let one = local(&mut ssa, 1, 1);
     let cond = local(&mut ssa, 2, 2);
@@ -872,9 +878,9 @@ fn licm_hoists_loop_invariant_expression_to_preheader() {
     );
 
     let mut preheader = SsaBlock::new(0);
-    preheader.add_instruction(instr(SsaOp::Const {
+    preheader.add_instruction(instr(SsaOp::Copy {
         dest: base,
-        value: ConstValue::I32(10),
+        src: argument,
     }));
     preheader.add_instruction(instr(SsaOp::Const {
         dest: one,
@@ -1559,7 +1565,7 @@ fn predicates_fold_nested_compare_equal_false_branch() {
 
 #[test]
 fn predicates_preserve_unknown_flag_read_condition() {
-    let mut ssa = SsaFunction::new(0, 6);
+    let mut ssa = SsaFunction::new(1, 6);
     let left = local_at(&mut ssa, 0, 0, 0);
     let right = local_at(&mut ssa, 1, 0, 1);
     let value = local_at(&mut ssa, 2, 0, 2);
@@ -1569,9 +1575,9 @@ fn predicates_preserve_unknown_flag_read_condition() {
     let inverted = local_at(&mut ssa, 6, 0, 5);
 
     let mut block = SsaBlock::new(0);
-    block.add_instruction(instr(SsaOp::Const {
+    block.add_instruction(instr(SsaOp::LoadArg {
         dest: left,
-        value: ConstValue::I32(10),
+        arg_index: 0,
     }));
     block.add_instruction(instr(SsaOp::Const {
         dest: right,

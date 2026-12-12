@@ -6,7 +6,9 @@ use analyssa::{
     analysis::{
         SsaVerifier, VerifyLevel,
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, ModelCall, StaticExecution},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ModelCall, ProcessEnvironment, StaticExecution,
+        },
     },
     ir::{
         Callee,
@@ -41,14 +43,19 @@ impl CallModel<MockTarget> for Consumer {
 
 #[derive(Default)]
 struct Host(Consumer);
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 9).then_some(&self.0)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {
     fn stack_extent(&self, _: &SsaFunction<MockTarget>, _: Option<&u32>) -> Option<Range<i64>> {
         Some(-16..0)
     }
 }
+
+impl CodeRelifter<MockTarget> for Host {}
 
 fn body(phis: ExitPhis, bypass: bool) -> Result<SsaFunction<MockTarget>> {
     let mut builder = SsaFunctionBuilder::<MockTarget>::new(2, 0);
@@ -146,17 +153,23 @@ fn body(phis: ExitPhis, bypass: bool) -> Result<SsaFunction<MockTarget>> {
 }
 
 struct BoundHost<'a>(&'a SsaFunction<MockTarget>, Consumer);
-impl ExecutionHost<MockTarget> for BoundHost<'_> {
+impl CallResolver<MockTarget> for BoundHost<'_> {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 9).then_some(&self.1)
     }
+
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 7).then_some(self.0)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for BoundHost<'_> {
     fn stack_extent(&self, _: &SsaFunction<MockTarget>, _: Option<&u32>) -> Option<Range<i64>> {
         Some(-16..0)
     }
 }
+
+impl CodeRelifter<MockTarget> for BoundHost<'_> {}
 fn bound_return(
     callee: &SsaFunction<MockTarget>,
     selector: u8,

@@ -20,7 +20,9 @@ use analyssa::{
         value::ConstValue,
         variable::{DefSite, SsaVarId, UseSite, VariableOrigin},
     },
-    target::{Target, VectorDescriptor, VectorLaneKind, VectorShuffleLane, VectorShuffleMask},
+    target::{
+        TargetVectors, VectorDescriptor, VectorLaneKind, VectorShuffleLane, VectorShuffleMask,
+    },
     testing::{MockTarget, MockType, diamond_chain_fixture, diamond_phi_fixture},
 };
 
@@ -2168,6 +2170,7 @@ fn a_handler_reads_only_what_its_block_defined_before_a_throw() {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
         let violated = SsaVerifier::new(&ssa)
@@ -2218,6 +2221,7 @@ fn a_handler_entry_value_is_adopted_into_a_definition() {
         handler_range: BlockRange::new(1, 2),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 
@@ -2346,6 +2350,7 @@ fn verifier_reports_a_malformed_exception_clause() {
         handler_range: BlockRange::new(1, 9),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     };
 
     let errors =
@@ -2641,6 +2646,7 @@ fn splitting_the_entry_shifts_exception_ranges() {
         handler_range: BlockRange::new(2, 3),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     assert!(ssa.ensure_entry_has_no_predecessors());
     let handler = some_or_fail(ssa.exception_handlers().first());
@@ -3596,5 +3602,50 @@ fn verifier_accepts_the_environments_mode_only_where_an_operation_rounds_by_it()
             double.rounded(FloatRounding::TowardZero)
         ),
         1
+    );
+}
+
+/// **A value recorded one row away from its definition is reported.** The
+/// standard checks read the record against the block; the quick checks read
+/// only that it names a row there.
+#[test]
+fn a_definition_recorded_at_another_row_is_reported() {
+    let mut ssa = SsaFunction::<MockTarget>::new(0, 2);
+    let first = ssa.create_variable(
+        VariableOrigin::Local(0),
+        0,
+        DefSite::instruction(0, 0),
+        MockType::I32,
+    );
+    let second = ssa.create_variable(
+        VariableOrigin::Local(1),
+        0,
+        DefSite::instruction(0, 0),
+        MockType::I32,
+    );
+    let mut block = SsaBlock::new(0);
+    for (dest, value) in [(first, 1), (second, 2)] {
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest,
+            value: ConstValue::I32(value),
+        }));
+    }
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+    ssa.add_block(block);
+    ssa.recompute_uses();
+    let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
+    assert!(
+        errors.contains(&VerifierError::MisplacedDefinitionSite {
+            var: second,
+            recorded: DefSite::instruction(0, 0),
+            actual: DefSite::instruction(0, 1),
+        }),
+        "{errors:?}"
+    );
+    assert!(
+        SsaVerifier::new(&ssa)
+            .verify(VerifyLevel::Quick)
+            .iter()
+            .all(|error| !matches!(error, VerifierError::MisplacedDefinitionSite { .. }))
     );
 }

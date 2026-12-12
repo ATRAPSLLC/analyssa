@@ -5,7 +5,9 @@ use std::error::Error;
 use analyssa::{
     analysis::{
         context::AnalysisContext,
-        execution::{Completion, ExecutionHost, StaticExecution, Value},
+        execution::{
+            CallResolver, CodeRelifter, Completion, ProcessEnvironment, StaticExecution, Value,
+        },
     },
     ir::{
         CallData, CallInput, CallInputKey, Callee, SsaOp,
@@ -25,11 +27,15 @@ struct Host {
     callee: SsaFunction<MockTarget>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 2).then_some(&self.callee)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// A callee entered with [`RBX`] as a value of `entered`, returning the sum
 /// of it with itself.

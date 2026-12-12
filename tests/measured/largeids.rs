@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use analyssa::{
-    PointerSize,
     analysis::{
         DefUseIndex, FoldForest, FoldPolicy, SsaVerifier, VerifierError, VerifyLevel,
         context::AnalysisContext, execution::StaticExecution,
@@ -826,7 +825,7 @@ fn the_fold_forest_sizes_nothing_by_a_far_id() {
     for (name, ssa) in over(FAR) {
         let defuse = DefUseIndex::build(&ssa);
         let (forest, Allocations { largest, .. }) =
-            measured(|| FoldForest::compute(&ssa, &defuse, &Folds, PointerSize::Bit64, None));
+            measured(|| FoldForest::compute(&ssa, &defuse, &Folds, MACHINE, None));
         assert_bounded(&format!("the folds of the {name} shape"), largest);
         assert!(
             !forest.is_folded(FAR),

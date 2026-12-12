@@ -6,7 +6,10 @@ use analyssa::{
     analysis::{
         SsaVerifier, VerifyLevel,
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, ModelCall, StaticExecution, Value},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ModelCall, ProcessEnvironment, StaticExecution,
+            Value,
+        },
     },
     ir::{CallData, CallInputKey, Callee, ConstValue, SsaDefSpec, SsaFunction, SsaFunctionBuilder},
     testing::{MACHINE, MockTarget, MockType},
@@ -110,7 +113,7 @@ impl Host {
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn dispatch_constrained(
         &self,
         method: &u32,
@@ -134,6 +137,10 @@ impl ExecutionHost<MockTarget> for Host {
         None
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 impl CallModel<MockTarget> for Host {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {

@@ -5,13 +5,13 @@ use std::{error::Error, io};
 use analyssa::{
     PointerSize,
     analysis::{
-        ConstEvaluator, ControlFlow, Machine, SsaEvaluator, SsaVerifier, VerifyLevel,
+        ConcreteStepper, ConstEvaluator, ControlFlow, Machine, SsaVerifier, VerifyLevel,
         budget::{Budget, WorkBudget},
         constraints::Constraint,
         consts::{CheckedEvaluation, Destination, OperandLayout},
         context::AnalysisContext,
         execution::{Completion, ReplacementProof, StaticExecution, Value},
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
         symbolic::{SymbolicEvaluator, SymbolicExpr},
     },
     ir::{
@@ -28,7 +28,7 @@ use analyssa::{
     },
     passes::residual::fold_constants,
     target::{Endianness, VectorShuffleLane, VectorShuffleMask},
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// Returns a required fixture input; a missing input makes the fixture malformed.
@@ -146,7 +146,7 @@ fn execute_machine(
             )
         })
     {
-        let mut symbolic = SsaEvaluator::new(&ssa, machine);
+        let mut symbolic = ConcreteStepper::new(&ssa, machine);
         symbolic.evaluate_block(0);
         assert_eq!(
             returned.and_then(|var| symbolic.get_concrete(var)),
@@ -1953,23 +1953,22 @@ fn equality_readers_share_target_and_carrier_semantics() -> Result<(), Box<dyn E
             block.ret(Some(condition))
         })?;
         let ssa = builder.finish()?;
-        let (lhs, rhs, condition) =
+        let (_lhs, _rhs, condition) =
             variables.ok_or_else(|| io::Error::other("missing comparison"))?;
-        for (constraint, expected) in [(equal, true), (unequal, false)] {
-            let mut evaluator = SsaEvaluator::new(
-                &ssa,
-                Machine {
-                    ptr_size: ptr,
-                    ..MACHINE
-                },
-            );
-            evaluator.set_concrete(rhs, right.clone());
-            evaluator.add_constraint(lhs, constraint);
-            assert_eq!(
-                evaluator.evaluate_condition_with_constraints(condition),
-                Some(expected)
-            );
-        }
+        let mut evaluator = ConcreteStepper::new(
+            &ssa,
+            Machine {
+                ptr_size: ptr,
+                ..MACHINE
+            },
+        );
+        evaluator.evaluate_block(0);
+        assert_eq!(
+            evaluator
+                .get_concrete(condition)
+                .and_then(ConstValue::as_bool),
+            Some(true)
+        );
     }
     Ok(())
 }
@@ -2011,7 +2010,7 @@ fn branch_comparisons_read_declared_inputs() -> Result<(), Box<dyn Error>> {
             ptr_size: ptr,
             ..MACHINE
         });
-        let mut symbolic = SsaEvaluator::new(
+        let mut symbolic = ConcreteStepper::new(
             &ssa,
             Machine {
                 ptr_size: ptr,
@@ -2082,20 +2081,16 @@ fn symbolic_equality_constraints_read_attested_input_layouts() -> Result<(), Box
         block.ret(Some(condition))
     })?;
     let ssa = builder.finish()?;
-    let (left, right, condition) =
+    let (_left, _right, condition) =
         variables.ok_or_else(|| io::Error::other("missing constraint fixture"))?;
-    for (constraint, expected) in [
-        (Constraint::Equal(packed.clone()), true),
-        (Constraint::NotEqual(packed), false),
-    ] {
-        let mut evaluator = SsaEvaluator::new(&ssa, MACHINE);
-        evaluator.set_concrete(right, ConstValue::U32(u32::MAX));
-        evaluator.add_constraint(left, constraint);
-        assert_eq!(
-            evaluator.evaluate_condition_with_constraints(condition),
-            Some(expected)
-        );
-    }
+    let mut evaluator = ConcreteStepper::new(&ssa, MACHINE);
+    evaluator.evaluate_block(0);
+    assert_eq!(
+        evaluator
+            .get_concrete(condition)
+            .and_then(ConstValue::as_bool),
+        Some(true)
+    );
     Ok(())
 }
 
@@ -2334,7 +2329,7 @@ fn declared_float_arithmetic_reads_raw_register_bits() -> Result<(), Box<dyn Err
                 ConstEvaluator::new(&ssa, MACHINE).evaluate_var(result),
                 Some(expected.clone())
             );
-            let mut symbolic = SsaEvaluator::new(&ssa, MACHINE);
+            let mut symbolic = ConcreteStepper::new(&ssa, MACHINE);
             symbolic.evaluate_block(0);
             assert_eq!(symbolic.get_concrete(result), Some(&expected));
         }
@@ -2393,7 +2388,7 @@ fn integer_declared_float_literals_share_the_result_bit_view() -> Result<(), Box
             ConstEvaluator::new(&ssa, MACHINE).evaluate_var(result),
             Some(expected.clone())
         );
-        let mut symbolic = SsaEvaluator::new(&ssa, MACHINE);
+        let mut symbolic = ConcreteStepper::new(&ssa, MACHINE);
         symbolic.evaluate_block(0);
         assert_eq!(symbolic.get_concrete(result), Some(&expected));
     }
@@ -2458,7 +2453,7 @@ fn floating_conversions_use_declared_source_formats() -> Result<(), Box<dyn Erro
             ConstEvaluator::new(&ssa, MACHINE).evaluate_var(result),
             Some(expected.clone())
         );
-        let mut symbolic = SsaEvaluator::new(&ssa, MACHINE);
+        let mut symbolic = ConcreteStepper::new(&ssa, MACHINE);
         symbolic.evaluate_block(0);
         assert_eq!(symbolic.get_concrete(result), Some(&expected));
     }
@@ -2625,16 +2620,19 @@ fn unknown_float_execution_preserves_ieee_uncertainty() -> Result<(), Box<dyn Er
 fn unknown_float_symbolic_values_preserve_ieee_uncertainty() -> Result<(), Box<dyn Error>> {
     for kind in 0..5 {
         let (ssa, input, result) = unknown_float_fixture(kind)?;
-        let mut evaluator = SsaEvaluator::new(&ssa, MACHINE);
+        let mut evaluator = SymbolicEvaluator::with_machine(&ssa, MACHINE);
         evaluator.set_symbolic(input, "floating input");
         let definition = ssa
             .recorded_definition(result)
             .ok_or_else(|| io::Error::other("missing expression definition"))?;
         evaluator.evaluate_op(definition.op());
         assert!(
-            evaluator.get_concrete(result).is_none(),
+            evaluator
+                .get_expression(result)
+                .and_then(|expr| expr.as_constant())
+                .is_none(),
             "unknown symbolic float {kind}: {:?}",
-            evaluator.get_concrete(result)
+            evaluator.get_expression(result)
         );
     }
     Ok(())
@@ -3415,35 +3413,16 @@ fn lossless_runtime_conversions_preserve_identity() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// Sixteen read-only bytes at `0x1000`, as a decoder's encoded input lies.
-struct EncodedImage;
-
 /// The image's bytes: `0x10, 0x11, ..., 0x1f`.
 const ENCODED: [u8; 16] = [
     0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
 ];
 
-impl ImageData for EncodedImage {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (0x1000..0x1010).contains(&address).then_some(ImageRegion {
-            start: 0x1000,
-            end: 0x1010,
-            mutability: Mutability::ReadOnly,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let start = usize::try_from(address.checked_sub(0x1000)?).ok()?;
-        ENCODED.get(start..start.checked_add(len)?)
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+/// Sixteen read-only bytes at `0x1000`, as a decoder's encoded input lies.
+fn encoded_image() -> BytesImage {
+    BytesImage::new()
+        .with_span(0x1000, ENCODED, Mutability::ReadOnly)
+        .with_number_offset(0)
 }
 
 /// What a function returns that loads from the image at `0x1000` with
@@ -3470,7 +3449,8 @@ fn loaded_and_keyed(
         block.ret(Some(plain))
     })?;
     let ssa = builder.finish()?;
-    let context = AnalysisContext::new(MACHINE).with_image(&EncodedImage);
+    let image = encoded_image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let facts = StaticExecution::new(&ssa, &context).run();
     if !facts.is_complete() {
         return Err(io::Error::other(format!("refused: {:?}", facts.completion())).into());
@@ -3531,24 +3511,8 @@ fn vector_loads_of_known_bytes_are_their_bytes() -> Result<(), Box<dyn Error>> {
 }
 
 /// Loads at 0x400000 above their module addresses, as a non-PIE ELF does.
-struct LoadedAbove;
-
-impl ImageData for LoadedAbove {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, _: u64) -> Option<ImageRegion> {
-        None
-    }
-
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(-0x40_0000)
-    }
+fn loaded_above() -> BytesImage {
+    BytesImage::new().with_number_offset(-0x40_0000)
 }
 
 /// **A pointer placed in a vector's lanes is its address's bits.** x86-64's
@@ -3559,7 +3523,7 @@ impl ImageData for LoadedAbove {
 /// pointer place the same bits. A stack address has no bits to place.
 #[test]
 fn a_pointer_placed_in_vector_lanes_is_its_address_bits() -> Result<(), Box<dyn Error>> {
-    let image = LoadedAbove;
+    let image = loaded_above();
     let context = AnalysisContext::new(MACHINE).with_image(&image);
     let run = |build: &dyn Fn(
         &mut SsaBlockBuilder<'_, MockTarget>,

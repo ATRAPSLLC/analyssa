@@ -123,14 +123,17 @@ fn bench_maintenance(c: &mut Criterion) {
             b.iter(|| black_box(ssa.clone()));
         });
 
-        // Snapshotting into a reused buffer - what the pass-group rollback
-        // point does. Isolates the allocator saving from the memcpy.
-        group.bench_with_input(BenchmarkId::new("clone_from", name), &ssa, |b, ssa| {
-            let mut buffer = ssa.clone();
-            b.iter(|| {
-                buffer.clone_from(black_box(ssa));
-                black_box(&buffer);
-            });
+        // COW snapshot + no-op repair: verifies untouched blocks stay shared
+        // while a rollback snapshot is live.
+        group.bench_with_input(BenchmarkId::new("snapshot_repair", name), &ssa, |b, ssa| {
+            b.iter_batched(
+                || (ssa.clone(), ssa.clone()),
+                |(snapshot, mut working)| {
+                    working.repair_ssa();
+                    black_box((snapshot, working))
+                },
+                BatchSize::SmallInput,
+            );
         });
 
         // The cheapest boundary repair (`SsaEditScope::UsesOnly`).
@@ -191,12 +194,15 @@ fn bench_scaling(c: &mut Criterion) {
             group.bench_with_input(BenchmarkId::new("clone", &id), &ssa, |b, ssa| {
                 b.iter(|| black_box(ssa.clone()));
             });
-            group.bench_with_input(BenchmarkId::new("clone_from", &id), &ssa, |b, ssa| {
-                let mut buffer = ssa.clone();
-                b.iter(|| {
-                    buffer.clone_from(black_box(ssa));
-                    black_box(&buffer);
-                });
+            group.bench_with_input(BenchmarkId::new("snapshot_repair", &id), &ssa, |b, ssa| {
+                b.iter_batched(
+                    || (ssa.clone(), ssa.clone()),
+                    |(snapshot, mut working)| {
+                        working.repair_ssa();
+                        black_box((snapshot, working))
+                    },
+                    BatchSize::SmallInput,
+                );
             });
 
             // Repair cost: expected to grow faster than the snapshot on the

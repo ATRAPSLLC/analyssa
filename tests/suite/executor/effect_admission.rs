@@ -8,8 +8,9 @@ use analyssa::{
         Machine, SsaVerifier, VerifyLevel,
         context::AnalysisContext,
         execution::{
-            Address, CallModel, Completion, ExecutionHost, InstructionSources, LibraryModel,
-            MemoryRefusal, MemoryWriteGuard, ModelCall, Root, StaticExecution, Value, WritePath,
+            Address, CallModel, CallResolver, CodeRelifter, Completion, InstructionSources,
+            LibraryModel, MemoryRefusal, MemoryWriteGuard, ModelCall, ProcessEnvironment, Root,
+            StaticExecution, Value, WritePath, WriteReach,
         },
     },
     ir::{
@@ -43,7 +44,7 @@ impl MemoryWriteGuard for Guard {
     fn check_unresolved_write(
         &self,
         _: &mut WritePath<'_>,
-        _: Option<Address>,
+        _: WriteReach,
         _: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
         if self.reject {
@@ -93,11 +94,7 @@ impl CallModel<MockTarget> for PrivateModel {
 
 struct Host(Guard);
 
-impl ExecutionHost<MockTarget> for Host {
-    fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
-        Some(&self.0)
-    }
-
+impl CallResolver<MockTarget> for Host {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match method {
             10 => Some(&LibraryModel::Copy),
@@ -109,6 +106,14 @@ impl ExecutionHost<MockTarget> for Host {
             16 => Some(&PrivateModel(true)),
             _ => None,
         }
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {
+    fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
+        Some(&self.0)
     }
 }
 

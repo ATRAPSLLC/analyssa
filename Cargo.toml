@@ -70,6 +70,9 @@ serde = { version = "1.0.229", features = ["derive"], optional = true }
 # This crate's own integration tests, benches and doctests read the `testing`
 # module.
 analyssa = { path = ".", features = ["testing"] }
+# Decodes the fuzz targets' inputs, so the suite replays every fuzz crash
+# (tests/suite/fuzzed.rs).
+arbitrary = { version = "1.5.0", features = ["derive"] }
 # Exercises the `serde` feature's round-trip guarantee (tests/suite/serialization.rs).
 serde_json = "1.0.154"
 # Measures the SSA maintenance costs the optimization pipeline pays per pass

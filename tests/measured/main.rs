@@ -8,6 +8,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 mod boundaries;
+mod equalities;
 mod folds;
 mod frame;
 mod measuring;

@@ -7,11 +7,11 @@ use analyssa::{
     analysis::{
         context::AnalysisContext,
         execution::{
-            Allocation, AllocatorFamily, CallModel, CallSite, Completion, Conditions, Delivery,
-            ExecutionHost, FindingKind, LibraryModel, ModelCall, ModelControl, Operand,
-            StaticExecution, StaticFacts, Value,
+            Allocation, AllocatorFamily, CallModel, CallResolver, CallSite, CodeRelifter,
+            Completion, Conditions, Delivery, ExecutionHost, FindingKind, LibraryModel, ModelCall,
+            ModelControl, Operand, ProcessEnvironment, StaticExecution, StaticFacts, Value,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         CallInputKey, CallOutput, Callee,
@@ -21,8 +21,7 @@ use analyssa::{
         value::ConstValue,
         variable::SsaVarId,
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
@@ -50,6 +49,7 @@ fn clause(
         handler_range: handler.and_then(range),
         filter_range: filter.and_then(range),
         selector: None,
+        guards_itself: false,
     }
 }
 
@@ -236,7 +236,7 @@ fn a_call_that_never_returns_raises_into_its_landing_pad() {
 /// and returns, which the call's statement skips.
 struct AuditKnowingCallee(SsaFunction<MockTarget>);
 
-impl ExecutionHost<MockTarget> for AuditKnowingCallee {
+impl CallResolver<MockTarget> for AuditKnowingCallee {
     fn admit_unevaluated_call(&self, _: CallSite<'_, MockTarget>) -> bool {
         false
     }
@@ -245,6 +245,10 @@ impl ExecutionHost<MockTarget> for AuditKnowingCallee {
         (*method == 9).then_some(&self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for AuditKnowingCallee {}
+
+impl CodeRelifter<MockTarget> for AuditKnowingCallee {}
 
 /// **What a call that never returns did is seen where its raise is caught.**
 /// Under an audit, the call [`landing_pad`] states never returns raises into
@@ -264,11 +268,15 @@ fn an_audit_refuses_a_never_returning_call_a_handler_catches() {
 /// Answers every call with one model.
 struct Modelled(&'static LibraryModel);
 
-impl ExecutionHost<MockTarget> for Modelled {
+impl CallResolver<MockTarget> for Modelled {
     fn model(&self, _: &u32) -> Option<&dyn CallModel<MockTarget>> {
         Some(self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Modelled {}
+
+impl CodeRelifter<MockTarget> for Modelled {}
 
 /// **A call that never returns runs its model, which states how it leaves.**
 /// The call [`landing_pad`] states never returns, modelled as `exit` is,
@@ -320,11 +328,15 @@ fn calls_thrower() -> SsaFunction<MockTarget> {
 /// Knows the thrower's body.
 struct Thrower(SsaFunction<MockTarget>);
 
-impl ExecutionHost<MockTarget> for Thrower {
+impl CallResolver<MockTarget> for Thrower {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == THROWER).then_some(&self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Thrower {}
+
+impl CodeRelifter<MockTarget> for Thrower {}
 
 /// **A raise unwinds the activations that do not handle it.** The callee
 /// divides by zero with no handler of its own; the raise leaves it and is
@@ -378,36 +390,11 @@ fn an_access_through_an_unknown_address_may_fault_into_its_handler() {
 
 /// Image read-only from `0x1000` to `0x1010` and writable for the sixteen
 /// bytes below it, its numbers its addresses.
-struct Protected;
-
-impl ImageData for Protected {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        [
-            (0x0ff0, 0x1000, Mutability::Writable),
-            (0x1000, 0x1010, Mutability::ReadOnly),
-        ]
-        .into_iter()
-        .find(|(start, end, _)| (*start..*end).contains(&address))
-        .map(|(start, end, mutability)| ImageRegion {
-            start,
-            end,
-            mutability,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        const BYTES: [u8; 0x20] = [0; 0x20];
-        let start = usize::try_from(address.checked_sub(0x0ff0)?).ok()?;
-        BYTES.get(start..start.checked_add(len)?)
-    }
+fn protected_image() -> BytesImage {
+    BytesImage::new()
+        .with_span(0x0ff0, [0; 0x10], Mutability::Writable)
+        .with_span(0x1000, [0; 0x10], Mutability::ReadOnly)
+        .with_number_offset(0)
 }
 
 /// How a store reaches the image.
@@ -483,7 +470,8 @@ fn image_store(store: Store, branched: bool, protected: bool) -> SsaFunction<Moc
 /// writable storage fault nowhere, find nothing and return one.
 #[test]
 fn a_store_into_read_only_image_faults_its_path() {
-    let context = AnalysisContext::new(MACHINE).with_image(&Protected);
+    let image = protected_image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     for (store, branched, protected, expected, found) in [
         (Store::Byte(0x1000), false, false, None, Some((0x1000, 1))),
         (Store::Byte(0x1000), true, false, Some(3), Some((0x1000, 1))),
@@ -529,11 +517,15 @@ fn a_store_into_read_only_image_faults_its_path() {
 /// A host that refuses effects the execution leaves unevaluated.
 struct Audit;
 
-impl ExecutionHost<MockTarget> for Audit {
+impl CallResolver<MockTarget> for Audit {
     fn admit_unevaluated_call(&self, _: CallSite<'_, MockTarget>) -> bool {
         false
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Audit {}
+
+impl CodeRelifter<MockTarget> for Audit {}
 
 /// **A handler that runs elsewhere is followed only where the function
 /// resumes after it.** A catch funclet runs outside the function and the
@@ -596,31 +588,15 @@ fn a_raise_enters_a_filter_s_handler_never_its_filter() {
 /// An image whose integers are module addresses as they stand, serving no
 /// bytes: the coordinates a thrown `type_info` and a clause's caught type
 /// are compared in.
-struct Coordinates;
-
-impl ImageData for Coordinates {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-
-    fn region(&self, _: u64) -> Option<ImageRegion> {
-        None
-    }
-
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
+fn coordinates() -> BytesImage {
+    BytesImage::new().with_number_offset(0)
 }
 
 /// The family of the exceptions [`Runtime`] allocates.
 const EXCEPTIONS: AllocatorFamily = AllocatorFamily(30);
 
 /// The module address of the `type_info` the throw names.
-const THROWN_TYPE: u32 = 0x4028;
+const THROWN_TYPE: u64 = 0x4028;
 
 /// `__cxa_allocate_exception(size)`.
 static ALLOCATE_EXCEPTION: LibraryModel = LibraryModel::Allocate(Allocation {
@@ -632,6 +608,7 @@ static ALLOCATE_EXCEPTION: LibraryModel = LibraryModel::Allocate(Allocation {
     flags: None,
     delivery: Delivery::ReturnedOrEnds,
     requires: Conditions::NONE,
+    fails_unless: Conditions::NONE,
     pages: None,
     protection: None,
     heap: None,
@@ -650,7 +627,7 @@ static END_CATCH: LibraryModel = LibraryModel::EndCatch { family: EXCEPTIONS };
 /// The C++ runtime as [`throws`] calls it: methods 20 to 23.
 struct Runtime;
 
-impl ExecutionHost<MockTarget> for Runtime {
+impl CallResolver<MockTarget> for Runtime {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match method {
             20 => Some(&ALLOCATE_EXCEPTION),
@@ -662,10 +639,14 @@ impl ExecutionHost<MockTarget> for Runtime {
     }
 }
 
+impl ProcessEnvironment<MockTarget> for Runtime {}
+
+impl CodeRelifter<MockTarget> for Runtime {}
+
 /// A clause protecting block 0 whose landing pad is block 1 and whose
 /// runtime hands it `selector`: a catch of the type at `caught` (zero for
 /// every type), or a cleanup (`flags` 3).
-fn itanium(flags: u32, caught: u32, selector: Option<i64>) -> SsaExceptionHandler<MockTarget> {
+fn itanium(flags: u32, caught: u64, selector: Option<i64>) -> SsaExceptionHandler<MockTarget> {
     SsaExceptionHandler {
         class_token_or_filter: caught,
         selector,
@@ -690,8 +671,10 @@ fn throws(
             let object = b.call(tmp(MockType::Ptr), Callee::Direct(20), vec![size])?;
             let one = b.const_value(tmp(MockType::I32), ConstValue::I32(1))?;
             b.store_indirect(object, one, MockType::I32)?;
-            let type_info =
-                b.const_value(tmp(MockType::I64), ConstValue::I64(i64::from(THROWN_TYPE)))?;
+            let type_info = b.const_value(
+                tmp(MockType::I64),
+                ConstValue::I64(THROWN_TYPE.cast_signed()),
+            )?;
             let destructor = b.const_value(tmp(MockType::I64), ConstValue::I64(destructor))?;
             // A catalog states `__cxa_throw` never returns, as its
             // declaration does.
@@ -748,7 +731,7 @@ fn throws(
 /// Runs `ssa` against the C++ runtime's models, its integers module
 /// addresses.
 fn run_thrown(ssa: &SsaFunction<MockTarget>) -> StaticFacts<MockTarget> {
-    let image = Coordinates;
+    let image = coordinates();
     let context = AnalysisContext::new(MACHINE).with_image(&image);
     StaticExecution::new(ssa, &context)
         .with_host(&Runtime)
@@ -845,6 +828,7 @@ fn unwound_call(method: u32) -> SsaFunction<MockTarget> {
                     }]
                     .into_boxed_slice(),
                 ),
+                callee_defined: false,
             })?;
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))?;
@@ -873,7 +857,7 @@ impl CallModel<MockTarget> for Raises {
 /// The thrower's body for [`THROWER`], [`Raises`] for any other method.
 struct Cells(SsaFunction<MockTarget>);
 
-impl ExecutionHost<MockTarget> for Cells {
+impl CallResolver<MockTarget> for Cells {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == THROWER).then_some(&self.0)
     }
@@ -882,6 +866,10 @@ impl ExecutionHost<MockTarget> for Cells {
         (*method != THROWER).then_some(&Raises)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Cells {}
+
+impl CodeRelifter<MockTarget> for Cells {}
 
 /// **A call that raises leaves its handler what the unwinder restores.** The
 /// handler reads the call's outputs as a return leaves them. An output names

@@ -9,10 +9,11 @@ use analyssa::{
         budget::{Budget, Exhaustion, WorkBudget},
         context::AnalysisContext,
         execution::{
-            CallModel, CallSite, Completion, ExecutionHost, LibraryModel, StaticExecution,
-            StaticFacts, StringUnit,
+            CallModel, CallResolver, CallSite, CodeRelifter, Completion, ExecutionHost,
+            HandOffReason, LibraryModel, ProcessEnvironment, StaticExecution, StaticFacts,
+            StringUnit,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         Callee,
@@ -21,8 +22,7 @@ use analyssa::{
         value::ConstValue,
         variable::SsaVarId,
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// Read-only text: [`TEXT_LEN`] letters and a terminator.
@@ -64,36 +64,11 @@ const COUNTDOWN: u32 = 9;
 const PARTNER: u32 = 10;
 
 /// [`TEXT`] read-only at [`TEXT_AT`], [`DATA_LEN`] writable bytes at [`DATA_AT`].
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        [
-            (TEXT_AT, TEXT.len() as u64, Mutability::ReadOnly),
-            (DATA_AT, DATA_LEN, Mutability::Writable),
-        ]
-        .into_iter()
-        .map(|(start, len, mutability)| (start, start.wrapping_add(len), mutability))
-        .find(|(start, end, _)| (*start..*end).contains(&address))
-        .map(|(start, end, mutability)| ImageRegion {
-            start,
-            end,
-            mutability,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let from = usize::try_from(address.checked_sub(TEXT_AT)?).ok()?;
-        TEXT.get(from..from.checked_add(len)?)
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn text_and_data() -> BytesImage {
+    BytesImage::new()
+        .with_span(TEXT_AT, TEXT, Mutability::ReadOnly)
+        .with_unread_span(DATA_AT, DATA_LEN, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
@@ -106,7 +81,7 @@ fn run(
     host: &dyn ExecutionHost<MockTarget>,
     budget: WorkBudget,
 ) -> StaticFacts<MockTarget> {
-    let image = Image;
+    let image = text_and_data();
     let context = AnalysisContext::new(MACHINE)
         .with_image(&image)
         .with_budget(budget);
@@ -116,11 +91,15 @@ fn run(
 /// A host that models every call with one model.
 struct ModelHost(LibraryModel);
 
-impl ExecutionHost<MockTarget> for ModelHost {
+impl CallResolver<MockTarget> for ModelHost {
     fn model(&self, _: &u32) -> Option<&dyn CallModel<MockTarget>> {
         Some(&self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for ModelHost {}
+
+impl CodeRelifter<MockTarget> for ModelHost {}
 
 /// Calls the modelled function on `arguments`, built in the entry block,
 /// then returns.
@@ -160,7 +139,8 @@ fn length(string: u64) -> SsaFunction<MockTarget> {
 }
 
 /// A model's copy costs a step per byte it copies, and a run that cannot pay
-/// for it ends exhausted rather than copying for free.
+/// for it ends exhausted rather than copying for free: it stops there, its
+/// path handing control on at the call with the bytes the copy left.
 #[test]
 fn a_model_charges_the_run_for_each_byte_it_copies() {
     let host = ModelHost(LibraryModel::Copy);
@@ -195,7 +175,16 @@ fn a_model_charges_the_run_for_each_byte_it_copies() {
         "{:?}",
         starved.completion()
     );
-    assert!(starved.image_writes().is_empty());
+    assert!(starved.is_stopped());
+    assert_eq!(
+        starved.image_writes(),
+        vec![(COPY_AT, vec![b'A'; TEXT_LEN])]
+    );
+    assert!(
+        matches!(starved.hand_offs().as_slice(), [handed] if handed.reason == HandOffReason::Stopped),
+        "{:?}",
+        starved.hand_offs()
+    );
 }
 
 /// A string scan costs the bytes it inspected, whether it found the
@@ -204,6 +193,7 @@ fn a_model_charges_the_run_for_each_byte_it_copies() {
 fn a_model_charges_the_run_for_each_byte_it_scans() {
     let host = ModelHost(LibraryModel::Length {
         unit: StringUnit::Byte,
+        bound: None,
     });
     let empty = run(&length(EMPTY_AT), &host, WorkBudget::DEFAULT);
     let whole = run(&length(TEXT_AT), &host, WorkBudget::DEFAULT);
@@ -297,7 +287,7 @@ struct Bodies {
     unfollowed: bool,
 }
 
-impl ExecutionHost<MockTarget> for Bodies {
+impl CallResolver<MockTarget> for Bodies {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         match *method {
             COUNTDOWN => Some(&self.countdown),
@@ -311,12 +301,18 @@ impl ExecutionHost<MockTarget> for Bodies {
     }
 }
 
+impl ProcessEnvironment<MockTarget> for Bodies {}
+
+impl CodeRelifter<MockTarget> for Bodies {}
+
 /// A body that calls itself, or calls a partner that calls it back, runs each
 /// entry as its own activation: every one writes the count it read before
 /// the inner call to its own slot after it. A depth too small for the
-/// recursion ends the run exhausted at that depth, publishing nothing, where
-/// a call the run does not follow may not go on; where it may, the call past
-/// the depth is one, and every activation above it writes its slot.
+/// recursion ends the run exhausted at that depth, where a call the run does
+/// not follow may not go on: it stops, its path handing control on at the
+/// call past the depth with what it wrote before, the data and no slot;
+/// where it may, the call past the depth is one, and every activation above
+/// it writes its slot.
 #[test]
 fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
     // A run is one activation's writes, so each slot is a run of its own.
@@ -368,7 +364,9 @@ fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
             }),
             "{name}"
         );
-        assert!(shallow.image_writes().is_empty(), "{name}");
+        assert!(shallow.is_stopped(), "{name}");
+        assert_eq!(shallow.image_writes(), [(DATA_AT, vec![0])], "{name}");
+        assert_eq!(shallow.hand_offs().len(), 1, "{name}");
 
         let host = Bodies {
             unfollowed: true,

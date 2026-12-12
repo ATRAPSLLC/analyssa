@@ -11,7 +11,9 @@ use analyssa::{
         SsaVerifier, VerifyLevel,
         budget::{Budget, Exhaustion, WorkBudget},
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, ModelCall, StaticExecution},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ModelCall, ProcessEnvironment, StaticExecution,
+        },
     },
     ir::{
         Callee,
@@ -28,14 +30,19 @@ use analyssa::{
 struct Host {
     observed: RefCell<Vec<Option<Vec<u8>>>>,
 }
-impl ExecutionHost<MockTarget> for Host {
-    fn stack_extent(&self, _: &SsaFunction<MockTarget>, _: Option<&u32>) -> Option<Range<i64>> {
-        Some(-8192..0)
-    }
+impl CallResolver<MockTarget> for Host {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 9).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {
+    fn stack_extent(&self, _: &SsaFunction<MockTarget>, _: Option<&u32>) -> Option<Range<i64>> {
+        Some(-8192..0)
+    }
+}
+
+impl CodeRelifter<MockTarget> for Host {}
 impl CallModel<MockTarget> for Host {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         let bytes = call

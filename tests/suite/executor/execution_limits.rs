@@ -1,6 +1,7 @@
 //! Configured executor limits and cancellation at execution boundaries.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -12,8 +13,8 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            CallModel, CallSite, CallStack, Completion, ExecutionHost, ModelCall,
-            ParameterBindings, StaticExecution,
+            CallModel, CallResolver, CallSite, CallStack, CodeRelifter, Completion, ModelCall,
+            ParameterBindings, ProcessEnvironment, StaticExecution,
         },
         image::{ImageData, ImageRegion},
     },
@@ -62,14 +63,19 @@ struct GraphHost<'a> {
     callee: Option<&'a SsaFunction<MockTarget>>,
     consumer: &'a Consumer,
 }
-impl ExecutionHost<MockTarget> for GraphHost<'_> {
+impl CallResolver<MockTarget> for GraphHost<'_> {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         if *method == 1 { self.callee } else { None }
     }
+
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 3).then_some(self.consumer)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for GraphHost<'_> {}
+
+impl CodeRelifter<MockTarget> for GraphHost<'_> {}
 
 /// The configured instruction limit stops root and callee execution before a later consumer.
 #[test]
@@ -263,7 +269,7 @@ impl ImageData for StoreImage {
     fn region(&self, _: u64) -> Option<ImageRegion> {
         None
     }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
+    fn bytes(&self, _: u64, _: usize) -> Option<Cow<'_, [u8]>> {
         None
     }
     fn number_offset(&self) -> Option<i64> {
@@ -385,19 +391,15 @@ struct StagingHost<'a> {
     consumer: &'a Consumer,
 }
 
-impl ExecutionHost<MockTarget> for StagingHost<'_> {
+impl CallResolver<MockTarget> for StagingHost<'_> {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 1).then_some(self.body)
     }
+
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 3).then_some(self.consumer)
     }
-    fn call_stack(&self, _: CallSite<'_, MockTarget>) -> Option<CallStack> {
-        Some(CallStack {
-            stack_pointer: Some(self.stack),
-            adjustment: 0,
-        })
-    }
+
     fn parameters(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -411,6 +413,17 @@ impl ExecutionHost<MockTarget> for StagingHost<'_> {
         self.results.set((first, second));
     }
 }
+
+impl ProcessEnvironment<MockTarget> for StagingHost<'_> {
+    fn call_stack(&self, _: CallSite<'_, MockTarget>) -> Option<CallStack> {
+        Some(CallStack {
+            stack_pointer: Some(self.stack),
+            adjustment: 0,
+        })
+    }
+}
+
+impl CodeRelifter<MockTarget> for StagingHost<'_> {}
 
 /// Ignored configured staging exhaustion stays latched and withholds the whole invocation.
 #[test]

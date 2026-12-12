@@ -7,9 +7,9 @@ use analyssa::{
     analysis::{
         context::AnalysisContext,
         execution::{
-            Allocation, AllocatorFamily, CallModel, Conditions, Deallocation, Decision, Delivery,
-            Ending, ExecutionHost, Finding, FindingKind, FoundObject, FreeResult, LibraryModel,
-            Operand, Root, StaticExecution,
+            Allocation, AllocatorFamily, CallModel, CallResolver, CodeRelifter, Conditions,
+            Deallocation, Decision, Delivery, Ending, Finding, FindingKind, FoundObject,
+            FreeResult, LibraryModel, Operand, ProcessEnvironment, Root, StaticExecution,
         },
     },
     ir::{
@@ -45,6 +45,7 @@ const ALLOCATE: LibraryModel = LibraryModel::Allocate(Allocation {
     flags: None,
     delivery: Delivery::Returned,
     requires: Conditions::NONE,
+    fails_unless: Conditions::NONE,
     pages: None,
     protection: None,
     heap: None,
@@ -79,6 +80,7 @@ const ALLOCATE_OUT: LibraryModel = LibraryModel::Allocate(Allocation {
         failure: 12,
     },
     requires: Conditions::NONE,
+    fails_unless: Conditions::NONE,
     pages: None,
     protection: None,
     heap: None,
@@ -87,7 +89,7 @@ const ALLOCATE_OUT: LibraryModel = LibraryModel::Allocate(Allocation {
 /// Models the allocators and the deallocator.
 struct Allocator;
 
-impl ExecutionHost<MockTarget> for Allocator {
+impl CallResolver<MockTarget> for Allocator {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match *method {
             MALLOC => Some(&ALLOCATE),
@@ -97,6 +99,10 @@ impl ExecutionHost<MockTarget> for Allocator {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Allocator {}
+
+impl CodeRelifter<MockTarget> for Allocator {}
 
 /// Where a function built by [`freed_then`] allocates and frees, and where
 /// it reads the freed block.
@@ -279,6 +285,7 @@ fn a_finding_in_a_handler_carries_the_raise() {
         handler_range: BlockRange::new(1, 2),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     let finding = found(&ssa, FindingKind::Ended(Ending::Every));
     assert_eq!((finding.block, finding.instruction), sites.read);

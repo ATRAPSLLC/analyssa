@@ -41,7 +41,13 @@ fn identities(ssa: &SsaFunction<MockTarget>) -> Vec<InstrId> {
 
 /// A loop whose body holds one invariant addition, which LICM hoists.
 fn loop_with_invariant() -> (SsaFunction<MockTarget>, SsaVarId) {
-    let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 5);
+    let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 5);
+    let argument = ssa.create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::I32,
+    );
     let left = ssa.create_variable(
         VariableOrigin::Local(0),
         0,
@@ -68,9 +74,9 @@ fn loop_with_invariant() -> (SsaFunction<MockTarget>, SsaVarId) {
     );
 
     let mut entry = SsaBlock::new(0);
-    entry.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+    entry.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
         dest: left,
-        value: ConstValue::I32(2),
+        src: argument,
     }));
     entry.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
         dest: right,

@@ -5,17 +5,18 @@
 use std::{ops::Range, sync::mpsc, thread, time::Duration};
 
 use analyssa::{
-    PointerSize,
+    PointerSize, Result,
     analysis::{
         Machine,
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            Address, ArgumentBytes, ByteBound, CallModel, Completion, ExecutionHost, FindingKind,
-            InstructionSources, LibraryModel, MemoryRefusal, MemoryWriteGuard, ObjectKind, Root,
-            StaticExecution, StaticFacts, StringUnit, UnwrittenUseKind, Value, WritePath,
+            Address, ArgumentBytes, ByteBound, CallModel, CallResolver, CallSite, CallStack,
+            CodeRelifter, Completion, FindingKind, InstructionSources, LibraryModel, MemoryRefusal,
+            MemoryWriteGuard, ObjectKind, ProcessEnvironment, Root, StaticExecution, StaticFacts,
+            StringUnit, UnwrittenUseKind, Value, WritePath, WriteReach,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         Callee,
@@ -24,14 +25,15 @@ use analyssa::{
         instruction::SsaInstruction,
         ops::{
             AccessQualifiers, AtomicAccessWidth, AtomicOrdering, CmpKind, CompareBlkData,
-            FenceKind, NativeKindedData, SsaOp, SystemOpKind, TrapOp, VectorSegmentLayout,
+            FenceKind, FlagCondition, NativeKindedData, SsaOp, SystemOpKind, TrapOp,
+            VectorSegmentLayout,
         },
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin, VariableRole},
     },
     passes::residual::residualize_loops,
     target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType, TripsAt},
 };
 
 /// Where the encoded bytes live.
@@ -48,7 +50,9 @@ const PLAIN: &[u8] = b"hello, world!!";
 /// Attests the decoder fixture's allocated 32 bytes below its entry stack pointer.
 struct FrameHost;
 
-impl ExecutionHost<MockTarget> for FrameHost {
+impl CallResolver<MockTarget> for FrameHost {}
+
+impl ProcessEnvironment<MockTarget> for FrameHost {
     fn stack_extent(
         &self,
         _body: &SsaFunction<MockTarget>,
@@ -58,31 +62,13 @@ impl ExecutionHost<MockTarget> for FrameHost {
     }
 }
 
+impl CodeRelifter<MockTarget> for FrameHost {}
+
 /// The encoded bytes as read-only data.
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        let end = ENCODED_AT.wrapping_add(ENCODED.len() as u64);
-        (ENCODED_AT..end).contains(&address).then_some(ImageRegion {
-            start: ENCODED_AT,
-            end,
-            mutability: Mutability::ReadOnly,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let start = usize::try_from(address.checked_sub(ENCODED_AT)?).ok()?;
-        ENCODED.get(start..start.checked_add(len)?)
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn encoded_image() -> BytesImage {
+    BytesImage::new()
+        .with_span(ENCODED_AT, ENCODED, Mutability::ReadOnly)
+        .with_number_offset(0)
 }
 
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
@@ -200,7 +186,7 @@ fn decoder(keyed_by_caller: bool, bounded_by_caller: bool) -> Decoder {
 }
 
 fn run(ssa: &SsaFunction<MockTarget>) -> StaticFacts<MockTarget> {
-    let image = Image;
+    let image = encoded_image();
     let context = AnalysisContext::new(MACHINE).with_image(&image);
     StaticExecution::new(ssa, &context)
         .with_host(&FrameHost)
@@ -398,7 +384,7 @@ fn intermediate_effects_decide_loop_replacement() {
                 Ok(())
             })
             .expect("the test fixture holds");
-        let image = Image;
+        let image = encoded_image();
         let context = AnalysisContext::new(MACHINE.with_division_rules(rules)).with_image(&image);
         let facts = StaticExecution::new(&decoder.ssa, &context)
             .with_host(&FrameHost)
@@ -529,7 +515,7 @@ fn conditional_loop_entry_writes_its_residual_on_its_own_arm() {
         .ssa
         .block(*true_target)
         .expect("the test fixture holds");
-    assert_eq!(residual.successors(), vec![2]);
+    assert_eq!(residual.successors()[..], [2]);
     let stored: Vec<u64> = residual
         .instructions()
         .iter()
@@ -792,11 +778,15 @@ struct SourceHost {
     source: SsaFunction<MockTarget>,
 }
 
-impl ExecutionHost<MockTarget> for SourceHost {
+impl CallResolver<MockTarget> for SourceHost {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 5).then_some(&self.source)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for SourceHost {}
+
+impl CodeRelifter<MockTarget> for SourceHost {}
 
 /// **A loop that calls a body on every round still comes back round.**
 /// `for (;;) sink(source());`: each round enters the callee as a fresh
@@ -828,6 +818,228 @@ fn a_loop_calling_a_body_ends_where_its_state_recurs() {
         .with_host(&SourceHost { source })
         .run();
     assert!(facts.is_complete(), "{:?}", facts.completion());
+}
+
+/// The instructions a block runs as work no later instruction reads: `WORK`
+/// additions of constants, each counted as a step.
+const WORK: usize = 32;
+
+/// Emits [`WORK`] additions into the block `b` builds, none read again.
+fn work(b: &mut SsaBlockBuilder<'_, MockTarget>) -> Result<()> {
+    let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
+    for _ in 0..WORK {
+        b.add(tmp(MockType::I64), one, one)?;
+    }
+    Ok(())
+}
+
+/// An argument of the function `builder` builds: its `index`th, a number
+/// nobody knows.
+fn argument(builder: &mut SsaFunctionBuilder<MockTarget>, index: u16) -> SsaVarId {
+    builder.function_mut().create_variable(
+        VariableOrigin::Argument(index),
+        0,
+        DefSite::entry(),
+        MockType::I64,
+    )
+}
+
+/// Builds, into `builder`, a diamond branching on an argument nobody knows,
+/// each side defining a different number, the sides meeting at block 3,
+/// where `last` builds what the function does from there. Returns the
+/// numbers.
+fn diamond(
+    builder: &mut SsaFunctionBuilder<MockTarget>,
+    last: impl FnOnce(&mut SsaBlockBuilder<'_, MockTarget>) -> Result<()>,
+) -> Vec<SsaVarId> {
+    let input = argument(builder, 0);
+    builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            b.branch_cmp(input, zero, CmpKind::Eq, false, 1, 2)
+        })
+        .expect("the test fixture holds");
+    let mut numbers = Vec::new();
+    for (block, number) in [(1, 1), (2, 2)] {
+        numbers.push(
+            builder
+                .in_block(block, |b| {
+                    let number = b.const_value(tmp(MockType::I64), ConstValue::I64(number))?;
+                    b.jump(3)?;
+                    Ok(number)
+                })
+                .expect("the test fixture holds"),
+        );
+    }
+    builder.in_block(3, last).expect("the test fixture holds");
+    numbers
+}
+
+/// **Paths that differ only in what no later instruction reads meet as
+/// one.** A diamond branches on an argument nobody knows, each side
+/// defining a number the block they meet at never reads. There the second
+/// path to arrive holds what the first did, up to that number and the edge
+/// it came in by, which the block's phis alone read: what it could do the
+/// first has done, so the work after the meeting runs once. The oracle: the
+/// steps of one run of the work and the few before it; a path kept apart by
+/// the number, or by the edge, runs the work again.
+#[test]
+fn paths_apart_only_in_unread_values_meet_as_one() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    diamond(&mut builder, |b| {
+        work(b)?;
+        b.ret(None)?;
+        Ok(())
+    });
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(MACHINE);
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&FrameHost)
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert!(
+        facts.usage().steps < 2 * WORK,
+        "the work after the meeting runs once: {} steps",
+        facts.usage().steps
+    );
+}
+
+/// **A caller waits on its call holding only what it reads after it.**
+/// A diamond's sides define different numbers and meet, where a phi takes
+/// them; an addition reads the phi before a call, and nothing after it. The
+/// met path and the one it joined both make the call. The callee branches
+/// on an opaque call's result and meets before its work: there every path,
+/// whichever caller's path it came by, holds the same, so the work runs
+/// once. The oracle: the steps of one run of the work and the few around
+/// it; with the caller keeping what it no longer reads, its two paths stand
+/// apart in the callee, and the work runs twice.
+#[test]
+fn a_caller_waits_on_its_call_holding_only_what_it_reads_after() {
+    let mut source = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    source
+        .in_block(0, |b| {
+            let made = b.call(tmp(MockType::I64), Callee::Direct(7), vec![])?;
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            b.branch_cmp(made, zero, CmpKind::Eq, false, 1, 2)
+        })
+        .expect("the test fixture holds");
+    for block in [1, 2] {
+        source
+            .in_block(block, |b| b.jump(3))
+            .expect("the test fixture holds");
+    }
+    source
+        .in_block(3, |b| {
+            work(b)?;
+            b.ret(None)
+        })
+        .expect("the test fixture holds");
+    let source = source.finish().expect("the test fixture holds");
+
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let met = builder
+        .in_block(3, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    let numbers = diamond(&mut builder, |b| {
+        b.add(tmp(MockType::I64), met, met)?;
+        b.call_void(Callee::Direct(5), vec![])?;
+        b.ret(None)?;
+        Ok(())
+    });
+    for (predecessor, value) in [1, 2].into_iter().zip(numbers) {
+        builder
+            .add_phi_operand(3, met, predecessor, value)
+            .expect("the test fixture holds");
+    }
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(MACHINE);
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&SourceHost { source })
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert!(
+        facts.usage().steps < 2 * WORK,
+        "the callee's work runs once: {} steps",
+        facts.usage().steps
+    );
+}
+
+/// Enters method 5 as its body, and has each call's callee start its stack
+/// 16 bytes below where the caller's started: the host names the caller's
+/// entry stack pointer, read at the call though the call names no operand
+/// of it.
+struct EntryStackHost {
+    callee: SsaFunction<MockTarget>,
+}
+
+impl CallResolver<MockTarget> for EntryStackHost {
+    fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
+        (*method == 5).then_some(&self.callee)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for EntryStackHost {
+    fn stack_extent(&self, _: &SsaFunction<MockTarget>, _: Option<&u32>) -> Option<Range<i64>> {
+        Some(-32..0)
+    }
+
+    fn call_stack(&self, site: CallSite<'_, MockTarget>) -> Option<CallStack> {
+        Some(CallStack {
+            stack_pointer: Some(site.caller.entry_stack_pointer()?),
+            adjustment: -16,
+        })
+    }
+}
+
+impl CodeRelifter<MockTarget> for EntryStackHost {}
+
+/// The stack pointer a function of `builder` is entered with.
+fn entry_stack_pointer(builder: &mut SsaFunctionBuilder<MockTarget>) -> SsaVarId {
+    let ssa = builder.function_mut();
+    let stack = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    if let Some(variable) = ssa.variable_mut(stack) {
+        variable.set_role(VariableRole::EntryStackPointer);
+    }
+    stack
+}
+
+/// **An activation keeps the values it was entered with where paths
+/// meet.** The root goes one of two ways on an argument nobody knows; where
+/// they meet it calls a body, whose stack the host says starts 16 bytes
+/// below the stack pointer the root was entered with. No instruction of
+/// the root reads that pointer, yet it is no value the meeting may forget:
+/// the activation holds it from entry on every path alike, and forgotten it
+/// would read as an input nobody knows, not the stack it was, and the
+/// callee would run on a stack of its own. The callee returns its stack
+/// pointer: 16 bytes below the root's. The oracle is the host's statement.
+#[test]
+fn an_activation_keeps_its_entry_values_where_paths_meet() {
+    let mut callee = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    let pointer = entry_stack_pointer(&mut callee);
+    callee
+        .in_block(0, |b| b.ret(Some(pointer)))
+        .expect("the test fixture holds");
+    let callee = callee.finish().expect("the test fixture holds");
+
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    entry_stack_pointer(&mut builder);
+    diamond(&mut builder, |b| {
+        let held = b.call(tmp(MockType::Ptr), Callee::Direct(5), vec![])?;
+        b.ret(Some(held))?;
+        Ok(())
+    });
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(MACHINE);
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&EntryStackHost { callee })
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert_eq!(facts.returned(), Some(&Value::Addr(stack(-16))));
 }
 
 /// A loop over `x = phi(start, step(x))`, which runs on without end.
@@ -887,6 +1099,136 @@ fn a_counting_loop_exhausts_its_budget() {
         matches!(completion, Completion::Exhausted(exhaustion) if exhaustion.budget == Budget::ExecutionSteps && exhaustion.limit == 16),
         "{completion:?}"
     );
+}
+
+/// **A side that proves an image address equal to a number holds that
+/// number.** One way makes an address of the image's byte at `0x1000`, the
+/// other the `-1` a failed mapping returns, as a `mmap` wrapper's two
+/// returns do; where they meet, the value is an address of the image at an
+/// offset nobody knows. The side of `x == 0x1000` holds `0x1000`, and a load
+/// through it reads the image's byte there, `0x2a`; the control, the side of
+/// `x != 0x1000`, is a path the load is never on.
+#[test]
+fn a_side_proving_an_image_address_equal_to_a_number_holds_it() {
+    const AT: u64 = 0x1000;
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let taken = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::U64,
+    );
+    builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(MockType::U64), ConstValue::U64(0))?;
+            b.branch_cmp(taken, zero, CmpKind::Eq, false, 1, 2)
+        })
+        .expect("the test fixture holds");
+    let address = builder
+        .in_block(1, |b| {
+            let number = b.const_value(tmp(MockType::U64), ConstValue::U64(AT))?;
+            let address = b.emit_def(tmp(MockType::U64), |dest| SsaOp::PtrAdd {
+                dest,
+                base: number,
+                index: None,
+                stride: 1,
+                offset: 0,
+                result_type: MockType::U64,
+            })?;
+            b.jump(3)?;
+            Ok(address)
+        })
+        .expect("the test fixture holds");
+    let failed = builder
+        .in_block(2, |b| {
+            let failed = b.const_value(tmp(MockType::U64), ConstValue::U64(u64::MAX))?;
+            b.jump(3)?;
+            Ok(failed)
+        })
+        .expect("the test fixture holds");
+    let held = builder
+        .in_block(3, |b| b.empty_phi(tmp(MockType::U64)))
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(3, held, 1, address)
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(3, held, 2, failed)
+        .expect("the test fixture holds");
+    builder
+        .in_block(3, |b| {
+            let wanted = b.const_value(tmp(MockType::U64), ConstValue::U64(AT))?;
+            b.branch_cmp(held, wanted, CmpKind::Eq, true, 4, 5)
+        })
+        .expect("the test fixture holds");
+    let loaded = builder
+        .in_block(4, |b| {
+            let loaded = b.load_indirect(tmp(MockType::U8), held, MockType::U8)?;
+            b.ret(Some(loaded))?;
+            Ok(loaded)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(5, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let image = BytesImage::new()
+        .with_span(AT, [0x2a; 16], Mutability::ReadOnly)
+        .with_number_offset(0);
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
+    let facts = StaticExecution::new(&ssa, &context).run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert_eq!(facts.constant(loaded), Some(&ConstValue::U8(0x2a)));
+}
+
+/// **The path budget bounds the paths held at once, not those begun.** A
+/// root tests each of eight bits of its argument in turn, both ways of each
+/// test meeting before the next: it begins eight paths beside its first,
+/// but never holds more than two. Allowed two paths it runs to its end;
+/// allowed one, its first undecided test is over the budget.
+#[test]
+fn the_path_budget_bounds_the_paths_held_at_once() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    let argument = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::U64,
+    );
+    let tests = 8;
+    for test in 0..tests {
+        let at = test * 3;
+        builder
+            .in_block(at, |b| {
+                let bit = b.const_value(tmp(MockType::U64), ConstValue::U64(1_u64 << test))?;
+                let held = b.and(tmp(MockType::U64), argument, bit)?;
+                let zero = b.const_value(tmp(MockType::U64), ConstValue::U64(0))?;
+                b.branch_cmp(held, zero, CmpKind::Eq, false, at + 1, at + 2)
+            })
+            .expect("the test fixture holds");
+        for way in [at + 1, at + 2] {
+            builder
+                .in_block(way, |b| b.jump(at + 3))
+                .expect("the test fixture holds");
+        }
+    }
+    builder
+        .in_block(tests * 3, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    for (paths, complete) in [(2, true), (1, false)] {
+        let context = AnalysisContext::new(MACHINE)
+            .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ExecutionPaths, paths));
+        let completion = StaticExecution::new(&ssa, &context).run().completion();
+        if complete {
+            assert_eq!(completion, Completion::Complete);
+        } else {
+            assert!(
+                matches!(completion, Completion::Exhausted(exhaustion) if exhaustion.budget == Budget::ExecutionPaths),
+                "{completion:?}"
+            );
+        }
+    }
 }
 
 /// A function's entry stack pointer.
@@ -1087,6 +1429,104 @@ fn unknown_bounds_keep_arrival_history_after_an_exit_path_returns() {
         .expect("the test fixture holds");
     builder
         .in_block(3, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(MACHINE)
+        .with_budget(WorkBudget::default().with_limit(Budget::ExecutionSteps, 1000));
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&FrameHost)
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert!(facts.usage().steps < 1000);
+}
+
+/// **A loop of unknown bound ends with a branch in its body as well.** The
+/// count runs to an input nobody knows, and each round branches on a byte
+/// read through another input, storing a different byte on each side before
+/// the sides meet. Whichever path comes round to the header first, the
+/// continuing side of the bound's test came round through a way that may
+/// decide another round: it is joined with what the header holds, which
+/// widens the count, and the run ends well within its steps.
+#[test]
+fn an_unknown_bound_with_a_branch_in_its_body_still_converges() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(2, 0);
+    let (stack, bound, input) = {
+        let ssa = builder.function_mut();
+        let stack = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        if let Some(variable) = ssa.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let bound = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I64,
+        );
+        let input = ssa.create_variable(
+            VariableOrigin::Argument(1),
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        (stack, bound, input)
+    };
+    let (zero, one, side) = builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
+            let side = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: stack,
+                index: None,
+                stride: 0,
+                offset: -8,
+                result_type: MockType::Ptr,
+            })?;
+            b.jump(1)?;
+            Ok((zero, one, side))
+        })
+        .expect("the test fixture holds");
+    let index = builder
+        .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| b.branch_cmp(index, bound, CmpKind::Lt, false, 2, 6))
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| {
+            let read = b.load_indirect(tmp(MockType::U8), input, MockType::U8)?;
+            let nul = b.const_value(tmp(MockType::U8), ConstValue::U8(0))?;
+            b.branch_cmp(read, nul, CmpKind::Eq, true, 3, 4)
+        })
+        .expect("the test fixture holds");
+    for (block, byte) in [(3, 1u8), (4, 2)] {
+        builder
+            .in_block(block, |b| {
+                let value = b.const_value(tmp(MockType::U8), ConstValue::U8(byte))?;
+                b.store_indirect(side, value, MockType::U8)?;
+                b.jump(5)
+            })
+            .expect("the test fixture holds");
+    }
+    let next = builder
+        .in_block(5, |b| {
+            let next = b.add(tmp(MockType::I64), index, one)?;
+            b.jump(1)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    for (predecessor, value) in [(0, zero), (5, next)] {
+        builder
+            .add_phi_operand(1, index, predecessor, value)
+            .expect("the test fixture holds");
+    }
+    builder
+        .in_block(6, |b| b.ret(None))
         .expect("the test fixture holds");
     let ssa = builder.finish().expect("the test fixture holds");
     let context = AnalysisContext::new(MACHINE)
@@ -1787,6 +2227,667 @@ fn a_use_walking_a_buffer_shows_it_from_where_the_walk_began() {
     assert_eq!(uses, [((1, 1), vec![(0, stack(-16), b"hi\0".to_vec())])]);
 }
 
+/// **A use walking a buffer to the end pointer it holds keeps the buffer
+/// where its rounds meet.** A root builds text in its frame and reads it an
+/// element at a time from one step before it, comparing each with a byte of
+/// unknown input and stopping where the pointer one step on is the end it
+/// holds, as compiled string compares do: each round forks on the input,
+/// the rounds meet, and the pointer's offsets widen to a step short of the
+/// end, where the loop's test closes them, so every visit reads within the
+/// text and the use shows it from its start. At steps of one and four.
+#[test]
+fn a_use_walking_a_buffer_to_its_end_pointer_keeps_it_where_its_rounds_meet() {
+    for (step, text) in [
+        (1_i64, &b"SAMPLE\0"[..]),
+        (4, &b"SAMPLE TEXT FOR A WORD WALK\0"[..]),
+    ] {
+        let last = i64::try_from(text.len()).expect("a short text") - 1;
+        let end_at = last - last % step;
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        let sp = builder.function_mut().create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        if let Some(variable) = builder.function_mut().variable_mut(sp) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let input = builder.function_mut().create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        let ptr_add = |b: &mut SsaBlockBuilder<'_, MockTarget>, base: SsaVarId, offset: i64| {
+            b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base,
+                index: None,
+                stride: 0,
+                offset,
+                result_type: MockType::Ptr,
+            })
+        };
+        let (start, before, end) = builder
+            .in_block(0, |b| {
+                let buffer = ptr_add(b, sp, -32)?;
+                for (offset, byte) in (0_i64..).zip(text) {
+                    let at = ptr_add(b, buffer, offset)?;
+                    let value = b.const_value(tmp(MockType::U8), ConstValue::U8(*byte))?;
+                    b.store_indirect(at, value, MockType::U8)?;
+                }
+                let start = ptr_add(b, buffer, -step)?;
+                let before = ptr_add(b, input, -1)?;
+                let end = ptr_add(b, buffer, end_at)?;
+                b.jump(1)?;
+                Ok((start, before, end))
+            })
+            .expect("the test fixture holds");
+        let (walked, read) = builder
+            .in_block(1, |b| {
+                Ok((
+                    b.empty_phi(tmp(MockType::Ptr))?,
+                    b.empty_phi(tmp(MockType::Ptr))?,
+                ))
+            })
+            .expect("the test fixture holds");
+        let (next, read_next) = builder
+            .in_block(1, |b| {
+                let next = ptr_add(b, walked, step)?;
+                let read_next = ptr_add(b, read, 1)?;
+                let byte = b.load_indirect(tmp(MockType::U8), next, MockType::U8)?;
+                let wanted = b.load_indirect(tmp(MockType::U8), read_next, MockType::U8)?;
+                b.branch_cmp(byte, wanted, CmpKind::Ne, true, 3, 2)?;
+                Ok((next, read_next))
+            })
+            .expect("the test fixture holds");
+        builder
+            .in_block(2, |b| b.branch_cmp(next, end, CmpKind::Ne, true, 1, 3))
+            .expect("the test fixture holds");
+        for (phi, entered, carried) in [(walked, start, next), (read, before, read_next)] {
+            builder
+                .add_phi_operand(1, phi, 0, entered)
+                .expect("the test fixture holds");
+            builder
+                .add_phi_operand(1, phi, 2, carried)
+                .expect("the test fixture holds");
+        }
+        builder
+            .in_block(3, |b| b.ret(None))
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
+        let facts = run(&ssa);
+        assert!(facts.is_complete(), "step {step}: {:?}", facts.completion());
+        assert_eq!(
+            shown_at(&facts, (1, 2)),
+            [(0, stack(-32), text.to_vec())],
+            "step {step}"
+        );
+    }
+}
+
+/// The bytes each pointer use at `site` shows, by operand, address and
+/// bytes; empty where it shows none.
+fn shown_at(
+    facts: &StaticFacts<MockTarget>,
+    site: (usize, usize),
+) -> Vec<(usize, Address, Vec<u8>)> {
+    facts
+        .uses()
+        .into_iter()
+        .filter(|(at, _)| *at == site)
+        .flat_map(|(_, bytes)| {
+            bytes
+                .into_iter()
+                .map(|bytes| (bytes.argument, bytes.address, bytes.bytes.clone()))
+        })
+        .collect()
+}
+
+/// A function whose frame holds the bytes `text` at `sp-16`, as a block it
+/// builds them in, and whose entry stack pointer is `entry`.
+fn frame_text(text: &[u8]) -> (SsaFunctionBuilder<MockTarget>, SsaVarId, SsaVarId) {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    let entry = builder.function_mut().create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    if let Some(variable) = builder.function_mut().variable_mut(entry) {
+        variable.set_role(VariableRole::EntryStackPointer);
+    }
+    let buffer = builder
+        .in_block(0, |b| {
+            let buffer = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: entry,
+                index: None,
+                stride: 0,
+                offset: -16,
+                result_type: MockType::Ptr,
+            })?;
+            for (offset, byte) in (0..).zip(text) {
+                let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                    dest,
+                    base: buffer,
+                    index: None,
+                    stride: 0,
+                    offset,
+                    result_type: MockType::Ptr,
+                })?;
+                let value = b.const_value(tmp(MockType::U8), ConstValue::U8(*byte))?;
+                b.store_indirect(at, value, MockType::U8)?;
+            }
+            Ok(buffer)
+        })
+        .expect("the test fixture holds");
+    (builder, entry, buffer)
+}
+
+/// **A walk counted in a frame slot keeps the buffer from where it began.**
+/// As an unoptimised loop matching its caller's input does, the counter
+/// lives in the frame at `sp-24`: the loop loads it to test it against 2,
+/// loads it again to index `"hi\0"` and the input, returns where their bytes
+/// differ, and loads it a third time to store it back one higher. Where the
+/// rounds meet, memory keeps the counter's numbers, 0 and up; the test
+/// narrows the one load to 0 through 2 and, with it, what the slot holds, so
+/// the index the next load reads lies within the buffer, and the use shows
+/// its bytes from the first, as the walk counted in a register does.
+///
+/// A counter as wide as a pointer meets whole; a narrower one meets byte by
+/// byte, its bytes known to no one, so the load that reads it back can only
+/// name what it read, and the span memory keeps is what says what it is.
+#[test]
+fn a_walk_counted_in_a_frame_slot_shows_the_buffer_from_where_it_began() {
+    for (counter, zero, one, last) in [
+        (
+            MockType::I64,
+            ConstValue::I64(0),
+            ConstValue::I64(1),
+            ConstValue::I64(2),
+        ),
+        (
+            MockType::U32,
+            ConstValue::U32(0),
+            ConstValue::U32(1),
+            ConstValue::U32(2),
+        ),
+    ] {
+        let facts = run(&slot_counted_walk(counter, zero, one, last));
+        assert!(facts.is_complete(), "{counter:?}: {:?}", facts.completion());
+        assert_eq!(
+            shown_at(&facts, (2, 3)),
+            [(0, stack(-16), b"hi\0".to_vec())],
+            "{counter:?}"
+        );
+    }
+}
+
+/// The walk of `a_walk_counted_in_a_frame_slot_shows_the_buffer_from_where_it_began`,
+/// its counter of type `counter` starting at `zero`, moving by `one` and
+/// tested against `last`.
+fn slot_counted_walk(
+    counter: MockType,
+    zero: ConstValue<MockTarget>,
+    one: ConstValue<MockTarget>,
+    last: ConstValue<MockTarget>,
+) -> SsaFunction<MockTarget> {
+    let (mut builder, entry, buffer) = frame_text(b"hi\0");
+    let input = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let (slot, one) = builder
+        .in_block(0, |b| {
+            let slot = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: entry,
+                index: None,
+                stride: 0,
+                offset: -24,
+                result_type: MockType::Ptr,
+            })?;
+            let zero = b.const_value(tmp(counter), zero)?;
+            b.store_indirect(slot, zero, counter)?;
+            let one = b.const_value(tmp(counter), one)?;
+            b.jump(1)?;
+            Ok((slot, one))
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| {
+            let count = b.load_indirect(tmp(counter), slot, counter)?;
+            let last = b.const_value(tmp(counter), last)?;
+            b.branch_cmp(count, last, CmpKind::Le, true, 2, 4)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| {
+            let count = b.load_indirect(tmp(counter), slot, counter)?;
+            let index = b.conv(tmp(MockType::I64), count, MockType::I64, false, true)?;
+            let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: buffer,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            let built = b.load_indirect(tmp(MockType::U8), at, MockType::U8)?;
+            let index = b.load_indirect(tmp(counter), slot, counter)?;
+            let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: input,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            let given = b.load_indirect(tmp(MockType::U8), at, MockType::U8)?;
+            b.branch_cmp(built, given, CmpKind::Eq, true, 3, 4)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(3, |b| {
+            let count = b.load_indirect(tmp(counter), slot, counter)?;
+            let next = b.add(tmp(counter), count, one)?;
+            b.store_indirect(slot, next, counter)?;
+            b.jump(1)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(4, |b| b.ret(None))
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
+}
+
+/// **A walk counted in a register shows the buffer from where it began.**
+/// The walk of `a_walk_counted_in_a_frame_slot_shows_the_buffer_from_where_it_began`
+/// with its counter held in a value rather than a slot, as once the slot is
+/// promoted: a phi of the start and the next count, widened to 64 bits where
+/// it indexes. Where the rounds meet the counter keeps the span the test
+/// bounds, so every byte the loop reads lies in the buffer. The test may read
+/// the counter as it is, or through a conversion that keeps its order: as
+/// another type of its width (a promoted RISC-V O0 loop tests its `uint32_t`
+/// read as `int`, unsigned), widened with zeros under an unsigned test, or
+/// with its sign under a signed one. Its bound is the counter's too.
+#[test]
+fn a_walk_counted_in_a_register_shows_the_buffer_from_where_it_began() {
+    for (counter, tested, unsigned) in [
+        (MockType::I64, None, true),
+        (MockType::U32, None, true),
+        (MockType::U32, Some((MockType::I32, false)), true),
+        (MockType::U32, Some((MockType::I64, true)), true),
+        (MockType::I32, Some((MockType::I64, false)), false),
+    ] {
+        let facts = run(&register_counted_walk(counter, tested, unsigned));
+        assert!(
+            facts.is_complete(),
+            "{counter:?} {tested:?}: {:?}",
+            facts.completion()
+        );
+        assert_eq!(
+            shown_at(&facts, (2, 2)),
+            [(0, stack(-16), b"hi\0".to_vec())],
+            "{counter:?} {tested:?}"
+        );
+    }
+}
+
+/// The constant `value` of the integer type `ty`.
+fn integer(ty: MockType, value: i64) -> ConstValue<MockTarget> {
+    match ty {
+        MockType::I32 => ConstValue::I32(i32::try_from(value).unwrap_or_default()),
+        MockType::U32 => ConstValue::U32(u32::try_from(value).unwrap_or_default()),
+        _ => ConstValue::I64(value),
+    }
+}
+
+/// The walk of `a_walk_counted_in_a_register_shows_the_buffer_from_where_it_began`,
+/// its counter of type `counter` starting at 0 and moving by 1 while it is
+/// at most 2, read by the test as `tested` says (converted to a type, its
+/// source read as unsigned or signed) and compared `unsigned` or signed.
+fn register_counted_walk(
+    counter: MockType,
+    tested: Option<(MockType, bool)>,
+    unsigned: bool,
+) -> SsaFunction<MockTarget> {
+    let (mut builder, _, buffer) = frame_text(b"hi\0");
+    let input = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let (zero, one) = builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(counter), integer(counter, 0))?;
+            let one = b.const_value(tmp(counter), integer(counter, 1))?;
+            b.jump(1)?;
+            Ok((zero, one))
+        })
+        .expect("the test fixture holds");
+    let count = builder
+        .in_block(1, |b| b.empty_phi(tmp(counter)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| {
+            let (read, ty) = match tested {
+                Some((ty, source_unsigned)) => {
+                    (b.conv(tmp(ty), count, ty, false, source_unsigned)?, ty)
+                }
+                None => (count, counter),
+            };
+            let last = b.const_value(tmp(ty), integer(ty, 2))?;
+            b.branch_cmp(read, last, CmpKind::Le, unsigned, 2, 4)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| {
+            let index = b.conv(tmp(MockType::I64), count, MockType::I64, false, true)?;
+            let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: buffer,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            let built = b.load_indirect(tmp(MockType::U8), at, MockType::U8)?;
+            let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: input,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            let given = b.load_indirect(tmp(MockType::U8), at, MockType::U8)?;
+            b.branch_cmp(built, given, CmpKind::Eq, true, 3, 4)
+        })
+        .expect("the test fixture holds");
+    let next = builder
+        .in_block(3, |b| {
+            let next = b.add(tmp(counter), count, one)?;
+            b.jump(1)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(1, count, 0, zero)
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(1, count, 3, next)
+        .expect("the test fixture holds");
+    builder
+        .in_block(4, |b| b.ret(None))
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
+}
+
+/// **A walk tested past its index keeps the buffer from where it began.**
+/// As an optimised loop matching its caller's input does, the index lives
+/// in a register, steps to the next one, and the loop goes round while that
+/// next index is not 7, returning where the buffer and the input differ.
+/// Where the rounds meet, the index widens only as far as the test's
+/// bound, so every byte the loop reads lies in the buffer, and the use shows
+/// `"SAMPLE\0"` from its first byte.
+#[test]
+fn a_walk_tested_past_its_index_shows_the_buffer_from_where_it_began() {
+    let (mut builder, _, buffer) = frame_text(b"SAMPLE\0");
+    let input = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let (zero, one) = builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
+            b.jump(1)?;
+            Ok((zero, one))
+        })
+        .expect("the test fixture holds");
+    let index = builder
+        .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| {
+            let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: buffer,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            let built = b.load_indirect(tmp(MockType::U8), at, MockType::U8)?;
+            let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: input,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            let given = b.load_indirect(tmp(MockType::U8), at, MockType::U8)?;
+            b.branch_cmp(built, given, CmpKind::Eq, true, 2, 3)
+        })
+        .expect("the test fixture holds");
+    let next = builder
+        .in_block(2, |b| {
+            let next = b.add(tmp(MockType::I64), index, one)?;
+            let end = b.const_value(tmp(MockType::I64), ConstValue::I64(7))?;
+            b.branch_cmp(next, end, CmpKind::Ne, false, 1, 3)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(1, index, 0, zero)
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(1, index, 2, next)
+        .expect("the test fixture holds");
+    builder
+        .in_block(3, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let facts = run(&ssa);
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert_eq!(
+        shown_at(&facts, (1, 1)),
+        [(0, stack(-16), b"SAMPLE\0".to_vec())]
+    );
+}
+
+/// **A store through a walking pointer reaches only where it walks.** A
+/// loop copies its caller's input into the frame buffer at `sp-16`, moving
+/// on by one or by two as an input byte says, while the index stays below
+/// 7; `"keep"` lies at `sp-40`, below the buffer. Where the rounds meet,
+/// the pointer the loop stores through is one nothing places, but the
+/// offsets it may lie at are kept: `sp-16` through `sp-10`. The store
+/// reaches those bytes and no others, so after the loop the frame still
+/// holds `"keep"`, and a load of it shows the bytes.
+#[test]
+fn a_store_through_a_walking_pointer_reaches_only_where_it_walks() {
+    let (mut builder, entry, buffer) = frame_text(b"SAMPLE\0");
+    let input = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let (zero, one, two, kept) = builder
+        .in_block(0, |b| {
+            let kept = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: entry,
+                index: None,
+                stride: 0,
+                offset: -40,
+                result_type: MockType::Ptr,
+            })?;
+            let word = b.const_value(
+                tmp(MockType::U32),
+                ConstValue::U32(u32::from_le_bytes(*b"keep")),
+            )?;
+            b.store_indirect(kept, word, MockType::U32)?;
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
+            let two = b.const_value(tmp(MockType::I64), ConstValue::I64(2))?;
+            b.jump(1)?;
+            Ok((zero, one, two, kept))
+        })
+        .expect("the test fixture holds");
+    let index = builder
+        .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| {
+            let from = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: input,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            let given = b.load_indirect(tmp(MockType::U8), from, MockType::U8)?;
+            let to = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: buffer,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            b.store_indirect(to, given, MockType::U8)?;
+            let nothing = b.const_value(tmp(MockType::U8), ConstValue::U8(0))?;
+            b.branch_cmp(given, nothing, CmpKind::Eq, true, 2, 3)
+        })
+        .expect("the test fixture holds");
+    let mut steps = Vec::new();
+    for (block, by) in [(2, one), (3, two)] {
+        let next = builder
+            .in_block(block, |b| {
+                let next = b.add(tmp(MockType::I64), index, by)?;
+                let end = b.const_value(tmp(MockType::I64), ConstValue::I64(7))?;
+                b.branch_cmp(next, end, CmpKind::Lt, false, 1, 4)?;
+                Ok(next)
+            })
+            .expect("the test fixture holds");
+        steps.push((block, next));
+    }
+    builder
+        .add_phi_operand(1, index, 0, zero)
+        .expect("the test fixture holds");
+    for (block, next) in steps {
+        builder
+            .add_phi_operand(1, index, block, next)
+            .expect("the test fixture holds");
+    }
+    builder
+        .in_block(4, |b| {
+            b.load_indirect(tmp(MockType::U32), kept, MockType::U32)?;
+            b.ret(None)
+        })
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let facts = run(&ssa);
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert_eq!(
+        shown_at(&facts, (4, 0)),
+        [(0, stack(-40), b"keep".to_vec())]
+    );
+}
+
+/// **A walk no span bounds confirms no bytes.** As an interpreter stepping
+/// through its caller's code does, the loop indexes `"abcdefgh"` by a
+/// counter each round moves on by one or by two, as an input byte says,
+/// wrapped to the buffer by a mask, until the caller's bound. Every visit a
+/// path makes with the counter known reads within the buffer; where the
+/// rounds meet, the counter is a number no span follows through the mask. A
+/// visit that may read anywhere confirms nothing of the bytes the others
+/// saw, so the use shows none, rather than the bytes the known visits saw
+/// as if every visit read them.
+#[test]
+fn a_walk_no_span_bounds_confirms_no_bytes() {
+    let (mut builder, _, buffer) = frame_text(b"abcdefgh");
+    let bound = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::I64,
+    );
+    let input = builder.function_mut().create_variable(
+        VariableOrigin::Argument(1),
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let (zero, one, two, mask) = builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
+            let two = b.const_value(tmp(MockType::I64), ConstValue::I64(2))?;
+            let mask = b.const_value(tmp(MockType::I64), ConstValue::I64(7))?;
+            b.jump(1)?;
+            Ok((zero, one, two, mask))
+        })
+        .expect("the test fixture holds");
+    let index = builder
+        .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| {
+            let at = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: buffer,
+                index: Some(index),
+                stride: 1,
+                offset: 0,
+                result_type: MockType::Ptr,
+            })?;
+            b.load_indirect(tmp(MockType::U8), at, MockType::U8)?;
+            let step = b.load_indirect(tmp(MockType::U8), input, MockType::U8)?;
+            let nothing = b.const_value(tmp(MockType::U8), ConstValue::U8(0))?;
+            b.branch_cmp(step, nothing, CmpKind::Eq, true, 2, 3)
+        })
+        .expect("the test fixture holds");
+    let mut steps = Vec::new();
+    for (block, by) in [(2, one), (3, two)] {
+        let next = builder
+            .in_block(block, |b| {
+                let moved = b.add(tmp(MockType::I64), index, by)?;
+                let next = b.and(tmp(MockType::I64), moved, mask)?;
+                b.branch_cmp(moved, bound, CmpKind::Lt, false, 1, 4)?;
+                Ok(next)
+            })
+            .expect("the test fixture holds");
+        steps.push((block, next));
+    }
+    builder
+        .add_phi_operand(1, index, 0, zero)
+        .expect("the test fixture holds");
+    for (block, next) in steps {
+        builder
+            .add_phi_operand(1, index, block, next)
+            .expect("the test fixture holds");
+    }
+    builder
+        .in_block(4, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let facts = run(&ssa);
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert_eq!(shown_at(&facts, (1, 1)), []);
+}
+
 /// What a function does with the bytes it loads from its own frame, below
 /// its entry stack pointer, after storing four bytes at `sp-16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1823,17 +2924,22 @@ const COPY: u32 = 51;
 /// Models `strlen` and `memcpy`.
 struct StringHost;
 
-impl ExecutionHost<MockTarget> for StringHost {
+impl CallResolver<MockTarget> for StringHost {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match *method {
             LENGTH => Some(&LibraryModel::Length {
                 unit: StringUnit::Byte,
+                bound: None,
             }),
             COPY => Some(&LibraryModel::Copy),
             _ => None,
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for StringHost {}
+
+impl CodeRelifter<MockTarget> for StringHost {}
 
 /// The uses of never-written bits a run of `tail` records.
 fn unwritten_uses(tail: Tail) -> Vec<UnwrittenUseKind> {
@@ -1986,7 +3092,7 @@ impl MemoryWriteGuard for ResolvedWritesOnly {
     fn check_unresolved_write(
         &self,
         _: &mut WritePath<'_>,
-        _pointer: Option<Address>,
+        _reach: WriteReach,
         _len: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
         Err(MemoryRefusal::UnresolvedWrite)
@@ -2006,7 +3112,9 @@ impl MemoryWriteGuard for ResolvedWritesOnly {
 /// resolved writes.
 struct IndexedStoreHost;
 
-impl ExecutionHost<MockTarget> for IndexedStoreHost {
+impl CallResolver<MockTarget> for IndexedStoreHost {}
+
+impl ProcessEnvironment<MockTarget> for IndexedStoreHost {
     fn stack_extent(
         &self,
         _body: &SsaFunction<MockTarget>,
@@ -2014,7 +3122,9 @@ impl ExecutionHost<MockTarget> for IndexedStoreHost {
     ) -> Option<Range<i64>> {
         Some(-64..0)
     }
+}
 
+impl CodeRelifter<MockTarget> for IndexedStoreHost {
     fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
         Some(&ResolvedWritesOnly)
     }
@@ -2116,6 +3226,469 @@ fn a_bounded_indexed_store_writes_some_element_of_its_object() {
             );
         }
     }
+}
+
+/// Admits only resolved writes, and attests no frame: a write under the
+/// stack at an offset nobody knows is one nothing places.
+struct ResolvedOnlyHost;
+
+impl CallResolver<MockTarget> for ResolvedOnlyHost {}
+
+impl ProcessEnvironment<MockTarget> for ResolvedOnlyHost {}
+
+impl CodeRelifter<MockTarget> for ResolvedOnlyHost {
+    fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
+        Some(&ResolvedWritesOnly)
+    }
+}
+
+/// **Alternatives that meet before a loop are joined at the same round of
+/// it.** A root stores `"ab"` in its frame, takes an undecided branch whose
+/// sides store different bytes and meet, then walks a pointer along the
+/// string to its terminator and stores through it. The first side runs the
+/// loop ahead: joined with where it stands then, the other side's pointer
+/// would be any offset in the stack, and the store one nothing places,
+/// which the guard refuses. Joined only at the round both stand at, each
+/// side walks the bytes exactly, and the root runs to its end with the
+/// store placed.
+#[test]
+fn alternatives_meeting_before_a_loop_walk_it_round_for_round() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let (stack, input) = {
+        let ssa = builder.function_mut();
+        let stack = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        if let Some(variable) = ssa.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let input = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::U64,
+        );
+        (stack, input)
+    };
+    let at = |b: &mut SsaBlockBuilder<'_, MockTarget>, base, offset| {
+        b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+            dest,
+            base,
+            index: None,
+            stride: 0,
+            offset,
+            result_type: MockType::Ptr,
+        })
+    };
+    let (text, side) = builder
+        .in_block(0, |b| {
+            let text = at(b, stack, -32)?;
+            for (offset, byte) in [(0, b'a'), (1, b'b'), (2, 0)] {
+                let cell = at(b, text, offset)?;
+                let value = b.const_value(tmp(MockType::U8), ConstValue::U8(byte))?;
+                b.store_indirect(cell, value, MockType::U8)?;
+            }
+            let side = at(b, stack, -40)?;
+            let zero = b.const_value(tmp(MockType::U64), ConstValue::U64(0))?;
+            b.branch_cmp(input, zero, CmpKind::Eq, true, 1, 2)?;
+            Ok((text, side))
+        })
+        .expect("the test fixture holds");
+    for (block, byte) in [(1, 1u8), (2, 2)] {
+        builder
+            .in_block(block, |b| {
+                let value = b.const_value(tmp(MockType::U8), ConstValue::U8(byte))?;
+                b.store_indirect(side, value, MockType::U8)?;
+                b.jump(3)
+            })
+            .expect("the test fixture holds");
+    }
+    builder
+        .in_block(3, |b| b.jump(4))
+        .expect("the test fixture holds");
+    let walked = builder
+        .in_block(4, |b| b.empty_phi(tmp(MockType::Ptr)))
+        .expect("the test fixture holds");
+    let next = builder
+        .in_block(4, |b| {
+            let byte = b.load_indirect(tmp(MockType::U8), walked, MockType::U8)?;
+            let next = at(b, walked, 1)?;
+            let nul = b.const_value(tmp(MockType::U8), ConstValue::U8(0))?;
+            b.branch_cmp(byte, nul, CmpKind::Ne, true, 5, 6)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(5, |b| b.jump(4))
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(4, walked, 3, text)
+        .expect("the test fixture holds");
+    builder
+        .add_phi_operand(4, walked, 5, next)
+        .expect("the test fixture holds");
+    builder
+        .in_block(6, |b| {
+            let mark = b.const_value(tmp(MockType::U8), ConstValue::U8(7))?;
+            b.store_indirect(walked, mark, MockType::U8)?;
+            b.ret(None)
+        })
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(Machine {
+        byte_order: Some(Endianness::Little),
+        ..MACHINE
+    });
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&ResolvedOnlyHost)
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+}
+
+/// **A pointer to a stack slot the code wrote is never null.** A root
+/// writes a word to its frame and holds a pointer to it, as a caller hands
+/// a callee the address of a struct it filled. Whether the pointer is null
+/// is known however the code asks: compared with zero, tested against
+/// itself (`test p, p`, its result compared with zero), ordered unsigned
+/// against zero either way, and branched on by the zero flag of that test.
+/// The selects on the answers pick their first arms, and the branch takes
+/// one way, so the root returns one number on one path. Unwritten, the
+/// slot is no byte of storage the run knows is mapped, and every question
+/// stays undecided.
+#[test]
+fn a_pointer_to_a_written_stack_slot_is_never_null() {
+    for written in [true, false] {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        let stack = builder.function_mut().create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        if let Some(variable) = builder.function_mut().variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let chosen = builder
+            .in_block(0, |b| {
+                let slot = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                    dest,
+                    base: stack,
+                    index: None,
+                    stride: 0,
+                    offset: -32,
+                    result_type: MockType::Ptr,
+                })?;
+                if written {
+                    let word = b.const_value(tmp(MockType::U64), ConstValue::U64(7))?;
+                    b.store_indirect(slot, word, MockType::U64)?;
+                }
+                let null = b.const_value(tmp(MockType::Ptr), ConstValue::U64(0))?;
+                let is_null = b.ceq(tmp(MockType::Bool), slot, null)?;
+                let held = b.bool_not(tmp(MockType::Bool), is_null)?;
+                let (tested, flags) =
+                    b.emit_two_defs(tmp(MockType::Ptr), tmp(MockType::I64), |dest, flags| {
+                        SsaOp::And {
+                            dest,
+                            left: slot,
+                            right: slot,
+                            flags: Some(flags),
+                        }
+                    })?;
+                let tested_null = b.ceq(tmp(MockType::Bool), tested, null)?;
+                let tested_held = b.bool_not(tmp(MockType::Bool), tested_null)?;
+                let above = b.emit_def(tmp(MockType::Bool), |dest| SsaOp::Clt {
+                    dest,
+                    left: null,
+                    right: slot,
+                    unsigned: true,
+                    signaling: false,
+                })?;
+                let over = b.emit_def(tmp(MockType::Bool), |dest| SsaOp::Cgt {
+                    dest,
+                    left: slot,
+                    right: null,
+                    unsigned: true,
+                    signaling: false,
+                })?;
+                let three = b.const_value(tmp(MockType::I64), ConstValue::I64(3))?;
+                let five = b.const_value(tmp(MockType::I64), ConstValue::I64(5))?;
+                let mut chosen = three;
+                for condition in [over, above, tested_held, held] {
+                    chosen = b.select(tmp(MockType::I64), condition, chosen, five)?;
+                }
+                b.branch_flags(flags, FlagCondition::NotZero, 1, 2)?;
+                Ok(chosen)
+            })
+            .expect("the test fixture holds");
+        builder
+            .in_block(1, |b| b.ret(Some(chosen)))
+            .expect("the test fixture holds");
+        builder
+            .in_block(2, |b| {
+                let other = b.const_value(tmp(MockType::I64), ConstValue::I64(9))?;
+                b.ret(Some(other))
+            })
+            .expect("the test fixture holds");
+        let ssa = builder.finish().expect("the test fixture holds");
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        });
+        let facts = StaticExecution::new(&ssa, &context)
+            .with_host(&FrameHost)
+            .run();
+        assert!(facts.is_complete(), "{:?}", facts.completion());
+        let returned = facts.returned().and_then(Value::constant);
+        if written {
+            assert_eq!(returned, Some(&ConstValue::I64(3)));
+            assert_eq!(facts.usage().paths, 0, "the branch forks no path");
+        } else {
+            assert_eq!(returned, None);
+            assert_eq!(facts.usage().paths, 1, "the branch forks");
+        }
+    }
+}
+
+/// **A branch a loop's body takes undecided leaves its rounds exact.** A
+/// root walks a pointer along `"abc"` in its frame to the terminator, and on
+/// each round branches on a byte read through the input, storing a
+/// different byte on each side before the sides meet. The branch cannot
+/// leave the loop, which its terminator test, decided on every round, does:
+/// the rounds stay those the bytes say, the pointer exact, and the store
+/// through it after the loop is placed. Were the branch taken to decide
+/// another round, each round would be joined with the last, the pointer
+/// would be any offset in the stack, and the guard would refuse the store.
+#[test]
+fn a_branch_inside_a_loop_keeps_its_rounds_exact() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let (stack, input) = {
+        let ssa = builder.function_mut();
+        let stack = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        if let Some(variable) = ssa.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let input = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        (stack, input)
+    };
+    let at = |b: &mut SsaBlockBuilder<'_, MockTarget>, base, offset| {
+        b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+            dest,
+            base,
+            index: None,
+            stride: 0,
+            offset,
+            result_type: MockType::Ptr,
+        })
+    };
+    let (text, side) = builder
+        .in_block(0, |b| {
+            let text = at(b, stack, -32)?;
+            for (offset, byte) in [(0, b'a'), (1, b'b'), (2, b'c'), (3, 0)] {
+                let cell = at(b, text, offset)?;
+                let value = b.const_value(tmp(MockType::U8), ConstValue::U8(byte))?;
+                b.store_indirect(cell, value, MockType::U8)?;
+            }
+            let side = at(b, stack, -40)?;
+            b.jump(1)?;
+            Ok((text, side))
+        })
+        .expect("the test fixture holds");
+    let walked = builder
+        .in_block(1, |b| b.empty_phi(tmp(MockType::Ptr)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| {
+            let byte = b.load_indirect(tmp(MockType::U8), walked, MockType::U8)?;
+            let nul = b.const_value(tmp(MockType::U8), ConstValue::U8(0))?;
+            b.branch_cmp(byte, nul, CmpKind::Ne, true, 2, 6)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| {
+            let read = b.load_indirect(tmp(MockType::U8), input, MockType::U8)?;
+            let zero = b.const_value(tmp(MockType::U8), ConstValue::U8(0))?;
+            b.branch_cmp(read, zero, CmpKind::Eq, true, 3, 4)
+        })
+        .expect("the test fixture holds");
+    for (block, byte) in [(3, 1u8), (4, 2)] {
+        builder
+            .in_block(block, |b| {
+                let value = b.const_value(tmp(MockType::U8), ConstValue::U8(byte))?;
+                b.store_indirect(side, value, MockType::U8)?;
+                b.jump(5)
+            })
+            .expect("the test fixture holds");
+    }
+    let next = builder
+        .in_block(5, |b| {
+            let next = at(b, walked, 1)?;
+            b.jump(1)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    for (predecessor, value) in [(0, text), (5, next)] {
+        builder
+            .add_phi_operand(1, walked, predecessor, value)
+            .expect("the test fixture holds");
+    }
+    builder
+        .in_block(6, |b| {
+            let mark = b.const_value(tmp(MockType::U8), ConstValue::U8(7))?;
+            b.store_indirect(walked, mark, MockType::U8)?;
+            b.ret(None)
+        })
+        .expect("the test fixture holds");
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(Machine {
+        byte_order: Some(Endianness::Little),
+        ..MACHINE
+    });
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&ResolvedOnlyHost)
+        .run();
+    eprintln!(
+        "DBG paths {} steps {} snaps {}",
+        facts.usage().paths,
+        facts.usage().steps,
+        facts.usage().state_snapshots
+    );
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+}
+
+/// **A loop entered again meets what its last visit left, and joins
+/// afresh.** An outer loop runs six rounds; on each it enters an inner loop
+/// of eight rounds, whose body branches on a byte read through the input,
+/// which it reads anew each round, and stores a different byte on each side
+/// before the sides meet. On the outer loop's second round
+/// the inner loop's records hold what its first visit left, rounds on: the
+/// first path there takes their place, so the sides of each later branch
+/// still meet and are joined round by round, and the run ends within its
+/// path budget rather than doubling its paths with every round of each later
+/// visit.
+#[test]
+fn a_loop_entered_again_joins_its_paths_afresh() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let (stack, input) = {
+        let ssa = builder.function_mut();
+        let stack = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        if let Some(variable) = ssa.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let input = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        (stack, input)
+    };
+    let (zero, one, side) = builder
+        .in_block(0, |b| {
+            let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
+            let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
+            let side = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::PtrAdd {
+                dest,
+                base: stack,
+                index: None,
+                stride: 0,
+                offset: -8,
+                result_type: MockType::Ptr,
+            })?;
+            b.jump(1)?;
+            Ok((zero, one, side))
+        })
+        .expect("the test fixture holds");
+    let outer = builder
+        .in_block(1, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(1, |b| {
+            let rounds = b.const_value(tmp(MockType::I64), ConstValue::I64(6))?;
+            b.branch_cmp(outer, rounds, CmpKind::Lt, false, 2, 7)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| b.jump(3))
+        .expect("the test fixture holds");
+    let inner = builder
+        .in_block(3, |b| b.empty_phi(tmp(MockType::I64)))
+        .expect("the test fixture holds");
+    builder
+        .in_block(3, |b| {
+            let rounds = b.const_value(tmp(MockType::I64), ConstValue::I64(8))?;
+            b.branch_cmp(inner, rounds, CmpKind::Lt, false, 4, 6)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(4, |b| {
+            let read = b.load_indirect(tmp(MockType::U8), input, MockType::U8)?;
+            let zero = b.const_value(tmp(MockType::U8), ConstValue::U8(0))?;
+            b.branch_cmp(read, zero, CmpKind::Eq, true, 8, 9)
+        })
+        .expect("the test fixture holds");
+    for (block, byte) in [(8, 1u8), (9, 2)] {
+        builder
+            .in_block(block, |b| {
+                let value = b.const_value(tmp(MockType::U8), ConstValue::U8(byte))?;
+                b.store_indirect(side, value, MockType::U8)?;
+                b.jump(5)
+            })
+            .expect("the test fixture holds");
+    }
+    let inner_next = builder
+        .in_block(5, |b| {
+            let next = b.add(tmp(MockType::I64), inner, one)?;
+            b.jump(3)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    let outer_next = builder
+        .in_block(6, |b| {
+            let next = b.add(tmp(MockType::I64), outer, one)?;
+            b.jump(1)?;
+            Ok(next)
+        })
+        .expect("the test fixture holds");
+    builder
+        .in_block(7, |b| b.ret(None))
+        .expect("the test fixture holds");
+    for (block, phi, predecessor, value) in [
+        (1, outer, 0, zero),
+        (1, outer, 6, outer_next),
+        (3, inner, 2, zero),
+        (3, inner, 5, inner_next),
+    ] {
+        builder
+            .add_phi_operand(block, phi, predecessor, value)
+            .expect("the test fixture holds");
+    }
+    let ssa = builder.finish().expect("the test fixture holds");
+    let context = AnalysisContext::new(Machine {
+        byte_order: Some(Endianness::Little),
+        ..MACHINE
+    });
+    let facts = StaticExecution::new(&ssa, &context)
+        .with_host(&ResolvedOnlyHost)
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
 }
 
 /// A store shape [`every_store_shape_at_a_bounded_offset_writes_some_element`]
@@ -2668,4 +4241,27 @@ fn a_flag_branched_on_twice_across_a_merge_forks_once() {
     assert!(facts.is_complete(), "{:?}", facts.completion());
     assert_eq!(facts.usage().paths, 1, "{:?}", facts.usage());
     assert_eq!(facts.usage().infeasible_paths, 1, "{:?}", facts.usage());
+}
+
+/// `AnalysisContext::with_interrupt` cancels `StaticExecution` directly without
+/// needing the legacy `with_cancellation` closure.
+#[test]
+fn context_interrupt_cancels_static_execution() {
+    let ssa = of_argument(|builder, _, flag| {
+        builder
+            .in_block(0, |b| b.branch(flag, 1, 2))
+            .expect("the test fixture holds");
+        for (block, value) in [(1usize, 1u64), (2, 0)] {
+            builder
+                .in_block(block, |b| {
+                    let returned = b.const_value(tmp(MockType::U64), ConstValue::U64(value))?;
+                    b.ret(Some(returned))
+                })
+                .expect("the test fixture holds");
+        }
+    });
+    let interrupt = TripsAt::new(1);
+    let context = AnalysisContext::new(MACHINE).with_interrupt(&interrupt);
+    let facts = StaticExecution::new(&ssa, &context).run();
+    assert_eq!(facts.completion(), Completion::Cancelled);
 }

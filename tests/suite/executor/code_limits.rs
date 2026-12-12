@@ -9,17 +9,16 @@ use analyssa::{
         budget::{Budget, Exhaustion},
         context::AnalysisContext,
         execution::{
-            Address, BranchContinuation, BranchSite, CallModel, CallSite, CodeMemory, Completion,
-            ExecutionHost, InstructionSources, MemoryRefusal, ModelCall, StaticExecution, Value,
+            Address, BranchContinuation, BranchSite, CallModel, CallResolver, CallSite, CodeMemory,
+            CodeRelifter, Completion, InstructionSources, MemoryRefusal, ModelCall,
+            ProcessEnvironment, StaticExecution, Value,
         },
-        image::{ImageData, ImageRegion},
     },
     ir::{
         Callee, ConstValue, SsaOp,
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 type Function = SsaFunction<MockTarget>;
@@ -36,19 +35,6 @@ enum Boundary {
     CallBody,
     Branch,
     BranchBody,
-}
-
-struct EmptyImage;
-impl ImageData for EmptyImage {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn region(&self, _: u64) -> Option<ImageRegion> {
-        None
-    }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
 }
 
 fn source(boundary: Boundary) -> Result<Function> {
@@ -100,7 +86,7 @@ struct Host {
     model_runs: Cell<usize>,
     retirements: Cell<usize>,
     next: Arc<Function>,
-    image: EmptyImage,
+    image: BytesImage,
 }
 
 impl Host {
@@ -128,7 +114,7 @@ impl CallModel<MockTarget> for Host {
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn method_for_call(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -149,6 +135,14 @@ impl ExecutionHost<MockTarget> for Host {
         Some(7)
     }
 
+    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
+        (*method == 7).then_some(self as &dyn CallModel<MockTarget>)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {
     fn body_snapshot(
         &self,
         method: &u32,
@@ -163,10 +157,6 @@ impl ExecutionHost<MockTarget> for Host {
             memory,
         );
         Ok((*method == 200).then(|| Arc::clone(&self.next)))
-    }
-
-    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
-        (*method == 7).then_some(self as &dyn CallModel<MockTarget>)
     }
 
     fn branch_continuation(
@@ -212,7 +202,7 @@ fn every_resolution_boundary_honors_its_first_limit_before_fallback() -> Result<
             model_runs: Cell::new(0),
             retirements: Cell::new(0),
             next: next()?,
-            image: EmptyImage,
+            image: BytesImage::new(),
         };
         let context = AnalysisContext::new(MACHINE);
         let facts = StaticExecution::new(&source, &context)

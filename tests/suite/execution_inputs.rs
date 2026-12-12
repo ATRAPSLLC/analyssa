@@ -8,8 +8,8 @@ use analyssa::{
         consts::Machine,
         context::AnalysisContext,
         execution::{
-            CallModel, CallSite, ExecutionHost, LibraryModel, ModelCall, ModelControl,
-            ParameterBindings, StaticExecution, Value,
+            CallModel, CallResolver, CallSite, CodeRelifter, LibraryModel, ModelCall, ModelControl,
+            ParameterBindings, ProcessEnvironment, StaticExecution, Value,
         },
     },
     ir::{
@@ -113,7 +113,7 @@ struct BodyHost {
     key: CallInputKey,
 }
 
-impl ExecutionHost<MockTarget> for BodyHost {
+impl CallResolver<MockTarget> for BodyHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 5).then_some(&self.body)
     }
@@ -142,6 +142,10 @@ impl ExecutionHost<MockTarget> for BodyHost {
         (*method == 5 && receiver.integer() == Some(1)).then_some(5)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for BodyHost {}
+
+impl CodeRelifter<MockTarget> for BodyHost {}
 
 /// Direct, indirect and virtual bodies receive the same values before normal
 /// or tail transfer; repeated semantic keys take their last supplied value.
@@ -221,11 +225,15 @@ struct SumModel {
     control: ModelControl,
 }
 
-impl ExecutionHost<MockTarget> for SumModel {
+impl CallResolver<MockTarget> for SumModel {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for SumModel {}
+
+impl CodeRelifter<MockTarget> for SumModel {}
 
 impl CallModel<MockTarget> for SumModel {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
@@ -397,11 +405,15 @@ fn stack_caller_with(pure: bool, through_return: bool, domain: StackInput) -> Fu
 /// Clobbers according to the model interface, or preserves memory and lifetimes.
 struct MemoryModel(bool);
 
-impl ExecutionHost<MockTarget> for MemoryModel {
+impl CallResolver<MockTarget> for MemoryModel {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for MemoryModel {}
+
+impl CodeRelifter<MockTarget> for MemoryModel {}
 impl CallModel<MockTarget> for MemoryModel {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         if self.0 {
@@ -538,11 +550,15 @@ fn pointer_caller(tail: bool) -> Function {
 
 /// Reads the same hidden pointer through the model interface as a body would.
 struct PointerReader;
-impl ExecutionHost<MockTarget> for PointerReader {
+impl CallResolver<MockTarget> for PointerReader {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for PointerReader {}
+
+impl CodeRelifter<MockTarget> for PointerReader {}
 impl CallModel<MockTarget> for PointerReader {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         let byte = call
@@ -594,11 +610,15 @@ fn implicit_pointer_capture_preserves_tail_storage_retirement_for_bodies_and_mod
 
 /// Explicitly leaves a model return unknown, rather than omitting a result.
 struct ExplicitUnknown;
-impl ExecutionHost<MockTarget> for ExplicitUnknown {
+impl CallResolver<MockTarget> for ExplicitUnknown {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for ExplicitUnknown {}
+
+impl CodeRelifter<MockTarget> for ExplicitUnknown {}
 impl CallModel<MockTarget> for ExplicitUnknown {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         call.return_value(Value::Unknown);
@@ -653,10 +673,11 @@ struct AliasingBodyHost {
     hidden: bool,
     bind: bool,
 }
-impl ExecutionHost<MockTarget> for AliasingBodyHost {
+impl CallResolver<MockTarget> for AliasingBodyHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 5).then_some(&self.body)
     }
+
     fn parameters(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -684,6 +705,10 @@ impl ExecutionHost<MockTarget> for AliasingBodyHost {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for AliasingBodyHost {}
+
+impl CodeRelifter<MockTarget> for AliasingBodyHost {}
 
 /// A fully justified mapping has an exact independent byte result. Without a
 /// mapping, either action may still reach storage whose pointer the caller supplied.
@@ -748,11 +773,15 @@ struct StagedContractModel {
     explicit_return: bool,
 }
 
-impl ExecutionHost<MockTarget> for StagedContractModel {
+impl CallResolver<MockTarget> for StagedContractModel {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for StagedContractModel {}
+
+impl CodeRelifter<MockTarget> for StagedContractModel {}
 
 impl CallModel<MockTarget> for StagedContractModel {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
@@ -867,7 +896,7 @@ struct UnsupportedRegisterHost {
     body: Function,
 }
 
-impl ExecutionHost<MockTarget> for UnsupportedRegisterHost {
+impl CallResolver<MockTarget> for UnsupportedRegisterHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 5).then_some(&self.body)
     }
@@ -892,6 +921,10 @@ impl ExecutionHost<MockTarget> for UnsupportedRegisterHost {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for UnsupportedRegisterHost {}
+
+impl CodeRelifter<MockTarget> for UnsupportedRegisterHost {}
 
 /// An unsupported register read still exposes its possible stack alias to an unknown consumer.
 #[test]

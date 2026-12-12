@@ -8,52 +8,44 @@ use analyssa::{
         VerifyLevel,
         context::AnalysisContext,
         execution::{
-            CallModel, EdgeByteRequest, EdgeObservationPlan, EdgeRequestLimits, EdgeSite,
-            ExecutionHost, ModelCall, ObservationSizeRefusal, StaticExecution,
+            CallModel, CallResolver, CodeRelifter, EdgeByteRequest, EdgeObservationPlan,
+            EdgeRequestLimits, EdgeSite, ModelCall, ObservationSizeRefusal, ProcessEnvironment,
+            StaticExecution,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         Callee,
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
+        ops::CmpKind,
         value::ConstValue,
-        variable::SsaVarId,
+        variable::{DefSite, SsaVarId, VariableOrigin},
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
-struct Image;
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (0x1000..0x1003).contains(&address).then_some(ImageRegion {
-            start: 0x1000,
-            end: 0x1003,
-            mutability: Mutability::Writable,
-        })
-    }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn cells() -> BytesImage {
+    BytesImage::new()
+        .with_unread_span(0x1000, 3, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 struct Host<'a> {
     body: &'a SsaFunction<MockTarget>,
 }
-impl ExecutionHost<MockTarget> for Host<'_> {
+impl CallResolver<MockTarget> for Host<'_> {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 1).then_some(self.body)
     }
+
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 9).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host<'_> {}
+
+impl CodeRelifter<MockTarget> for Host<'_> {}
 impl CallModel<MockTarget> for Host<'_> {
     fn call(&self, _: &mut ModelCall<'_, MockTarget>) {}
 }
@@ -101,12 +93,78 @@ fn plan(
     )
 }
 
+/// **An edge observed after paths met shows what it observes.** The root
+/// fills three bytes at `0x1000` through a pointer and goes one of two ways
+/// on an argument nobody knows; the ways meet, where the run joins their
+/// states and each forgets what nothing reads of it again, and the edge out
+/// of the meeting is observed through the pointer. No instruction reads the
+/// pointer past the fill: the observation does, so the pointer stays, and
+/// the edge shows the three bytes. The oracle is the program.
+#[test]
+fn an_edge_observed_after_paths_met_shows_what_it_observes() -> Result<()> {
+    let mut builder = SsaFunctionBuilder::new(0, 0);
+    let argument = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::U64,
+    );
+    let pointer = builder.in_block(0, |block| {
+        let pointer = block.const_value(
+            SsaDefSpec::tmp(MockType::Ptr),
+            ConstValue::NativeUInt(0x1000),
+        )?;
+        let byte = block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(0x61))?;
+        let count = block.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(3))?;
+        block.init_blk(pointer, byte, count, None)?;
+        let zero = block.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(0))?;
+        block.branch_cmp(argument, zero, CmpKind::Eq, false, 1, 2)?;
+        Ok(pointer)
+    })?;
+    for way in [1, 2] {
+        builder.in_block(way, |block| block.jump(3))?;
+    }
+    builder.in_block(3, |block| block.jump(4))?;
+    builder.in_block(4, |block| block.ret(None))?;
+    let body = builder.finish_verified(VerifyLevel::Full)?;
+    let plan = EdgeObservationPlan::new(
+        &[EdgeByteRequest {
+            body: &body,
+            site: EdgeSite::of(&body, 3, 4)?,
+            pointer,
+            maximum_bytes: 3,
+        }],
+        MACHINE.ptr_size,
+        EdgeRequestLimits {
+            sites: 1,
+            requests: 1,
+        },
+    )?;
+    let host = Host { body: &body };
+    let image = cells();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
+    let mut facts = StaticExecution::new(&body, &context)
+        .with_host(&host)
+        .with_edge_observations(&plan, 3)
+        .run();
+    assert!(facts.is_complete());
+    let shown: Vec<Vec<u8>> = facts
+        .take_edges()
+        .into_iter()
+        .flat_map(|edge| edge.prefixes)
+        .map(|prefix| prefix.bytes)
+        .collect();
+    assert_eq!(shown, [b"aaa".to_vec()]);
+    Ok(())
+}
+
 #[test]
 fn exact_mixed_count_matches_moved_output_and_preserves_buffers() -> Result<()> {
     let (body, pointer) = body()?;
     let plan = plan(&body, pointer)?;
     let host = Host { body: &body };
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = cells();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut facts = StaticExecution::new(&body, &context)
         .with_host(&host)
         .with_edge_observations(&plan, 3)
@@ -205,7 +263,8 @@ fn child_payload_is_admitted_separately_and_edge_overflow_stays_sticky() -> Resu
     let (body, pointer) = body()?;
     let plan = plan(&body, pointer)?;
     let host = Host { body: &body };
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = cells();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let mut builder = SsaFunctionBuilder::new(0, 0);
     builder.in_block(0, |block| {
         block.call_void(Callee::Direct(1), vec![])?;

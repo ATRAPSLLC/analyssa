@@ -7,18 +7,17 @@ use analyssa::{
     analysis::{
         context::AnalysisContext,
         execution::{
-            ByteBound, CallModel, Completion, ExecutionHost, LibraryModel, MemoryRefusal,
-            StaticExecution, StaticFacts, UseBound, Value,
+            ByteBound, CallModel, CallResolver, CodeRelifter, Completion, LibraryModel,
+            MemoryRefusal, ProcessEnvironment, StaticExecution, StaticFacts, UseBound, Value,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         CallData, Callee, SsaDefSpec, SsaFunction, SsaFunctionBuilder,
         ops::{AccessMode, CallEffects, CallLocation, PointeeExtent, SsaOp},
         value::ConstValue,
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// Binary object and immediately adjacent known bytes.
@@ -33,45 +32,11 @@ const DESTINATION: u64 = 0x2000;
 const METHOD: u32 = 5;
 
 /// Exposes the binary source and an initially unknown writable destination.
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-
-    fn region(&self, at: u64) -> Option<ImageRegion> {
-        [
-            (SOURCE, Mutability::ReadOnly),
-            (DESTINATION, Mutability::Writable),
-        ]
-        .into_iter()
-        .find_map(|(start, mutability)| {
-            let end = start.checked_add(u64::try_from(BYTES.len()).ok()?)?;
-            (start..end).contains(&at).then_some(ImageRegion {
-                start,
-                end,
-                mutability,
-            })
-        })
-    }
-
-    /// Answers from its one read-only region, as an indexed host does: a
-    /// write forgetting the whole address space asks about every byte.
-    fn read_only_overlap(&self, at: u64, len: u64) -> bool {
-        let end = u128::from(at).saturating_add(u128::from(len));
-        let source_end = SOURCE.saturating_add(BYTES.len() as u64);
-        len != 0 && u128::from(SOURCE) < end && at < source_end
-    }
-
-    fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
-        let start = usize::try_from(at.checked_sub(SOURCE)?).ok()?;
-        BYTES.get(start..start.checked_add(len)?)
-    }
+fn source_and_destination() -> BytesImage {
+    BytesImage::new()
+        .with_span(SOURCE, BYTES, Mutability::ReadOnly)
+        .with_unread_span(DESTINATION, BYTES.len() as u64, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 /// Counts implementation selection queries and can offer both a body and model.
@@ -96,7 +61,7 @@ impl Host {
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         if *method != METHOD {
             return None;
@@ -122,10 +87,18 @@ impl ExecutionHost<MockTarget> for Host {
     }
 
     fn method_at(&self, address: u64) -> Option<u32> {
-        self.dispatches.set(self.dispatches.get().saturating_add(1));
+        // Resolving the call's target asks for its pointer; asking whether an
+        // argument the call is handed names code is another question.
+        if address == 0x6000 {
+            self.dispatches.set(self.dispatches.get().saturating_add(1));
+        }
         (address == 0x6000).then_some(METHOD)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Describes one call without attaching an invented effect contract.
 struct Case {
@@ -213,7 +186,8 @@ fn run_case(case: Case, host: &Host) -> Result<(StaticFacts<MockTarget>, usize),
     let body = builder.finish()?;
     let mut machine = MACHINE;
     machine.ptr_size = case.pointer_size;
-    let context = AnalysisContext::new(machine).with_image(&Image);
+    let image = source_and_destination();
+    let context = AnalysisContext::new(machine).with_image(&image);
     Ok((
         StaticExecution::new(&body, &context).with_host(host).run(),
         site,

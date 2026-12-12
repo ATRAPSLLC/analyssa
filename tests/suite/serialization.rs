@@ -26,7 +26,7 @@ use analyssa::{
         block::SsaBlock,
         exception::{BlockRange, ClausePart, HandlerKind},
         float::{FloatFormat, FloatRounding},
-        function::{FunctionKind, SsaFunction},
+        function::{FunctionKind, MachineStates, SsaFunction},
         instruction::SsaInstruction,
         lanes::VectorConst,
         ops::{
@@ -109,6 +109,7 @@ fn return_and_output_bindings_round_trip_with_legacy_absence() -> Result<(), Box
         results: Default::default(),
         transfer: Some(Box::new(ReturnTransfer {
             target: Some(SsaVarId::from_index(4)),
+            stack: Some(SsaVarId::from_index(5)),
             handover: vec![CallInput {
                 key: CallInputKey::new(17),
                 value: SsaVarId::from_index(3),
@@ -126,6 +127,7 @@ fn return_and_output_bindings_round_trip_with_legacy_absence() -> Result<(), Box
             }]
             .into_boxed_slice(),
         ),
+        callee_defined: true,
     };
     round_trip(clobber);
     // A form written before a field existed reads as stating nothing of it.
@@ -137,10 +139,11 @@ fn return_and_output_bindings_round_trip_with_legacy_absence() -> Result<(), Box
         ),
         (
             "CallClobber",
-            &["machine"][..],
+            &["machine", "callee_defined"][..],
             SsaOp::<MockTarget>::CallClobber {
                 outputs: vec![],
                 machine: None,
+                callee_defined: false,
             },
         ),
     ] {
@@ -479,6 +482,7 @@ fn ssa_op_round_trips() {
     round_trip(SsaOp::<MockTarget>::CallClobber {
         outputs: vec![v0],
         machine: None,
+        callee_defined: false,
     });
     // The kind is the only identity a `Break` carries, so it must survive the wire.
     round_trip(SsaOp::<MockTarget>::Break(
@@ -660,4 +664,17 @@ fn a_var_map_round_trips_as_a_map_from_id_to_entry() {
         "the wire form is the ordered map's"
     );
     round_trip(map);
+}
+
+/// A record's named registers read back in key order, each once, whatever
+/// order the encoding lists them in: the set the record holds.
+#[test]
+fn named_registers_read_back_as_a_set() -> Result<(), Box<dyn Error>> {
+    let mut encoded = to_value(MachineStates::default())?;
+    if let Some(named) = encoded.get_mut("named") {
+        *named = to_value([9u32, 3, 9, 7])?;
+    }
+    let decoded: MachineStates = from_value(encoded)?;
+    assert_eq!(decoded.named(), [3, 7, 9].map(CallInputKey::new));
+    Ok(())
 }

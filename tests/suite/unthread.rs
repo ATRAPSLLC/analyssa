@@ -6,11 +6,12 @@
 
 use analyssa::{
     analysis::{
-        AnalysisContext, Budget, SsaCfg, SsaEvaluator, SsaVerifier, VerifyLevel, WorkBudget,
+        AnalysisContext, Budget, ConcreteStepper, SsaCfg, SsaVerifier, VerifyLevel, WorkBudget,
         guards::{Definitions, GuardFacts, Question},
         memory::MemorySsa,
     },
     events::{EventKind, EventLog, NullListener},
+    interrupt::{Interrupt, NeverInterrupted},
     ir::{
         CallData, Callee,
         block::{BlockProvenance, SsaBlock},
@@ -24,7 +25,7 @@ use analyssa::{
     },
     passes::{DuplicateMergingPass, JumpThreadingPass},
     scheduling::{FunctionPass, PassEnv},
-    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType},
+    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType, TripsAt},
 };
 
 /// Declares a variable defined at `(block, instr)`, as the first version of
@@ -254,6 +255,30 @@ fn merge(ssa: &mut SsaFunction<MockTarget>) -> analyssa::Result<bool> {
         ssa,
         &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
     )
+}
+
+/// **A stopped merge merges nothing**: the copied test ahead of a loop
+/// stays where its interrupt has tripped, which ends the search before a
+/// view is read, and merges into the test run to the end.
+#[test]
+fn a_stopped_merge_merges_nothing() {
+    let mut ssa = rotated(1, true, Ahead::Test);
+    let before = format!("{ssa:?}");
+    let run = |ssa: &mut SsaFunction<MockTarget>, interrupt: &dyn Interrupt| {
+        DuplicateMergingPass.run(
+            ssa,
+            &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                .with_interrupt(interrupt),
+        )
+    };
+    let stopped = run(&mut ssa, &TripsAt::new(1));
+    assert!(matches!(stopped, Ok(false)), "{stopped:?}");
+    assert_eq!(format!("{ssa:?}"), before, "the function is as it was");
+    let ran = run(&mut ssa, &NeverInterrupted);
+    assert!(
+        matches!(ran, Ok(true)),
+        "run to the end, it merges: {ran:?}"
+    );
 }
 
 /// The loop's phi in `2`.
@@ -1329,6 +1354,7 @@ fn a_copy_under_a_handler_its_original_is_not_under_stays() {
         handler_range: BlockRange::new(handler, handler + 1),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
     while matches!(merge(&mut ssa), Ok(true)) {}
@@ -3305,7 +3331,7 @@ fn joined_returns(
     inputs: [SsaVarId; 3],
     values: [i32; 3],
 ) -> Option<i64> {
-    let mut eval = SsaEvaluator::new(ssa, MACHINE);
+    let mut eval = ConcreteStepper::new(ssa, MACHINE);
     for (input, value) in inputs.into_iter().zip(values) {
         eval.set_concrete(input, ConstValue::I32(value));
     }
@@ -3613,7 +3639,7 @@ fn guarded(shape: Guarded) -> SsaFunction<MockTarget> {
 
 /// What [`guarded`] returns for the byte `c`, run by the evaluator.
 fn guarded_returns(ssa: &SsaFunction<MockTarget>, c: u8) -> Option<i64> {
-    let mut eval = SsaEvaluator::new(ssa, MACHINE);
+    let mut eval = ConcreteStepper::new(ssa, MACHINE);
     let input = ssa
         .variables()
         .iter()

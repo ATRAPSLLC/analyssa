@@ -6,8 +6,9 @@
 //! loops computed; each negative breaks one condition the rejoin rests on.
 
 use analyssa::{
-    analysis::{SsaEvaluator, SsaVerifier, VerifyLevel, context::AnalysisContext},
+    analysis::{ConcreteStepper, SsaVerifier, VerifyLevel, context::AnalysisContext},
     events::NullListener,
+    interrupt::{Interrupt, NeverInterrupted},
     ir::{
         block::SsaBlock,
         function::SsaFunction,
@@ -19,7 +20,7 @@ use analyssa::{
     },
     passes::LoopRejoiningPass,
     scheduling::{FunctionPass, PassEnv},
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{MACHINE, MockTarget, MockType, TripsAt},
 };
 
 /// Declares a variable defined at `(block, instr)`.
@@ -83,6 +84,18 @@ enum Breaks {
     Path,
 }
 
+/// Which of the two loops read their argument from memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// Neither: each adds the argument's address, which the run can follow.
+    Neither,
+    /// Both, as `va_arg` loads it: the compiler's copy of one loop.
+    Both,
+    /// The first loop alone: work the second does not do, as dash's
+    /// `readcmd` reads each field's text and then only nulls the rest.
+    First,
+}
+
 /// `v_sum` as GCC splits its `va_arg` loop: a first loop reading the register
 /// area while `gp <= 47`, whose test leaves for a second loop reading the
 /// stack from `o`.
@@ -98,8 +111,13 @@ enum Breaks {
 /// 5: r = phi(2: s1, 4: t1); return r
 /// ```
 ///
+/// Where a loop reads (`reads`), it adds what it loads from the argument's
+/// address rather than the address.
+///
 /// Returns the function with `n`, `area` and `o0`.
-fn split(breaks: Breaks) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
+fn split(breaks: Breaks, reads: Reads) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
+    let first_reads = reads != Reads::Neither;
+    let second_reads = reads == Reads::Both;
     let mut ssa = SsaFunction::new(3, 8);
     let argument = |ssa: &mut SsaFunction<MockTarget>, index| {
         ssa.create_variable(
@@ -122,7 +140,7 @@ fn split(breaks: Breaks) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
     let i1 = var(&mut ssa, 7, 2, 0);
     let g1 = var(&mut ssa, 8, 2, 1);
     let x = var(&mut ssa, 9, 2, 2);
-    let s1 = var(&mut ssa, 10, 2, 3);
+    let s1 = var(&mut ssa, 10, 2, if first_reads { 4 } else { 3 });
     let read = var(&mut ssa, 11, 3, 0);
     let o = phi_var(&mut ssa, 12, 4);
     let t = phi_var(&mut ssa, 13, 4);
@@ -130,9 +148,19 @@ fn split(breaks: Breaks) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
     let guard = phi_var(&mut ssa, 15, 4);
     let j1 = var(&mut ssa, 16, 4, 0);
     let o1 = var(&mut ssa, 17, 4, 1);
-    let t1 = var(&mut ssa, 18, 4, 2);
-    let guard1 = var(&mut ssa, 19, 4, 3);
+    let t1 = var(&mut ssa, 18, 4, if second_reads { 3 } else { 2 });
+    let guard1 = var(&mut ssa, 19, 4, if second_reads { 4 } else { 3 });
     let r = phi_var(&mut ssa, 20, 5);
+    let loaded = var(&mut ssa, 21, 2, 3);
+    let popped = var(&mut ssa, 22, 4, 2);
+    let load = |dest, addr| {
+        instr(SsaOp::LoadIndirect {
+            dest,
+            addr,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        })
+    };
 
     let mut entry = SsaBlock::new(0);
     for (dest, value) in [(zero, 0), (eight, 8), (limit, 47), (one, 1)] {
@@ -157,7 +185,12 @@ fn split(breaks: Breaks) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
     first.add_instruction(add(i1, i, one));
     first.add_instruction(add(g1, g, eight));
     first.add_instruction(add(x, area, g));
-    first.add_instruction(add(s1, s, x));
+    if first_reads {
+        first.add_instruction(load(loaded, x));
+        first.add_instruction(add(s1, s, loaded));
+    } else {
+        first.add_instruction(add(s1, s, x));
+    }
     first.add_instruction(instr(SsaOp::BranchCmp {
         left: i1,
         right: n,
@@ -187,7 +220,12 @@ fn split(breaks: Breaks) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
     }
     second.add_instruction(add(j1, j, one));
     second.add_instruction(add(o1, o, eight));
-    second.add_instruction(add(t1, t, o));
+    if second_reads {
+        second.add_instruction(load(popped, o));
+        second.add_instruction(add(t1, t, popped));
+    } else {
+        second.add_instruction(add(t1, t, o));
+    }
     if breaks == Breaks::Guard {
         second.add_instruction(add(guard1, guard, eight));
     }
@@ -214,7 +252,7 @@ fn split(breaks: Breaks) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
 /// What `ssa` returns for the count `count`, with the area at 1000 and the
 /// stack at 5000: the value its `return` reads, which an edit may renumber.
 fn returns(ssa: &SsaFunction<MockTarget>, inputs: [SsaVarId; 3], count: i32) -> Option<i64> {
-    let mut eval = SsaEvaluator::new(ssa, MACHINE);
+    let mut eval = ConcreteStepper::new(ssa, MACHINE);
     for (input, value) in inputs.into_iter().zip([count, 1000, 5000]) {
         eval.set_concrete(input, ConstValue::I32(value));
     }
@@ -238,7 +276,7 @@ fn returns(ssa: &SsaFunction<MockTarget>, inputs: [SsaVarId; 3], count: i32) -> 
 /// guard turns, returns what the split loops returned.
 #[test]
 fn a_loop_split_where_its_guard_turns_is_one_loop_again() {
-    let (mut ssa, inputs) = split(Breaks::Nothing);
+    let (mut ssa, inputs) = split(Breaks::Nothing, Reads::Neither);
     let before: Vec<Option<i64>> = (1..=12).map(|count| returns(&ssa, inputs, count)).collect();
     assert!(matches!(
         LoopRejoiningPass.run(
@@ -261,8 +299,9 @@ fn a_loop_split_where_its_guard_turns_is_one_loop_again() {
     assert_eq!(
         second
             .and_then(SsaBlock::control_terminator)
-            .map(SsaOp::successors),
-        Some(vec![1, 5]),
+            .map(SsaOp::successors)
+            .as_deref(),
+        Some(&[1, 5][..]),
         "the second body goes back to the header"
     );
     assert_eq!(ssa.block(1).map(|header| header.phi_nodes().len()), Some(4));
@@ -271,13 +310,37 @@ fn a_loop_split_where_its_guard_turns_is_one_loop_again() {
     assert!(before.iter().all(Option::is_some));
 }
 
+/// **A stopped rejoin rejoins nothing**: the loop split where its guard
+/// turns stays split where the interrupt has tripped, which ends the search
+/// before it reads the function, and is one loop again run to the end.
+#[test]
+fn a_stopped_rejoin_rejoins_nothing() {
+    let (mut ssa, _) = split(Breaks::Nothing, Reads::Neither);
+    let before = format!("{ssa:?}");
+    let run = |ssa: &mut SsaFunction<MockTarget>, interrupt: &dyn Interrupt| {
+        LoopRejoiningPass.run(
+            ssa,
+            &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
+                .with_interrupt(interrupt),
+        )
+    };
+    let stopped = run(&mut ssa, &TripsAt::new(1));
+    assert!(matches!(stopped, Ok(false)), "{stopped:?}");
+    assert_eq!(format!("{ssa:?}"), before, "the function is as it was");
+    let ran = run(&mut ssa, &NeverInterrupted);
+    assert!(
+        matches!(ran, Ok(true)),
+        "run to the end, it rejoins: {ran:?}"
+    );
+}
+
 /// **A guard the second loop changes, or a path that reads memory, keeps
 /// the loops apart**: re-taken after a second trip, the test or the path
 /// would compute something else.
 #[test]
 fn a_changed_guard_or_a_reading_path_keeps_the_loops_apart() {
     for breaks in [Breaks::Guard, Breaks::Path] {
-        let (mut ssa, _) = split(breaks);
+        let (mut ssa, _) = split(breaks, Reads::Neither);
         assert!(
             matches!(
                 LoopRejoiningPass.run(
@@ -288,5 +351,35 @@ fn a_changed_guard_or_a_reading_path_keeps_the_loops_apart() {
             ),
             "{breaks:?}"
         );
+    }
+}
+
+/// **Only the compiler's copy of a loop is rejoined.** Split where its guard
+/// turns, `v_sum`'s `va_arg` loop loads each argument in both loops, from
+/// the register area in the first and from the stack in the second: one
+/// loop's work twice, and one loop again. A first loop that reads what the
+/// second does not is a loop of the source's own, as dash's `readcmd` reads
+/// each field's text and then only nulls the rest: rejoined, every trip of
+/// the second would run the first's test, which the binary does not run
+/// there. The two stay apart.
+#[test]
+fn only_the_compilers_copy_of_a_loop_is_rejoined() {
+    for (reads, rejoined) in [(Reads::Both, true), (Reads::First, false)] {
+        let (mut ssa, _) = split(Breaks::Nothing, reads);
+        let ran = LoopRejoiningPass.run(
+            &mut ssa,
+            &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE)),
+        );
+        assert!(
+            matches!(ran, Ok(done) if done == rejoined),
+            "{reads:?}: {ran:?}"
+        );
+        if rejoined {
+            let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Full);
+            assert!(
+                errors.is_empty(),
+                "the rejoined function verifies: {errors:?}"
+            );
+        }
     }
 }

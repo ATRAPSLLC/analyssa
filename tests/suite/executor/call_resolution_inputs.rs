@@ -8,8 +8,8 @@ use analyssa::{
         VerifyLevel,
         context::AnalysisContext,
         execution::{
-            Address, CallSite, CallValues, CodeMemory, Completion, ExecutionHost, Root,
-            StaticExecution, Value,
+            Address, CallResolver, CallSite, CallValues, CodeMemory, CodeRelifter, Completion,
+            ProcessEnvironment, Root, StaticExecution, Value,
         },
     },
     ir::{
@@ -30,7 +30,7 @@ struct Host {
     resolutions: Cell<usize>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn method_for_call_with_inputs(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -61,6 +61,10 @@ impl ExecutionHost<MockTarget> for Host {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 fn caller(tail: bool) -> Result<SsaFunction<MockTarget>> {
     let mut builder = SsaFunctionBuilder::new(0, 0);

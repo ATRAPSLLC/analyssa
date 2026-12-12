@@ -13,8 +13,8 @@ use analyssa::{
         budget::WorkBudget,
         context::AnalysisContext,
         execution::{
-            Address, CallModel, CallSite, CodeMemory, CodeTransfer, ExecutionHost, ModelCall, Root,
-            StaticExecution, Value, WriteSite,
+            Address, CallModel, CallResolver, CallSite, CodeMemory, CodeRelifter, CodeTransfer,
+            ModelCall, ProcessEnvironment, Root, StaticExecution, Value, WriteSite,
         },
     },
     ir::{
@@ -31,7 +31,7 @@ use analyssa::{
 /// since enters the version recovered from it.
 struct Host;
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn method_for_call(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -58,6 +58,10 @@ impl ExecutionHost<MockTarget> for Host {
         matches!(*method, 7 | 8).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 impl CallModel<MockTarget> for Host {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
@@ -189,7 +193,7 @@ struct Bodies {
     offered: RefCell<Vec<(u32, bool)>>,
 }
 
-impl ExecutionHost<MockTarget> for Bodies {
+impl CallResolver<MockTarget> for Bodies {
     fn method_at_call(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -202,7 +206,11 @@ impl ExecutionHost<MockTarget> for Bodies {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         matches!(*method, 7 | 8).then_some(&self.callee)
     }
+}
 
+impl ProcessEnvironment<MockTarget> for Bodies {}
+
+impl CodeRelifter<MockTarget> for Bodies {
     fn observes_code_transfer(&self, _: Option<&u32>, to: &u32, computed: bool) -> bool {
         self.offered.borrow_mut().push((*to, computed));
         true
@@ -341,16 +349,95 @@ fn a_transfer_records_the_ones_each_path_took_before_it() -> Result<()> {
     Ok(())
 }
 
+/// **A transfer after paths met is the first of a path that took none.**
+/// The root calls method 7 on one way and nothing on the other, each way
+/// defining its own number, then where they meet calls method 8 with the
+/// number either brought: the paths join, and the call where they meet
+/// follows the call of method 7 on one path, and is the first of the other
+/// all the same, whichever way the run takes first.
+#[test]
+fn a_transfer_after_paths_met_is_the_first_of_one_that_took_none() -> Result<()> {
+    for (taken_way, none_way) in [(1, 2), (2, 1)] {
+        let mut callee = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        callee.in_block(0, |block| {
+            let value = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(42))?;
+            block.ret(Some(value))
+        })?;
+        let mut root = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+        let condition = root.function_mut().create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I1,
+        );
+        root.in_block(0, |block| block.branch(condition, 1, 2))?;
+        let met = root.in_block(3, |block| block.empty_phi(SsaDefSpec::tmp(MockType::I64)))?;
+        let one = root.in_block(taken_way, |block| {
+            block.call(
+                SsaDefSpec::tmp(MockType::I64),
+                Callee::Direct(7),
+                Vec::new(),
+            )?;
+            let one = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(1))?;
+            block.jump(3)?;
+            Ok(one)
+        })?;
+        let two = root.in_block(none_way, |block| {
+            let two = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(2))?;
+            block.jump(3)?;
+            Ok(two)
+        })?;
+        root.add_phi_operand(3, met, taken_way, one)?;
+        root.add_phi_operand(3, met, none_way, two)?;
+        root.in_block(3, |block| {
+            let result =
+                block.call(SsaDefSpec::tmp(MockType::I64), Callee::Direct(8), vec![met])?;
+            block.ret(Some(result))
+        })?;
+        let root = root.finish_verified(VerifyLevel::Full)?;
+        let host = Bodies {
+            callee: callee.finish_verified(VerifyLevel::Full)?,
+            offered: RefCell::new(Vec::new()),
+        };
+        let context = AnalysisContext::new(MACHINE);
+        let facts = StaticExecution::new(&root, &context)
+            .with_host(&host)
+            .with_code_transfers(8)
+            .run();
+        assert!(facts.is_complete(), "{:?}", facts.completion());
+        let at = |block: usize| {
+            facts
+                .code_transfers()
+                .iter()
+                .copied()
+                .find(|transfer| transfer.from_body == 0 && transfer.block == block)
+                .ok_or_else(|| Error::new(format!("a transfer at block {block}")))
+        };
+        let (taken, met) = (at(taken_way)?, at(3)?);
+        let order = facts.code_transfer_order();
+        assert_eq!(order.first, BTreeSet::from([taken, met]));
+        assert_eq!(
+            order.after,
+            BTreeMap::from([(met, BTreeSet::from([taken]))])
+        );
+    }
+    Ok(())
+}
+
 /// Method 8's code lies at `0x500`, a byte the program writes.
 struct Written {
     callee: SsaFunction<MockTarget>,
 }
 
-impl ExecutionHost<MockTarget> for Written {
+impl CallResolver<MockTarget> for Written {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 8).then_some(&self.callee)
     }
+}
 
+impl ProcessEnvironment<MockTarget> for Written {}
+
+impl CodeRelifter<MockTarget> for Written {
     fn observes_code_transfer(&self, _: Option<&u32>, _: &u32, _: bool) -> bool {
         true
     }

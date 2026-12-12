@@ -373,11 +373,12 @@ fn value_resolver_resolve_all_for_multiple_vars() {
     assert_eq!(values.get(1).and_then(|v| v.as_i64()), Some(20));
 }
 
-/// **Each tier of the resolver answers what it alone can, at any depth.**
-/// `x = call f(); z = x ^ x; v1 = z + 1; ...; v200 = v199 + 1`: constant
-/// folding knows nothing of the call's result, the path-aware tier reads
-/// `x ^ x` as 0 whatever `x` is, and each of the 200 steps after it; a chain
-/// that deep resolves whole. Without that tier the chain is unknown.
+/// **Each tier of the resolver resolves a chain of any depth.**
+/// `x = call f(); z = x ^ x; v1 = z + 1; ...; v200 = v199 + 1`: nothing is
+/// known of the call's result, but `x ^ x` is 0 whatever `x` is - the
+/// constant tier reads one value in both operands as the same bits, and so
+/// does the path-aware tier - and each of the 200 steps after it follows, so
+/// a chain that deep resolves whole by either.
 #[test]
 fn value_resolver_resolves_a_deep_chain_through_each_tier() {
     let mut ssa = SsaFunction::new(0, 202);
@@ -413,7 +414,12 @@ fn value_resolver_resolves_a_deep_chain_through_each_tier() {
     ssa.add_block(block);
     ssa.recompute_uses();
 
-    assert_eq!(ValueResolver::new(&ssa, MACHINE).resolve(last), None);
+    assert_eq!(
+        ValueResolver::new(&ssa, MACHINE)
+            .resolve(last)
+            .and_then(|cv| cv.as_i64()),
+        Some(200)
+    );
     let mut resolver = ValueResolver::new(&ssa, MACHINE).with_path_aware_fallback();
     assert_eq!(resolver.resolve(last).and_then(|cv| cv.as_i64()), Some(200));
 }

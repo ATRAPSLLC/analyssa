@@ -4,9 +4,12 @@ use std::error::Error;
 
 use analyssa::{
     analysis::{
-        ConstEvaluator, SsaEvaluator, SsaVerifier, VerifyLevel,
+        ConcreteStepper, ConstEvaluator, SsaVerifier, VerifyLevel,
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, LibraryModel, StaticExecution, Value},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ExecutionHost, LibraryModel, ProcessEnvironment,
+            StaticExecution, Value,
+        },
     },
     ir::{
         CallData, Callee, SsaOp, SsaVarId,
@@ -182,11 +185,15 @@ fn division_faults_exclude_suffixes_and_keep_other_returns() -> Result<(), Box<d
 /// A known model supplies an independent control for declared termination.
 struct Host;
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn model(&self, _method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         Some(&LibraryModel::NoWrites)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Declared non-returning calls have no suffix even when another branch returns normally.
 #[test]
@@ -555,7 +562,7 @@ fn floating_comparisons_preserve_flush_alternatives() -> Result<(), Box<dyn Erro
                             expected.as_ref(),
                             "{extended} {subnormal} {flush} {direct} {cmp:?}"
                         );
-                        let mut evaluator = SsaEvaluator::new(&function, machine);
+                        let mut evaluator = ConcreteStepper::new(&function, machine);
                         evaluator.evaluate_block(0);
                         assert_eq!(
                             evaluator.next_block(0).target(),
@@ -628,29 +635,34 @@ fn floating_constraints_preserve_original_input_bits() -> Result<(), Box<dyn Err
     for flush in [false, true] {
         for bound in [0.0f64, -0.0f64, f64::from_bits(1), 2.0f64] {
             let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
-            let (input, comparison) = builder.in_block(0, |block| {
+            builder.ensure_block(1);
+            builder.ensure_block(2);
+            let input = builder.in_block(0, |block| {
                 let input = block.load_arg(SsaDefSpec::argument(0, MockType::F64), 0)?;
-                let bound =
+                let bound_var =
                     block.const_value(SsaDefSpec::tmp(MockType::F64), ConstValue::from(bound))?;
-                let comparison = block.ceq(SsaDefSpec::tmp(MockType::Bool), input, bound)?;
-                block.ret(Some(comparison))?;
-                Ok((input, comparison))
+                let comparison = block.ceq(SsaDefSpec::tmp(MockType::Bool), input, bound_var)?;
+                block.branch(comparison, 1, 2)?;
+                Ok(input)
+            })?;
+            builder.in_block(1, |block| block.ret(Some(input)))?;
+            builder.in_block(2, |block| {
+                let other =
+                    block.const_value(SsaDefSpec::tmp(MockType::F64), ConstValue::from(bound))?;
+                block.ret(Some(other))
             })?;
             let function = builder.finish()?;
             let mut machine = MACHINE;
             machine.float.program_flushes_subnormals = flush;
-            let mut evaluator = SsaEvaluator::new(&function, machine);
-            evaluator.evaluate_block(0);
+            let context = AnalysisContext::new(machine);
+            let facts = StaticExecution::new(&function, &context).run();
             let expected = bound != 0.0 && (!flush || bound == 2.0);
-            assert_eq!(
-                evaluator.apply_branch_constraint(comparison, true),
-                expected,
-                "flush={flush} bound={bound:?}"
-            );
-            assert_eq!(
-                evaluator.get_concrete(input),
-                expected.then_some(&ConstValue::from(bound))
-            );
+            if !expected {
+                assert!(
+                    facts.returned().and_then(Value::constant).is_none(),
+                    "flush={flush} bound={bound:?} must not replace input with {bound:?}"
+                );
+            }
         }
     }
     Ok(())

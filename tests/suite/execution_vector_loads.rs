@@ -7,7 +7,7 @@ use analyssa::{
     analysis::{
         context::AnalysisContext,
         execution::{ReplacementProof, StaticExecution, StaticFacts},
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         function::{SsaBlockBuilder, SsaDefSpec, SsaFunction, SsaFunctionBuilder},
@@ -20,8 +20,7 @@ use analyssa::{
         variable::SsaVarId,
     },
     passes::residual::fold_constants,
-    target::Endianness,
-    testing::{FactfulTarget, MACHINE, MockType},
+    testing::{BytesImage, FactfulTarget, MACHINE, MockType},
 };
 
 /// Where the encoded bytes lie.
@@ -33,30 +32,10 @@ const ENCODED: [u8; 16] = [
 ];
 
 /// [`ENCODED`] read-only at [`AT`], and nothing else.
-struct Encoded;
-
-impl ImageData for Encoded {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        let end = AT.checked_add(ENCODED.len() as u64)?;
-        (AT..end).contains(&address).then_some(ImageRegion {
-            start: AT,
-            end,
-            mutability: Mutability::ReadOnly,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let start = usize::try_from(address.checked_sub(AT)?).ok()?;
-        ENCODED.get(start..start.checked_add(len)?)
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn encoded() -> BytesImage {
+    BytesImage::new()
+        .with_span(AT, ENCODED, Mutability::ReadOnly)
+        .with_number_offset(0)
 }
 
 /// The little-endian element of `bytes` bytes at offset `at` of [`ENCODED`].
@@ -76,7 +55,7 @@ fn lanes(bits: u32, values: &[u128]) -> ConstValue<FactfulTarget> {
         .expect("the test fixture holds")
 }
 
-/// A load built by `load` from the address `from`, run over [`Encoded`].
+/// A load built by `load` from the address `from`, run over [`encoded`].
 struct Loaded {
     ssa: SsaFunction<FactfulTarget>,
     facts: StaticFacts<FactfulTarget>,
@@ -98,7 +77,8 @@ impl Loaded {
             block.ret(None)
         })?;
         let ssa = builder.finish()?;
-        let context = AnalysisContext::new(MACHINE).with_image(&Encoded);
+        let image = encoded();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context).run();
         if !facts.is_complete() {
             return Err(Error::new(format!("refused: {:?}", facts.completion())));

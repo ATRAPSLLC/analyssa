@@ -5,8 +5,11 @@ use analyssa::{
     analysis::{
         VerifyLevel,
         context::AnalysisContext,
-        execution::{CallSite, ExecutionHost, ParameterBindings, StaticExecution, Value},
-        image::{ImageData, ImageRegion, Mutability},
+        execution::{
+            CallResolver, CallSite, CodeRelifter, ParameterBindings, ProcessEnvironment,
+            StaticExecution, Value,
+        },
+        image::Mutability,
     },
     ir::{
         Callee,
@@ -14,39 +17,20 @@ use analyssa::{
         value::ConstValue,
         variable::{DefSite, VariableOrigin},
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (0x2000..0x2008).contains(&address).then_some(ImageRegion {
-            start: 0x2000,
-            end: 0x2008,
-            mutability: Mutability::Writable,
-        })
-    }
-
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn cell() -> BytesImage {
+    BytesImage::new()
+        .with_unread_span(0x2000, 8, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 struct Host {
     callee: SsaFunction<MockTarget>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 1).then_some(&self.callee)
     }
@@ -65,6 +49,10 @@ impl ExecutionHost<MockTarget> for Host {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 #[derive(Debug, Clone, Copy)]
 enum Consumer {
@@ -156,7 +144,8 @@ fn bounded_consumers_keep_the_pre_call_snapshot_and_actual_return() -> Result<()
         let host = Host {
             callee: consumer(kind)?,
         };
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = cell();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&root, &context)
             .with_host(&host)
             .with_transitive_call_observations(4)
@@ -187,7 +176,8 @@ fn alternatives_union_their_accesses_and_unknown_effects_supply_no_cap() -> Resu
         let host = Host {
             callee: consumer(kind)?,
         };
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = cell();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&root, &context)
             .with_host(&host)
             .with_transitive_call_observations(4)

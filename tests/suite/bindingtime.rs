@@ -9,7 +9,7 @@ use analyssa::{
         bindingtime::{BindingOracle, BindingTime, BindingTimes, CallBinding},
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
         memory::MemoryLocation,
     },
     ir::{
@@ -18,38 +18,14 @@ use analyssa::{
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MOCK_CALL_STACK_INPUT, MockTarget, MockType},
 };
 
 /// Read-only bytes at `0x1000`, writable ones at `0x2000`.
-struct TestImage;
-
-impl ImageData for TestImage {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        [
-            (0x1000, 0x1010, Mutability::ReadOnly),
-            (0x2000, 0x2010, Mutability::Writable),
-        ]
-        .into_iter()
-        .find(|(start, end, _)| (*start..*end).contains(&address))
-        .map(|(start, end, mutability)| ImageRegion {
-            start,
-            end,
-            mutability,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        const BYTES: [u8; 0x10] = [0x2a; 0x10];
-        let region = self.region(address)?;
-        let start = usize::try_from(address.checked_sub(region.start)?).ok()?;
-        BYTES.get(start..start.checked_add(len)?)
-    }
+fn test_image() -> BytesImage {
+    BytesImage::new()
+        .with_span(0x1000, [0x2a; 0x10], Mutability::ReadOnly)
+        .with_span(0x2000, [0x2a; 0x10], Mutability::Writable)
 }
 
 /// A 32-bit temporary.
@@ -79,7 +55,7 @@ fn finish(builder: SsaFunctionBuilder<MockTarget>) -> SsaFunction<MockTarget> {
 
 /// Binding times with the test image, default budgets, and no host knowledge.
 fn times(ssa: &SsaFunction<MockTarget>) -> BindingTimes {
-    let image = TestImage;
+    let image = test_image();
     BindingTimes::analyze(ssa, &AnalysisContext::new(MACHINE).with_image(&image), &())
 }
 
@@ -364,7 +340,7 @@ fn an_exhausted_memory_budget_makes_every_load_dynamic_and_says_so() {
         })
         .expect("the test fixture holds");
     let ssa = finish(builder);
-    let image = TestImage;
+    let image = test_image();
     let context = AnalysisContext::new(MACHINE)
         .with_image(&image)
         .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MemorySsaCells, 0));
@@ -395,7 +371,7 @@ impl BindingOracle<MockTarget> for Host {
 
 /// Binding times with the test image and [`Host`].
 fn times_with_host(ssa: &SsaFunction<MockTarget>) -> BindingTimes {
-    let image = TestImage;
+    let image = test_image();
     BindingTimes::analyze(
         ssa,
         &AnalysisContext::new(MACHINE).with_image(&image),
@@ -522,10 +498,15 @@ fn a_location_the_host_knows_is_static_on_entry_loads_static() {
 }
 
 /// Hidden dynamic inputs prevent static returns and filled contents; the
-/// filled-object index continues to address only ordinary arguments.
+/// filled-object index continues to address only ordinary arguments. A
+/// dynamic stack position the calls are made at
+/// ([`Target::call_stack_input`]) prevents neither: it is where the callee's
+/// stack begins, nothing the result is computed from.
+///
+/// [`Target::call_stack_input`]: analyssa::target::Target::call_stack_input
 #[test]
 fn implicit_inputs_contribute_to_return_and_filled_content_binding_times() {
-    for dynamic in [false, true] {
+    for (dynamic, dynamic_position) in [(false, false), (true, false), (false, true)] {
         let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
         let incoming = parameter(&mut builder);
         builder.ensure_block(1);
@@ -537,15 +518,22 @@ fn implicit_inputs_contribute_to_return_and_filled_content_binding_times() {
                 } else {
                     b.const_i32(tmp(), 9)?
                 };
+                let position = if dynamic_position {
+                    incoming
+                } else {
+                    b.const_i32(tmp(), 16)?
+                };
                 let returned = b.emit_def(tmp(), |dest| {
                     CallData::new(Some(dest), Callee::Direct(7), vec![explicit])
                         .with_implicit_input(CallInputKey::new(17), hidden)
+                        .with_implicit_input(MOCK_CALL_STACK_INPUT, position)
                         .into()
                 })?;
                 let buffer = b.call(ptr(), Callee::Direct(1), Vec::new())?;
                 b.emit_no_defs(
                     CallData::new(None, Callee::Direct(8), vec![buffer, explicit])
                         .with_implicit_input(CallInputKey::new(0), hidden)
+                        .with_implicit_input(MOCK_CALL_STACK_INPUT, position)
                         .into(),
                 )?;
                 b.jump(1)?;
@@ -563,12 +551,12 @@ fn implicit_inputs_contribute_to_return_and_filled_content_binding_times() {
         assert_eq!(
             times.is_static(returned),
             !dynamic,
-            "return, dynamic={dynamic}"
+            "return, dynamic={dynamic} position={dynamic_position}"
         );
         assert_eq!(
             times.is_static(loaded),
             !dynamic,
-            "contents, dynamic={dynamic}"
+            "contents, dynamic={dynamic} position={dynamic_position}"
         );
     }
 }

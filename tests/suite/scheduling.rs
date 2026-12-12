@@ -15,6 +15,7 @@ use analyssa::{
     analysis::{
         AnalysisContext, Machine, VerifyLevel,
         budget::{Budget, WorkBudget},
+        cfg::SsaCfg,
     },
     events::{EventKind, EventListener, EventLog, NullListener},
     host::{DirtySet, SsaStore},
@@ -283,7 +284,7 @@ fn default_pipeline_config_registers_all_builtin_passes() {
     let scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
 
     assert_eq!(scheduler.normalize_count(), 3);
-    assert_eq!(scheduler.pass_count(), 16);
+    assert_eq!(scheduler.pass_count(), 17);
 
     let without_global = PipelineConfig {
         include_dead_method_elimination: false,
@@ -292,7 +293,7 @@ fn default_pipeline_config_registers_all_builtin_passes() {
     let scheduler = PassScheduler::<MockTarget, MockHost>::new(without_global);
 
     assert_eq!(scheduler.normalize_count(), 3);
-    assert_eq!(scheduler.pass_count(), 15);
+    assert_eq!(scheduler.pass_count(), 16);
 }
 
 #[test]
@@ -490,6 +491,7 @@ fn a_failed_pass_is_rolled_back_and_recorded_when_the_run_continues() {
         include_dead_method_elimination: false,
         verify_hard: true,
         on_method_failure: FailurePolicy::RollbackAndContinue,
+        ..PipelineConfig::default()
     };
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
     scheduler.add_at_layer(Box::new(FailingPass), 0);
@@ -596,7 +598,7 @@ fn built_in_pass_wrappers_report_expected_metadata() {
 
     let licm = LicmPass::new();
     assert_eq!(pass_name(&licm), "licm");
-    assert_eq!(pass_scope(&licm), cfg);
+    assert_eq!(pass_scope(&licm), instructions_only);
     assert!(pass_repairs_ssa(&licm));
 
     let loopcanon = LoopCanonicalizationPass::new();
@@ -652,12 +654,12 @@ fn a_pass_batch_builds_the_call_graph_once() {
     host.topo_calls.store(0, Ordering::Relaxed);
     ok_or_fail(scheduler.run_pipeline(&host));
 
-    // This configuration runs two batches. Each must build the call graph once,
-    // for two total rather than four (one per method list per batch).
+    // This configuration runs two batches with no call-graph edits between
+    // them, so the cached method order is built once and reused across batches.
     let calls = host.topo_calls.load(Ordering::Relaxed);
     assert_eq!(
-        calls, 2,
-        "each pass batch must build the call graph once, not once per method list"
+        calls, 1,
+        "unchanged pass batches must build the call graph once and reuse the cached order"
     );
 }
 
@@ -1551,4 +1553,84 @@ fn run_once_treats_a_silent_edit_as_a_change() {
     ));
     assert!(changed);
     assert_valid_full(&ssa, "a silently edited function");
+}
+
+/// Consecutive passes scheduled on an unmodified method share both run-scoped
+/// `AnalysisStore` entries (`DominatorsOf`) and `Held`-retained entries
+/// (`DefUseOf`).
+#[test]
+fn scheduler_reuses_run_and_held_analyses_across_passes() {
+    struct CapturePass {
+        name: &'static str,
+        doms: Arc<Mutex<Vec<usize>>>,
+        def_uses: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl FunctionPass<MockTarget> for CapturePass {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn modification_scope(&self) -> ModificationScope {
+            ModificationScope::InstructionsOnly
+        }
+
+        fn run(
+            &self,
+            ssa: &mut SsaFunction<MockTarget>,
+            env: &PassEnv<'_, MockTarget>,
+        ) -> Result<bool> {
+            let cfg = SsaCfg::from_ssa(ssa);
+            let doms = cfg.dominators();
+            let def_use = env.def_use(ssa);
+            if let Ok(mut guard) = self.doms.lock() {
+                guard.push(Arc::as_ptr(&doms) as usize);
+            }
+            if let Ok(mut guard) = self.def_uses.lock() {
+                guard.push(Arc::as_ptr(&def_use) as usize);
+            }
+            Ok(false)
+        }
+    }
+
+    let doms = Arc::new(Mutex::new(Vec::new()));
+    let def_uses = Arc::new(Mutex::new(Vec::new()));
+    let host = MockHost::default();
+    let ssa = testing::const_i32_return(11);
+    host.insert_ssa(1, ssa);
+    host.mark_dirty(&1);
+
+    let mut scheduler = PassScheduler::<MockTarget, MockHost>::empty(PipelineConfig::default());
+    scheduler.add_at_layer(
+        Box::new(AsSsaPass(CapturePass {
+            name: "capture-1",
+            doms: Arc::clone(&doms),
+            def_uses: Arc::clone(&def_uses),
+        })),
+        0,
+    );
+    scheduler.add_at_layer(
+        Box::new(AsSsaPass(CapturePass {
+            name: "capture-2",
+            doms: Arc::clone(&doms),
+            def_uses: Arc::clone(&def_uses),
+        })),
+        0,
+    );
+    ok_or_fail(scheduler.run_pipeline(&host));
+
+    let dom_ptrs = ok_or_fail(doms.lock()).clone();
+    let def_use_ptrs = ok_or_fail(def_uses.lock()).clone();
+    assert_eq!(dom_ptrs.len(), 2);
+    assert_eq!(def_use_ptrs.len(), 2);
+    assert_eq!(
+        dom_ptrs.first(),
+        dom_ptrs.get(1),
+        "PassScheduler must keep AnalysisStore::run() active across passes"
+    );
+    assert_eq!(
+        def_use_ptrs.first(),
+        def_use_ptrs.get(1),
+        "PassScheduler must persist Held across passes on an unmodified method"
+    );
 }

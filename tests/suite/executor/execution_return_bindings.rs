@@ -13,18 +13,17 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            Address, CallModel, CallSite, ExecutionHost, ModelCall, ReturnBinding, Root,
-            StaticExecution, StaticFacts, Value,
+            Address, CallModel, CallResolver, CallSite, CodeRelifter, ExecutionHost, ModelCall,
+            ProcessEnvironment, ReturnBinding, Root, StaticExecution, StaticFacts, Value,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         CallData, Callee, ConstValue, SsaOp, SsaVarId,
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
         variable::{DefSite, VariableOrigin, VariableRole},
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 const WRITTEN_AT: u64 = 0x2000;
@@ -35,28 +34,10 @@ type Function = SsaFunction<MockTarget>;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// Supplies one writable byte, with no assumed initial contents.
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (address == WRITTEN_AT).then_some(ImageRegion {
-            start: WRITTEN_AT,
-            end: WRITTEN_AT.saturating_add(1),
-            mutability: Mutability::Writable,
-        })
-    }
-
-    fn bytes(&self, _address: u64, _len: usize) -> Option<&[u8]> {
-        None
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
+fn written() -> BytesImage {
+    BytesImage::new()
+        .with_unread_span(WRITTEN_AT, 1, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 /// Uses the same builder and verifier boundary as the existing execution-call fixtures.
@@ -119,7 +100,7 @@ fn execute(
     selection: Selection,
     depth: usize,
 ) -> StaticFacts<MockTarget> {
-    let image = Image;
+    let image = written();
     let context = AnalysisContext::new(MACHINE)
         .with_image(&image)
         .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ExecutionDepth, depth));
@@ -183,7 +164,7 @@ impl Host {
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&Function> {
         self.bodies.get(method)
     }
@@ -241,16 +222,24 @@ impl ExecutionHost<MockTarget> for Host {
     }
 }
 
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
+
 /// Uses the trait's actual default Identity contract, rather than an override returning Identity.
 struct DefaultHost {
     body: Function,
 }
 
-impl ExecutionHost<MockTarget> for DefaultHost {
+impl CallResolver<MockTarget> for DefaultHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 1).then_some(&self.body)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for DefaultHost {}
+
+impl CodeRelifter<MockTarget> for DefaultHost {}
 
 #[test]
 fn direct_root_and_default_identity_calls_preserve42_and_memory_effects() -> TestResult {
@@ -633,13 +622,15 @@ impl CallModel<MockTarget> for AliasHost {
     }
 }
 
-impl ExecutionHost<MockTarget> for AliasHost {
+impl CallResolver<MockTarget> for AliasHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 1).then_some(&self.body)
     }
+
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == MODEL).then_some(self)
     }
+
     fn body_return_binding(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -648,6 +639,7 @@ impl ExecutionHost<MockTarget> for AliasHost {
     ) -> ReturnBinding {
         ReturnBinding::Unknown
     }
+
     fn model_return_binding(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -657,6 +649,10 @@ impl ExecutionHost<MockTarget> for AliasHost {
         ReturnBinding::Unknown
     }
 }
+
+impl ProcessEnvironment<MockTarget> for AliasHost {}
+
+impl CodeRelifter<MockTarget> for AliasHost {}
 
 fn stack_caller(
     method: u32,

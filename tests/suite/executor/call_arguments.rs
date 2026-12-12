@@ -9,14 +9,15 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            ArgumentBindings, CallModel, CallSite, Completion, ExecutionHost, LibraryModel,
-            MemoryRefusal, ModelCall, ParameterBindings, StaticExecution,
+            ArgumentBindings, CallModel, CallResolver, CallSite, CodeRelifter, Completion,
+            LibraryModel, MemoryRefusal, ModelCall, ParameterBindings, ProcessEnvironment,
+            StaticExecution,
         },
     },
     ir::{
         CallData, CallInput, CallInputKey, Callee, StagedValue,
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
-        ops::{AccessMode, CallEffects, CallLocation, PointeeExtent, SsaOp},
+        ops::{AccessMode, CallEffects, CallLocation, CmpKind, PointeeExtent, SsaOp},
         value::ConstValue,
         variable::{DefSite, VariableOrigin, VariableRole},
     },
@@ -26,7 +27,7 @@ use analyssa::{
 
 struct Fill;
 
-impl ExecutionHost<MockTarget> for Fill {
+impl CallResolver<MockTarget> for Fill {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 1).then_some(&LibraryModel::Fill)
     }
@@ -49,6 +50,10 @@ impl ExecutionHost<MockTarget> for Fill {
         let _ = arguments.push_stack(None, 16, &MockType::U64, &MockType::U64);
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Fill {}
+
+impl CodeRelifter<MockTarget> for Fill {}
 
 #[test]
 fn actual_stack_arguments_supply_model_effects_and_pre_call_bytes() -> Result<()> {
@@ -146,7 +151,7 @@ struct Body {
     promoted: bool,
 }
 
-impl ExecutionHost<MockTarget> for Body {
+impl CallResolver<MockTarget> for Body {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 2).then_some(&self.body)
     }
@@ -181,10 +186,6 @@ impl ExecutionHost<MockTarget> for Body {
         }
     }
 
-    fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
-        self.promoted.then_some(0)
-    }
-
     fn parameters(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -210,6 +211,14 @@ impl ExecutionHost<MockTarget> for Body {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Body {
+    fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
+        self.promoted.then_some(0)
+    }
+}
+
+impl CodeRelifter<MockTarget> for Body {}
 
 fn returning(ty: MockType) -> Result<SsaFunction<MockTarget>> {
     let mut b = SsaFunctionBuilder::<MockTarget>::new(1, 0);
@@ -316,6 +325,130 @@ fn tail_argument_reads_live_stack_before_frame_retirement() -> Result<()> {
     Ok(())
 }
 
+/// Binds method 2's argument from the word its caller left at the stack
+/// pointer it entered with.
+struct Staged {
+    body: SsaFunction<MockTarget>,
+}
+
+impl CallResolver<MockTarget> for Staged {
+    fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
+        (*method == 2).then_some(&self.body)
+    }
+
+    fn parameters(
+        &self,
+        _: CallSite<'_, MockTarget>,
+        _: &u32,
+        body: &SsaFunction<MockTarget>,
+        bindings: &mut ParameterBindings<'_, MockTarget>,
+    ) {
+        for variable in body.variables() {
+            if variable.origin() == VariableOrigin::Argument(0)
+                && !bindings.bind_stack(variable.id(), 0, &MockType::U64)
+            {
+                return;
+            }
+        }
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Staged {
+    fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
+        Some(0)
+    }
+}
+
+impl CodeRelifter<MockTarget> for Staged {}
+
+/// **An argument staged on the stack keeps the span its caller knew.** The
+/// root's two ways hold 3 and 9 and meet, the value then spanning `3..=9`,
+/// stores it at its stack pointer and returns what method 2 returns, which
+/// reads it from there and returns 1 below 10 and 2 otherwise. The bits 3
+/// and 9 share bound it below 16 alone: the callee's test is decided by the
+/// span the caller stored, and the root returns 1, as it does where the value
+/// is handed in a register.
+#[test]
+fn an_argument_staged_on_the_stack_keeps_the_span_its_caller_knew() -> Result<()> {
+    let mut b = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let stack = b.function_mut().create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    b.function_mut()
+        .variable_mut(stack)
+        .ok_or_else(|| Error::new("stack"))?
+        .set_role(VariableRole::EntryStackPointer);
+    let taken = b.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::U64,
+    );
+    b.in_block(0, |b| {
+        let zero = b.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(0))?;
+        b.branch_cmp(taken, zero, CmpKind::Eq, false, 1, 2)
+    })?;
+    let mut ways = Vec::new();
+    for (block, number) in [(1, 3), (2, 9)] {
+        ways.push(b.in_block(block, |b| {
+            let number = b.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(number))?;
+            b.jump(3)?;
+            Ok(number)
+        })?);
+    }
+    let held = b.in_block(3, |b| b.empty_phi(SsaDefSpec::tmp(MockType::U64)))?;
+    for (way, number) in [1, 2].into_iter().zip(ways) {
+        b.add_phi_operand(3, held, way, number)?;
+    }
+    b.in_block(3, |b| {
+        b.store_indirect(stack, held, MockType::U64)?;
+        let result = b.emit_def(SsaDefSpec::tmp(MockType::U64), |dest| {
+            CallData::new(Some(dest), Callee::Direct(2), vec![]).into()
+        })?;
+        b.ret(Some(result))
+    })?;
+    let caller = b.finish_verified(VerifyLevel::Full)?;
+
+    let mut b = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let parameter = b.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::U64,
+    );
+    b.in_block(0, |b| {
+        let limit = b.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(10))?;
+        b.branch_cmp(parameter, limit, CmpKind::Lt, true, 1, 2)
+    })?;
+    for (block, result) in [(1, 1), (2, 2)] {
+        b.in_block(block, |b| {
+            let result = b.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(result))?;
+            b.ret(Some(result))
+        })?;
+    }
+    let callee = b.finish_verified(VerifyLevel::Full)?;
+
+    let mut machine = MACHINE;
+    machine.byte_order = Some(Endianness::Little);
+    let context = AnalysisContext::new(machine);
+    let host = Staged { body: callee };
+    let facts = StaticExecution::new(&caller, &context)
+        .with_host(&host)
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    assert_eq!(
+        facts
+            .returned()
+            .and_then(|value| value.constant())
+            .and_then(ConstValue::as_u64),
+        Some(1)
+    );
+    Ok(())
+}
+
 /// Returns precisely the model's logical argument, independently from native entry binding.
 struct Echo;
 
@@ -327,10 +460,11 @@ impl CallModel<MockTarget> for Echo {
     }
 }
 
-impl ExecutionHost<MockTarget> for Echo {
+impl CallResolver<MockTarget> for Echo {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         if *method == 2 { Some(self) } else { None }
     }
+
     fn arguments(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -347,6 +481,10 @@ impl ExecutionHost<MockTarget> for Echo {
         );
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Echo {}
+
+impl CodeRelifter<MockTarget> for Echo {}
 
 #[test]
 fn selected_model_receives_logical_low_bits_instead_of_physical_upper_bits() -> Result<()> {
@@ -381,7 +519,7 @@ struct Unanswered {
     argument_called: Cell<bool>,
 }
 
-impl ExecutionHost<MockTarget> for Unanswered {
+impl CallResolver<MockTarget> for Unanswered {
     fn arguments(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -393,6 +531,10 @@ impl ExecutionHost<MockTarget> for Unanswered {
         self.argument_called.set(true);
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Unanswered {}
+
+impl CodeRelifter<MockTarget> for Unanswered {}
 
 #[test]
 fn unanswered_calls_keep_source_operand_effects() -> Result<()> {
@@ -482,7 +624,7 @@ struct IgnoredStagingFailure {
     offset: Option<i64>,
 }
 
-impl ExecutionHost<MockTarget> for IgnoredStagingFailure {
+impl CallResolver<MockTarget> for IgnoredStagingFailure {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 2).then_some(&Echo)
     }
@@ -503,6 +645,10 @@ impl ExecutionHost<MockTarget> for IgnoredStagingFailure {
         bindings.push_ordinary(0, layout, &MockType::U64);
     }
 }
+
+impl ProcessEnvironment<MockTarget> for IgnoredStagingFailure {}
+
+impl CodeRelifter<MockTarget> for IgnoredStagingFailure {}
 
 #[test]
 fn ignored_staging_refusal_and_exhaustion_withhold_model_results() -> Result<()> {

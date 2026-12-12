@@ -14,6 +14,7 @@ use analyssa::{
         },
     },
     ir::{
+        SwitchCases,
         block::SsaBlock,
         exception::{BlockRange, SsaExceptionHandler},
         function::SsaFunction,
@@ -548,7 +549,7 @@ fn branch(condition: SsaVarId) -> SsaOp<MockTarget> {
 fn switch(value: SsaVarId) -> SsaOp<MockTarget> {
     SsaOp::Switch {
         value,
-        targets: vec![1, 2],
+        cases: SwitchCases::dense(vec![1, 2]),
         default: 3,
     }
 }
@@ -656,6 +657,7 @@ fn a_value_the_handler_reads_is_live_through_the_protected_region() -> Result<()
         handler_range: BlockRange::new(3, 4),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 

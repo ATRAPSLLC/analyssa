@@ -5,7 +5,7 @@ use std::sync::Arc;
 use analyssa::{
     PointerSize,
     analysis::{
-        evaluator::SsaEvaluator,
+        stepper::ConcreteStepper,
         symbolic::{SymbolicEvaluator, SymbolicExpr},
     },
     ir::{
@@ -216,15 +216,18 @@ fn ssa_evaluator_concrete_and_symbolic() {
     ssa.add_block(block);
     ssa.recompute_uses();
 
-    let mut eval = SsaEvaluator::new(&ssa, MACHINE);
+    let mut eval = SymbolicEvaluator::with_machine(&ssa, MACHINE);
     eval.evaluate_block(0);
 
-    assert!(eval.is_concrete(c));
-    assert!(eval.is_concrete(c));
-    assert_eq!(eval.get_concrete(c).and_then(|cv| cv.as_i64()), Some(2));
+    assert_eq!(
+        eval.get_expression(c)
+            .and_then(|expr| expr.as_constant())
+            .and_then(ConstValue::as_i64),
+        Some(2)
+    );
 
-    // prod is unknown (param is unknown too) or symbolic
-    let _sym = eval.get_symbolic(prod);
+    // prod is symbolic (param is unknown)
+    let _sym = eval.get_expression(prod);
 }
 
 #[test]
@@ -260,10 +263,8 @@ fn evaluate_with_trace_resolves_complex_path() {
     ssa.add_block(block);
     ssa.recompute_uses();
 
-    let mut eval = SsaEvaluator::new(&ssa, MACHINE);
-    eval.evaluate_block(0);
-
-    let trace = eval.evaluate_with_trace(d);
+    let mut eval = ConcreteStepper::new(&ssa, MACHINE);
+    let trace = eval.resolve_with_trace(d).and_then(|v| v.as_i64());
     assert_eq!(trace, Some(40));
 }
 

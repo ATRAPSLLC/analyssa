@@ -105,7 +105,7 @@ fn memory_fixture_feeds_memory_ssa_and_effect_queries() {
     let mut saw_fence = false;
     for (_, _, instr) in ssa.iter_instructions() {
         let effects = instr.op().effects();
-        saw_atomic |= matches!(effects.kind, SsaEffectKind::Atomic);
+        saw_atomic |= effects.is_atomic();
         saw_fence |= matches!(effects.kind, SsaEffectKind::Fence);
     }
     assert!(saw_atomic);

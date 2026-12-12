@@ -9,9 +9,9 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            BranchContinuation, BranchSite, CallModel, CallSite, CodeMemory, Completion,
-            ContinuationBinding, ExecutionHost, MemoryRefusal, ModelCall, ReturnBinding,
-            StaticExecution, Value,
+            BranchContinuation, BranchSite, CallModel, CallResolver, CallSite, CodeMemory,
+            CodeRelifter, Completion, ContinuationBinding, MemoryRefusal, ModelCall,
+            ProcessEnvironment, ReturnBinding, StaticExecution, Value,
         },
     },
     ir::{
@@ -159,21 +159,13 @@ struct Host {
     cancelled: Cell<bool>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&Function> {
         match method {
             100 => Some(&self.first.function),
             200 if !self.owned => Some(&self.next.function),
             _ => None,
         }
-    }
-
-    fn body_snapshot(
-        &self,
-        method: &u32,
-        _: CodeMemory<'_>,
-    ) -> StdResult<Option<Arc<Function>>, MemoryRefusal> {
-        Ok((*method == 200 && self.owned).then(|| Arc::clone(&self.next.function)))
     }
 
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
@@ -187,6 +179,18 @@ impl ExecutionHost<MockTarget> for Host {
         _: &Function,
     ) -> ReturnBinding {
         ReturnBinding::Word(64)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {
+    fn body_snapshot(
+        &self,
+        method: &u32,
+        _: CodeMemory<'_>,
+    ) -> StdResult<Option<Arc<Function>>, MemoryRefusal> {
+        Ok((*method == 200 && self.owned).then(|| Arc::clone(&self.next.function)))
     }
 
     fn branch_continuation(
@@ -369,10 +373,15 @@ fn cancellation_after_source_discovery_withholds_the_trial() -> Result<()> {
 
 struct Cycle(Function);
 
-impl ExecutionHost<MockTarget> for Cycle {
+impl CallResolver<MockTarget> for Cycle {
     fn body(&self, _: &u32) -> Option<&Function> {
         Some(&self.0)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for Cycle {}
+
+impl CodeRelifter<MockTarget> for Cycle {
     fn branch_continuation(
         &self,
         _: BranchSite<'_, MockTarget>,
@@ -537,7 +546,7 @@ impl Stubs {
     }
 }
 
-impl ExecutionHost<MockTarget> for Stubs {
+impl CallResolver<MockTarget> for Stubs {
     fn body(&self, method: &u32) -> Option<&Function> {
         match method {
             300 => Some(&self.wrapper),
@@ -545,14 +554,6 @@ impl ExecutionHost<MockTarget> for Stubs {
             500 => Some(&self.stub),
             _ => self.inner.body(method),
         }
-    }
-
-    fn body_snapshot(
-        &self,
-        method: &u32,
-        memory: CodeMemory<'_>,
-    ) -> StdResult<Option<Arc<Function>>, MemoryRefusal> {
-        self.inner.body_snapshot(method, memory)
     }
 
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
@@ -570,6 +571,18 @@ impl ExecutionHost<MockTarget> for Stubs {
         body: &Function,
     ) -> ReturnBinding {
         self.inner.body_return_binding(site, method, body)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Stubs {}
+
+impl CodeRelifter<MockTarget> for Stubs {
+    fn body_snapshot(
+        &self,
+        method: &u32,
+        memory: CodeMemory<'_>,
+    ) -> StdResult<Option<Arc<Function>>, MemoryRefusal> {
+        self.inner.body_snapshot(method, memory)
     }
 
     fn branch_continuation(
@@ -641,18 +654,9 @@ struct Chain {
     snapshots: Cell<usize>,
 }
 
-impl ExecutionHost<MockTarget> for Chain {
+impl CallResolver<MockTarget> for Chain {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method < self.length).then_some(&self.body)
-    }
-
-    fn body_snapshot(
-        &self,
-        _: &u32,
-        _: CodeMemory<'_>,
-    ) -> StdResult<Option<Arc<Function>>, MemoryRefusal> {
-        self.snapshots.set(self.snapshots.get().saturating_add(1));
-        Ok(None)
     }
 
     fn method_for_call(
@@ -665,6 +669,19 @@ impl ExecutionHost<MockTarget> for Chain {
             site.caller_method
                 .map_or(*method, |caller| caller.saturating_add(1)),
         )
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Chain {}
+
+impl CodeRelifter<MockTarget> for Chain {
+    fn body_snapshot(
+        &self,
+        _: &u32,
+        _: CodeMemory<'_>,
+    ) -> StdResult<Option<Arc<Function>>, MemoryRefusal> {
+        self.snapshots.set(self.snapshots.get().saturating_add(1));
+        Ok(None)
     }
 }
 
@@ -739,7 +756,7 @@ struct Halves {
     high_offset: u32,
 }
 
-impl ExecutionHost<MockTarget> for Halves {
+impl CallResolver<MockTarget> for Halves {
     fn body(&self, method: &u32) -> Option<&Function> {
         match method {
             100 => Some(&self.first),
@@ -756,7 +773,11 @@ impl ExecutionHost<MockTarget> for Halves {
     ) -> ReturnBinding {
         ReturnBinding::Word(64)
     }
+}
 
+impl ProcessEnvironment<MockTarget> for Halves {}
+
+impl CodeRelifter<MockTarget> for Halves {
     fn branch_continuation(
         &self,
         _: BranchSite<'_, MockTarget>,

@@ -7,7 +7,7 @@
 //! the verifier cannot see.
 
 use analyssa::{
-    analysis::{SsaEvaluator, SsaVerifier, VerifyLevel},
+    analysis::{ConcreteStepper, SsaVerifier, VerifyLevel},
     ir::{
         CallData, Callee,
         block::SsaBlock,
@@ -29,7 +29,7 @@ fn instr(op: SsaOp<MockTarget>) -> SsaInstruction<MockTarget> {
 
 /// Runs the function from its entry and returns the value it returns.
 fn returned(ssa: &SsaFunction<MockTarget>) -> Option<ConstValue<MockTarget>> {
-    let mut evaluator = SsaEvaluator::new(ssa, MACHINE);
+    let mut evaluator = ConcreteStepper::new(ssa, MACHINE);
     let trace = evaluator.execute_from_entry(1_000);
     let last = trace.last_block()?;
     match ssa.block(last)?.control_terminator()? {
@@ -517,4 +517,88 @@ fn construction_refuses_a_block_table_that_is_not_dense() {
 
     assert!(error.contains("dense block table"), "{error}");
     assert_eq!(format!("{ssa:?}"), before, "nothing was changed");
+}
+
+/// A phi in no rename group, kept as it was, and a phi placed for a group in
+/// the same block are each filled for their own variable.
+///
+/// The join holds a kept phi merging two ungrouped values, and needs a placed
+/// phi for the local both arms write. Phis placed after the kept ones were once
+/// matched to their groups by position, so the local's group landed on the
+/// kept phi: its operands were overwritten with the local's values, and the
+/// function returned the local twice.
+#[test]
+fn a_kept_phi_and_a_placed_phi_in_one_block_keep_their_own_variables() {
+    let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 1);
+    let local = |ssa: &mut SsaFunction<MockTarget>, version: u32, block: usize, at: usize| {
+        ssa.create_variable(
+            VariableOrigin::Local(0),
+            version,
+            DefSite::instruction(block, at),
+            MockType::I32,
+        )
+    };
+    let ungrouped = |ssa: &mut SsaFunction<MockTarget>, site: DefSite| {
+        ssa.create_variable(VariableOrigin::Phi, 0, site, MockType::I32)
+    };
+    let entered = local(&mut ssa, 1, 0, 0);
+    let condition = ungrouped(&mut ssa, DefSite::instruction(0, 1));
+    let written = local(&mut ssa, 2, 1, 0);
+    let left = ungrouped(&mut ssa, DefSite::instruction(1, 1));
+    let right = ungrouped(&mut ssa, DefSite::instruction(2, 0));
+    let kept = ungrouped(&mut ssa, DefSite::phi(3));
+    let sum = ungrouped(&mut ssa, DefSite::instruction(3, 0));
+    // The local's versions are one group; the other values are in none.
+    for version in [entered, written] {
+        ssa.set_rename_group(version, 0);
+    }
+
+    let constant = |dest: SsaVarId, value: i32| {
+        instr(SsaOp::Const {
+            dest,
+            value: ConstValue::I32(value),
+        })
+    };
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(constant(entered, 10));
+    b0.add_instruction(constant(condition, 1));
+    b0.add_instruction(instr(SsaOp::Branch {
+        condition,
+        true_target: 1,
+        false_target: 2,
+    }));
+    ssa.add_block(b0);
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(constant(written, 20));
+    b1.add_instruction(constant(left, 1));
+    b1.add_instruction(instr(SsaOp::Jump { target: 3 }));
+    ssa.add_block(b1);
+    let mut b2 = SsaBlock::new(2);
+    b2.add_instruction(constant(right, 2));
+    b2.add_instruction(instr(SsaOp::Jump { target: 3 }));
+    ssa.add_block(b2);
+    // The local is read past the join under its write in B1, which reaches
+    // only one arm: the rebuild places its phi here, beside the kept one.
+    let mut b3 = SsaBlock::new(3);
+    let mut phi = PhiNode::new(kept, VariableOrigin::Phi);
+    phi.add_operand(PhiOperand::new(left, 1));
+    phi.add_operand(PhiOperand::new(right, 2));
+    b3.add_phi(phi);
+    b3.add_instruction(instr(SsaOp::Add {
+        dest: sum,
+        left: written,
+        right: kept,
+        flags: None,
+    }));
+    b3.add_instruction(instr(SsaOp::returns(Some(sum))));
+    ssa.add_block(b3);
+    ssa.recompute_uses();
+
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    assert_verifies(&ssa);
+    assert_eq!(
+        returned(&ssa),
+        Some(ConstValue::I32(21)),
+        "the local's 20 and the kept phi's 1:\n{ssa}"
+    );
 }

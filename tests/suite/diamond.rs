@@ -2,7 +2,7 @@
 
 use analyssa::{
     analysis::{
-        DefUseIndex, LoopForest, LoopType, SsaCfg, SsaEvaluator, SsaVerifier, VerifyLevel,
+        ConcreteStepper, DefUseIndex, LoopForest, LoopType, SsaCfg, SsaVerifier, VerifyLevel,
         loopanalyzer::SsaLoopAnalysis,
     },
     graph::NodeId,
@@ -202,7 +202,7 @@ fn diamond_path_aware_evaluator_selects_phi_operand_by_predecessor() {
     let ssa = build_diamond_loop();
     let merged = SsaVarId::from_index(6);
 
-    let mut from_then = SsaEvaluator::new(&ssa, MACHINE);
+    let mut from_then = ConcreteStepper::new(&ssa, MACHINE);
     from_then.evaluate_block(0);
     from_then.evaluate_block(1);
     from_then.set_predecessor(Some(1));
@@ -212,7 +212,7 @@ fn diamond_path_aware_evaluator_selects_phi_operand_by_predecessor() {
         Some(11)
     );
 
-    let mut from_else = SsaEvaluator::new(&ssa, MACHINE);
+    let mut from_else = ConcreteStepper::new(&ssa, MACHINE);
     from_else.evaluate_block(0);
     from_else.evaluate_block(2);
     from_else.set_predecessor(Some(2));

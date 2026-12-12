@@ -7,8 +7,8 @@ use analyssa::{
     analysis::{
         SsaVerifier, VerifyLevel,
         context::AnalysisContext,
-        execution::{ExecutionHost, StaticExecution, Value},
-        image::{ImageData, ImageRegion, Mutability},
+        execution::{CallResolver, CodeRelifter, ProcessEnvironment, StaticExecution, Value},
+        image::Mutability,
     },
     ir::{
         CallData, Callee, SsaOp,
@@ -17,36 +17,25 @@ use analyssa::{
         value::ConstValue,
         variable::{DefSite, VariableOrigin},
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// Shared immutable code bodies, with no observation-dependent host behavior.
 struct Host(BTreeMap<u32, SsaFunction<MockTarget>>);
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         self.0.get(method)
     }
 }
 
-/// One writable byte with a defined image lifetime.
-struct Image;
+impl ProcessEnvironment<MockTarget> for Host {}
 
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn region(&self, at: u64) -> Option<ImageRegion> {
-        (at == 0x9000).then_some(ImageRegion {
-            start: 0x9000,
-            end: 0x9001,
-            mutability: Mutability::Writable,
-        })
-    }
-    fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
-        (at == 0x9000 && len == 1).then_some(&[0])
-    }
+impl CodeRelifter<MockTarget> for Host {}
+
+/// One writable byte with a defined image lifetime.
+fn cell() -> BytesImage {
+    BytesImage::new().with_span(0x9000, [0], Mutability::Writable)
 }
 
 /// Finishes each fixture only after full structural verification.
@@ -125,7 +114,8 @@ fn structural_parents_separate_siblings_and_tail_return_chains() -> Result<(), B
             block.ret(Some(returned))
         })?;
         let root = verified(builder)?;
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = cell();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let baseline = StaticExecution::new(&root, &context).with_host(&host).run();
         let facts = StaticExecution::new(&root, &context)
             .with_host(&host)
@@ -208,7 +198,8 @@ fn bounded_tail_chains_keep_existing_returns_without_skipping_execution()
         block.ret(Some(returned))
     })?;
     let root = verified(builder)?;
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = cell();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let baseline = StaticExecution::new(&root, &context).with_host(&host).run();
     for maximum in [0, 1, 3, 16, 17] {
         let facts = StaticExecution::new(&root, &context)
@@ -278,7 +269,8 @@ fn repeated_nested_visits_do_not_publish_the_first_input() -> Result<(), Box<dyn
             builder.add_phi_operand(1, index, 1, next)?;
             builder.in_block(2, |block| block.ret(None))?;
             let root = verified(builder)?;
-            let context = AnalysisContext::new(MACHINE).with_image(&Image);
+            let image = cell();
+            let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&root, &context)
                 .with_host(&host)
                 .with_transitive_call_observations(2)
@@ -317,7 +309,8 @@ fn nonreturning_tail_descendants_do_not_invent_exits() -> Result<(), Box<dyn Err
         block.ret(None)
     })?;
     let root = verified(builder)?;
-    let context = AnalysisContext::new(MACHINE).with_image(&Image);
+    let image = cell();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     let facts = StaticExecution::new(&root, &context)
         .with_host(&host)
         .with_transitive_call_observations(2)

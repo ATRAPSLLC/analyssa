@@ -10,7 +10,7 @@ use std::mem;
 use analyssa::{
     Result,
     analysis::{
-        SsaEvaluator, SsaVerifier, VerifyLevel,
+        ConcreteStepper, SsaVerifier, VerifyLevel,
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
     },
@@ -234,7 +234,7 @@ fn loops(second: Second, stored: bool) -> (SsaFunction<MockTarget>, [SsaVarId; 2
 /// What `ssa` returns for `g` and `n`: the value the `return` of the block
 /// it ends in reads.
 fn returns(ssa: &SsaFunction<MockTarget>, inputs: [SsaVarId; 2], g: i32, n: i32) -> Option<i64> {
-    let mut eval = SsaEvaluator::new(ssa, MACHINE);
+    let mut eval = ConcreteStepper::new(ssa, MACHINE);
     for (input, value) in inputs.into_iter().zip([g, n]) {
         eval.set_concrete(input, ConstValue::I32(value));
     }

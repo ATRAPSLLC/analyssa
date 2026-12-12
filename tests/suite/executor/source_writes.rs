@@ -9,9 +9,10 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            Address, CallModel, CallSite, Completion, ExecutionHost, InstructionSourceId,
-            InstructionSources, LibraryModel, MemoryRefusal, MemoryWriteGuard, ModelCall,
-            ModelControl, Root, StaticExecution, StaticFacts, StringUnit, Value,
+            Address, CallModel, CallResolver, CallSite, CodeRelifter, Completion,
+            InstructionSourceId, InstructionSources, LibraryModel, MemoryRefusal, MemoryWriteGuard,
+            ModelCall, ModelControl, ProcessEnvironment, Root, StaticExecution, StaticFacts,
+            StringResult, StringUnit, Value,
         },
     },
     ir::{
@@ -98,7 +99,7 @@ struct Host {
     reject_unevaluated: bool,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn admit_unevaluated_call(&self, _: CallSite<'_, MockTarget>) -> bool {
         !self.reject_unevaluated
     }
@@ -106,6 +107,28 @@ impl ExecutionHost<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 3000).then_some(&self.callee)
     }
+
+    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
+        match method {
+            5 => Some(&Writer(false)),
+            6 => Some(&Writer(true)),
+            10 => Some(&LibraryModel::Copy),
+            11 => Some(&LibraryModel::Fill),
+            12 => Some(&LibraryModel::CopyString {
+                unit: StringUnit::Byte,
+                bound: None,
+                result: StringResult::Destination,
+            }),
+            13 => Some(&Terminate(ModelControl::NoReturn)),
+            14 => Some(&Terminate(ModelControl::Trap)),
+            _ => None,
+        }
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {
     fn admit_code_source(
         &self,
         _: &Function,
@@ -116,22 +139,9 @@ impl ExecutionHost<MockTarget> for Host {
             method.copied().unwrap_or(1000),
         )))
     }
+
     fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
         Some(&Sources)
-    }
-    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
-        match method {
-            5 => Some(&Writer(false)),
-            6 => Some(&Writer(true)),
-            10 => Some(&LibraryModel::Copy),
-            11 => Some(&LibraryModel::Fill),
-            12 => Some(&LibraryModel::CopyString {
-                unit: StringUnit::Byte,
-            }),
-            13 => Some(&Terminate(ModelControl::NoReturn)),
-            14 => Some(&Terminate(ModelControl::Trap)),
-            _ => None,
-        }
     }
 }
 
@@ -612,16 +622,23 @@ struct AtomicHost {
     protect_root: bool,
     guarded: bool,
 }
-impl ExecutionHost<MockTarget> for AtomicHost {
+impl CallResolver<MockTarget> for AtomicHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 3000).then_some(&self.callee)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for AtomicHost {
     fn stack_extent(&self, _: &Function, _: Option<&u32>) -> Option<Range<i64>> {
         Some(-32..0)
     }
+}
+
+impl CodeRelifter<MockTarget> for AtomicHost {
     fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
         self.guarded.then_some(&AtomicGuard)
     }
+
     fn admit_code_source(
         &self,
         _: &Function,
@@ -981,6 +998,48 @@ fn terminated_prefix_writes_survive_the_complete_trial_union() -> Result<(), Box
     Ok(())
 }
 
+/// **A run that stops keeps the code it ran.** A root that enters the
+/// host's source at 3000 and returns completes with a history naming it;
+/// its steps one short, it stops after the entry and keeps that history,
+/// as what it leaves is published and its host checks it against the code.
+#[test]
+fn a_stopped_run_keeps_the_code_it_ran() -> Result<(), Box<dyn Error>> {
+    let mut builder = SsaFunctionBuilder::new(0, 0);
+    builder.in_block(0, |block| {
+        block.call_void(Callee::Direct(3000), vec![])?;
+        block.ret(None)
+    })?;
+    let function = verified(builder)?;
+    let host = host()?;
+    let whole = run(&function, &host);
+    assert!(whole.is_complete(), "{:?}", whole.completion());
+    let callee = InstructionSourceId::new(3000);
+    assert!(
+        whole
+            .instruction_sources()
+            .is_some_and(|history| history.has_entered(callee))
+    );
+    let limit = whole
+        .usage()
+        .steps
+        .checked_sub(1)
+        .ok_or("a run of some steps")?;
+    let context = AnalysisContext::new(MACHINE)
+        .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ExecutionSteps, limit));
+    let stopped = StaticExecution::new(&function, &context)
+        .with_host(&host)
+        .with_method(1000)
+        .with_root_call_observations(4)
+        .run();
+    assert!(stopped.is_stopped(), "{:?}", stopped.completion());
+    assert!(
+        stopped
+            .instruction_sources()
+            .is_some_and(|history| history.has_entered(callee))
+    );
+    Ok(())
+}
+
 #[test]
 fn audit_policy_refuses_unanswered_calls_without_changing_default_execution()
 -> Result<(), Box<dyn Error>> {
@@ -1019,7 +1078,14 @@ fn audit_policy_refuses_unanswered_calls_without_changing_default_execution()
         assert!(refused.constants().is_empty());
         assert!(refused.invocations().is_empty());
         assert!(refused.returned().is_none());
-        assert!(refused.instruction_sources().is_none());
+        // A run that stopped publishes, so keeps the code it ran for its
+        // host to check; one that did not keeps none.
+        assert_eq!(
+            refused.instruction_sources().is_some(),
+            refused.is_stopped(),
+            "{:?}",
+            refused.completion()
+        );
         let executed = run(&program(Trial::Call)?, &host);
         assert!(executed.is_complete());
     }
@@ -1108,7 +1174,14 @@ fn audit_policy_admits_a_never_returning_call_only_on_its_admitted_body()
         }
         assert!(audit.returned().is_none());
         assert!(audit.invocations().is_empty());
-        assert!(audit.instruction_sources().is_none());
+        // A run that stopped publishes, so keeps the code it ran for its
+        // host to check; one that did not keeps none.
+        assert_eq!(
+            audit.instruction_sources().is_some(),
+            audit.is_stopped(),
+            "{:?}",
+            audit.completion()
+        );
     }
     Ok(())
 }

@@ -8,7 +8,10 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         consts::Machine,
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, ModelCall, ModelControl, StaticExecution, Value},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ModelCall, ModelControl, ProcessEnvironment,
+            StaticExecution, Value,
+        },
     },
     ir::{
         CallData, Callee, ConstValue, SsaOp, SsaVarId,
@@ -181,7 +184,7 @@ struct Host {
     model: Option<Model>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&Function> {
         self.bodies
             .get(usize::try_from(method.checked_sub(1)?).ok()?)
@@ -193,6 +196,10 @@ impl ExecutionHost<MockTarget> for Host {
             .map(|model| model as &dyn CallModel<MockTarget>)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Tail returns bypass the caller's later instructions, while ordinary calls resume them.
 #[test]
@@ -479,11 +486,15 @@ impl CallModel<MockTarget> for Alternatives {
     }
 }
 
-impl ExecutionHost<MockTarget> for Alternatives {
+impl CallResolver<MockTarget> for Alternatives {
     fn model(&self, _: &u32) -> Option<&dyn CallModel<MockTarget>> {
         Some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Alternatives {}
+
+impl CodeRelifter<MockTarget> for Alternatives {}
 
 /// Every tail-model alternative reaches the inherited continuation without resuming its caller.
 #[test]

@@ -5,7 +5,10 @@ use std::iter;
 use analyssa::{
     PointerSize, Target,
     ir::{ConstValue, FloatFormat, exception::HandlerKind, lanes::MAX_VECTOR_BITS},
-    target::{Endianness, TypeLayout, VectorLaneKind, VectorShape},
+    target::{
+        Endianness, TargetManaged, TargetSymbols, TargetTypes, TargetVectors, TypeLayout,
+        VectorLaneKind, VectorShape,
+    },
 };
 
 use crate::measuring::{Allocations, assert_bounded, assert_within, measured};
@@ -14,25 +17,51 @@ use crate::measuring::{Allocations, assert_bounded, assert_within, measured};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ByteTarget;
 
-impl Target for ByteTarget {
+impl TargetTypes for ByteTarget {
     type TypeRef = ();
-    type MethodRef = ();
-    type FieldRef = ();
-    type SigRef = ();
-    type SymbolRef = ();
-    type ExceptionKind = ();
-    type Type = VectorShape;
-    type OriginalInstruction = ();
-    type LocalSignature = ();
-    type VariableFacts = ();
-    type InstructionFacts = ();
-    type FunctionFacts = ();
-    type Capability = ();
 
+    type MethodRef = ();
+
+    type FieldRef = ();
+
+    type SigRef = ();
+
+    type SymbolRef = ();
+
+    type ExceptionKind = ();
+
+    type Type = VectorShape;
+
+    type OriginalInstruction = ();
+
+    type LocalSignature = ();
+
+    type VariableFacts = ();
+
+    type InstructionFacts = ();
+
+    type FunctionFacts = ();
+
+    type Capability = ();
+}
+
+impl TargetVectors for ByteTarget {
+    fn vector_shape(ty: &VectorShape) -> Option<VectorShape> {
+        Some(*ty)
+    }
+}
+
+impl TargetManaged for ByteTarget {}
+
+impl TargetSymbols for ByteTarget {}
+
+impl Target for ByteTarget {
     fn ptr_bytes(&self) -> u32 {
         8
     }
+
     fn synthetic_instruction() {}
+
     fn unknown_type() -> VectorShape {
         VectorShape {
             lane_count: 0,
@@ -41,38 +70,49 @@ impl Target for ByteTarget {
             total_bits: 0,
         }
     }
+
     fn is_integer(_: &VectorShape) -> bool {
         false
     }
+
     fn is_floating(_: &VectorShape) -> bool {
         false
     }
+
     fn is_signed(_: &VectorShape) -> bool {
         false
     }
+
     fn is_pointer(_: &VectorShape) -> bool {
         false
     }
+
     fn is_reference(_: &VectorShape) -> bool {
         false
     }
+
     fn is_unknown(ty: &VectorShape) -> bool {
         ty.total_bits == 0
     }
+
     fn bit_width(ty: &VectorShape) -> Option<u32> {
         Some(ty.total_bits)
     }
-    fn vector_shape(ty: &VectorShape) -> Option<VectorShape> {
-        Some(*ty)
-    }
+
     fn instruction_mnemonic(_: &()) -> &'static str {
         "test"
     }
+
     fn instruction_rva(_: &()) -> u64 {
         0
     }
+
     fn handler_kind(_: &()) -> HandlerKind {
         HandlerKind::Catch
+    }
+
+    fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+        false
     }
 }
 

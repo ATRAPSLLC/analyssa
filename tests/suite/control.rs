@@ -9,7 +9,7 @@ use analyssa::{
     events::{EventLog, NullListener},
     graph::NodeId,
     ir::{
-        CallData, Callee,
+        CallData, Callee, SwitchCases,
         block::SsaBlock,
         exception::{
             BlockRange, ClausePart, ExceptionTableError, HandlerKind, SsaExceptionHandler,
@@ -60,7 +60,7 @@ fn switch_and_branchcmp_successors_are_indexed_by_cfg() {
     }));
     entry.add_instruction(instr(SsaOp::Switch {
         value: selector,
-        targets: vec![1, 2, 3],
+        cases: SwitchCases::dense(vec![1, 2, 3]),
         default: 4,
     }));
     ssa.add_block(entry);
@@ -137,6 +137,7 @@ fn a_return_inside_a_protected_region_still_exits_the_function() {
         handler_range: BlockRange::new(1, 2),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 
@@ -323,6 +324,7 @@ fn a_filter_offset_is_readable_only_for_a_filter_clause() {
         handler_range: BlockRange::new(1, 2),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     };
 
     assert_eq!(handler.kind(), HandlerKind::Catch);
@@ -362,6 +364,7 @@ fn a_clause_remaps_every_part_by_its_surviving_blocks() {
             handler_range: BlockRange::new(3, 5),
             filter_range: BlockRange::new(5, 6),
             selector: None,
+            guards_itself: false,
         };
 
         assert!(handler.has_block_mapping());
@@ -400,6 +403,7 @@ fn a_malformed_clause_still_reports_its_parts() {
         handler_range: BlockRange::new(1, 2),
         filter_range: BlockRange::new(2, 3), // ...carrying a filter range
         selector: None,
+        guards_itself: false,
     };
 
     assert_eq!(
@@ -456,6 +460,7 @@ fn clause(
         handler_range: BlockRange::new(handler_start, handler_end),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }
 }
 
@@ -1006,6 +1011,7 @@ fn a_reconstructed_handler_phi_carries_an_exceptional_operand() {
         handler_range: BlockRange::new(4, 5),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 
@@ -1035,16 +1041,16 @@ fn a_reconstructed_handler_phi_carries_an_exceptional_operand() {
     assert!(errors.is_empty(), "{errors:?}\n{ssa}");
 }
 
-/// Scoped reconstruction refuses a throw it cannot state exactly.
+/// Scoped reconstruction merges every value a throw out of a protected block
+/// may bring.
 ///
 /// A throw leaves its block from wherever it happened, so what reaches the
-/// handler is every value the block held - not the one it ends with, which is
-/// all the scoped walk computes. When the block redefines the variable the two
-/// differ, and stating the end value alone would give the handler a merge
-/// narrower than the program allows. The reconstruction is refused instead, and
-/// the caller's edit session rolls back intact.
+/// handler is every value the block held, not only the one it ends with. B1
+/// redefines the variable part-way through, so a throw out of it brings the
+/// value it was entered with or the redefinition; B2 joins the two arms, and a
+/// throw out of it brings that join.
 #[test]
-fn a_reconstruction_refuses_a_throw_out_of_a_block_that_redefines_the_variable() {
+fn a_reconstruction_merges_every_value_a_throw_out_of_a_redefining_block_brings() {
     let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 2);
     let initial = local(&mut ssa, 0, 0, 0);
     let condition = local(&mut ssa, 1, 0, 1);
@@ -1101,23 +1107,48 @@ fn a_reconstruction_refuses_a_throw_out_of_a_block_that_redefines_the_variable()
         handler_range: BlockRange::new(3, 4),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 
-    let before = format!("{ssa}");
-    let outcome = ssa.reconstruct_values(&[ValueUpdate {
+    ssa.reconstruct_values(&[ValueUpdate {
         value: initial,
         definitions: vec![(1, assigned)],
-    }]);
-    assert!(
-        outcome.is_err(),
-        "the handler's merge over B1 cannot be stated from B1's end value alone: {ssa}"
-    );
+    }])
+    .expect("every operand of the handler's merge can be stated");
+
+    let handler = ssa.block(3).expect("the handler stays");
+    let merge = handler
+        .phi_nodes()
+        .first()
+        .expect("the handler merges the variable");
+    let from = |source: usize| {
+        merge
+            .exceptional_operands()
+            .filter(|operand| operand.predecessor() == source)
+            .map(|operand| operand.value())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        format!("{ssa}"),
-        before,
-        "a refused reconstruction changes nothing"
+        from(1),
+        vec![initial, assigned],
+        "before the redefinition and after: {ssa}"
     );
+    let join = ssa
+        .block(2)
+        .and_then(|block| block.phi_nodes().first())
+        .map(|phi| phi.result())
+        .expect("the arms join at B2");
+    assert_eq!(from(2), vec![join], "the join of the two arms: {ssa}");
+    assert!(
+        handler
+            .instructions()
+            .iter()
+            .any(|instr| instr.uses().contains(&merge.result())),
+        "the handler reads its merge: {ssa}"
+    );
+    let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Full);
+    assert!(errors.is_empty(), "{errors:?}\n{ssa}");
 }
 
 /// A protected region with something for every pass to do.
@@ -1125,8 +1156,8 @@ fn a_reconstruction_refuses_a_throw_out_of_a_block_that_redefines_the_variable()
 /// ```text
 /// B0 entry: local0 = 7; c = 1; branch  clause: try [1, 4), handler B5
 /// B1 (try, loop header): branch c
-/// B2 (try, body): local0 = 9; t1 = c+c
-/// B3 (try, latch): t2 = c+c; t3 = copy t1; t4 = t3+t2; jump B1
+/// B2 (try, body): local0 = 9; t1 = a+a, `a` the argument
+/// B3 (try, latch): t2 = a+a; t3 = copy t1; t4 = t3+t2; jump B1
 /// B4 exit: return
 /// B5 handler: return local0
 /// ```
@@ -1136,7 +1167,13 @@ fn a_reconstruction_refuses_a_throw_out_of_a_block_that_redefines_the_variable()
 /// code - all of it inside the region, and a handler that reads a local the
 /// region reassigns, so the merge those passes could break is really there.
 fn try_catch_with_work_in_the_region() -> SsaFunction<MockTarget> {
-    let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 4);
+    let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 4);
+    let argument = ssa.create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::I32,
+    );
     let outer = local(&mut ssa, 0, 0, 0);
     let condition = local(&mut ssa, 1, 0, 1);
     let inner = ssa.create_variable(
@@ -1195,8 +1232,8 @@ fn try_catch_with_work_in_the_region() -> SsaFunction<MockTarget> {
     body.add_instruction(
         instr(SsaOp::Add {
             dest: first,
-            left: condition,
-            right: condition,
+            left: argument,
+            right: argument,
             flags: None,
         })
         .with_result_type(MockType::I32),
@@ -1208,8 +1245,8 @@ fn try_catch_with_work_in_the_region() -> SsaFunction<MockTarget> {
     latch.add_instruction(
         instr(SsaOp::Add {
             dest: second,
-            left: condition,
-            right: condition,
+            left: argument,
+            right: argument,
             flags: None,
         })
         .with_result_type(MockType::I32),
@@ -1249,6 +1286,7 @@ fn try_catch_with_work_in_the_region() -> SsaFunction<MockTarget> {
         handler_range: BlockRange::new(5, 6),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
     ssa
@@ -1660,6 +1698,7 @@ fn try_finally_writing_a_local() -> SsaFunction<MockTarget> {
         handler_range: BlockRange::new(2, 3),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
     ssa
@@ -1798,6 +1837,7 @@ fn nested_finallys_run_innermost_first() {
         handler_range: BlockRange::new(handler.0, handler.1),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     };
     ssa.set_exception_handlers(vec![
         finally_clause((1, 2), (2, 3)),
@@ -2118,7 +2158,7 @@ fn inlining_the_entry_trampoline_keeps_the_phi_operand_defined() {
         ],
         vec![SsaOp::Switch {
             value: merged,
-            targets: vec![9, 10, 6],
+            cases: SwitchCases::dense(vec![9, 10, 6]),
             default: 3,
         }],
         vec![SsaOp::Jump { target: 6 }],
@@ -2417,6 +2457,7 @@ fn the_block_a_handler_leaves_to_merges_the_handler_phi() {
         handler_range: BlockRange::new(1, 2),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 
@@ -2534,6 +2575,7 @@ fn a_loop_that_reenters_a_try_merges_the_variable_at_its_head() {
         handler_range: BlockRange::new(3, 4),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 

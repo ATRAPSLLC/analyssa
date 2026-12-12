@@ -9,7 +9,6 @@ use analyssa::{
     analysis::{
         AnalysisContext,
         budget::{Budget, WorkBudget},
-        evaluator::{EvaluatorConfig, SsaEvaluator},
     },
     events::NullListener,
     ir::{
@@ -354,120 +353,6 @@ fn a_value_crosses_a_call_into_the_next_block() {
     assert!(forwarded(Some(elsewhere)), "it writes another field");
     let writes = Effects::pure().with_access(CallLocation::Field(HELD), AccessMode::Write);
     assert!(!forwarded(Some(writes)), "it writes the field");
-}
-
-/// **The evaluator forgets what a call may write.** `HELD = 7; call; w =
-/// HELD`: tracking memory, it carried the 7 across every call, even one that
-/// may write anything.
-#[test]
-fn the_evaluator_forgets_what_a_call_may_write() {
-    // `None`: no call at all; `Some(None)`: a call nobody described.
-    let reloaded = |effects: Option<Option<Effects>>| {
-        let mut ssa = SsaFunction::new(0, 8);
-        let seven = var(&mut ssa, 0, 0, MockType::I32);
-        let reloaded = var(&mut ssa, 1, 3, MockType::I32);
-        let mut b0 = SsaBlock::new(0);
-        b0.add_instruction(instr(SsaOp::Const {
-            dest: seven,
-            value: ConstValue::I32(7),
-        }));
-        b0.add_instruction(instr(SsaOp::StoreStaticField {
-            access: AccessQualifiers::FLAT,
-            field: HELD,
-            value: seven,
-        }));
-        match effects {
-            Some(effects) => b0.add_instruction(call(Vec::new(), effects)),
-            None => b0.add_instruction(instr(SsaOp::Nop)),
-        }
-        b0.add_instruction(instr(SsaOp::LoadStaticField {
-            access: AccessQualifiers::FLAT,
-            dest: reloaded,
-            field: HELD,
-        }));
-        b0.add_instruction(instr(SsaOp::returns(Some(reloaded))));
-        ssa.add_block(b0);
-        ssa.recompute_uses();
-        let mut eval = SsaEvaluator::new(&ssa, MACHINE).with_config(EvaluatorConfig::with_memory());
-        eval.evaluate_block(0);
-        eval.get_concrete(reloaded).and_then(|value| value.as_i64())
-    };
-    assert_eq!(
-        reloaded(None),
-        Some(7),
-        "without a call the store reaches the load"
-    );
-    assert_eq!(
-        reloaded(Some(None)),
-        None,
-        "an undescribed call may write anything"
-    );
-    let writes = Effects::pure().with_access(CallLocation::Field(HELD), AccessMode::MayWrite);
-    assert_eq!(reloaded(Some(Some(writes))), None, "it may write the field");
-    let elsewhere = Effects::pure().with_access(CallLocation::Field(OTHER), AccessMode::Write);
-    assert_eq!(
-        reloaded(Some(Some(elsewhere))),
-        Some(7),
-        "it writes another field"
-    );
-}
-
-/// **A store forgets what it may overwrite.** `o1.f = 1; o2.f = 2; w = o1.f`:
-/// nothing says `o1` and `o2` are different objects, so the load no longer
-/// knows the 1 - the evaluator kept it, since a store replaced only its own
-/// cell. The control stores to a static field instead, which no instance
-/// field can be.
-#[test]
-fn an_evaluated_store_forgets_what_it_may_overwrite() {
-    let reloaded = |instance: bool| {
-        let mut ssa = SsaFunction::new(0, 8);
-        let first = var(&mut ssa, 0, 0, MockType::Ptr);
-        let second = var(&mut ssa, 1, 1, MockType::Ptr);
-        let one = var(&mut ssa, 2, 2, MockType::I32);
-        let two = var(&mut ssa, 3, 3, MockType::I32);
-        let reloaded = var(&mut ssa, 4, 6, MockType::I32);
-        let mut b0 = SsaBlock::new(0);
-        for (dest, value) in [(first, 0x1000), (second, 0x2000), (one, 1), (two, 2)] {
-            b0.add_instruction(instr(SsaOp::Const {
-                dest,
-                value: ConstValue::I32(value),
-            }));
-        }
-        b0.add_instruction(instr(SsaOp::StoreField {
-            access: AccessQualifiers::FLAT,
-            object: first,
-            field: HELD,
-            value: one,
-        }));
-        b0.add_instruction(instr(if instance {
-            SsaOp::StoreField {
-                access: AccessQualifiers::FLAT,
-                object: second,
-                field: HELD,
-                value: two,
-            }
-        } else {
-            SsaOp::StoreStaticField {
-                access: AccessQualifiers::FLAT,
-                field: HELD,
-                value: two,
-            }
-        }));
-        b0.add_instruction(instr(SsaOp::LoadField {
-            access: AccessQualifiers::FLAT,
-            dest: reloaded,
-            object: first,
-            field: HELD,
-        }));
-        b0.add_instruction(instr(SsaOp::returns(Some(reloaded))));
-        ssa.add_block(b0);
-        ssa.recompute_uses();
-        let mut eval = SsaEvaluator::new(&ssa, MACHINE).with_config(EvaluatorConfig::with_memory());
-        eval.evaluate_block(0);
-        eval.get_concrete(reloaded).and_then(|value| value.as_i64())
-    };
-    assert_eq!(reloaded(false), Some(1), "a static field cannot be o1.f");
-    assert_eq!(reloaded(true), None, "o2.f may be o1.f");
 }
 
 /// Capturing calls remain observable for all call forms even with no memory footprint.

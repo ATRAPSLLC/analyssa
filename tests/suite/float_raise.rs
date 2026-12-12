@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 use analyssa::{
     analysis::{
-        ConstEvaluator, SsaEvaluator, SsaVerifier, VerifyLevel,
+        ConcreteStepper, ConstEvaluator, SsaVerifier, VerifyLevel,
         consts::{Destination, OperandLayout},
         context::AnalysisContext,
         execution::{StaticExecution, Value},
@@ -250,7 +250,7 @@ fn float_raise_shared_consumers() {
             Some(Cv::U64(0)),
             "constant evaluator"
         );
-        let mut symbolic = SsaEvaluator::new(&ssa, MACHINE);
+        let mut symbolic = ConcreteStepper::new(&ssa, MACHINE);
         symbolic.evaluate_block(0);
         assert_eq!(
             symbolic.get_concrete(result),
@@ -542,7 +542,7 @@ fn float_raise_vector_shared_consumers() {
         ConstEvaluator::new(&ssa, MACHINE).evaluate_var(result),
         Some(Cv::U64(16))
     );
-    let mut symbolic = SsaEvaluator::new(&ssa, MACHINE);
+    let mut symbolic = ConcreteStepper::new(&ssa, MACHINE);
     symbolic.evaluate_block(0);
     assert_eq!(symbolic.get_concrete(result), Some(&Cv::U64(16)));
     let context = AnalysisContext::new(MACHINE);
@@ -751,7 +751,7 @@ fn float_raise_byte_status_shared_consumers() {
         ConstEvaluator::new(&ssa, MACHINE).evaluate_var(result),
         Some(Cv::U8(0))
     );
-    let mut symbolic = SsaEvaluator::new(&ssa, MACHINE);
+    let mut symbolic = ConcreteStepper::new(&ssa, MACHINE);
     symbolic.evaluate_block(0);
     assert_eq!(symbolic.get_concrete(result), Some(&Cv::U8(0)));
     let context = AnalysisContext::new(MACHINE);
@@ -990,7 +990,7 @@ fn float_raise_select_shared_consumers() {
                 ConstEvaluator::new(&ssa, MACHINE).evaluate_var(result),
                 Some(expected.clone())
             );
-            let mut symbolic = SsaEvaluator::new(&ssa, MACHINE);
+            let mut symbolic = ConcreteStepper::new(&ssa, MACHINE);
             symbolic.evaluate_block(0);
             assert_eq!(symbolic.get_concrete(result), Some(&expected));
             let context = AnalysisContext::new(MACHINE);

@@ -5,8 +5,9 @@
 //! computed; each kept case breaks one condition the merge rests on.
 
 use analyssa::{
-    analysis::{SsaEvaluator, SsaVerifier, VerifyLevel, context::AnalysisContext},
+    analysis::{ConcreteStepper, SsaVerifier, VerifyLevel, context::AnalysisContext},
     events::NullListener,
+    interrupt::{Interrupt, NeverInterrupted},
     ir::{
         CallData, Callee,
         block::SsaBlock,
@@ -19,7 +20,7 @@ use analyssa::{
     },
     passes::ArmMergingPass,
     scheduling::{FunctionPass, PassEnv},
-    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType},
+    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType, TripsAt},
 };
 
 /// Declares a variable defined at `(block, instr)`.
@@ -199,7 +200,7 @@ fn arms(second: Second) -> (SsaFunction<MockTarget>, [SsaVarId; 4]) {
 /// What `ssa` returns for `values` of its inputs: the value the `return` of
 /// the block it ends in reads.
 fn returns(ssa: &SsaFunction<MockTarget>, inputs: [SsaVarId; 4], values: [i32; 4]) -> Option<i64> {
-    let mut eval = SsaEvaluator::new(ssa, MACHINE);
+    let mut eval = ConcreteStepper::new(ssa, MACHINE);
     for (input, value) in inputs.into_iter().zip(values) {
         eval.set_concrete(input, ConstValue::I32(value));
     }
@@ -281,6 +282,30 @@ fn arms_that_compute_the_same_thing_are_one() {
         assert_eq!(before, after, "{second:?}");
         assert!(before.iter().all(Option::is_some), "{second:?}");
     }
+}
+
+/// **A stopped merge merges nothing**: arms that compute the same thing stay
+/// apart where the interrupt has tripped, which ends the search before it
+/// reads the function, and are one run to the end.
+#[test]
+fn a_stopped_merge_merges_nothing() {
+    let (mut ssa, _) = arms(Second::Alike);
+    let before = format!("{ssa:?}");
+    let run = |ssa: &mut SsaFunction<MockTarget>, interrupt: &dyn Interrupt| {
+        ArmMergingPass.run(
+            ssa,
+            &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE))
+                .with_interrupt(interrupt),
+        )
+    };
+    let stopped = run(&mut ssa, &TripsAt::new(1));
+    assert!(matches!(stopped, Ok(false)), "{stopped:?}");
+    assert_eq!(format!("{ssa:?}"), before, "the function is as it was");
+    let ran = run(&mut ssa, &NeverInterrupted);
+    assert!(
+        matches!(ran, Ok(true)),
+        "run to the end, the arms are one: {ran:?}"
+    );
 }
 
 /// **Arms that differ in one operation, one operand, their test or what the
@@ -386,4 +411,87 @@ fn the_kept_arm_takes_in_where_the_merged_arm_came_from() {
     assert_eq!(twins(0x10), [0x20], "{ssa}");
     assert_eq!(twins(0x14), [0x24], "{ssa}");
     assert!(twins(0x30).is_empty(), "{ssa}");
+}
+
+/// Regression for S4: two arms ending in negated `BranchCmp` over floating-point
+/// operands (`x < y ? B3 : B4` vs `x >= y ? B4 : B3`) do NOT leave alike when
+/// either operand is NaN, so `ArmMergingPass` must leave them separate.
+#[test]
+fn floating_negated_branch_cmp_arms_stay_apart() {
+    let mut ssa = SsaFunction::<MockTarget>::new(3, 0);
+    let cond = ssa.create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::Bool,
+    );
+    let x = ssa.create_variable(
+        VariableOrigin::Argument(1),
+        0,
+        DefSite::entry(),
+        MockType::F64,
+    );
+    let y = ssa.create_variable(
+        VariableOrigin::Argument(2),
+        0,
+        DefSite::entry(),
+        MockType::F64,
+    );
+
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+        condition: cond,
+        true_target: 1,
+        false_target: 2,
+    }));
+    ssa.add_block(b0);
+
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(SsaInstruction::synthetic(SsaOp::BranchCmp {
+        left: x,
+        right: y,
+        cmp: CmpKind::Lt,
+        unsigned: false,
+        true_target: 3,
+        false_target: 4,
+    }));
+    ssa.add_block(b1);
+
+    let mut b2 = SsaBlock::new(2);
+    b2.add_instruction(SsaInstruction::synthetic(SsaOp::BranchCmp {
+        left: x,
+        right: y,
+        cmp: CmpKind::Ge,
+        unsigned: false,
+        true_target: 4,
+        false_target: 3,
+    }));
+    ssa.add_block(b2);
+
+    for (idx, val) in [(3usize, 1i32), (4, 2)] {
+        let mut b = SsaBlock::new(idx);
+        let r = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(idx, 0),
+            MockType::I32,
+        );
+        b.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: r,
+            value: ConstValue::I32(val),
+        }));
+        b.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(r))));
+        ssa.add_block(b);
+    }
+    ssa.recompute_uses();
+
+    let changed = ArmMergingPass.run(
+        &mut ssa,
+        &PassEnv::new(&0, &NullListener, AnalysisContext::new(MACHINE)),
+    );
+    assert_eq!(
+        changed,
+        Ok(false),
+        "negated float BranchCmp arms disagree on NaN and must not merge"
+    );
 }

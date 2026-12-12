@@ -5,7 +5,7 @@
 
 use analyssa::{
     ir::{
-        CallData, Callee,
+        CallData, Callee, SwitchCases,
         block::SsaBlock,
         function::SsaFunction,
         instruction::SsaInstruction,
@@ -154,7 +154,7 @@ fn counted_switch_loop() -> SsaFunction<MockTarget> {
     f.phi_into(1, i, &[(zero, 0), (j, 1)]);
     f.op(SsaOp::Switch {
         value: i,
-        targets: vec![1; 5],
+        cases: SwitchCases::dense(vec![1; 5]),
         default: 2,
     });
     f.block();

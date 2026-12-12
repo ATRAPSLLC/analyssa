@@ -6,7 +6,8 @@ use analyssa::{
         VerifyLevel,
         context::AnalysisContext,
         execution::{
-            CallModel, Completion, ExecutionHost, MemoryRefusal, ModelCall, StaticExecution, Value,
+            CallModel, CallResolver, CodeRelifter, Completion, MemoryRefusal, ModelCall,
+            ProcessEnvironment, StaticExecution, Value,
         },
     },
     ir::{
@@ -38,11 +39,15 @@ impl CallModel<MockTarget> for Returns {
 /// Models method 2 by [`Returns`].
 struct Modelled;
 
-impl ExecutionHost<MockTarget> for Modelled {
+impl CallResolver<MockTarget> for Modelled {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 2).then_some(&Returns as &dyn CallModel<MockTarget>)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Modelled {}
+
+impl CodeRelifter<MockTarget> for Modelled {}
 
 /// A root calling method 2, whose outputs name [`CELL`] at `index`, and
 /// returning the call's result.
@@ -55,6 +60,7 @@ fn keyed_call(index: u32) -> Result<Function> {
         block.emit_def(SsaDefSpec::tmp(MockType::I64), |dest| SsaOp::CallClobber {
             outputs: vec![dest],
             machine: Some(vec![CallOutput { key: CELL, index }].into_boxed_slice()),
+            callee_defined: false,
         })?;
         block.ret(Some(result))
     })?;
@@ -94,7 +100,9 @@ fn an_output_index_outside_the_fresh_definition_list_refuses_the_trial() -> Resu
 /// A host attesting what a root is entered with.
 struct Entered(Vec<(SsaVarId, Value<MockTarget>)>);
 
-impl ExecutionHost<MockTarget> for Entered {
+impl CallResolver<MockTarget> for Entered {}
+
+impl ProcessEnvironment<MockTarget> for Entered {
     fn root_entry_values(
         &self,
         _: &SsaFunction<MockTarget>,
@@ -103,6 +111,8 @@ impl ExecutionHost<MockTarget> for Entered {
         self.0.clone()
     }
 }
+
+impl CodeRelifter<MockTarget> for Entered {}
 
 /// A root returning its entry value, and the definition inside it.
 fn entered_root() -> Result<(Function, SsaVarId, SsaVarId)> {

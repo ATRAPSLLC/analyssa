@@ -6,14 +6,18 @@ use analyssa::{
         Machine, SsaVerifier, VerifyLevel,
         context::AnalysisContext,
         execution::{StaticExecution, Value},
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         ConstValue, SsaOp,
         exception::HandlerKind,
         function::{SsaDefSpec, SsaFunctionBuilder},
     },
-    target::{BooleanStorage, Endianness, TypeLayout},
+    target::{
+        BooleanStorage, Endianness, TargetManaged, TargetSymbols, TargetTypes, TargetVectors,
+        TypeLayout,
+    },
+    testing::BytesImage,
 };
 
 /// A logical type whose memory representation is independently attested.
@@ -32,83 +36,99 @@ enum MemoryType {
 }
 
 /// A writable image whose bytes are established only by the executed stores.
-struct BlockFillImage;
-
-impl ImageData for BlockFillImage {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (0x1000..0x1100).contains(&address).then_some(ImageRegion {
-            start: 0x1000,
-            end: 0x1100,
-            mutability: Mutability::Writable,
-        })
-    }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
+fn block_fill_image() -> BytesImage {
+    BytesImage::new()
+        .with_unread_span(0x1000, 0x100, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 /// A flat host with Boolean storage declarations from zero through sixteen bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct StorageTarget;
 
-impl Target for StorageTarget {
+impl TargetTypes for StorageTarget {
     type TypeRef = ();
-    type MethodRef = ();
-    type FieldRef = ();
-    type SigRef = ();
-    type SymbolRef = ();
-    type ExceptionKind = ();
-    type Type = MemoryType;
-    type OriginalInstruction = ();
-    type LocalSignature = ();
-    type VariableFacts = ();
-    type InstructionFacts = ();
-    type FunctionFacts = ();
-    type Capability = ();
 
+    type MethodRef = ();
+
+    type FieldRef = ();
+
+    type SigRef = ();
+
+    type SymbolRef = ();
+
+    type ExceptionKind = ();
+
+    type Type = MemoryType;
+
+    type OriginalInstruction = ();
+
+    type LocalSignature = ();
+
+    type VariableFacts = ();
+
+    type InstructionFacts = ();
+
+    type FunctionFacts = ();
+
+    type Capability = ();
+}
+
+impl TargetVectors for StorageTarget {}
+
+impl TargetManaged for StorageTarget {}
+
+impl TargetSymbols for StorageTarget {}
+
+impl Target for StorageTarget {
     fn ptr_bytes(&self) -> u32 {
         8
     }
+
     fn synthetic_instruction() {}
+
     fn unknown_type() -> MemoryType {
         MemoryType::Unknown
     }
+
     fn is_boolean(ty: &MemoryType) -> bool {
         matches!(ty, MemoryType::Boolean(_))
     }
+
     fn boolean_storage(ty: &MemoryType) -> Option<BooleanStorage> {
         match ty {
             MemoryType::Boolean(width) => BooleanStorage::new(*width),
             _ => None,
         }
     }
+
     fn is_integer(ty: &MemoryType) -> bool {
         matches!(
             ty,
             MemoryType::Boolean(_) | MemoryType::SignedBit | MemoryType::Byte
         )
     }
+
     fn is_floating(_: &MemoryType) -> bool {
         false
     }
+
     fn is_signed(ty: &MemoryType) -> bool {
         matches!(ty, MemoryType::SignedBit)
     }
+
     fn is_pointer(ty: &MemoryType) -> bool {
         matches!(ty, MemoryType::Pointer(_))
     }
+
     fn is_reference(_: &MemoryType) -> bool {
         false
     }
+
     fn is_unknown(ty: &MemoryType) -> bool {
         matches!(ty, MemoryType::Unknown)
     }
+
     fn bit_width(ty: &MemoryType) -> Option<u32> {
         match ty {
             MemoryType::Boolean(_) | MemoryType::SignedBit => Some(1),
@@ -117,17 +137,25 @@ impl Target for StorageTarget {
             MemoryType::Unknown => None,
         }
     }
+
     fn type_layout(ty: &MemoryType, ptr_size: PointerSize) -> Option<TypeLayout> {
         Some(TypeLayout::of::<Self>(ty, ptr_size))
     }
+
     fn instruction_mnemonic(_: &()) -> &'static str {
         "test"
     }
+
     fn instruction_rva(_: &()) -> u64 {
         0
     }
+
     fn handler_kind(_: &()) -> HandlerKind {
         HandlerKind::Catch
+    }
+
+    fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+        false
     }
 }
 
@@ -634,7 +662,7 @@ fn boolean_block_fill_zero_length_preserves_memory_for_opaque_inputs() {
                 ssa.iter_instructions()
                     .any(|(_, _, instruction)| matches!(instruction.op(), SsaOp::InitBlk { .. }))
             );
-            let image = BlockFillImage;
+            let image = block_fill_image();
             let context = AnalysisContext::new(Machine::new(
                 PointerSize::Bit64,
                 Some(Endianness::Little),

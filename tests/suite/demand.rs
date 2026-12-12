@@ -22,7 +22,7 @@ use analyssa::{
         ops::{AccessQualifiers, AtomicAccessWidth, AtomicOrdering, CallData, CallInputKey},
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{MACHINE, MOCK_CALL_STACK_INPUT, MockTarget, MockType},
 };
 
 /// Creates an ordinary scalar definition.
@@ -294,6 +294,43 @@ fn demand_keeps_call_contract_assumptions() {
             .count()
     };
     assert_eq!(contracts, 1);
+}
+
+/// **A call's result depends on what it is handed, not on the stack position
+/// it is made at.** A call bound by its arguments is handed `key` and, as an
+/// implicit input, `hidden`; the stack position it is made at
+/// ([`Target::call_stack_input`]) is where its callee's stack begins, which
+/// the result does not depend on.
+///
+/// [`Target::call_stack_input`]: analyssa::target::Target::call_stack_input
+#[test]
+fn demand_reads_no_stack_position_of_a_call() {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(3, 0);
+    let key = parameter(&mut builder, 0, MockType::I32);
+    let hidden = parameter(&mut builder, 1, MockType::I32);
+    let position = parameter(&mut builder, 2, MockType::Ptr);
+    let result = builder
+        .in_block(0, |block| {
+            let result = block.emit_def(tmp(), |dest| {
+                CallData::new(Some(dest), Callee::Direct(7), vec![key])
+                    .with_implicit_input(CallInputKey::new(17), hidden)
+                    .with_implicit_input(MOCK_CALL_STACK_INPUT, position)
+                    .into()
+            })?;
+            block.ret(Some(result))?;
+            Ok(result)
+        })
+        .expect("the test fixture holds");
+    let ssa = finish(builder);
+    let context = AnalysisContext::new(MACHINE);
+    let mut analysis = Dependencies::analyze(&ssa, &context, &Arguments);
+    let required = inputs(&mut analysis, result, DependencyRole::Value);
+    assert!(required.contains(&(key, DependencyRole::Value)));
+    assert!(required.contains(&(hidden, DependencyRole::Value)));
+    assert!(
+        !required.contains(&(position, DependencyRole::Value)),
+        "{required:?}"
+    );
 }
 
 /// Invalid positions and unknown canonical cells refuse a dependency signature.
@@ -781,9 +818,11 @@ fn demand_retains_host_content_contracts_and_hidden_call_inputs() {
     );
 }
 
-/// A protected store cannot establish contents at exceptional entry.
+/// A protected store may or may not have run at exceptional entry: what a
+/// handler loads is the stored value or the contents before the store, chosen
+/// by where the throw happened, so it depends on both and on that point.
 #[test]
-fn demand_keeps_exception_contents_instead_of_a_preempted_store() {
+fn demand_keeps_exception_contents_beside_a_preempted_store() {
     let mut builder = SsaFunctionBuilder::<MockTarget>::new(2, 0);
     let pointer = parameter(&mut builder, 0, MockType::Ptr);
     let key = parameter(&mut builder, 1, MockType::I32);
@@ -813,12 +852,16 @@ fn demand_keeps_exception_contents_instead_of_a_preempted_store() {
         handler_range: BlockRange::new(1, 2),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     let context = AnalysisContext::new(MACHINE);
     let mut analysis = Dependencies::analyze(&ssa, &context, &());
     assert_eq!(
         inputs(&mut analysis, loaded, DependencyRole::Value),
-        vec![(pointer, DependencyRole::Address)]
+        vec![
+            (key, DependencyRole::Value),
+            (pointer, DependencyRole::Address)
+        ]
     );
     let (origins, exceptions) = {
         let signature = analysis
@@ -835,7 +878,18 @@ fn demand_keeps_exception_contents_instead_of_a_preempted_store() {
         }
         (origins, exceptions)
     };
-    assert_eq!(origins, vec![MemoryOrigin::Exception { block: 1 }]);
+    assert_eq!(
+        origins,
+        vec![
+            MemoryOrigin::Exception { block: 1 },
+            MemoryOrigin::Entry,
+            MemoryOrigin::Write {
+                block: 0,
+                instruction: 0
+            },
+        ],
+        "the merge the throw enters, the contents before the store, the store"
+    );
     assert_eq!(exceptions, vec![1]);
 }
 
@@ -883,6 +937,7 @@ fn demand_keeps_exceptional_scalar_reach_without_tainting_a_rejoined_value() {
             handler_range: BlockRange::new(1, if inside_handler { 3 } else { 2 }),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         let context = AnalysisContext::new(MACHINE);
         assert!(BindingTimes::analyze(&ssa, &context, &()).is_static(observed));
