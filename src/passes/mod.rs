@@ -61,8 +61,10 @@
 //! | [`ReassociationPass`] | 1 | [`reassociate`] | InstructionsOnly |
 //! | [`StrengthReductionPass`] | 1 | [`strength`] | InstructionsOnly |
 //! | [`SwitchBoundsPass`] | 0 | [`switchbounds`] | CfgModifying |
+//! | [`UnflatteningPass`] | 0 | [`unflattening`] | CfgModifying |
 //! | [`UnreadPassthroughPass`] | 1 | [`passthrough`] | InstructionsOnly |
 //! | [`ValueRangePropagationPass`] | 1 | [`ranges`] | CfgModifying |
+//! | [`VolatileRegionsPass`] | host | [`volatility`] | InstructionsOnly |
 //!
 //! [`FunctionPass`]: crate::scheduling::FunctionPass
 //! [`ModulePass`]: crate::scheduling::ModulePass
@@ -80,7 +82,7 @@ pub mod deadcode;
 mod declines;
 pub mod demand;
 pub mod equalities;
-mod guarded;
+pub mod flags;
 pub mod gvn;
 pub mod idle;
 pub mod licm;
@@ -89,6 +91,7 @@ pub mod memory;
 pub mod moot;
 pub mod passthrough;
 pub mod predicates;
+mod promotion;
 pub mod ranges;
 pub mod reassociate;
 pub mod rebase;
@@ -98,8 +101,10 @@ pub mod residual;
 pub mod strength;
 pub mod switchbounds;
 pub mod threading;
+pub mod unflattening;
 pub mod unthread;
 pub mod utils;
+pub mod volatility;
 
 pub use algebraic::AlgebraicSimplificationPass;
 pub use arms::ArmMergingPass;
@@ -125,4 +130,8 @@ pub use rejoin::LoopRejoiningPass;
 pub use strength::StrengthReductionPass;
 pub use switchbounds::SwitchBoundsPass;
 pub use threading::JumpThreadingPass;
+pub use unflattening::{
+    CffDetector, DetectionWeights, Dispatcher, UnflattenConfig, UnflatteningPass,
+};
 pub use unthread::DuplicateMergingPass;
+pub use volatility::{VolatileRegions, VolatileRegionsPass};

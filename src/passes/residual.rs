@@ -30,15 +30,14 @@ use crate::{
     analysis::{
         budget::{Budget, Exhaustion, WorkBudget},
         cfg::SsaCfg,
+        exceptions::EhDominance,
         execution::{Address, LoopEffect, ReadFootprint, ReplacementProof, Root, StaticFacts},
         image::ImageRead,
         loopanalyzer::LoopAnalyzer,
         loops::{LoopForest, LoopInfo},
     },
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominators},
-    },
+    facts::Substitution,
+    graph::{NodeId, algorithms::DominatorTree},
     ir::{
         function::{SsaEditOptions, SsaEditor, SsaFunction},
         instruction::{InstrId, SsaInstruction},
@@ -241,6 +240,24 @@ impl ResidualControl<'_> {
     }
 }
 
+/// One constant-use propagation planned against the unmodified source body.
+///
+/// Leaves the defining instruction (or phi) intact to preserve side effects and
+/// inserts a synthetic `Const` immediately after it, forwarding dominated uses
+/// of `old` to the fresh constant inside the same atomic edit transaction.
+struct UsePropagation<T: Target> {
+    /// Original SSA variable proved constant on every execution.
+    old: SsaVarId,
+    /// Constant value proved for `old`.
+    constant: ConstValue<T>,
+    /// Block containing the definition (used directly when `after_instr` is `None`).
+    block: usize,
+    /// Defining instruction identity, or `None` for a phi definition.
+    after_instr: Option<InstrId>,
+    /// Result type for the synthesized constant variable.
+    var_type: T::Type,
+}
+
 /// Produces a bounded residual body without modifying its input or execution facts.
 ///
 /// Plans against the original namespace, checks complete peak representation
@@ -257,6 +274,38 @@ pub fn rewrite_static_facts<T: Target>(
     facts: &StaticFacts<T>,
     budget: &WorkBudget,
     cancelled: &dyn Fn() -> bool,
+) -> Result<ResidualRewrite<T>> {
+    rewrite_static_facts_inner(ssa, facts, budget, cancelled, false)
+}
+
+/// Produces a bounded residual body like [`rewrite_static_facts`], additionally
+/// propagating proved constants from effectful definitions and phi nodes to
+/// their dominated uses inside the same atomic SSA transaction.
+///
+/// Planning all folds, devirtualized calls, loop residuals, and use
+/// propagations against the same unmodified snapshot avoids stale variable ids
+/// after compaction and verifies the complete edit once.
+///
+/// # Errors
+///
+/// Returns an error if the admitted edit or full SSA verification fails.
+pub fn rewrite_static_facts_propagating<T: Target>(
+    ssa: &SsaFunction<T>,
+    facts: &StaticFacts<T>,
+    budget: &WorkBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ResidualRewrite<T>> {
+    rewrite_static_facts_inner(ssa, facts, budget, cancelled, true)
+}
+
+/// Shared implementation for [`rewrite_static_facts`] and
+/// [`rewrite_static_facts_propagating`].
+fn rewrite_static_facts_inner<T: Target>(
+    ssa: &SsaFunction<T>,
+    facts: &StaticFacts<T>,
+    budget: &WorkBudget,
+    cancelled: &dyn Fn() -> bool,
+    propagate_uses: bool,
 ) -> Result<ResidualRewrite<T>> {
     let control = ResidualControl {
         cancelled,
@@ -281,25 +330,43 @@ pub fn rewrite_static_facts<T: Target>(
     if !control.active() {
         return Ok(ResidualRewrite::Refused(ResidualRefusal::Cancelled));
     }
+    let mut folds = planner.constants(&loops.covered);
+    let folded_sites: BTreeSet<(usize, usize)> = folds
+        .iter()
+        .map(|fold| (fold.block, fold.instruction))
+        .collect();
+    let folded_vars: BTreeSet<SsaVarId> = folds
+        .iter()
+        .flat_map(|fold| {
+            fold.op
+                .defs()
+                .chain(fold.others.iter().flat_map(SsaOp::defs))
+        })
+        .collect();
+    folds.extend(planner.calls(&loops.covered, &folded_sites));
+    let use_props = if propagate_uses {
+        planner.use_propagations(&loops.covered, &folded_vars)
+    } else {
+        Vec::new()
+    };
+    if !control.active() {
+        return Ok(ResidualRewrite::Refused(ResidualRefusal::Cancelled));
+    }
     match planner
-        .peak(initial, &loops.plans)
+        .peak(initial, &loops.plans, use_props.len())
         .and_then(|size| size.check(budget))
     {
         Ok(()) => {}
         Err(reason) => return Ok(ResidualRewrite::Refused(reason)),
     }
-    let mut folds = planner.constants(&loops.covered);
-    folds.extend(planner.calls(&loops.covered));
-    if !control.active() {
-        return Ok(ResidualRewrite::Refused(ResidualRefusal::Cancelled));
-    }
-    if folds.is_empty() && loops.plans.is_empty() {
+    if folds.is_empty() && loops.plans.is_empty() && use_props.is_empty() {
         return Ok(ResidualRewrite::Unchanged);
     }
     let mut function = ssa.clone();
     let edited = commit_static_facts(
         &mut function,
         folds,
+        use_props,
         loops.plans,
         loops.reads,
         Some(&control),
@@ -349,7 +416,8 @@ pub fn apply_static_facts<T: Target>(
     };
     let loops = planner.loops();
     let folds = planner.constants(&loops.covered);
-    commit_static_facts(ssa, folds, loops.plans, loops.reads, None).map(|(count, _)| count)
+    commit_static_facts(ssa, folds, Vec::new(), loops.plans, loops.reads, None)
+        .map(|(count, _)| count)
 }
 
 /// Replaces every value `facts` proves constant by that constant, where the
@@ -381,7 +449,125 @@ pub fn fold_constants<T: Target>(
         control: None,
     };
     let folds = planner.constants(&BTreeSet::new());
-    commit_static_facts(ssa, folds, Vec::new(), Vec::new(), None).map(|(count, _)| count)
+    commit_static_facts(ssa, folds, Vec::new(), Vec::new(), Vec::new(), None)
+        .map(|(count, _)| count)
+}
+
+/// Replaces dominated uses of every value `facts` proves constant without
+/// deleting or modifying any defining instruction, preserving all call and
+/// memory side effects.
+///
+/// Unlike [`fold_constants`], which rewrites pure/read definitions in place,
+/// this helper keeps effectful definitions (such as user or runtime calls that
+/// may write `@error` or globals) intact and inserts a synthetic `Const`
+/// immediately after the definition so downstream instructions see the proved
+/// constant directly.
+///
+/// # Errors
+///
+/// Returns an error if the verified SSA edit fails; the function is restored
+/// on failure.
+pub fn propagate_constant_uses<T: Target>(
+    ssa: &mut SsaFunction<T>,
+    facts: &StaticFacts<T>,
+) -> Result<usize> {
+    if !facts.is_root_entry() || !facts.is_complete() {
+        return Ok(0);
+    }
+    struct PlannedUseProp<T: Target> {
+        old: SsaVarId,
+        constant: ConstValue<T>,
+        block: usize,
+        after_instr: Option<InstrId>,
+        var_type: T::Type,
+    }
+    let mut plans = Vec::new();
+    for (value, constant) in facts.constants() {
+        if ssa.find_var_user_blocks(value, None).is_empty() {
+            continue;
+        }
+        let Some(variable) = ssa.variable(value) else {
+            continue;
+        };
+        let var_type = {
+            let ty = variable.var_type();
+            if !T::is_unknown(ty) {
+                ty.clone()
+            } else {
+                T::result_type_for_const(constant).unwrap_or_else(T::unknown_type)
+            }
+        };
+        if let Some(def) = ssa.recorded_definition(value) {
+            if matches!(def.op(), SsaOp::Const { .. }) || def.op().is_terminator() {
+                continue;
+            }
+            let Some(instr_id) = def.instruction().id() else {
+                continue;
+            };
+            plans.push(PlannedUseProp {
+                old: value,
+                constant: constant.clone(),
+                block: def.block_index(),
+                after_instr: Some(instr_id),
+                var_type,
+            });
+        } else {
+            let def_site = variable.def_site();
+            if def_site.is_phi() {
+                plans.push(PlannedUseProp {
+                    old: value,
+                    constant: constant.clone(),
+                    block: def_site.block(),
+                    after_instr: None,
+                    var_type,
+                });
+            }
+        }
+    }
+    if plans.is_empty() {
+        return Ok(0);
+    }
+    let mut replaced_count = 0usize;
+    ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+        let dominance = (editor.function().block_count() > 0)
+            .then(|| EhDominance::of(&SsaCfg::from_ssa(editor.function())));
+        for plan in plans {
+            let (block, insert_at) = match plan.after_instr {
+                Some(id) => {
+                    let Some((blk, at)) = editor.function().locate_instruction(id) else {
+                        continue;
+                    };
+                    (blk, at.saturating_add(1))
+                }
+                None => (plan.block, 0),
+            };
+            let fresh = editor.create_fresh_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::entry(),
+                plan.var_type,
+            );
+            editor.insert_instruction(
+                block,
+                insert_at,
+                SsaInstruction::synthetic(SsaOp::Const {
+                    dest: fresh,
+                    value: plan.constant,
+                }),
+            )?;
+            let result = editor.replace_uses_checked_with(
+                plan.old,
+                fresh,
+                dominance.as_ref(),
+                Substitution::Host,
+            );
+            if result.took() {
+                replaced_count = replaced_count.saturating_add(1);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(replaced_count)
 }
 
 /// How a decoded loop's writes and live-outs are stated once the loop is
@@ -477,7 +663,8 @@ pub fn residualize_loops<T: Target>(
         control: None,
     };
     let plans = planner.loops();
-    commit_static_facts(ssa, Vec::new(), plans.plans, plans.reads, None).map(|(count, _)| count)
+    commit_static_facts(ssa, Vec::new(), Vec::new(), plans.plans, plans.reads, None)
+        .map(|(count, _)| count)
 }
 
 /// The planning of one rewrite: the function planned on, what its execution
@@ -503,7 +690,16 @@ impl<'f, T: Target> Planner<'_, 'f, T> {
         &self,
         mut size: ResidualSize,
         plans: &[LoopResidual<'_, T>],
+        use_propagations: usize,
     ) -> result::Result<ResidualSize, ResidualRefusal> {
+        size.operations = size
+            .operations
+            .checked_add(use_propagations)
+            .ok_or(ResidualRefusal::SizeOverflow)?;
+        size.variables = size
+            .variables
+            .checked_add(use_propagations)
+            .ok_or(ResidualRefusal::SizeOverflow)?;
         for plan in plans {
             if self.cancelled() {
                 return Err(ResidualRefusal::Cancelled);
@@ -609,8 +805,8 @@ impl<'f, T: Target> Planner<'_, 'f, T> {
                         .is_none_or(|ordering| proven && ordering == AtomicOrdering::Relaxed)
                     && !matches!(op, SsaOp::Const { .. })
                     && match effects.kind {
-                        SsaEffectKind::Pure | SsaEffectKind::Read => true,
-                        SsaEffectKind::Atomic => proven,
+                        SsaEffectKind::Pure => true,
+                        SsaEffectKind::Read => !effects.is_atomic() || proven,
                         _ => false,
                     }
                     && !effects.volatile;
@@ -681,7 +877,11 @@ impl<'f, T: Target> Planner<'_, 'f, T> {
     ///
     /// A complete root-entry trial visited every path that reaches the call; a
     /// visit that resolved elsewhere, or to nothing, leaves the call as it is.
-    fn calls(&self, covered: &BTreeSet<usize>) -> Vec<Replacement<T>> {
+    fn calls(
+        &self,
+        covered: &BTreeSet<usize>,
+        folded_sites: &BTreeSet<(usize, usize)>,
+    ) -> Vec<Replacement<T>> {
         let targets = self.facts.call_targets();
         let mut plans = Vec::new();
         for (block_index, block) in self.ssa.blocks().iter().enumerate() {
@@ -691,6 +891,9 @@ impl<'f, T: Target> Planner<'_, 'f, T> {
             for (index, instruction) in block.instructions().iter().enumerate() {
                 if self.cancelled() {
                     return Vec::new();
+                }
+                if folded_sites.contains(&(block_index, index)) {
+                    continue;
                 }
                 let op = instruction.op();
                 let Some(method) = targets.unique(0, block_index, index) else {
@@ -721,6 +924,68 @@ impl<'f, T: Target> Planner<'_, 'f, T> {
         plans
     }
 
+    /// Plans constant-use propagations for proved constants not already folded
+    /// in place and not inside replaced loop bodies.
+    fn use_propagations(
+        &self,
+        covered: &BTreeSet<usize>,
+        folded_vars: &BTreeSet<SsaVarId>,
+    ) -> Vec<UsePropagation<T>> {
+        let mut plans = Vec::new();
+        for (value, constant) in self.facts.constants() {
+            if self.cancelled() {
+                return Vec::new();
+            }
+            if folded_vars.contains(&value) {
+                continue;
+            }
+            if self.ssa.find_var_user_blocks(value, None).is_empty() {
+                continue;
+            }
+            let Some(variable) = self.ssa.variable(value) else {
+                continue;
+            };
+            let var_type = {
+                let ty = variable.var_type();
+                if !T::is_unknown(ty) {
+                    ty.clone()
+                } else {
+                    T::result_type_for_const(constant).unwrap_or_else(T::unknown_type)
+                }
+            };
+            if let Some(def) = self.ssa.recorded_definition(value) {
+                if covered.contains(&def.block_index())
+                    || matches!(def.op(), SsaOp::Const { .. })
+                    || def.op().is_terminator()
+                {
+                    continue;
+                }
+                let Some(instr_id) = def.instruction().id() else {
+                    continue;
+                };
+                plans.push(UsePropagation {
+                    old: value,
+                    constant: constant.clone(),
+                    block: def.block_index(),
+                    after_instr: Some(instr_id),
+                    var_type,
+                });
+            } else {
+                let def_site = variable.def_site();
+                if def_site.is_phi() && !covered.contains(&def_site.block()) {
+                    plans.push(UsePropagation {
+                        old: value,
+                        constant: constant.clone(),
+                        block: def_site.block(),
+                        after_instr: None,
+                        var_type,
+                    });
+                }
+            }
+        }
+        plans
+    }
+
     /// Plans all supported loops before any repair can renumber the source values.
     fn loops(&self) -> LoopResiduals<'f, T> {
         if self.cancelled() {
@@ -735,7 +1000,7 @@ impl<'f, T: Target> Planner<'_, 'f, T> {
         if self.cancelled() {
             return LoopResiduals::default();
         }
-        let dominators = compute_dominators(&cfg, NodeId::new(0));
+        let dominators = cfg.dominators();
         let mut residuals: Vec<LoopResidual<'f, T>> = headers
             .into_iter()
             .filter_map(|header| self.one_loop(&cfg, &dominators, &forest, header))
@@ -1031,11 +1296,15 @@ impl<T: Target> Default for LoopResiduals<'_, T> {
 fn commit_static_facts<'a, T: Target>(
     ssa: &mut SsaFunction<T>,
     folds: Vec<Replacement<T>>,
+    use_propagations: Vec<UsePropagation<T>>,
     residuals: Vec<LoopResidual<'a, T>>,
     mut reads: Vec<ImageRead<T>>,
     control: Option<&ResidualControl<'_>>,
 ) -> Result<(usize, Vec<ResidualRun>)> {
-    let count = folds.len().saturating_add(residuals.len());
+    let count = folds
+        .len()
+        .saturating_add(residuals.len())
+        .saturating_add(use_propagations.len());
     if count == 0 {
         return Ok((0, Vec::new()));
     }
@@ -1088,6 +1357,49 @@ fn commit_static_facts<'a, T: Target>(
                     at.saturating_add(1).saturating_add(offset),
                     SsaInstruction::new(original.clone(), op),
                 )?;
+            }
+        }
+        if !use_propagations.is_empty() {
+            let dominance = (editor.function().block_count() > 0)
+                .then(|| EhDominance::of(&SsaCfg::from_ssa(editor.function())));
+            for plan in use_propagations {
+                if let Some(control) = control {
+                    control.check_edit()?;
+                }
+                let (block, insert_at) = match plan.after_instr {
+                    Some(id) => {
+                        let Some((blk, at)) = editor.function().locate_instruction(id) else {
+                            continue;
+                        };
+                        (blk, at.saturating_add(1))
+                    }
+                    None => {
+                        if editor.function().block(plan.block).is_none() {
+                            continue;
+                        }
+                        (plan.block, 0)
+                    }
+                };
+                let fresh = editor.create_fresh_variable(
+                    VariableOrigin::Phi,
+                    0,
+                    DefSite::entry(),
+                    plan.var_type,
+                );
+                editor.insert_instruction(
+                    block,
+                    insert_at,
+                    SsaInstruction::synthetic(SsaOp::Const {
+                        dest: fresh,
+                        value: plan.constant,
+                    }),
+                )?;
+                let _ = editor.replace_uses_checked_with(
+                    plan.old,
+                    fresh,
+                    dominance.as_ref(),
+                    Substitution::Host,
+                );
             }
         }
         if let Some(control) = control {
@@ -1412,6 +1724,7 @@ fn const_var<T: Target>(
 #[cfg(test)]
 mod tests {
     use std::{
+        borrow::Cow,
         collections::VecDeque,
         num::{NonZeroU8, NonZeroU16},
         ops::Range,
@@ -1424,8 +1737,8 @@ mod tests {
             Machine, SsaVerifier, VerifyLevel,
             context::AnalysisContext,
             execution::{
-                CallModel, ExecutionHost, FindingKind, LibraryModel, RealignedExtent,
-                StaticExecution, StringUnit,
+                CallModel, CallResolver, CodeRelifter, ExecutionHost, FindingKind, LibraryModel,
+                ProcessEnvironment, RealignedExtent, StaticExecution, StringUnit,
             },
             image::{ImageData, ImageRead, ImageRegion, Mutability},
         },
@@ -1439,14 +1752,18 @@ mod tests {
             variable::VariableRole,
         },
         pointer::PointerSize,
-        target::{Endianness, TypeLayout},
-        testing::{FactfulTarget, MACHINE, MockSummary, MockTarget, MockType},
+        target::{
+            Endianness, TargetManaged, TargetSymbols, TargetTypes, TargetVectors, TypeLayout,
+        },
+        testing::{BytesImage, FactfulTarget, MACHINE, MockSummary, MockTarget, MockType},
     };
 
     /// Attests the fixtures' 128 bytes of accessible automatic frame storage.
     struct FrameHost;
 
-    impl<T: Target> ExecutionHost<T> for FrameHost {
+    impl<T: Target> CallResolver<T> for FrameHost {}
+
+    impl<T: Target> ProcessEnvironment<T> for FrameHost {
         fn stack_extent(
             &self,
             _body: &SsaFunction<T>,
@@ -1456,11 +1773,15 @@ mod tests {
         }
     }
 
+    impl<T: Target> CodeRelifter<T> for FrameHost {}
+
     /// States only the frame reserved below a realigned base, where it states
     /// one.
     struct RealignedHost(Option<RealignedExtent>);
 
-    impl<T: Target> ExecutionHost<T> for RealignedHost {
+    impl<T: Target> CallResolver<T> for RealignedHost {}
+
+    impl<T: Target> ProcessEnvironment<T> for RealignedHost {
         fn realigned_stack_extent(
             &self,
             _body: &SsaFunction<T>,
@@ -1470,38 +1791,14 @@ mod tests {
         }
     }
 
+    impl<T: Target> CodeRelifter<T> for RealignedHost {}
+
     /// Two read-only bytes at `0x1000`.
-    struct Image;
-
-    impl ImageData for Image {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-
-        fn region(&self, address: u64) -> Option<ImageRegion> {
-            if (0x2000..0x2010).contains(&address) {
-                return Some(ImageRegion {
-                    start: 0x2000,
-                    end: 0x2010,
-                    mutability: Mutability::Writable,
-                });
-            }
-            (0x1000..0x1002).contains(&address).then_some(ImageRegion {
-                start: 0x1000,
-                end: 0x1002,
-                mutability: Mutability::ReadOnly,
-            })
-        }
-
-        fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-            const BYTES: [u8; 2] = [0x0f, 0xf0];
-            let start = usize::try_from(address.checked_sub(0x1000)?).ok()?;
-            BYTES.get(start..start.checked_add(len)?)
-        }
-
-        fn number_offset(&self) -> Option<i64> {
-            Some(0)
-        }
+    fn image() -> BytesImage {
+        BytesImage::new()
+            .with_span(0x1000, [0x0f, 0xf0], Mutability::ReadOnly)
+            .with_unread_span(0x2000, 0x10, Mutability::Writable)
+            .with_number_offset(0)
     }
 
     fn abort<E, R>(_: E) -> R {
@@ -1512,51 +1809,83 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct ByteTarget<const BYTES: bool>;
 
-    impl<const BYTES: bool> Target for ByteTarget<BYTES> {
+    impl<const BYTES: bool> TargetTypes for ByteTarget<BYTES> {
         type TypeRef = u32;
+
         type MethodRef = u32;
+
         type FieldRef = u32;
+
         type SigRef = u32;
+
         type SymbolRef = u32;
+
         type ExceptionKind = ();
+
         type Type = MockType;
+
         type OriginalInstruction = ();
+
         type LocalSignature = ();
+
         type VariableFacts = ();
+
         type InstructionFacts = ();
+
         type FunctionFacts = MockSummary;
+
         type Capability = ();
+    }
+
+    impl<const BYTES: bool> TargetVectors for ByteTarget<BYTES> {}
+
+    impl<const BYTES: bool> TargetManaged for ByteTarget<BYTES> {}
+
+    impl<const BYTES: bool> TargetSymbols for ByteTarget<BYTES> {}
+
+    impl<const BYTES: bool> Target for ByteTarget<BYTES> {
         fn ptr_bytes(&self) -> u32 {
             8
         }
+
         fn synthetic_instruction() {}
+
         fn unknown_type() -> MockType {
             MockType::Unknown
         }
+
         fn type_layout(ty: &MockType, size: PointerSize) -> Option<TypeLayout> {
             MockTarget::type_layout(ty, size)
         }
+
         fn is_integer(ty: &MockType) -> bool {
             MockTarget::is_integer(ty)
         }
+
         fn is_floating(ty: &MockType) -> bool {
             MockTarget::is_floating(ty)
         }
+
         fn is_signed(ty: &MockType) -> bool {
             MockTarget::is_signed(ty)
         }
+
         fn is_pointer(ty: &MockType) -> bool {
             MockTarget::is_pointer(ty)
         }
+
         fn is_reference(ty: &MockType) -> bool {
             MockTarget::is_reference(ty)
         }
+
         fn is_unknown(ty: &MockType) -> bool {
             MockTarget::is_unknown(ty)
         }
+
         fn bit_width(ty: &MockType) -> Option<u32> {
             MockTarget::bit_width(ty)
         }
+
         fn integer_type(bits: u32, signed: bool) -> Option<MockType> {
             if bits == 8 && !BYTES {
                 None
@@ -1564,15 +1893,23 @@ mod tests {
                 MockTarget::integer_type(bits, signed)
             }
         }
+
         fn instruction_mnemonic(_: &()) -> &'static str {
             "fixture"
         }
+
         fn instruction_rva(_: &()) -> u64 {
             0
         }
+
         fn handler_kind(_: &()) -> HandlerKind {
             HandlerKind::Catch
         }
+
+        fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+            false
+        }
+
         fn record_image_read(facts: &mut MockSummary, read: ImageRead<Self>) -> bool {
             facts.image_reads.push((read.address, read.len));
             if read.entered {
@@ -1585,7 +1922,8 @@ mod tests {
     /// Checks decoded writes independently of whether the host can synthesize byte stores.
     fn check_byte_representation<const BYTES: bool>() {
         let (mut ssa, _) = decoder_for::<ByteTarget<BYTES>>();
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
@@ -1615,7 +1953,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(bytes, [u64::from(0x0fu8 ^ 0x5a), u64::from(0xf0u8 ^ 0x5a)]);
-            assert_eq!(ssa.facts().image_reads, [(0x1000, 1), (0x1001, 1)]);
+            assert_eq!(ssa.facts().image_reads, [(0x1000, 2)]);
         } else {
             assert_eq!(format!("{ssa:?}"), before);
             assert!(ssa.facts().image_reads.is_empty());
@@ -1634,7 +1972,8 @@ mod tests {
     #[test]
     fn read_only_residuals_do_not_require_byte_synthesis() {
         let mut ssa = arranged_reads_for::<ByteTarget<false>>(false, false);
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
@@ -2144,14 +2483,8 @@ mod tests {
             (ReadFixture::Copy { reverse: false }, vec![(0x1000, 2)]),
             (ReadFixture::Copy { reverse: true }, vec![(0x1000, 2)]),
             (ReadFixture::Move, vec![(0x1000, 2)]),
-            (
-                ReadFixture::Compare { reverse: false },
-                vec![(0x1000, 1), (0x1001, 1)],
-            ),
-            (
-                ReadFixture::Compare { reverse: true },
-                vec![(0x1000, 1), (0x1001, 1)],
-            ),
+            (ReadFixture::Compare { reverse: false }, vec![(0x1000, 2)]),
+            (ReadFixture::Compare { reverse: true }, vec![(0x1000, 2)]),
             (ReadFixture::Scan { reverse: false }, vec![(0x1000, 1)]),
             (ReadFixture::Scan { reverse: true }, vec![(0x1001, 1)]),
             (
@@ -2165,7 +2498,8 @@ mod tests {
         ];
         for (kind, expected) in cases {
             let mut ssa = reading_loop(kind);
-            let context = AnalysisContext::new(MACHINE).with_image(&Image);
+            let image = image();
+            let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&FrameHost)
                 .run();
@@ -2214,36 +2548,13 @@ mod tests {
     }
 
     /// Read-only source and writable destination extents, with independently stated numeric mapping.
-    struct AlignmentImage(Option<i64>);
-
-    impl ImageData for AlignmentImage {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-        fn number_offset(&self) -> Option<i64> {
-            self.0
-        }
-        fn region(&self, at: u64) -> Option<ImageRegion> {
-            if (0x1000..0x1080).contains(&at) {
-                Some(ImageRegion {
-                    start: 0x1000,
-                    end: 0x1080,
-                    mutability: Mutability::ReadOnly,
-                })
-            } else if (0x2000..0x2080).contains(&at) {
-                Some(ImageRegion {
-                    start: 0x2000,
-                    end: 0x2080,
-                    mutability: Mutability::Writable,
-                })
-            } else {
-                None
-            }
-        }
-        fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
-            const CONTENTS: [u8; 128] = [0x11; 128];
-            let start = usize::try_from(at.checked_sub(0x1000)?).ok()?;
-            CONTENTS.get(start..start.checked_add(len)?)
+    fn alignment_image(offset: Option<i64>) -> BytesImage {
+        let image = BytesImage::new()
+            .with_span(0x1000, [0x11; 128], Mutability::ReadOnly)
+            .with_unread_span(0x2000, 0x80, Mutability::Writable);
+        match offset {
+            Some(offset) => image.with_number_offset(offset),
+            None => image,
         }
     }
 
@@ -2262,47 +2573,18 @@ mod tests {
     }
 
     /// Supplies a readable source extent separately from whether its bytes are immutable.
-    struct TransferImage {
-        visible: usize,
-        writable: bool,
-        shift: Option<i64>,
-    }
-
-    impl ImageData for TransferImage {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-        fn number_offset(&self) -> Option<i64> {
-            self.shift
-        }
-        fn region(&self, at: u64) -> Option<ImageRegion> {
-            if (0x1000..0x1000 + self.visible as u64).contains(&at) {
-                Some(ImageRegion {
-                    start: 0x1000,
-                    end: 0x1000 + self.visible as u64,
-                    mutability: if self.writable {
-                        Mutability::Writable
-                    } else {
-                        Mutability::ReadOnly
-                    },
-                })
-            } else if (0x2000..0x2080).contains(&at) {
-                Some(ImageRegion {
-                    start: 0x2000,
-                    end: 0x2080,
-                    mutability: Mutability::Writable,
-                })
-            } else {
-                None
-            }
-        }
-        fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
-            const BYTES: [u8; 32] = [0x11; 32];
-            let offset = usize::try_from(at.checked_sub(0x1000)?).ok()?;
-            let end = offset.checked_add(len)?;
-            (end <= self.visible)
-                .then(|| BYTES.get(offset..end))
-                .flatten()
+    fn transfer_image(visible: usize, writable: bool, shift: Option<i64>) -> BytesImage {
+        let mutability = if writable {
+            Mutability::Writable
+        } else {
+            Mutability::ReadOnly
+        };
+        let image = BytesImage::new()
+            .with_span(0x1000, vec![0x11; visible], mutability)
+            .with_unread_span(0x2000, 0x80, Mutability::Writable);
+        match shift {
+            Some(shift) => image.with_number_offset(shift),
+            None => image,
         }
     }
 
@@ -2317,7 +2599,20 @@ mod tests {
     /// Binds one catalog copy model without substituting a callee body.
     struct TransferModels;
 
-    impl ExecutionHost<FactfulTarget> for TransferModels {
+    impl CallResolver<FactfulTarget> for TransferModels {
+        fn model(&self, method: &u32) -> Option<&dyn CallModel<FactfulTarget>> {
+            match method {
+                17 => Some(&LibraryModel::Copy),
+                18 => Some(&LibraryModel::Length {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    impl ProcessEnvironment<FactfulTarget> for TransferModels {
         fn stack_extent(
             &self,
             body: &SsaFunction<FactfulTarget>,
@@ -2325,16 +2620,9 @@ mod tests {
         ) -> Option<Range<i64>> {
             FrameHost.stack_extent(body, method)
         }
-        fn model(&self, method: &u32) -> Option<&dyn CallModel<FactfulTarget>> {
-            match method {
-                17 => Some(&LibraryModel::Copy),
-                18 => Some(&LibraryModel::Length {
-                    unit: StringUnit::Byte,
-                }),
-                _ => None,
-            }
-        }
     }
+
+    impl CodeRelifter<FactfulTarget> for TransferModels {}
 
     /// Overwrites a transfer's entire destination after its source reads have executed.
     fn overwritten_transfer_loop(
@@ -2601,11 +2889,7 @@ mod tests {
                                             || overlap && !buffered && initialized_elements == 1,
                                     ),
                                 };
-                                let image = TransferImage {
-                                    visible,
-                                    writable,
-                                    shift,
-                                };
+                                let image = transfer_image(visible, writable, shift);
                                 let context = AnalysisContext::new(MACHINE).with_image(&image);
                                 let (mut ssa, loaded) = overwritten_transfer_loop(
                                     source,
@@ -2721,11 +3005,7 @@ mod tests {
                                     ..
                                 } => (0, false, initialized_elements == 3),
                             };
-                            let image = TransferImage {
-                                visible,
-                                writable,
-                                shift,
-                            };
+                            let image = transfer_image(visible, writable, shift);
                             let context = AnalysisContext::new(MACHINE).with_image(&image);
                             let (mut ssa, loaded) = overwritten_transfer_loop(
                                 source,
@@ -2865,7 +3145,7 @@ mod tests {
     /// An unused string-length result does not authorize bypassing an unresolved source read.
     #[test]
     fn residual_loops_preserve_unresolved_length_reads() {
-        let image = AlignmentImage(Some(0));
+        let image = alignment_image(Some(0));
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         for input in [
             LengthInput::Derived,
@@ -3222,7 +3502,7 @@ mod tests {
                                     };
                                 let (mut ssa, loaded) =
                                     alignment_loop(kind, width, reverse, empty, private, case);
-                                let image = AlignmentImage(case.shift);
+                                let image = alignment_image(case.shift);
                                 let context = AnalysisContext::new(MACHINE).with_image(&image);
                                 let facts = StaticExecution::new(&ssa, &context)
                                     .with_host(&FrameHost)
@@ -3334,7 +3614,8 @@ mod tests {
         ssa.recompute_uses();
         ssa.validate().unwrap_or_else(|error| panic!("{error:?}"));
         let before = format!("{ssa:?}");
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
@@ -3361,7 +3642,8 @@ mod tests {
         ] {
             let mut ordinary = reading_loop(kind);
             let count = qualify_access(&mut ordinary, usize::MAX, AccessQualifiers::FLAT);
-            let context = AnalysisContext::new(MACHINE).with_image(&Image);
+            let image = image();
+            let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ordinary, &context)
                 .with_host(&FrameHost)
                 .run();
@@ -3482,7 +3764,8 @@ mod tests {
                 }
                 ssa.recompute_uses();
                 ssa.validate().unwrap_or_else(|error| panic!("{error:?}"));
-                let context = AnalysisContext::new(MACHINE).with_image(&Image);
+                let image = image();
+                let context = AnalysisContext::new(MACHINE).with_image(&image);
                 let facts = StaticExecution::new(&ssa, &context)
                     .with_host(&FrameHost)
                     .run();
@@ -3531,7 +3814,8 @@ mod tests {
                 }
             }
             let before = format!("{ssa:?}");
-            let context = AnalysisContext::new(MACHINE).with_image(&Image);
+            let image = image();
+            let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&FrameHost)
                 .run();
@@ -3558,7 +3842,8 @@ mod tests {
     fn repeated_loads_attribute_entered_value_to_final_element() {
         for reverse in [false, true] {
             let mut ssa = reading_loop(ReadFixture::EnteredLoad { reverse });
-            let context = AnalysisContext::new(MACHINE).with_image(&Image);
+            let image = image();
+            let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&FrameHost)
                 .run();
@@ -3573,16 +3858,19 @@ mod tests {
         }
     }
 
-    /// A changing loop load keeps its distinct source cells after the loop is removed.
+    /// A changing loop load keeps every source cell it read after the loop is
+    /// removed: the cells its instruction read on each iteration, as the one
+    /// run they make.
     #[test]
     fn residual_loops_retain_each_iteration_read() {
         let (mut ssa, _) = decoder_for::<FactfulTarget>();
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
         assert_eq!(residualize_loops(&mut ssa, &facts).unwrap_or_else(abort), 1);
-        assert_eq!(ssa.facts().image_reads, [(0x1000, 1), (0x1001, 1)]);
+        assert_eq!(ssa.facts().image_reads, [(0x1000, 2)]);
     }
 
     /// Builds nested or disjoint loop reads, optionally with the first loop
@@ -3651,7 +3939,8 @@ mod tests {
     fn residual_loops_publish_nonoverlapping_read_witnesses() {
         for nested in [false, true] {
             let mut ssa = arranged_reads(nested, false);
-            let context = AnalysisContext::new(MACHINE).with_image(&Image);
+            let image = image();
+            let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&FrameHost)
                 .run();
@@ -3683,7 +3972,8 @@ mod tests {
     #[test]
     fn residual_loops_withhold_reads_for_refused_plans() {
         let mut ssa = arranged_reads(false, true);
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
@@ -3701,7 +3991,8 @@ mod tests {
     #[test]
     fn residual_loops_rollback_writes_and_read_metadata_together() {
         let (mut ssa, _) = decoder_for::<FactfulTarget>();
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
@@ -3712,7 +4003,7 @@ mod tests {
             facts: &facts,
             control: None,
         }
-        .one_loop(&cfg, &compute_dominators(&cfg, NodeId::new(0)), &forest, 1)
+        .one_loop(&cfg, &cfg.dominators(), &forest, 1)
         .unwrap_or_else(|| abort(()));
         drop(cfg);
         assert_eq!(
@@ -3730,10 +4021,12 @@ mod tests {
                 residual_read(&ssa, key, value, &entered).unwrap_or_else(|| abort(()))
             })
             .collect();
-        assert_eq!(reads.len(), 2);
+        assert_eq!(reads.len(), 1);
         plan.header = ssa.block_count();
         let before = format!("{ssa:?}");
-        assert!(commit_static_facts(&mut ssa, Vec::new(), vec![plan], reads, None,).is_err());
+        assert!(
+            commit_static_facts(&mut ssa, Vec::new(), Vec::new(), vec![plan], reads, None).is_err()
+        );
         assert_eq!(format!("{ssa:?}"), before);
         assert!(ssa.facts().image_reads.is_empty());
         ssa.validate().unwrap_or_else(abort);
@@ -3742,19 +4035,19 @@ mod tests {
     /// An absent intermediate element cannot justify skipping a repeated load.
     #[test]
     fn repeated_loads_need_the_complete_read_extent() {
-        struct Hole;
+        struct Hole(BytesImage);
         impl ImageData for Hole {
             fn endianness(&self) -> Endianness {
                 Endianness::Little
             }
             fn region(&self, at: u64) -> Option<ImageRegion> {
-                Image.region(at)
+                self.0.region(at)
             }
-            fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
+            fn bytes(&self, at: u64, len: usize) -> Option<Cow<'_, [u8]>> {
                 if at == 0x1000 {
                     None
                 } else {
-                    Image.bytes(at, len)
+                    self.0.bytes(at, len)
                 }
             }
             fn number_offset(&self) -> Option<i64> {
@@ -3762,7 +4055,8 @@ mod tests {
             }
         }
         let mut ssa = reading_loop(ReadFixture::Load { reverse: false });
-        let context = AnalysisContext::new(MACHINE).with_image(&Hole);
+        let hole = Hole(image());
+        let context = AnalysisContext::new(MACHINE).with_image(&hole);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
@@ -3776,7 +4070,7 @@ mod tests {
     #[test]
     fn a_decoded_loop_becomes_its_bytes() {
         let (mut ssa, stack) = decoder();
-        let image = Image;
+        let image = image();
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
@@ -3828,7 +4122,7 @@ mod tests {
             Ok(())
         });
         let (low, high) = halves.get().unwrap_or_else(|| abort(()));
-        let image = Image;
+        let image = image();
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
@@ -3856,7 +4150,7 @@ mod tests {
     #[test]
     fn a_decoded_loop_into_a_realigned_frame_becomes_its_bytes() {
         let (mut ssa, frame) = decoder_into::<MockTarget>(true);
-        let image = Image;
+        let image = image();
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
@@ -3915,7 +4209,7 @@ mod tests {
             (None, false),
         ] {
             let (mut ssa, _) = decoder_into::<MockTarget>(true);
-            let image = Image;
+            let image = image();
             let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&RealignedHost(extent.clone()))
@@ -3937,7 +4231,7 @@ mod tests {
     fn a_frame_slot_index_is_proved_by_its_frame() {
         for (framed, decoded) in [(true, true), (false, false)] {
             let mut ssa = slot_decoder();
-            let image = Image;
+            let image = image();
             let context = AnalysisContext::new(MACHINE).with_image(&image);
             let execution = StaticExecution::new(&ssa, &context);
             let facts = if framed {
@@ -3996,7 +4290,7 @@ mod tests {
             (Entered::Guarded, 1, vec![0x0f ^ 0x5a, 0xf0 ^ 0x5a]),
         ] {
             let mut ssa = entered_decoder(entered);
-            let image = Image;
+            let image = image();
             let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&FrameHost)
@@ -4048,7 +4342,7 @@ mod tests {
                 block.provenance_mut().carry(host);
             }
         }
-        let image = Image;
+        let image = image();
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
@@ -4081,7 +4375,7 @@ mod tests {
             })
             .unwrap_or_else(abort);
         let mut ssa = builder.finish().unwrap_or_else(abort);
-        let image = Image;
+        let image = image();
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
@@ -4505,7 +4799,11 @@ mod tests {
     /// is live.
     struct Unattested;
 
-    impl<T: Target> ExecutionHost<T> for Unattested {}
+    impl<T: Target> CallResolver<T> for Unattested {}
+
+    impl<T: Target> ProcessEnvironment<T> for Unattested {}
+
+    impl<T: Target> CodeRelifter<T> for Unattested {}
 
     /// A frame load is replaced only where the frame it reads is one the run
     /// knows is live: inside the host's attested extent, not outside it.
@@ -4607,7 +4905,8 @@ mod tests {
                 byte_order: Some(Endianness::Little),
                 ..MACHINE
             };
-            let context = AnalysisContext::new(machine).with_image(&Image);
+            let image = image();
+            let context = AnalysisContext::new(machine).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&FrameHost)
                 .run();
@@ -4659,7 +4958,8 @@ mod tests {
                 })
                 .unwrap_or_else(abort);
             let mut ssa = builder.finish().unwrap_or_else(abort);
-            let context = AnalysisContext::new(MACHINE).with_image(&Image);
+            let image = image();
+            let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&ssa, &context)
                 .with_host(&FrameHost)
                 .run();
@@ -4703,7 +5003,8 @@ mod tests {
                     })
                     .unwrap_or_else(abort);
                 let mut ssa = builder.finish().unwrap_or_else(abort);
-                let context = AnalysisContext::new(MACHINE).with_image(&Image);
+                let image = image();
+                let context = AnalysisContext::new(MACHINE).with_image(&image);
                 let facts = StaticExecution::new(&ssa, &context)
                     .with_host(&FrameHost)
                     .run();
@@ -4777,7 +5078,8 @@ mod tests {
         for orphan in [false, true] {
             for dynamic in [false, true] {
                 let (mut ssa, sum) = identity_body::<MockTarget>(dynamic, orphan, false)?;
-                let context = AnalysisContext::new(MACHINE).with_image(&Image);
+                let image = image();
+                let context = AnalysisContext::new(MACHINE).with_image(&image);
                 let facts = StaticExecution::new(&ssa, &context).run();
                 assert!(facts.is_complete());
                 assert_eq!(facts.decoded_loops(), [1]);
@@ -4831,7 +5133,8 @@ mod tests {
     #[test]
     fn residual_verifier_rejection_restores_ir_and_read_metadata() -> Result<()> {
         let (mut ssa, _) = identity_body::<FactfulTarget>(false, false, true)?;
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context).run();
         assert!(facts.is_complete());
         let forest = LoopAnalyzer::new(&ssa).analyze();
@@ -4841,7 +5144,7 @@ mod tests {
             facts: &facts,
             control: None,
         }
-        .one_loop(&cfg, &compute_dominators(&cfg, NodeId::new(0)), &forest, 1)
+        .one_loop(&cfg, &cfg.dominators(), &forest, 1)
         .ok_or_else(|| Error::new("loop plan"))?;
         drop(cfg);
         assert!(!plan.live_outs.is_empty());
@@ -4865,7 +5168,9 @@ mod tests {
             "edit succeeds; verifier must reject its missing live-out"
         );
         let before = format!("{ssa:?}");
-        assert!(commit_static_facts(&mut ssa, Vec::new(), vec![plan], reads, None,).is_err());
+        assert!(
+            commit_static_facts(&mut ssa, Vec::new(), Vec::new(), vec![plan], reads, None).is_err()
+        );
         assert_eq!(format!("{ssa:?}"), before);
         assert!(ssa.facts().image_reads.is_empty());
         assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
@@ -4921,7 +5226,8 @@ mod tests {
     fn bounded_disjoint_plans_share_limits_and_publish_metadata_atomically() -> Result<()> {
         let ssa = bounded_disjoint_reads()?;
         let original = format!("{ssa:?}");
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context).run();
         assert!(facts.is_complete());
         assert_eq!(facts.decoded_loops(), vec![1, 3]);
@@ -5017,7 +5323,8 @@ mod tests {
     #[test]
     fn a_live_out_constant_has_the_type_of_the_value_it_replaces() -> Result<()> {
         let ssa = bounded_disjoint_reads()?;
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context).run();
         assert!(facts.is_complete());
         let ResidualRewrite::Rewritten { function, .. } =
@@ -5050,7 +5357,8 @@ mod tests {
     #[test]
     fn bounded_peak_count_overflow_is_explicit() -> Result<()> {
         let ssa = bounded_disjoint_reads()?;
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context).run();
         let planner = Planner {
             ssa: &ssa,
@@ -5064,7 +5372,7 @@ mod tests {
             ..ResidualSize::default()
         };
         assert_eq!(
-            planner.peak(initial, &plans.plans),
+            planner.peak(initial, &plans.plans, 0),
             Err(ResidualRefusal::SizeOverflow)
         );
         Ok(())
@@ -5139,7 +5447,8 @@ mod tests {
     fn bounded_peak_cancellation_visits_plans_and_byte_runs() -> Result<()> {
         let (ssa, _) = decoder_for::<FactfulTarget>();
         let original = format!("{ssa:?}");
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&ssa, &context)
             .with_host(&FrameHost)
             .run();
@@ -5175,7 +5484,7 @@ mod tests {
                 facts: &facts,
                 control: Some(&control),
             }
-            .peak(initial, &plans.plans)
+            .peak(initial, &plans.plans, 0)
             .is_ok()
         );
         let total = polls.get();
@@ -5196,7 +5505,7 @@ mod tests {
                     facts: &facts,
                     control: Some(&control),
                 }
-                .peak(initial, &plans.plans),
+                .peak(initial, &plans.plans, 0),
                 Err(ResidualRefusal::Cancelled)
             );
             assert_eq!(polls.get(), stop);

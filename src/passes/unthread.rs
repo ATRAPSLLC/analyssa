@@ -141,7 +141,7 @@ use crate::{
         memory::{MemoryOp, MemorySsa},
     },
     graph::{
-        GraphBase, NodeId, Predecessors, Successors,
+        Adjacency, NodeId, Predecessors, Successors,
         algorithms::{DominatorTree, compute_dominators, strongly_connected_components},
     },
     ir::{
@@ -151,6 +151,7 @@ use crate::{
         phi::PhiOperand,
         value::ConstValue,
         variable::SsaVarId,
+        varstore::VarMap,
     },
     passes::{declines::Declines, utils::resolve_chain},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
@@ -494,54 +495,272 @@ struct Found {
     entering: Vec<SsaVarId>,
 }
 
-/// The cycles of a function's graph with one block left out
-/// ([`Copies::enters_loop`]): each block's strongly connected component in
-/// it, and which components hold a cycle.
+/// The loops of a function's graph as the search reads them: the cycle each
+/// block lies on, the blocks of each cycle, and which loop a block entered
+/// from one other enters from outside ([`Self::enters`]).
+#[derive(Debug)]
+struct Loops {
+    /// The cycle each block lies on.
+    cycles: Cycles,
+    /// The blocks of each cycle, ascending ([`Self::members`]).
+    members: OnceCell<FxHashMap<usize, Vec<usize>>>,
+    /// The cycles of a cycle without one of its blocks, by the block left
+    /// out ([`Self::without`]).
+    without: RefCell<FxHashMap<usize, Rc<LoopsWithout>>>,
+    /// Each cycle's dominance from its first block, by the cycle
+    /// ([`Self::dominance`]).
+    dominance: RefCell<FxHashMap<usize, Rc<CycleDominance>>>,
+}
+
+impl Loops {
+    /// The loops of `graph`.
+    fn of<G: Successors>(graph: &G) -> Self {
+        Self {
+            cycles: Cycles::of(graph),
+            members: OnceCell::new(),
+            without: RefCell::new(FxHashMap::default()),
+            dominance: RefCell::new(FxHashMap::default()),
+        }
+    }
+
+    /// The blocks of each cycle, ascending: what a loop holds, without a walk
+    /// of every block per loop asked of.
+    fn members(&self) -> &FxHashMap<usize, Vec<usize>> {
+        self.members.get_or_init(|| {
+            let mut members: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+            for (block, cycle) in self.cycles.iter() {
+                if let Some(cycle) = cycle {
+                    members.entry(cycle).or_default().push(block);
+                }
+            }
+            members
+        })
+    }
+
+    /// Whether `original` lies on a loop that `copy`, entered from `source`
+    /// alone, enters from outside: the blocks on a cycle through `original`
+    /// that does not pass `copy` hold no `source`.
+    ///
+    /// Leaving `copy` out changes only the cycle it lies on: a path between
+    /// two blocks of another runs through blocks each reaching both, all of
+    /// that cycle. So where `copy` is off `original`'s cycle the graph's own
+    /// cycles answer, and where it is on it, the cycles of that cycle's
+    /// blocks alone without it ([`LoopsWithout`]).
+    fn enters<G: Successors>(
+        &self,
+        graph: &G,
+        source: usize,
+        copy: usize,
+        original: usize,
+    ) -> bool {
+        if let Some(decided) = self.decided(graph, source, copy, original) {
+            return decided;
+        }
+        let Some(cycle) = self.cycles.cycle(original) else {
+            return false;
+        };
+        let loops = self.without(graph, copy, cycle);
+        loops.looped(original) && !(source != copy && loops.together(source, original))
+    }
+
+    /// What [`Self::enters`] answers without a walk of the cycle: where the
+    /// graph's own cycles say it (`original` lies on no cycle, or `copy` off
+    /// its cycle), and where `copy` lies on it but the cycle's dominance shows
+    /// `source` and `original` reaching each other without it
+    /// ([`CycleDominance::together_without`]): a copy entered from the loop
+    /// itself. `None` where only the cycle walked without `copy` says.
+    fn decided<G: Successors>(
+        &self,
+        graph: &G,
+        source: usize,
+        copy: usize,
+        original: usize,
+    ) -> Option<bool> {
+        let Some(cycle) = self.cycles.cycle(original) else {
+            return Some(false);
+        };
+        if self.cycles.cycle(copy) != Some(cycle) {
+            return Some(source == copy || self.cycles.cycle(source) != Some(cycle));
+        }
+        (source != copy
+            && self
+                .dominance(graph, cycle)
+                .together_without(graph, source, copy, original))
+        .then_some(false)
+    }
+
+    /// The dominance of `cycle` from its first block ([`CycleDominance`]),
+    /// worked out the first time the cycle is asked of and kept for the view.
+    fn dominance<G: Successors>(&self, graph: &G, cycle: usize) -> Rc<CycleDominance> {
+        if let Some(dominance) = self.dominance.borrow().get(&cycle) {
+            return Rc::clone(dominance);
+        }
+        let members = self.members().get(&cycle).map_or(&[][..], Vec::as_slice);
+        let dominance = Rc::new(CycleDominance::of(graph, members));
+        self.dominance
+            .borrow_mut()
+            .insert(cycle, Rc::clone(&dominance));
+        dominance
+    }
+
+    /// The cycles of `cycle`'s blocks without `copy`, one of them
+    /// ([`LoopsWithout`]), worked out the first time `copy` is asked of and
+    /// kept for the view: each of the copy's originals asks of the same graph.
+    fn without<G: Successors>(&self, graph: &G, copy: usize, cycle: usize) -> Rc<LoopsWithout> {
+        if let Some(loops) = self.without.borrow().get(&copy) {
+            return Rc::clone(loops);
+        }
+        let members = self.members().get(&cycle).map_or(&[][..], Vec::as_slice);
+        let loops = Rc::new(LoopsWithout::of(graph, members, copy));
+        self.without.borrow_mut().insert(copy, Rc::clone(&loops));
+        loops
+    }
+}
+
+/// Dominance within one cycle of a function's graph from its first block,
+/// its root, along the cycle's own edges and along them reversed
+/// ([`Self::together_without`]).
+#[derive(Debug)]
+struct CycleDominance {
+    /// The cycle's blocks, ascending: a block's node is its position.
+    members: Vec<usize>,
+    /// Dominance from the root: a block dominates another where every path
+    /// from the root to the other passes it.
+    forward: DominatorTree,
+    /// Dominance to the root: a block dominates another where every path
+    /// from the other to the root passes it.
+    backward: DominatorTree,
+}
+
+impl CycleDominance {
+    /// The dominance of `graph`'s blocks `members`, one cycle's, ascending.
+    fn of<G: Successors>(graph: &G, members: &[usize]) -> Self {
+        let position = |block: NodeId| members.binary_search(&block.index()).ok();
+        let edges = Adjacency::from_rows(members.len(), |at, row| {
+            if let Some(&block) = members.get(at) {
+                row.extend(graph.successors(NodeId::new(block)).filter_map(position));
+            }
+        });
+        let root = NodeId::new(0);
+        Self {
+            members: members.to_vec(),
+            forward: compute_dominators(&edges, root),
+            backward: compute_dominators(&edges.inverse(), root),
+        }
+    }
+
+    /// The node of `block`, where it is one of the cycle's.
+    fn node(&self, block: usize) -> Option<NodeId> {
+        self.members.binary_search(&block).ok().map(NodeId::new)
+    }
+
+    /// Whether `source` and `original`, both of the cycle, reach each other
+    /// without `copy`, which `source` alone branches to, where the dominance
+    /// says so; false where it cannot.
+    ///
+    /// Leaving `copy` out leaves out its one edge in, from `source`. The
+    /// root still reaches `original` where `copy` does not dominate it. And
+    /// every block still reaches the root where `source` does: it is the
+    /// root, or it branches to another block that reaches the root without
+    /// passing `source`. A block reaches `source` without the edge, which
+    /// leaves `source`, and `source` the root; so the two meet at the root.
+    fn together_without<G: Successors>(
+        &self,
+        graph: &G,
+        source: usize,
+        copy: usize,
+        original: usize,
+    ) -> bool {
+        let root = NodeId::new(0);
+        let (Some(from), Some(left_out), Some(reached)) =
+            (self.node(source), self.node(copy), self.node(original))
+        else {
+            return false;
+        };
+        if left_out == root || self.forward.dominates(left_out, reached) {
+            return false;
+        }
+        from == root
+            || graph.successors(NodeId::new(source)).any(|next| {
+                next.index() != copy
+                    && self
+                        .node(next.index())
+                        .is_some_and(|next| next == root || !self.backward.dominates(from, next))
+            })
+    }
+}
+
+/// The cycles of one cycle of a function's graph with one of its blocks left
+/// out ([`Loops::enters`]): each of the cycle's blocks' strongly connected
+/// component among the others, and which components hold a cycle.
 ///
 /// A block reaches another and is reached from it, both without passing the
 /// left-out block, exactly where the two share a component; and a path of at
 /// least one edge leads from a block back to itself so exactly where its
-/// component holds more than one block or the block loops on itself.
+/// component holds more than one block or the block loops on itself. A block
+/// off the cycle shares a component with none of it.
 #[derive(Debug)]
 struct LoopsWithout {
-    /// Each block's component; the left-out block's is its own.
+    /// The cycle's blocks, ascending, the left-out block among them.
+    members: Vec<usize>,
+    /// Each member's component, by its position in `members`; the left-out
+    /// block's is its own.
     component: Vec<usize>,
     /// Whether each component holds a cycle.
     cyclic: Vec<bool>,
 }
 
 impl LoopsWithout {
-    /// The cycles of `whole` without node `left_out`.
-    fn of<G: Successors>(whole: &G, left_out: usize) -> Self {
-        let graph = Without {
-            graph: whole,
-            left_out: NodeId::new(left_out),
-        };
-        let mut component = vec![0; whole.node_count()];
+    /// The cycles of `whole`'s blocks `members`, ascending, without
+    /// `left_out`: the edges among the others alone.
+    fn of<G: Successors>(whole: &G, members: &[usize], left_out: usize) -> Self {
+        let position = |block: NodeId| members.binary_search(&block.index()).ok();
+        let graph = Adjacency::from_rows(members.len(), |at, row| {
+            if let Some(&block) = members.get(at)
+                && block != left_out
+            {
+                row.extend(
+                    whole
+                        .successors(NodeId::new(block))
+                        .filter(|next| next.index() != left_out)
+                        .filter_map(position),
+                );
+            }
+        });
+        let mut component = vec![0; members.len()];
         let mut cyclic = Vec::new();
-        for (index, members) in strongly_connected_components(&graph)
+        for (index, positions) in strongly_connected_components(&graph)
             .into_iter()
             .enumerate()
         {
-            let looped = members.len() > 1
-                || members
+            let looped = positions.len() > 1
+                || positions
                     .first()
                     .is_some_and(|node| graph.successors(*node).any(|next| next == *node));
             cyclic.push(looped);
-            for node in members {
+            for node in positions {
                 if let Some(slot) = component.get_mut(node.index()) {
                     *slot = index;
                 }
             }
         }
-        Self { component, cyclic }
+        Self {
+            members: members.to_vec(),
+            component,
+            cyclic,
+        }
+    }
+
+    /// The component of `block`, where it is one of the cycle's.
+    fn component(&self, block: usize) -> Option<usize> {
+        let at = self.members.binary_search(&block).ok()?;
+        self.component.get(at).copied()
     }
 
     /// Whether a path of at least one edge leads from `block` back to it.
     fn looped(&self, block: usize) -> bool {
-        self.component
-            .get(block)
-            .and_then(|component| self.cyclic.get(*component))
+        self.component(block)
+            .and_then(|component| self.cyclic.get(component))
             .copied()
             .unwrap_or(false)
     }
@@ -549,37 +768,9 @@ impl LoopsWithout {
     /// Whether `one` and `other` each reach the other.
     fn together(&self, one: usize, other: usize) -> bool {
         matches!(
-            (self.component.get(one), self.component.get(other)),
+            (self.component(one), self.component(other)),
             (Some(one), Some(other)) if one == other
         )
-    }
-}
-
-/// A graph with one node left out: its edges to and from that node gone
-/// ([`LoopsWithout`]).
-struct Without<'g, G> {
-    /// The whole graph.
-    graph: &'g G,
-    /// The node left out.
-    left_out: NodeId,
-}
-
-impl<G: GraphBase> GraphBase for Without<'_, G> {
-    fn node_count(&self) -> usize {
-        self.graph.node_count()
-    }
-
-    fn node_ids(&self) -> impl Iterator<Item = NodeId> {
-        self.graph.node_ids()
-    }
-}
-
-impl<G: Successors> Successors for Without<'_, G> {
-    fn successors(&self, node: NodeId) -> impl Iterator<Item = NodeId> {
-        let left_out = self.left_out;
-        self.graph
-            .successors(node)
-            .filter(move |next| node != left_out && *next != left_out)
     }
 }
 
@@ -625,32 +816,58 @@ struct Copies<'a, 'c, T: Target> {
     allowance: &'a Allowance,
     /// Its control-flow graph.
     cfg: SsaCfg<'a, T>,
+    /// What the view has read of the function as it stands.
+    facts: &'a Facts<T>,
+}
+
+/// What the search has read of a function as it stands, each read on first
+/// use. They hold from one step to the next until an edit is applied: an
+/// edit that is undone leaves the function as it was.
+struct Facts<T: Target> {
     /// Dominance from its entry.
-    dominators: OnceCell<DominatorTree>,
+    dominators: OnceCell<Arc<DominatorTree>>,
     /// The function's memory, which says when two loads read one cell in one
     /// state.
     memory: OnceCell<Arc<MemorySsa<T>>>,
+    /// Value definitions without memory-SSA load grouping, enough for
+    /// canonicalising terminators and reading branch questions without
+    /// building [`MemorySsa`] or [`GuardFacts`].
+    definitions: OnceCell<Definitions<T>>,
+    /// The `(cell, version)` each memory load reads, populated lazily from
+    /// [`Self::memory`] without building [`GuardFacts`].
+    reads: OnceCell<VarMap<(usize, u32)>>,
     /// What each block is entered knowing, which says where a test the
     /// compiler jumped past is answered.
     guards: OnceCell<(Definitions<T>, GuardFacts)>,
-    /// The cycle each block lies on ([`Self::cycles`]).
-    cycles: OnceCell<Cycles>,
-    /// The cycles of the graph without each block a copy is sought of
-    /// ([`Self::loops_without`]).
-    without: RefCell<FxHashMap<usize, Rc<LoopsWithout>>>,
-    /// The blocks of each cycle, ascending ([`Self::cycle_members`]).
-    members: OnceCell<FxHashMap<usize, Vec<usize>>>,
+    /// Its loops ([`Copies::loops`]).
+    loops: OnceCell<Loops>,
+}
+
+impl<T: Target> Facts<T> {
+    /// Nothing read yet.
+    const fn new() -> Self {
+        Self {
+            dominators: OnceCell::new(),
+            memory: OnceCell::new(),
+            definitions: OnceCell::new(),
+            reads: OnceCell::new(),
+            guards: OnceCell::new(),
+            loops: OnceCell::new(),
+        }
+    }
 }
 
 impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     /// Builds what the search reads of `ssa`, reading its memory SSA and
-    /// definitions from `env` while `ssa` stands as the pass found it.
+    /// definitions from `env` while `ssa` stands as the pass found it, and
+    /// keeping what it reads in `facts`, which must be of `ssa` as it stands.
     fn of(
         ssa: &'a SsaFunction<T>,
         context: &'a AnalysisContext<'c>,
         env: Option<&'a PassEnv<'c, T>>,
         declined: &'a Declines<Declined>,
         allowance: &'a Allowance,
+        facts: &'a Facts<T>,
     ) -> Self {
         Self {
             ssa,
@@ -659,12 +876,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             env,
             allowance,
             cfg: SsaCfg::from_ssa(ssa),
-            dominators: OnceCell::new(),
-            memory: OnceCell::new(),
-            guards: OnceCell::new(),
-            cycles: OnceCell::new(),
-            without: RefCell::new(FxHashMap::default()),
-            members: OnceCell::new(),
+            facts,
         }
     }
 
@@ -719,20 +931,35 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
                 // outside it. Blocks alike in straight-line code, or entered
                 // from the loop itself - the arms of a `switch` in a loop,
                 // each opening a file - are the source's own, and stay.
+                //
+                // Where the function's cycles alone say whether the copy
+                // enters the original's loop, that is asked ahead of its rows;
+                // where the copy lies on the original's cycle, after them:
+                // the cycle worked out without the copy is a walk of the
+                // cycle, which only a copy of the original's rows is worth.
                 let threaded = route.iter().any(Option::is_some);
                 let entered = match source {
-                    Some(source) => self.enters_loop(source, copy, original),
-                    None => self
-                        .cycles()
-                        .cycle(original)
-                        .is_some_and(|cycle| self.cycles().cycle(copy) != Some(cycle)),
+                    _ if threaded => Some(true),
+                    Some(source) => self
+                        .loops()
+                        .decided(&self.cfg, source.index(), copy, original),
+                    None => Some(
+                        self.cycles()
+                            .cycle(original)
+                            .is_some_and(|cycle| self.cycles().cycle(copy) != Some(cycle)),
+                    ),
                 };
-                if !threaded && !entered
+                if entered == Some(false)
                     || self.declined.contains(&Declined::Merge { copy, original })
                 {
                     continue;
                 }
-                if let Some(found) = self.matches(copy, original, &route) {
+                let Some(found) = self.matches(copy, original, &route) else {
+                    continue;
+                };
+                if entered.is_some()
+                    || source.is_some_and(|source| self.enters_loop(source, copy, original))
+                {
                     return Some(found);
                 }
             }
@@ -771,8 +998,15 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         // A branch asking the question the other way round names its targets
         // the other way round ([`canonical_terminator`]): where one of the two
         // does, the original's targets pair with the copy's reversed, the
-        // two going to the same blocks.
-        let (definitions, _) = self.guards();
+        // two going to the same blocks. Check the reversed pairing first so
+        // non-matching block pairs avoid building definitions.
+        if ours.len() != 2 {
+            return None;
+        }
+        let mut reversed = theirs.clone();
+        reversed.reverse();
+        let route = paired(&reversed)?;
+        let definitions = self.definitions();
         let flipped = |block: usize| {
             self.ssa
                 .block(block)
@@ -784,9 +1018,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         if flipped(copy) == flipped(original) {
             return None;
         }
-        let mut reversed = theirs.clone();
-        reversed.reverse();
-        paired(&reversed)
+        Some(route)
     }
 
     /// Whether `through`, which `original` branches to where `copy` branches
@@ -992,7 +1224,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
                                 let rows = block.instructions();
                                 rows.len() == 1
                                     && rows.first().is_some_and(|row| {
-                                        row.op().successors() == [header]
+                                        row.op().successors()[..] == [header]
                                             && matches!(row.op(), SsaOp::Jump { .. })
                                     })
                             })
@@ -1168,7 +1400,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         if true_target == false_target {
             return None;
         }
-        let (definitions, _) = self.guards();
+        let definitions = self.definitions();
         let terminator = &canonical_terminator(branch, definitions);
         let constant = |var: SsaVarId| match self.ssa.get_definition(var) {
             Some(SsaOp::Const { value, .. }) => Some(value.clone()),
@@ -1624,7 +1856,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         }
         // Nothing the loop computes is read past it but by a phi of a way
         // out of it.
-        for &block in self.cycle_members().get(&own).into_iter().flatten() {
+        for &block in self.loops().members().get(&own).into_iter().flatten() {
             let Some(body) = self.ssa.block(block).filter(|_| block != latch) else {
                 continue;
             };
@@ -1974,7 +2206,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             // A branch asking the question the other way round, its targets
             // exchanged, is the same branch ([`canonical_terminator`]).
             mapping = bound;
-            let (definitions, _) = self.guards();
+            let definitions = self.definitions();
             let alike = compare(
                 &mut mapping,
                 &canonical_terminator(theirs.op(), definitions),
@@ -2220,11 +2452,35 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         value
     }
 
-    /// Whether `left` and `right` hold one value: one variable, constants
-    /// alike of one type, integer constants of one width and one bit
-    /// pattern (an operation's signedness is its own, as `BranchCmp`'s
-    /// `unsigned` says: a `0` written unsigned and a `0` written signed are
-    /// one word), or loads of one cell in one state.
+    /// Returns the `(cell, version)` each memory load in the function reads,
+    /// computed on first use from [`Self::memory`] without building
+    /// [`GuardFacts`].
+    fn load_reads(&self) -> &VarMap<(usize, u32)> {
+        self.facts.reads.get_or_init(|| {
+            let memory = self.memory();
+            let mut reads = VarMap::new(self.ssa.var_id_bound());
+            for op in memory.operations() {
+                if let MemoryOp::Load {
+                    location,
+                    dest,
+                    block,
+                    instr,
+                } = op
+                    && let Some(id) = memory.location_id(location)
+                    && let Some(version) = memory.version_before_id(id, *block, *instr)
+                {
+                    reads.insert(*dest, (id, version));
+                }
+            }
+            reads
+        })
+    }
+
+    /// Whether `left` and `right` hold one value: integer constants of one
+    /// width and one bit pattern (an operation's signedness is its own, as
+    /// `BranchCmp`'s `unsigned` says: a `0` written unsigned and a `0`
+    /// written signed are one word), or one value as the guard facts read
+    /// values ([`Definitions::same_value`]).
     fn same_value(&self, left: SsaVarId, right: SsaVarId) -> bool {
         if left == right {
             return true;
@@ -2235,13 +2491,29 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             }
             _ => None,
         };
-        if let (Some(first), Some(second)) = (constant(left), constant(right)) {
-            return first == second
-                || first
-                    .0
-                    .same_integer(&second.0, self.context.machine().ptr_size);
+        if let (Some(first), Some(second)) = (constant(left), constant(right))
+            && first
+                .0
+                .same_integer(&second.0, self.context.machine().ptr_size)
+        {
+            return true;
         }
-        self.guards().0.same_read(left, right)
+        if self.definitions().same_value(left, right) {
+            return true;
+        }
+        // Only two non-pure operations can be memory loads reading the same
+        // cell and version; skip building memory SSA for pure values, phis,
+        // and parameters.
+        let may_read_memory = |value: SsaVarId| {
+            self.ssa
+                .get_definition(value)
+                .is_some_and(|op| !op.is_pure())
+        };
+        if !(may_read_memory(left) && may_read_memory(right)) {
+            return false;
+        }
+        let reads = self.load_reads();
+        matches!((reads.get(left), reads.get(right)), (Some(x), Some(y)) if x == y)
     }
 
     /// The first join whose ways in are copies of one test
@@ -2309,7 +2581,7 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             return None;
         }
         // One question of one value, the join on the same answer.
-        let (definitions, _) = self.guards();
+        let definitions = self.definitions();
         let asked = |test: usize, into: usize| -> Option<(Question, bool)> {
             let terminator = self.ssa.block(test)?.control_terminator()?;
             let (true_target, false_target) = terminator.two_way_targets()?;
@@ -2930,24 +3202,10 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
     }
 
     /// Whether `original` lies on a loop that `copy`, entered from `source`,
-    /// enters from outside: the blocks on a cycle through `original` that
-    /// does not pass `copy` hold no `source`.
+    /// enters from outside ([`Loops::enters`]).
     fn enters_loop(&self, source: NodeId, copy: usize, original: usize) -> bool {
-        let loops = self.loops_without(copy);
-        let looped = loops.looped(original);
-        looped && !(source.index() != copy && loops.together(source.index(), original))
-    }
-
-    /// The cycles of the function's graph without block `copy`
-    /// ([`LoopsWithout`]), worked out the first time a copy is asked of and
-    /// kept for the view: each of the copy's originals asks of the same graph.
-    fn loops_without(&self, copy: usize) -> Rc<LoopsWithout> {
-        if let Some(loops) = self.without.borrow().get(&copy) {
-            return Rc::clone(loops);
-        }
-        let loops = Rc::new(LoopsWithout::of(&self.cfg, copy));
-        self.without.borrow_mut().insert(copy, Rc::clone(&loops));
-        loops
+        self.loops()
+            .enters(&self.cfg, source.index(), copy, original)
     }
 
     /// Whether `value` is defined where the code of `block` before `at`
@@ -2965,9 +3223,18 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
             .dominates(NodeId::new(site.block()), NodeId::new(block))
     }
 
+    /// Value definitions without memory-SSA load grouping, for terminator
+    /// canonicalisation and question extraction that do not consult memory.
+    fn definitions(&self) -> &Definitions<T> {
+        self.facts.definitions.get_or_init(|| match self.env {
+            Some(env) => Definitions::over(self.ssa, env.def_use_with_ops(self.ssa)),
+            None => Definitions::of(self.ssa),
+        })
+    }
+
     /// What each block is entered knowing, over the function's definitions.
     fn guards(&self) -> &(Definitions<T>, GuardFacts) {
-        self.guards.get_or_init(|| {
+        self.facts.guards.get_or_init(|| {
             let definitions = match self.env {
                 Some(env) => Definitions::over(self.ssa, env.def_use_with_ops(self.ssa)),
                 None => Definitions::of(self.ssa),
@@ -2985,34 +3252,24 @@ impl<'a, 'c, T: Target> Copies<'a, 'c, T> {
         })
     }
 
-    /// The cycle each block lies on ([`Cycles`]).
-    fn cycles(&self) -> &Cycles {
-        self.cycles.get_or_init(|| Cycles::of(&self.cfg))
+    /// Its loops ([`Loops`]).
+    fn loops(&self) -> &Loops {
+        self.facts.loops.get_or_init(|| Loops::of(&self.cfg))
     }
 
-    /// The blocks of each cycle ([`Self::cycles`]), ascending: what a loop
-    /// holds, without a walk of every block per loop asked of.
-    fn cycle_members(&self) -> &FxHashMap<usize, Vec<usize>> {
-        self.members.get_or_init(|| {
-            let mut members: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-            for (block, cycle) in self.cycles().iter() {
-                if let Some(cycle) = cycle {
-                    members.entry(cycle).or_default().push(block);
-                }
-            }
-            members
-        })
+    /// The cycle each block lies on ([`Cycles`]).
+    fn cycles(&self) -> &Cycles {
+        &self.loops().cycles
     }
 
     /// Dominance from the function's entry.
     fn dominators(&self) -> &DominatorTree {
-        self.dominators
-            .get_or_init(|| compute_dominators(&self.cfg, NodeId::new(0)))
+        self.facts.dominators.get_or_init(|| self.cfg.dominators())
     }
 
     /// The function's memory.
     fn memory(&self) -> &MemorySsa<T> {
-        self.memory.get_or_init(|| match self.env {
+        self.facts.memory.get_or_init(|| match self.env {
             Some(env) => env.memory_ssa(self.ssa),
             None => Arc::new(MemorySsa::build(self.ssa, self.context)),
         })
@@ -3088,10 +3345,15 @@ where
         let mut search = Search::of(ssa);
         let mut declined = Declines::new();
         let allowance = Allowance::new(*context.budget());
-        // One view of the function - its memory and guard facts among what it
-        // reads - serves every phase until an edit is made, and is read afresh
-        // only after one.
+        // What the view reads of the function - its memory and guard facts
+        // among them - serves every step until an edit is applied, and is read
+        // afresh only after one. Each is read whole, so the interrupt is asked
+        // before each step: what a stopped run left is discarded with it.
+        let mut facts = Facts::new();
         loop {
+            if context.interrupted() {
+                break;
+            }
             // Until the first edit the view reads what the passes before this
             // one left true.
             let Some(step) = search.next(&Copies::of(
@@ -3100,6 +3362,7 @@ where
                 (!changed).then_some(env),
                 &declined,
                 &allowance,
+                &facts,
             )) else {
                 break;
             };
@@ -3233,7 +3496,10 @@ where
                     )
                 }
             };
-            changed |= declined.settle(env, outcome, key, location, message);
+            if declined.settle(env, outcome, key, location, message) {
+                changed = true;
+                facts = Facts::new();
+            }
         }
         for exhaustion in allowance.exhausted() {
             env.exhausted(exhaustion);
@@ -3504,7 +3770,7 @@ mod tests {
 
     /// Whether the search over `copies` has built its memory or guard facts.
     fn read_facts(copies: &Copies<'_, '_, MockTarget>) -> bool {
-        copies.memory.get().is_some() || copies.guards.get().is_some()
+        copies.facts.memory.get().is_some() || copies.facts.guards.get().is_some()
     }
 
     #[test]
@@ -3513,7 +3779,8 @@ mod tests {
         let context = AnalysisContext::new(MACHINE);
         let declined = Declines::new();
         let allowance = Allowance::new(WorkBudget::DEFAULT);
-        let copies = Copies::of(&ssa, &context, None, &declined, &allowance);
+        let facts = Facts::new();
+        let copies = Copies::of(&ssa, &context, None, &declined, &allowance, &facts);
         assert!(copies.threaded_edges().is_empty());
         assert!(!read_facts(&copies), "the ways into 3 decide it");
     }
@@ -3524,7 +3791,8 @@ mod tests {
         let context = AnalysisContext::new(MACHINE);
         let declined = Declines::new();
         let allowance = Allowance::new(WorkBudget::DEFAULT);
-        let copies = Copies::of(&ssa, &context, None, &declined, &allowance);
+        let facts = Facts::new();
+        let copies = Copies::of(&ssa, &context, None, &declined, &allowance, &facts);
         assert!(copies.threaded_edges().is_empty());
         assert!(!read_facts(&copies), "3 branches on nothing");
         assert_eq!(copies.continuing_tests(), None);
@@ -3537,24 +3805,146 @@ mod tests {
         let context = AnalysisContext::new(MACHINE);
         let declined = Declines::new();
         let allowance = Allowance::new(WorkBudget::DEFAULT);
-        let copies = Copies::of(&ssa, &context, None, &declined, &allowance);
+        let facts = Facts::new();
+        let copies = Copies::of(&ssa, &context, None, &declined, &allowance, &facts);
         assert_eq!(copies.continuing_tests(), None);
         assert!(!read_facts(&copies), "one test is no two alike");
     }
 
+    /// A loop whose header `1` goes on through `2` or `3`, each testing `n`
+    /// against its own constant and going round through `4` or out to `5`:
+    ///
+    /// ```text
+    /// 0: goto 1
+    /// 1: if (n < 1) goto 2 else goto 3
+    /// 2: if (n < 2) goto 4 else goto 5
+    /// 3: if (n < third) goto 4 else goto 5
+    /// 4: goto 1
+    /// 5: return n
+    /// ```
+    ///
+    /// `2` and `3` each branch as the other does, on the loop with it.
+    fn two_tests_round(third: i32) -> SsaFunction<MockTarget> {
+        let mut ssa = SsaFunction::new(1, 8);
+        let n = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let tests = [(1, 1, [2, 3]), (2, 2, [4, 5]), (3, third, [4, 5])].map(|(at, value, to)| {
+            let local = u16::try_from(at).unwrap_or_default().saturating_mul(2);
+            let bound = var(&mut ssa, local.saturating_add(1), at, 0);
+            let asked = var(&mut ssa, local.saturating_add(2), at, 1);
+            block(at, test(bound, value, asked, n, to))
+        });
+        let mut blocks = vec![block(0, vec![SsaOp::Jump { target: 1 }])];
+        blocks.extend(tests);
+        blocks.push(block(4, vec![SsaOp::Jump { target: 1 }]));
+        blocks.push(block(5, vec![SsaOp::returns(Some(n))]));
+        finished(ssa, blocks)
+    }
+
+    /// An outer loop `1` whose way round tests `5` at the foot of an inner
+    /// loop `4`-`5`, which `3`, entered from `2`, guards by testing first:
+    ///
+    /// ```text
+    /// 0: goto 1
+    /// 1: goto 2
+    /// 2: if (n < 1) goto 3 else goto 7
+    /// 3: if (n < guard) goto 4 else goto 6
+    /// 4: goto 5
+    /// 5: if (n < 2) goto 4 else goto 6
+    /// 6: goto 1
+    /// 7: if (n < 3) goto 1 else goto 8
+    /// 8: return n
+    /// ```
+    ///
+    /// Every block but `0` and `8` lies on the outer loop, and `3` dominates
+    /// `5` on it: only the cycle walked without `3` says that `2` is off the
+    /// inner loop.
+    fn guarded_rotation(guard: i32) -> SsaFunction<MockTarget> {
+        let mut ssa = SsaFunction::new(1, 16);
+        let n = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let tests = [
+            (2, 1, [3, 7]),
+            (3, guard, [4, 6]),
+            (5, 2, [4, 6]),
+            (7, 3, [1, 8]),
+        ]
+        .map(|(at, value, to)| {
+            let local = u16::try_from(at).unwrap_or_default().saturating_mul(2);
+            let bound = var(&mut ssa, local.saturating_add(1), at, 0);
+            let asked = var(&mut ssa, local.saturating_add(2), at, 1);
+            (at, block(at, test(bound, value, asked, n, to)))
+        });
+        let jumps = [(0, 1), (1, 2), (4, 5), (6, 1)]
+            .map(|(at, target)| (at, block(at, vec![SsaOp::Jump { target }])));
+        let mut blocks: Vec<(usize, SsaBlock<MockTarget>)> =
+            tests.into_iter().chain(jumps).collect();
+        blocks.push((8, block(8, vec![SsaOp::returns(Some(n))])));
+        blocks.sort_by_key(|(at, _)| *at);
+        finished(ssa, blocks.into_iter().map(|(_, block)| block).collect())
+    }
+
+    /// **A copy on its original's cycle is walked only where nothing else
+    /// says, and only once its rows are a copy.** `2` and `3` testing
+    /// against one constant are copies entered from the loop itself, which
+    /// the cycle's dominance shows without a walk; against different ones,
+    /// no copies at all. `3` guarding the inner loop of `guarded_rotation`
+    /// is left to the walk: walked, and merged into `5`, where it copies its
+    /// test, and not walked where it does not.
+    #[test]
+    fn a_copy_on_its_originals_cycle_is_walked_only_where_nothing_else_says() {
+        let context = AnalysisContext::new(MACHINE);
+        let declined = Declines::new();
+        let allowance = Allowance::new(WorkBudget::DEFAULT);
+        let walked =
+            |copies: &Copies<'_, '_, MockTarget>| !copies.loops().without.borrow().is_empty();
+        for third in [2, 3] {
+            let ssa = two_tests_round(third);
+            let facts = Facts::new();
+            let copies = Copies::of(&ssa, &context, None, &declined, &allowance, &facts);
+            assert!(copies.find().is_none(), "against {third}: nothing to merge");
+            assert!(!walked(&copies), "against {third}: no walk");
+        }
+        for (guard, copied) in [(2, true), (3, false)] {
+            let ssa = guarded_rotation(guard);
+            let facts = Facts::new();
+            let copies = Copies::of(&ssa, &context, None, &declined, &allowance, &facts);
+            let found = copies.find();
+            assert_eq!(
+                found.as_ref().map(|found| (found.copy, found.original)),
+                copied.then_some((3, 5)),
+                "guard {guard}"
+            );
+            assert_eq!(walked(&copies), copied, "guard {guard}");
+        }
+    }
+
     /// **A loop the copy enters is the one the walks find.** Over graphs with
-    /// nested loops, a self loop, a loop reached only through one block and
-    /// a block nothing reaches, every source, copy and original agree with
-    /// the two walks `enters_loop` stands in for: from the original avoiding
-    /// the copy, forward and back, the original looped when a successor
-    /// reaches back to it, and the source on that loop when both walks find
-    /// it.
+    /// nested loops, a self loop, a loop reached only through one block, a
+    /// block nothing reaches, a rotated loop's guard and two hundred graphs
+    /// drawn at random, every block entered from one other, as a copy is,
+    /// and every original agree with the two walks [`Loops::enters`] stands
+    /// in for: from the original avoiding the copy, forward and back, the
+    /// original looped when a successor reaches back to it, and the source
+    /// on that loop when both walks find it. What [`Loops::decided`] answers
+    /// without a walk agrees too, and it answers some copies on their
+    /// original's cycle, leaving others to the walk. And what a walk works
+    /// out is the copy's own cycle alone: nothing for a copy off the
+    /// original's cycle, that cycle's blocks for one on it.
     #[test]
     fn a_loop_the_copy_enters_is_the_one_the_walks_find() {
-        let graphs: [&[(usize, usize)]; 3] = [
+        let mut graphs: Vec<Vec<(usize, usize)>> = vec![
             // 0 -> 1 -> 2 -> 1 (inner), 2 -> 3 -> 0 (outer), 3 -> 4, 4 -> 4,
             // 5 -> 2 (nothing reaches 5).
-            &[
+            vec![
                 (0, 1),
                 (1, 2),
                 (2, 1),
@@ -3565,12 +3955,44 @@ mod tests {
                 (5, 2),
             ],
             // A diamond whose join loops back to its test through one block.
-            &[(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (4, 0), (4, 5)],
+            vec![(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (4, 0), (4, 5)],
             // Two loops sharing a block.
-            &[(0, 1), (1, 0), (1, 2), (2, 1), (2, 3)],
+            vec![(0, 1), (1, 0), (1, 2), (2, 1), (2, 3)],
+            // An outer loop `1` whose way round tests `5` at the foot of an
+            // inner loop `4`-`5`, guarded by its copy `3`, entered from `2`.
+            vec![
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (2, 7),
+                (3, 4),
+                (3, 6),
+                (4, 5),
+                (5, 4),
+                (5, 6),
+                (6, 1),
+                (7, 1),
+                (7, 8),
+            ],
         ];
+        let mut seed: u64 = 0x0026_69f0;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap_or_default() % bound
+        };
+        for _ in 0..200 {
+            let nodes = 4 + next(6);
+            let mut edges = BTreeSet::new();
+            for _ in 0..nodes * 2 {
+                edges.insert((next(nodes), next(nodes)));
+            }
+            graphs.push(edges.into_iter().collect());
+        }
         let mut asked = BTreeMap::<bool, usize>::new();
-        for edges in graphs {
+        let (mut on_cycle_decided, mut on_cycle_walked) = (0usize, 0usize);
+        for edges in &graphs {
             let nodes = edges
                 .iter()
                 .flat_map(|&(from, to)| [from, to])
@@ -3596,7 +4018,10 @@ mod tests {
                     .collect()
             };
             for copy in 0..nodes {
-                let loops = LoopsWithout::of(&graph, copy);
+                let [source] = predecessors(copy)[..] else {
+                    continue;
+                };
+                let loops = Loops::of(&graph);
                 for original in (0..nodes).filter(|original| *original != copy) {
                     let walk = |forward: bool| {
                         let mut seen = BTreeSet::new();
@@ -3617,17 +4042,40 @@ mod tests {
                     let looped = successors(original)
                         .iter()
                         .any(|next| reaching.contains(next));
-                    for source in 0..nodes {
-                        let on_loop = reached.contains(&source) && reaching.contains(&source);
-                        let walked = looped && !on_loop;
-                        let found = loops.looped(original)
-                            && !(source != copy && loops.together(source, original));
+                    let on_loop = reached.contains(&source) && reaching.contains(&source);
+                    let walked = looped && !on_loop;
+                    let decided = loops.decided(&graph, source, copy, original);
+                    if let Some(decided) = decided {
                         assert_eq!(
-                            found, walked,
-                            "{edges:?}: copy {copy}, original {original}, source {source}"
+                            decided, walked,
+                            "{edges:?}: decided for copy {copy}, original {original}, source {source}"
                         );
-                        *asked.entry(walked).or_default() += 1;
                     }
+                    let shared = loops.cycles.cycle(original).is_some()
+                        && loops.cycles.cycle(copy) == loops.cycles.cycle(original);
+                    if shared {
+                        if decided.is_some() {
+                            on_cycle_decided += 1;
+                        } else {
+                            on_cycle_walked += 1;
+                        }
+                    }
+                    assert_eq!(
+                        loops.enters(&graph, source, copy, original),
+                        walked,
+                        "{edges:?}: copy {copy}, original {original}, source {source}"
+                    );
+                    *asked.entry(walked).or_default() += 1;
+                }
+                let worked = loops.without.borrow();
+                match loops.cycles.cycle(copy) {
+                    Some(cycle) => {
+                        let members = loops.members().get(&cycle).expect("the cycle's blocks");
+                        for without in worked.values() {
+                            assert_eq!(&without.members, members, "{edges:?}: copy {copy}");
+                        }
+                    }
+                    None => assert!(worked.is_empty(), "{edges:?}: copy {copy} on no cycle"),
                 }
             }
         }
@@ -3635,6 +4083,10 @@ mod tests {
             asked.get(&true).is_some_and(|count| *count > 0)
                 && asked.get(&false).is_some_and(|count| *count > 0),
             "both answers are asked: {asked:?}"
+        );
+        assert!(
+            on_cycle_decided > 0 && on_cycle_walked > 0,
+            "copies on their original's cycle, decided {on_cycle_decided}, walked {on_cycle_walked}"
         );
     }
 }

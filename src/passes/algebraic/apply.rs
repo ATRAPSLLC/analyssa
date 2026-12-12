@@ -5,27 +5,26 @@
 use std::{cmp::Reverse, collections::BTreeSet};
 
 use crate::{
-    Error, Result,
+    Result,
     analysis::{
         cfg::SsaCfg,
         convert::NarrowValue,
         distribute::Factoring,
         doubleword,
-        doubleword::{DoublewordFold, Regrouping, StorePair, Term, WideLoad},
+        doubleword::{
+            Bitwise, DoublewordFold, HalvesRelation, Product, Regrouping, ShiftKind, Shifted,
+            StorePair, Term, WideLoad,
+        },
+        exceptions::EhDominance,
     },
     events::EventKind,
     facts::Substitution,
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominators},
-    },
     ir::{
-        function::{SsaEditOptions, SsaEditor, SsaFunction},
-        instruction::SsaInstruction,
+        function::{Restating, SsaEditOptions, SsaEditor, SsaFunction},
         integer::BitWidth,
         ops::SsaOp,
         value::ConstValue,
-        variable::{DefSite, SsaVarId, VariableOrigin},
+        variable::SsaVarId,
     },
     passes::algebraic::{ShiftedPart, Simplification, SimplificationCandidate},
     scheduling::PassEnv,
@@ -103,6 +102,10 @@ where
                 Simplification::Results(_)
                     | Simplification::Narrowed(..)
                     | Simplification::Doubleword { .. }
+                    | Simplification::Bitwise(_)
+                    | Simplification::Compared { .. }
+                    | Simplification::Product(_)
+                    | Simplification::Shifted(_)
                     | Simplification::Regrouped(_)
                     | Simplification::StorePair(_)
                     | Simplification::Factored(_)
@@ -113,7 +116,7 @@ where
     // Which readers of a half a sum built in its place reaches. The edits
     // below insert and rewrite values but no terminator, so the tree stays
     // the function's.
-    let dominators = inserting
+    let dominance = inserting
         .iter()
         .any(|candidate| {
             matches!(
@@ -124,11 +127,11 @@ where
                 }
             )
         })
-        .then(|| compute_dominators(&SsaCfg::from_ssa(ssa), NodeId::new(0)));
+        .then(|| EhDominance::of(&SsaCfg::from_ssa(ssa)));
     let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for candidate in candidates.into_iter().chain(inserting) {
             let description = candidate.description;
-            if let Some(location) = candidate.apply(editor, dominators.as_ref())? {
+            if let Some(location) = candidate.apply(editor, dominance.as_ref())? {
                 changed = true;
                 env.record(EventKind::ConstantFolded)
                     .location(location)
@@ -146,19 +149,20 @@ where
     changed
 }
 
-/// Has every reader of `fold`'s halves that the sum `wide`, at `at`, dominates
-/// read that half of the sum instead: the low half its truncation, the high
-/// half its truncation shifted down by the half width, defined just after it.
+/// Has every reader of `fold`'s halves that the sum `wide` dominates read that
+/// half of the sum instead: the low half its truncation, the high half its
+/// truncation shifted down by the half width, defined by `rows`, just after
+/// the sum.
 ///
 /// The halves are one double-width value's, so either is that value's part
 /// wherever the value is known; read apart, their own arithmetic, the carries
 /// included, would stay for a reader the sum already answers.
 fn reread_halves<T: Target>(
     editor: &mut SsaEditor<'_, T>,
-    (block, at): (usize, usize),
+    mut rows: Restating<T>,
     wide: SsaVarId,
     fold: &DoublewordFold,
-    dominators: Option<&DominatorTree>,
+    dominance: Option<&EhDominance>,
 ) -> Result<()> {
     let [low, high] = fold.halves;
     let type_of = |editor: &SsaEditor<'_, T>, var: SsaVarId| {
@@ -174,19 +178,6 @@ fn reread_halves<T: Target>(
     ) else {
         return Ok(());
     };
-    let mut position = at.saturating_add(1);
-    let mut define =
-        |editor: &mut SsaEditor<'_, T>, ty: &T::Type, op: &dyn Fn(SsaVarId) -> SsaOp<T>| {
-            let dest = editor.create_fresh_variable(
-                VariableOrigin::Phi,
-                0,
-                DefSite::instruction(block, position),
-                ty.clone(),
-            );
-            editor.insert_instruction(block, position, SsaInstruction::synthetic(op(dest)))?;
-            position = position.saturating_add(1);
-            Ok::<_, Error>(dest)
-        };
     let narrow = |operand: SsaVarId, target: T::Type| {
         move |dest: SsaVarId| SsaOp::IntConv {
             dest,
@@ -196,51 +187,35 @@ fn reread_halves<T: Target>(
             unsigned: true,
         }
     };
-    let lower = define(editor, &low_type, &narrow(wide, low_type.clone()))?;
+    let lower = rows.define(editor, &low_type, narrow(wide, low_type.clone()))?;
     let amount = fold.amount;
-    let shifted = define(editor, &wide_type, &|dest| SsaOp::Shr {
+    let shifted = rows.define(editor, &wide_type, |dest| SsaOp::Shr {
         dest,
         value: wide,
         amount,
         unsigned: true,
         flags: None,
     })?;
-    let upper = define(editor, &high_type, &narrow(shifted, high_type.clone()))?;
-    editor.replace_uses_checked_with(low, lower, dominators, Substitution::Algebraic);
-    editor.replace_uses_checked_with(high, upper, dominators, Substitution::Algebraic);
+    let upper = rows.define(editor, &high_type, narrow(shifted, high_type.clone()))?;
+    editor.replace_uses_checked_with(low, lower, dominance, Substitution::Algebraic);
+    editor.replace_uses_checked_with(high, upper, dominance, Substitution::Algebraic);
     Ok(())
 }
 
-/// Composes a value of type `wide` from a `low` and a `high` half just before
-/// position `at` of `block`, advancing `at` past what it defines: the low half
+/// Composes a value of type `wide` from a `low` and a `high` half by `rows`,
+/// which move past what it defines: the low half
 /// zero-extended, or-ed with the high half's terms summed at the half width,
 /// zero-extended and shifted up by `amount`; the low half alone where the high
 /// one is zero, the high half alone where there is no low one, and `None`
 /// where neither is.
 fn compose_halves<T: Target>(
     editor: &mut SsaEditor<'_, T>,
-    block: usize,
-    at: &mut usize,
+    rows: &mut Restating<T>,
     wide: &T::Type,
     low: Option<SsaVarId>,
     high: &[Term],
     amount: SsaVarId,
 ) -> Result<Option<SsaVarId>> {
-    let define = |editor: &mut SsaEditor<'_, T>,
-                  at: &mut usize,
-                  ty: &T::Type,
-                  op: &dyn Fn(SsaVarId) -> SsaOp<T>|
-     -> Result<SsaVarId> {
-        let dest = editor.create_fresh_variable(
-            VariableOrigin::Phi,
-            0,
-            DefSite::instruction(block, *at),
-            ty.clone(),
-        );
-        editor.insert_instruction(block, *at, SsaInstruction::synthetic(op(dest)))?;
-        *at = at.saturating_add(1);
-        Ok(dest)
-    };
     let extend = |operand: SsaVarId| {
         move |dest: SsaVarId| SsaOp::IntConv {
             dest,
@@ -263,7 +238,7 @@ fn compose_halves<T: Target>(
             // extension then states which bits of the composition it holds.
             let low = match &half {
                 Some(half) if editor.function().bit_width(low).is_none() => {
-                    define(editor, at, half, &|dest| SsaOp::IntConv {
+                    rows.define(editor, half, |dest| SsaOp::IntConv {
                         dest,
                         operand: low,
                         target: half.clone(),
@@ -273,7 +248,7 @@ fn compose_halves<T: Target>(
                 }
                 _ => low,
             };
-            Some(define(editor, at, wide, &extend(low))?)
+            Some(rows.define(editor, wide, extend(low))?)
         }
     };
     let Some(half) = half else {
@@ -285,18 +260,18 @@ fn compose_halves<T: Target>(
     for term in high {
         summed = Some(match summed {
             None if !term.negative => term.value,
-            None => define(editor, at, &half, &|dest| SsaOp::Neg {
+            None => rows.define(editor, &half, |dest| SsaOp::Neg {
                 dest,
                 operand: term.value,
                 flags: None,
             })?,
-            Some(sum) if term.negative => define(editor, at, &half, &|dest| SsaOp::Sub {
+            Some(sum) if term.negative => rows.define(editor, &half, |dest| SsaOp::Sub {
                 dest,
                 left: sum,
                 right: term.value,
                 flags: None,
             })?,
-            Some(sum) => define(editor, at, &half, &|dest| SsaOp::Add {
+            Some(sum) => rows.define(editor, &half, |dest| SsaOp::Add {
                 dest,
                 left: sum,
                 right: term.value,
@@ -307,8 +282,8 @@ fn compose_halves<T: Target>(
     let Some(summed) = summed else {
         return Ok(lower);
     };
-    let upper = define(editor, at, wide, &extend(summed))?;
-    let shifted = define(editor, at, wide, &|dest| SsaOp::Shl {
+    let upper = rows.define(editor, wide, extend(summed))?;
+    let shifted = rows.define(editor, wide, |dest| SsaOp::Shl {
         dest,
         value: upper,
         amount,
@@ -317,7 +292,7 @@ fn compose_halves<T: Target>(
     let Some(lower) = lower else {
         return Ok(Some(shifted));
     };
-    define(editor, at, wide, &|dest| SsaOp::Or {
+    rows.define(editor, wide, |dest| SsaOp::Or {
         dest,
         left: shifted,
         right: lower,
@@ -330,12 +305,12 @@ impl<T: Target> SimplificationCandidate<T> {
     /// Applies the candidate through `editor`: the position of the
     /// instruction it leaves rewritten, which its event names, or `None`
     /// where the function no longer has what the candidate found.
-    /// `dominators` is the function's dominance, where a double-width sum
+    /// `dominance` is the function's dominance ([`EhDominance`]), where a double-width sum
     /// read apart needs it.
     pub fn apply(
         self,
         editor: &mut SsaEditor<'_, T>,
-        dominators: Option<&DominatorTree>,
+        dominance: Option<&EhDominance>,
     ) -> Result<Option<usize>> {
         let Self {
             block_idx,
@@ -355,7 +330,13 @@ impl<T: Target> SimplificationCandidate<T> {
             Simplification::Factored(factoring) => rewrite.factored(dest, factoring),
             Simplification::WideLoad(wide) => rewrite.wide_load(dest, *wide),
             Simplification::Doubleword { fold, read_apart } => {
-                rewrite.doubleword(dest, dominators, fold, read_apart)
+                rewrite.doubleword(dest, dominance, fold, read_apart)
+            }
+            Simplification::Bitwise(bitwise) => rewrite.bitwise(dest, bitwise),
+            Simplification::Product(product) => rewrite.product(dest, product),
+            Simplification::Shifted(shifted) => rewrite.shifted(dest, shifted),
+            Simplification::Compared { relation, values } => {
+                rewrite.compared(dest, relation, values)
             }
             Simplification::Regrouped(regrouping) => rewrite.regrouped(dest, *regrouping),
             Simplification::StorePair(pair) => rewrite.store_pair(pair),
@@ -380,6 +361,12 @@ struct Rewrite<'e, 's, T: Target> {
 }
 
 impl<T: Target> Rewrite<'_, '_, T> {
+    /// Rows doing part of the rewritten instruction's work, the first placed
+    /// at position `at` of its block.
+    fn rows(&self, at: usize) -> Restating<T> {
+        Restating::of(self.editor.function(), (self.block, self.instr), at)
+    }
+
     /// Places the constants of every result an operation defines: the first in its place, the rest after it.
     /// ([`Simplification::Results`])
     fn results(&mut self, results: Vec<SsaOp<T>>) -> Result<Option<usize>> {
@@ -389,12 +376,9 @@ impl<T: Target> Rewrite<'_, '_, T> {
             self.instr,
             results.next().unwrap_or(SsaOp::Nop),
         )?;
-        for (offset, result) in (1..).zip(results) {
-            self.editor.insert_instruction(
-                self.block,
-                self.instr.saturating_add(offset),
-                SsaInstruction::synthetic(result),
-            )?;
+        let mut rows = self.rows(self.instr.saturating_add(1));
+        for result in results {
+            rows.insert(self.editor, result)?;
         }
         Ok(Some(self.instr))
     }
@@ -410,18 +394,11 @@ impl<T: Target> Rewrite<'_, '_, T> {
         else {
             return Ok(None);
         };
-        let joined = self.editor.create_fresh_variable(
-            VariableOrigin::Phi,
-            0,
-            DefSite::instruction(self.block, self.instr),
-            ty,
-        );
-        self.editor.insert_instruction(
-            self.block,
-            self.instr,
-            SsaInstruction::synthetic(factoring.outer.op(joined, factoring.left, factoring.right)),
-        )?;
-        let at = self.instr.saturating_add(1);
+        let mut rows = self.rows(self.instr);
+        let joined = rows.define(self.editor, &ty, |joined| {
+            factoring.outer.op(joined, factoring.left, factoring.right)
+        })?;
+        let at = rows.at();
         self.editor.replace_instruction_op(
             self.block,
             at,
@@ -467,7 +444,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
     fn doubleword(
         &mut self,
         dest: SsaVarId,
-        dominators: Option<&DominatorTree>,
+        dominance: Option<&EhDominance>,
         fold: DoublewordFold,
         read_apart: bool,
     ) -> Result<Option<usize>> {
@@ -479,14 +456,13 @@ impl<T: Target> Rewrite<'_, '_, T> {
         else {
             return Ok(None);
         };
-        let mut at = self.instr;
+        let mut rows = self.rows(self.instr);
         let mut sum: Option<SsaVarId> = None;
         let last = fold.operands.len().saturating_sub(1);
         for (position, operand) in fold.operands.iter().enumerate() {
             let Some(composed) = compose_halves(
                 self.editor,
-                self.block,
-                &mut at,
+                &mut rows,
                 &wide,
                 Some(operand.low),
                 &operand.high,
@@ -530,23 +506,12 @@ impl<T: Target> Rewrite<'_, '_, T> {
             };
             let summed = if position == last {
                 self.editor
-                    .replace_instruction_op(self.block, at, op(dest))?;
+                    .replace_instruction_op(self.block, rows.at(), op(dest))?;
                 dest
             } else {
-                let dest = self.editor.create_fresh_variable(
-                    VariableOrigin::Phi,
-                    0,
-                    DefSite::instruction(self.block, at),
-                    wide.clone(),
-                );
-                self.editor.insert_instruction(
-                    self.block,
-                    at,
-                    SsaInstruction::synthetic(op(dest)),
-                )?;
-                at = at.saturating_add(1);
-                sum = Some(dest);
-                dest
+                let partial = rows.define(self.editor, &wide, op)?;
+                sum = Some(partial);
+                partial
             };
             // Each sum along the way is kept where its halves were: a
             // `long long` accumulated in registers and spilled to its
@@ -558,10 +523,305 @@ impl<T: Target> Rewrite<'_, '_, T> {
                 self.editor.note_whole(summed, start, Some(rest));
             }
         }
+        let at = rows.at();
         if read_apart {
-            reread_halves(self.editor, (self.block, at), dest, &fold, dominators)?;
+            reread_halves(
+                self.editor,
+                rows.moved_to(at.saturating_add(1)),
+                dest,
+                &fold,
+                dominance,
+            )?;
         }
         Ok(Some(at))
+    }
+
+    /// Applies a double-width bitwise operation built in halves to the values
+    /// its halves compose. ([`Simplification::Bitwise`])
+    fn bitwise(&mut self, dest: SsaVarId, bitwise: Bitwise) -> Result<Option<usize>> {
+        let Some(wide) = self
+            .editor
+            .function()
+            .variable(dest)
+            .map(|variable| variable.var_type().clone())
+        else {
+            return Ok(None);
+        };
+        let mut rows = self.rows(self.instr);
+        let mut composed = [dest; 2];
+        for (slot, [low, high]) in composed.iter_mut().zip(bitwise.operands) {
+            let high = [Term {
+                value: high,
+                negative: false,
+            }];
+            let Some(value) = compose_halves(
+                self.editor,
+                &mut rows,
+                &wide,
+                Some(low),
+                &high,
+                bitwise.amount,
+            )?
+            else {
+                return Ok(None);
+            };
+            *slot = value;
+        }
+        let [left, right] = composed;
+        let at = rows.at();
+        self.editor.replace_instruction_op(
+            self.block,
+            at,
+            bitwise.kind.op(dest, left, right, false, None),
+        )?;
+        Ok(Some(at))
+    }
+
+    /// Multiplies the values a product built in halves reads the halves of.
+    /// ([`Simplification::Product`])
+    fn product(&mut self, dest: SsaVarId, product: Product) -> Result<Option<usize>> {
+        let Some(wide) = self
+            .editor
+            .function()
+            .variable(dest)
+            .map(|variable| variable.var_type().clone())
+        else {
+            return Ok(None);
+        };
+        let mut rows = self.rows(self.instr);
+        let mut composed = [dest; 2];
+        for (slot, (low, high)) in composed.iter_mut().zip(product.operands) {
+            let high: Vec<Term> = high
+                .into_iter()
+                .map(|value| Term {
+                    value,
+                    negative: false,
+                })
+                .collect();
+            let Some(value) = compose_halves(
+                self.editor,
+                &mut rows,
+                &wide,
+                Some(low),
+                &high,
+                product.amount,
+            )?
+            else {
+                return Ok(None);
+            };
+            *slot = value;
+        }
+        let [left, right] = composed;
+        let at = rows.at();
+        self.editor.replace_instruction_op(
+            self.block,
+            at,
+            SsaOp::Mul {
+                dest,
+                left,
+                right,
+                flags: None,
+            },
+        )?;
+        Ok(Some(at))
+    }
+
+    /// Shifts the value a shift in halves moves by the count's bits its
+    /// shifts read, where they stay below the double width, and selects zero
+    /// past it. ([`Simplification::Shifted`])
+    fn shifted(&mut self, dest: SsaVarId, shifted: Shifted) -> Result<Option<usize>> {
+        let function = self.editor.function();
+        let type_of = |var: SsaVarId| {
+            function
+                .variable(var)
+                .map(|variable| variable.var_type().clone())
+        };
+        let (Some(wide), Some(truth)) = (type_of(dest), type_of(shifted.guard)) else {
+            return Ok(None);
+        };
+        let constant = |ty: &T::Type, value: u32| {
+            T::bit_width(ty).and_then(|bits| ConstValue::integer(bits, false, i64::from(value)))
+        };
+        let Some(width) = T::bit_width(&wide) else {
+            return Ok(None);
+        };
+        // A count of no stated width is read at the half width, as the
+        // shifts of the halves read it.
+        let Some(counter) = type_of(shifted.count)
+            .filter(|ty| T::bit_width(ty).is_some())
+            .or_else(|| T::integer_type(width.checked_div(2)?, false))
+        else {
+            return Ok(None);
+        };
+        let (Some(reach), Some(low_bits), Some(zero)) = (
+            constant(&counter, width),
+            constant(&counter, width.saturating_sub(1)),
+            constant(&wide, 0),
+        ) else {
+            return Ok(None);
+        };
+        let unsigned = match shifted.kind {
+            ShiftKind::Left => None,
+            ShiftKind::LogicalRight => Some(true),
+            ShiftKind::ArithmeticRight => return Ok(None),
+        };
+        let [low, high] = shifted.value;
+        let mut rows = self.rows(self.instr);
+        let Some(value) = compose_halves(
+            self.editor,
+            &mut rows,
+            &wide,
+            Some(low),
+            &[Term {
+                value: high,
+                negative: false,
+            }],
+            shifted.amount,
+        )?
+        else {
+            return Ok(None);
+        };
+        let count = match shifted.mask {
+            Some(mask) => rows.define(self.editor, &counter, |dest| SsaOp::And {
+                dest,
+                left: shifted.count,
+                right: mask,
+                flags: None,
+            })?,
+            None => shifted.count,
+        };
+        let reach = rows.define(self.editor, &counter, |dest| SsaOp::Const {
+            dest,
+            value: reach,
+        })?;
+        let inside = rows.define(self.editor, &truth, |dest| SsaOp::Clt {
+            dest,
+            left: count,
+            right: reach,
+            unsigned: true,
+            signaling: false,
+        })?;
+        let low_bits = rows.define(self.editor, &counter, |dest| SsaOp::Const {
+            dest,
+            value: low_bits,
+        })?;
+        let amount = rows.define(self.editor, &counter, |dest| SsaOp::And {
+            dest,
+            left: count,
+            right: low_bits,
+            flags: None,
+        })?;
+        let moved = rows.define(self.editor, &wide, |dest| match unsigned {
+            None => SsaOp::Shl {
+                dest,
+                value,
+                amount,
+                flags: None,
+            },
+            Some(unsigned) => SsaOp::Shr {
+                dest,
+                value,
+                amount,
+                unsigned,
+                flags: None,
+            },
+        })?;
+        let zero = rows.define(self.editor, &wide, |dest| SsaOp::Const {
+            dest,
+            value: zero,
+        })?;
+        let at = rows.at();
+        self.editor.replace_instruction_op(
+            self.block,
+            at,
+            SsaOp::Select {
+                dest,
+                condition: inside,
+                true_val: moved,
+                false_val: zero,
+            },
+        )?;
+        Ok(Some(at))
+    }
+
+    /// Compares the values the sides of a comparison in halves are: their
+    /// equality, the negation of the first's signed `<` the second, or the
+    /// equality of the one value with zero.
+    /// ([`Simplification::Compared`])
+    fn compared(
+        &mut self,
+        dest: SsaVarId,
+        relation: HalvesRelation,
+        [first, second]: [SsaVarId; 2],
+    ) -> Result<Option<usize>> {
+        let op = match relation {
+            HalvesRelation::Equal => SsaOp::Ceq {
+                dest,
+                left: first,
+                right: second,
+                signaling: false,
+            },
+            HalvesRelation::Zero => {
+                let Some(wide) = self
+                    .editor
+                    .function()
+                    .variable(first)
+                    .map(|variable| variable.var_type().clone())
+                else {
+                    return Ok(None);
+                };
+                let Some(nothing) =
+                    T::bit_width(&wide).and_then(|bits| ConstValue::integer(bits, false, 0))
+                else {
+                    return Ok(None);
+                };
+                let mut rows = self.rows(self.instr);
+                let zero = rows.define(self.editor, &wide, |dest| SsaOp::Const {
+                    dest,
+                    value: nothing,
+                })?;
+                let at = rows.at();
+                self.editor.replace_instruction_op(
+                    self.block,
+                    at,
+                    SsaOp::Ceq {
+                        dest,
+                        left: first,
+                        right: zero,
+                        signaling: false,
+                    },
+                )?;
+                return Ok(Some(at));
+            }
+            HalvesRelation::SignedAtLeast => {
+                let Some(truth) = self
+                    .editor
+                    .function()
+                    .variable(dest)
+                    .map(|variable| variable.var_type().clone())
+                else {
+                    return Ok(None);
+                };
+                let mut rows = self.rows(self.instr);
+                let below = rows.define(self.editor, &truth, |below| SsaOp::Clt {
+                    dest: below,
+                    left: first,
+                    right: second,
+                    unsigned: false,
+                    signaling: false,
+                })?;
+                let at = rows.at();
+                self.editor.replace_instruction_op(
+                    self.block,
+                    at,
+                    SsaOp::BoolNot { dest, value: below },
+                )?;
+                return Ok(Some(at));
+            }
+        };
+        self.editor
+            .replace_instruction_op(self.block, self.instr, op)?;
+        Ok(Some(self.instr))
     }
 
     /// Sums the values whose halves a double-width sum added apart, with what is left of its high halves and its other terms.
@@ -588,7 +848,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
         {
             return Ok(None);
         }
-        let mut at = self.instr;
+        let mut rows = self.rows(self.instr);
         let mut terms: Vec<Term> = Vec::with_capacity(
             composed
                 .len()
@@ -598,8 +858,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
         for composition in &composed {
             if let Some(value) = compose_halves(
                 self.editor,
-                self.block,
-                &mut at,
+                &mut rows,
                 &wide,
                 composition.low,
                 &composition.high,
@@ -617,6 +876,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
             return Ok(None);
         };
         let first = terms.remove(start);
+        let at = rows.at();
         if terms.is_empty() {
             self.editor.replace_instruction_op(
                 self.block,
@@ -650,24 +910,12 @@ impl<T: Target> Rewrite<'_, '_, T> {
             };
             if position == last {
                 self.editor
-                    .replace_instruction_op(self.block, at, op(dest))?;
+                    .replace_instruction_op(self.block, rows.at(), op(dest))?;
             } else {
-                let partial = self.editor.create_fresh_variable(
-                    VariableOrigin::Phi,
-                    0,
-                    DefSite::instruction(self.block, at),
-                    wide.clone(),
-                );
-                self.editor.insert_instruction(
-                    self.block,
-                    at,
-                    SsaInstruction::synthetic(op(partial)),
-                )?;
-                at = at.saturating_add(1);
-                sum = partial;
+                sum = rows.define(self.editor, &wide, op)?;
             }
         }
-        Ok(Some(at))
+        Ok(Some(rows.at()))
     }
 
     /// Stores a double-width value whose halves were stored to one cell's two words as one store.
@@ -689,26 +937,14 @@ impl<T: Target> Rewrite<'_, '_, T> {
         else {
             return Ok(None);
         };
-        let mut at = self.instr;
-        let amount = self.editor.create_fresh_variable(
-            VariableOrigin::Phi,
-            0,
-            DefSite::instruction(self.block, at),
-            amount_type,
-        );
-        self.editor.insert_instruction(
-            self.block,
-            at,
-            SsaInstruction::synthetic(SsaOp::Const {
-                dest: amount,
-                value: amount_value,
-            }),
-        )?;
-        at = at.saturating_add(1);
+        let mut rows = self.rows(self.instr);
+        let amount = rows.define(self.editor, &amount_type, |amount| SsaOp::Const {
+            dest: amount,
+            value: amount_value,
+        })?;
         let Some(composed) = compose_halves(
             self.editor,
-            self.block,
-            &mut at,
+            &mut rows,
             &wide,
             Some(pair.low),
             &[Term {
@@ -720,6 +956,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
         else {
             return Ok(None);
         };
+        let at = rows.at();
         self.editor.replace_instruction_op(
             self.block,
             at,
@@ -738,20 +975,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
     /// ([`Simplification::ShiftedPart`])
     fn shifted_part(&mut self, dest: SsaVarId, part: Box<ShiftedPart<T>>) -> Result<Option<usize>> {
         let part = part.as_ref();
-        let block = self.block;
-        let mut at = self.instr;
-        let mut define =
-            |editor: &mut SsaEditor<'_, T>, ty: &T::Type, op: &dyn Fn(SsaVarId) -> SsaOp<T>| {
-                let dest = editor.create_fresh_variable(
-                    VariableOrigin::Phi,
-                    0,
-                    DefSite::instruction(block, at),
-                    ty.clone(),
-                );
-                editor.insert_instruction(block, at, SsaInstruction::synthetic(op(dest)))?;
-                at = at.saturating_add(1);
-                Ok::<_, Error>(dest)
-            };
+        let mut rows = self.rows(self.instr);
         let amount = |shift: u32| ConstValue::integer(part.amount_bits, false, i64::from(shift));
         let (Some(down), Some(up)) = (amount(part.low), amount(part.up)) else {
             return Ok(None);
@@ -759,11 +983,11 @@ impl<T: Target> Rewrite<'_, '_, T> {
         // The part's bits brought down to the bottom.
         let mut kept = part.source;
         if part.low > 0 {
-            let shift = define(self.editor, &part.amount, &|dest| SsaOp::Const {
+            let shift = rows.define(self.editor, &part.amount, |dest| SsaOp::Const {
                 dest,
                 value: down.clone(),
             })?;
-            kept = define(self.editor, &part.wide, &|dest| SsaOp::Shr {
+            kept = rows.define(self.editor, &part.wide, |dest| SsaOp::Shr {
                 dest,
                 value: kept,
                 amount: shift,
@@ -777,7 +1001,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
         let signed = part.signed;
         let extend: Box<dyn Fn(SsaVarId) -> SsaOp<T>> = match &part.narrow {
             Some(narrow) => {
-                let narrowed = define(self.editor, narrow, &|dest| SsaOp::IntConv {
+                let narrowed = rows.define(self.editor, narrow, |dest| SsaOp::IntConv {
                     dest,
                     operand: kept,
                     target: narrow.clone(),
@@ -800,7 +1024,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
                 else {
                     return Ok(None);
                 };
-                let mask = define(self.editor, &part.wide, &|dest| SsaOp::Const {
+                let mask = rows.define(self.editor, &part.wide, |dest| SsaOp::Const {
                     dest,
                     value: mask.clone(),
                 })?;
@@ -813,8 +1037,8 @@ impl<T: Target> Rewrite<'_, '_, T> {
             }
         };
         let op = if part.up > 0 {
-            let whole = define(self.editor, &part.wide, &*extend)?;
-            let shift = define(self.editor, &part.amount, &|dest| SsaOp::Const {
+            let whole = rows.define(self.editor, &part.wide, &*extend)?;
+            let shift = rows.define(self.editor, &part.amount, |dest| SsaOp::Const {
                 dest,
                 value: up.clone(),
             })?;
@@ -827,6 +1051,7 @@ impl<T: Target> Rewrite<'_, '_, T> {
         } else {
             extend(dest)
         };
+        let at = rows.at();
         self.editor.replace_instruction_op(self.block, at, op)?;
         Ok(Some(at))
     }
@@ -840,38 +1065,22 @@ impl<T: Target> Rewrite<'_, '_, T> {
         narrow_type: T::Type,
     ) -> Result<Option<usize>> {
         let mut op = op;
-        let mut at = self.instr;
+        let mut rows = self.rows(self.instr);
         // Each wide value an entry defined at the narrow width, for a
         // later entry that reads it (a scaled index).
         let mut defined: Vec<(SsaVarId, SsaVarId)> = Vec::new();
         for (wide, value) in inserted {
-            let narrow = self.editor.create_fresh_variable(
-                VariableOrigin::Phi,
-                0,
-                DefSite::instruction(self.block, at),
-                narrow_type.clone(),
-            );
+            let narrow = rows.fresh(self.editor, &narrow_type);
             let definition = match value {
                 NarrowValue::Scaled { index, stride } => {
                     let index = defined
                         .iter()
                         .find(|(wide, _)| *wide == index)
                         .map_or(index, |(_, narrow)| *narrow);
-                    let factor = self.editor.create_fresh_variable(
-                        VariableOrigin::Phi,
-                        0,
-                        DefSite::instruction(self.block, at),
-                        narrow_type.clone(),
-                    );
-                    self.editor.insert_instruction(
-                        self.block,
-                        at,
-                        SsaInstruction::synthetic(SsaOp::Const {
-                            dest: factor,
-                            value: stride,
-                        }),
-                    )?;
-                    at = at.saturating_add(1);
+                    let factor = rows.define(self.editor, &narrow_type, |factor| SsaOp::Const {
+                        dest: factor,
+                        value: stride,
+                    })?;
                     SsaOp::Mul {
                         dest: narrow,
                         left: index,
@@ -898,15 +1107,11 @@ impl<T: Target> Rewrite<'_, '_, T> {
                     unsigned: false,
                 },
             };
-            self.editor.insert_instruction(
-                self.block,
-                at,
-                SsaInstruction::synthetic(definition),
-            )?;
-            at = at.saturating_add(1);
+            rows.insert(self.editor, definition)?;
             op.replace_uses(wide, narrow);
             defined.push((wide, narrow));
         }
+        let at = rows.at();
         self.editor.replace_instruction_op(self.block, at, op)?;
         Ok(Some(at))
     }
@@ -928,6 +1133,10 @@ impl<T: Target> Rewrite<'_, '_, T> {
             Simplification::Results(_)
             | Simplification::Narrowed(..)
             | Simplification::Doubleword { .. }
+            | Simplification::Bitwise(_)
+            | Simplification::Compared { .. }
+            | Simplification::Product(_)
+            | Simplification::Shifted(_)
             | Simplification::Regrouped(_)
             | Simplification::StorePair(_)
             | Simplification::WideLoad(_)

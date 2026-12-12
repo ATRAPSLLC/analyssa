@@ -3,7 +3,7 @@
 
 use crate::{
     analysis::{
-        algebraic::{SimplifyResult, simplify_op},
+        algebraic::{SimplifyResult, simplify_op_typed},
         bits::Reader,
         consts::Destination,
     },
@@ -80,7 +80,9 @@ pub fn every_bit_known<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(value) = Reader::new(ssa, constants, site.allowance).known_constant(op) {
+    if let Some(value) =
+        Reader::new(ssa, constants, site.allowance, site.machine).known_constant(op)
+    {
         return Some(site.candidate(dest, Simplification::Constant(value), "every bit known"));
     }
     None
@@ -99,7 +101,14 @@ pub fn algebraic<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidat
         .first_use()
         .and_then(|operand| ssa.variable(operand))
         .map(|var| var.var_type().clone());
-    match simplify_op(op, constants, operand_type.as_ref()) {
+    let dest_type = ssa.variable(dest).map(|var| var.var_type().clone());
+    match simplify_op_typed(
+        op,
+        constants,
+        operand_type.as_ref(),
+        dest_type.as_ref(),
+        site.flags_dead(),
+    ) {
         SimplifyResult::Constant(value) => {
             Some(site.candidate(dest, Simplification::Constant(value), "algebraic → const"))
         }

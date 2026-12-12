@@ -28,8 +28,8 @@
 //!    Exclusions fall into two groups. **Not pure**: overflow-checked
 //!    arithmetic (`AddOvf`, `SubOvf`, `MulOvf`), `Ckfinite`, and anything
 //!    touching memory. **Pure but not a function of their SSA operands**:
-//!    `Const` (handled by constant folding), `CallClobber` (defines fresh
-//!    undefined values), and `Phi` (block-relative). Multi-result ops are excluded by the single-def gate,
+//!    `Const` (handled by constant folding), `CallClobber` (defines what one
+//!    call left in its registers), and `Phi` (block-relative). Multi-result ops are excluded by the single-def gate,
 //!    since GVN cannot remap their secondary definitions.
 //! 2. **Hash-consing**: If the same value key was seen before, the
 //!    later definition is redundant - queue it for replacement.
@@ -58,155 +58,28 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Result,
-    analysis::cfg::SsaCfg,
+    analysis::{cfg::SsaCfg, exceptions::EhDominance, numbering::ValueKey},
     events::EventKind,
     facts::Substitution,
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominators},
-    },
+    graph::{NodeId, algorithms::DominatorTree},
     ir::{
         function::{SsaEditOptions, SsaFunction},
-        ops::{BinaryOpKind, OperandRole, SsaOp, UnaryOpKind},
+        ops::{OperandRole, SsaOp},
         phi::PhiEdge,
         value::ConstValue,
         variable::{SsaVarId, SsaVariable, VariableOrigin},
         varstore::VarSet,
     },
     scheduling::{FunctionPass, ModificationScope, PassEnv},
-    target::Target,
+    target::{Target, TargetTypes},
 };
-
-/// A hashable key representing an operation's value for value numbering.
-///
-/// Captures the semantics of an expression - the operation kind and
-/// operands, not the destination. Two operations with the same key compute
-/// the same value and are candidates for elimination.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ValueKey<T: Target> {
-    /// A binary operation.
-    ///
-    /// Fields: `(kind, unsigned_flag, left_operand, right_operand)`.
-    /// The unsigned flag is included for operations where signedness affects
-    /// semantics (`Div`, `Rem`, `Shr`, `Clt`, `Cgt`). For other operations
-    /// it is normalized to `false`. Commutative operations are normalized
-    /// so that `(Add, false, a, b)` and `(Add, false, b, a)` produce the
-    /// same hash.
-    Binary(BinaryOpKind, bool, SsaVarId, SsaVarId),
-    /// A unary operation.
-    ///
-    /// Fields: `(kind, operand)`. Not normalized for commutativity (unary
-    /// operations are non-commutative by definition).
-    Unary(UnaryOpKind, SsaVarId),
-    /// Load of a method argument.
-    ///
-    /// Two loads of the same argument produce the same value only while the
-    /// slot is not written, so [`GlobalValueNumberingPass`] drops this key for any argument the
-    /// function may write (see [`written_arguments`]). The field is the
-    /// zero-based argument index.
-    LoadArg(usize),
-    /// Any other pure, single-result operation.
-    ///
-    /// The key is the operation itself with its definitions normalized to a
-    /// fixed sentinel, compared structurally via the op's derived `Eq`/`Hash`.
-    /// Two ops are equal iff they have the same opcode, the same immediate
-    /// fields, and the same use operands - i.e. they compute the same value.
-    /// Because equality is derived, every field participates automatically, so
-    /// this arm covers all pure ops (vector compute, conversions, bit
-    /// manipulation, `Select`, …) - current and future - with no per-op code.
-    Generic(Box<SsaOp<T>>),
-}
-
-impl<T: Target> ValueKey<T> {
-    /// Builds a normalized value key from an SSA operation.
-    ///
-    /// Dispatches to a curated fast path for the common shapes - binary ops
-    /// (normalized for commutativity and signedness), unary ops, and
-    /// `LoadArg` - then falls back to a [`ValueKey::Generic`] key for any remaining
-    /// pure, single-result op, with its definition operands rewritten to
-    /// [`GVN_DEF_SENTINEL`] so the destination name does not distinguish two
-    /// otherwise-identical computations. Ops that are not a pure function of
-    /// their SSA operands are rejected here rather than in `run`: the
-    /// may-throw arithmetic and carry-coupled rotates that `as_binary_op`/
-    /// `as_unary_op` expose, plus the pure-but-not-operand-determined `Const`,
-    /// `CallClobber`, and `Phi`. Multi-result ops are dropped
-    /// by the single-def gate, since GVN cannot remap their secondary
-    /// definitions.
-    ///
-    /// # Arguments
-    ///
-    /// * `op` - The operation to key.
-    ///
-    /// # Returns
-    ///
-    /// `Some((key, dest))` pairing the value key with the operation's single
-    /// result, or `None` for operations that must not be value-numbered.
-    fn from_op(op: &SsaOp<T>) -> Option<(Self, SsaVarId)> {
-        if let Some(info) = op.as_binary_op() {
-            // Skip overflow-checked operations: they may throw.
-            if matches!(
-                info.kind,
-                BinaryOpKind::AddOvf | BinaryOpKind::SubOvf | BinaryOpKind::MulOvf
-            ) {
-                return None;
-            }
-            let normalized = info.normalized();
-            let (kind, unsigned, left, right) = normalized.value_key();
-            return Some((Self::Binary(kind, unsigned, left, right), normalized.dest));
-        }
-
-        if let Some(info) = op.as_unary_op() {
-            // Skip Ckfinite (it may throw).
-            if info.kind == UnaryOpKind::Ckfinite {
-                return None;
-            }
-            return Some((Self::Unary(info.kind, info.operand), info.dest));
-        }
-
-        if let SsaOp::LoadArg { dest, arg_index } = op {
-            return Some((Self::LoadArg(*arg_index as usize), *dest));
-        }
-
-        // Generic fallback: any op whose one result is a function of its
-        // operands ([`SsaOp::computes_from_operands`]): pure, so it touches no
-        // memory and cannot throw, single-result, since GVN cannot remap a
-        // secondary definition, and none of `Const` (folded by constant
-        // propagation; an operand that is one is keyed as its first copy, see
-        // `run`), `CallClobber` (every clobber's operands are definitions,
-        // which would all key alike) and `Phi` (the key omits its block).
-        //
-        // Note this gate is *not* what protects flag-producing ops: the binary
-        // fast path above returns before reaching it, so a flag-setting `Add`
-        // does get value-numbered. That is deliberate and sound - its `dest` is
-        // the same function of the same operands whether or not it also writes
-        // flags - but it makes the removal step in `run` responsible for
-        // checking every definition before deleting an instruction.
-        if !op.computes_from_operands() {
-            return None;
-        }
-        let dest = op.defs().next()?;
-        let mut normalized = op.clone();
-        normalized.visit_operands_mut(|role, var| {
-            if matches!(role, OperandRole::Def | OperandRole::FlagsDef) {
-                *var = GVN_DEF_SENTINEL;
-            }
-        });
-        Some((Self::Generic(Box::new(normalized)), dest))
-    }
-}
 
 /// What makes two phis of one block one value: what each edge brings them, and
 /// the type of their result ([`GlobalValueNumberingPass`]).
-type PhiKey<T> = (Vec<(usize, PhiEdge, SsaVarId)>, Option<<T as Target>::Type>);
-
-/// Sentinel SSA id substituted for an operation's definition when building a
-/// [`ValueKey::Generic`] key, so the destination name does not distinguish two
-/// otherwise-identical computations.
-///
-/// Uses [`SsaVarId::PLACEHOLDER`] rather than a real index: `from_index(0)` is a
-/// live variable id, so a key built from it is indistinguishable from one whose
-/// destination genuinely is `v0`.
-const GVN_DEF_SENTINEL: SsaVarId = SsaVarId::PLACEHOLDER;
+type PhiKey<T> = (
+    Vec<(usize, PhiEdge, SsaVarId)>,
+    Option<<T as TargetTypes>::Type>,
+);
 
 /// Tests whether `leader`'s definition dominates `block_idx`, gating whether a
 /// redundant computation there may be forwarded to it.
@@ -412,12 +285,10 @@ where
         // verifying (debug) build would catch and roll back, so debug and release
         // would lift the same bytes differently.
         //
-        // The same tree serves the edit below: replacing uses never rewrites a
-        // terminator, so the CFG it was built from is the CFG the edit sees.
-        let dominators = {
-            let eh = SsaCfg::from_ssa(ssa);
-            compute_dominators(&eh, NodeId::new(0))
-        };
+        // The same dominance serves the edit below: replacing uses never
+        // rewrites a terminator, so the CFG it was built from is the CFG the
+        // edit sees.
+        let dominance = EhDominance::of(&SsaCfg::from_ssa(ssa));
         let written_args = written_arguments(ssa);
 
         // What each operand keys as: a redundant value as its leader, so an
@@ -505,7 +376,7 @@ where
                     let key = (key, declared(dest));
                     match value_map.get(&key).copied() {
                         Some(original)
-                            if leader_dominates(ssa, &dominators, original, block_idx) =>
+                            if leader_dominates(ssa, dominance.tree(), original, block_idx) =>
                         {
                             leaders.insert(dest, original);
                             redundant.push((dest, original, block_idx, instr_idx));
@@ -547,7 +418,7 @@ where
                 let result = editor.replace_uses_checked_with(
                     *redundant_var,
                     *original_var,
-                    Some(&dominators),
+                    Some(&dominance),
                     Substitution::Gvn,
                 );
                 if result.replaced > 0 {
@@ -608,14 +479,14 @@ where
 mod tests {
     use super::*;
     use crate::{
-        analysis::{SsaEvaluator, context::AnalysisContext},
+        analysis::context::AnalysisContext,
         events::EventLog,
         ir::{
             FlagCondition, SsaDefSpec, SsaFunctionBuilder,
             block::SsaBlock,
             float::FloatFormat,
             instruction::SsaInstruction,
-            ops::RuntimeValueKind,
+            ops::{BinaryOpKind, RuntimeValueKind, UnaryOpKind},
             phi::{PhiNode, PhiOperand},
             value::ConstValue,
             variable::{DefSite, VariableOrigin},
@@ -677,19 +548,6 @@ mod tests {
         };
         assert_eq!(run(MockType::Ptr), 2, "the pointer, and one integer");
         assert_eq!(run(MockType::I64), 1, "three integers alike are one");
-    }
-
-    /// Runs the function from its entry and returns the value it returns.
-    fn returned(ssa: &SsaFunction<MockTarget>) -> Option<ConstValue<MockTarget>> {
-        let mut evaluator = SsaEvaluator::new(ssa, MACHINE);
-        let trace = evaluator.execute_from_entry(1_000);
-        let last = trace.last_block()?;
-        match ssa.block(last)?.control_terminator()? {
-            SsaOp::Return {
-                value: Some(value), ..
-            } => evaluator.get_concrete(*value).cloned(),
-            _ => None,
-        }
     }
 
     /// Two identical flag-setting adds followed by a `BranchFlags` reading the
@@ -973,25 +831,30 @@ mod tests {
         assert_ne!(k1, k3);
     }
 
-    /// `CallClobber` defines *fresh, undefined* values for caller-saved
-    /// registers. Two clobbers are never the same value, but the generic key
-    /// normalizes every `Def` operand to a sentinel - so all single-output
-    /// clobbers in a function would key identically and GVN would forward one
-    /// call's clobbered register to another's.
+    /// `CallClobber` defines *fresh* values: what one call left in its
+    /// registers, undefined under a convention or the callee's own where the
+    /// caller follows none. Two clobbers are never the same value, but the
+    /// generic key normalizes every `Def` operand to a sentinel - so all
+    /// single-output clobbers in a function would key identically and GVN
+    /// would forward one call's clobbered register to another's.
     #[test]
     fn value_key_does_not_number_call_clobber() {
         let v0 = SsaVarId::from_index(0);
 
-        let clobber: SsaOp<MockTarget> = SsaOp::CallClobber {
-            outputs: vec![v0],
-            machine: None,
-        };
+        for callee_defined in [false, true] {
+            let clobber: SsaOp<MockTarget> = SsaOp::CallClobber {
+                outputs: vec![v0],
+                machine: None,
+                callee_defined,
+            };
 
-        assert!(
-            ValueKey::from_op(&clobber).is_none(),
-            "CallClobber must never be value-numbered: it defines fresh \
-             undefined values, not a function of its inputs"
-        );
+            assert!(
+                ValueKey::from_op(&clobber).is_none(),
+                "CallClobber (callee_defined {callee_defined}) must never be \
+                 value-numbered: it defines fresh values, not a function of \
+                 its inputs"
+            );
+        }
     }
 
     /// **Two values the implementation chooses are two values.** `v0` and
@@ -1053,25 +916,6 @@ mod tests {
         assert!(!op.computes_from_operands());
         assert!(!op.effects().is_pure());
         assert!(op.effects().removable_when_unused());
-    }
-
-    /// A phi is block-relative by definition: its value depends on the block it
-    /// heads, which the generic key does not encode.
-    #[test]
-    fn value_key_does_not_number_phi() {
-        let v0 = SsaVarId::from_index(0);
-        let v1 = SsaVarId::from_index(1);
-        let v2 = SsaVarId::from_index(2);
-
-        let phi: SsaOp<MockTarget> = SsaOp::Phi {
-            dest: v2,
-            operands: vec![(0, v0), (1, v1)],
-        };
-
-        assert!(
-            ValueKey::from_op(&phi).is_none(),
-            "Phi must never be value-numbered: the key omits the defining block"
-        );
     }
 
     /// **Two phis of one block that take one value on every way in are one.**
@@ -1619,18 +1463,27 @@ mod tests {
         block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(v2))));
         ssa.add_block(block);
         ssa.recompute_uses();
-        assert_eq!(returned(&ssa), Some(ConstValue::I32(5)));
 
         let log: EventLog<MockTarget> = EventLog::new();
-        let _ = GlobalValueNumberingPass.run(
+        let changed = GlobalValueNumberingPass.run(
             &mut ssa,
             &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
         );
 
         assert_eq!(
-            returned(&ssa),
-            Some(ConstValue::I32(5)),
-            "the load after the write must still read the written value"
+            changed,
+            Ok(false),
+            "LoadArg across an argument write must not be value numbered"
+        );
+        assert_eq!(
+            ssa.block(0)
+                .and_then(|b| b.instructions().get(2))
+                .map(|i| i.op()),
+            Some(&SsaOp::LoadArg {
+                dest: v2,
+                arg_index: 0,
+            }),
+            "the load after the write must remain a LoadArg"
         );
     }
 

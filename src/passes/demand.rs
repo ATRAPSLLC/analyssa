@@ -68,7 +68,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Result,
-    analysis::{bits::Reader, budget::Allowance},
+    analysis::{bits::Reader, budget::Allowance, consts::Machine},
     ir::{
         function::{SsaEditOptions, SsaFunction},
         integer::BitWidth,
@@ -182,6 +182,7 @@ impl Demand {
         op: &SsaOp<T>,
         constants: &BTreeMap<SsaVarId, ConstValue<T>>,
         allowance: &Allowance,
+        machine: Machine,
     ) -> Option<SsaVarId> {
         let widths = Widths { ssa };
         let (dest, left, right, flags, and) = match op {
@@ -228,7 +229,7 @@ impl Demand {
             }
         } else {
             let silent = |term: SsaVarId| {
-                Reader::new(ssa, constants, allowance)
+                Reader::new(ssa, constants, allowance, machine)
                     .known_bits(term)
                     .is_some_and(|known| known.possibly_set() & demanded == 0)
             };
@@ -871,7 +872,9 @@ where
                     .map(move |(instr_idx, instr)| (block_idx, instr_idx, instr.op()))
             })
             .filter_map(|(block_idx, instr_idx, op)| {
-                if let Some(src) = demand.kept_operand(ssa, op, &constants, &allowance) {
+                if let Some(src) =
+                    demand.kept_operand(ssa, op, &constants, &allowance, env.context().machine())
+                {
                     let dest = op.dest()?;
                     return Some((block_idx, instr_idx, SsaOp::Copy { dest, src }));
                 }

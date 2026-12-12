@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Result,
+    PointerSize, Result,
     analysis::cfg::SsaCfg,
     ir::{
         function::{SsaEditOptions, SsaFunction},
@@ -55,16 +55,25 @@ struct Arms {
 impl Arms {
     /// The first branch of `ssa` whose arms compute the same thing, past
     /// the tests `declined` names.
-    fn find<T: Target>(ssa: &SsaFunction<T>, declined: &Declines<usize>) -> Option<Self> {
+    fn find<T: Target>(
+        ssa: &SsaFunction<T>,
+        declined: &Declines<usize>,
+        ptr_size: PointerSize,
+    ) -> Option<Self> {
         let cfg = SsaCfg::from_ssa(ssa);
         (0..ssa.block_count())
             .filter(|test| !declined.contains(test))
-            .find_map(|test| Self::at(ssa, &cfg, test))
+            .find_map(|test| Self::at(ssa, &cfg, test, ptr_size))
     }
 
     /// The arms of the branch ending `test`, where they compute the same
     /// thing (the module's rules).
-    fn at<T: Target>(ssa: &SsaFunction<T>, cfg: &SsaCfg<'_, T>, test: usize) -> Option<Self> {
+    fn at<T: Target>(
+        ssa: &SsaFunction<T>,
+        cfg: &SsaCfg<'_, T>,
+        test: usize,
+        ptr_size: PointerSize,
+    ) -> Option<Self> {
         let (kept, dropped) = match ssa.block(test)?.control_terminator()? {
             SsaOp::Branch {
                 true_target,
@@ -114,7 +123,7 @@ impl Arms {
                 return None;
             }
         }
-        if !leave_alike(last.op(), other_last.op(), |mine, theirs| {
+        if !leave_alike(ssa, ptr_size, last.op(), other_last.op(), |mine, theirs| {
             same(&defined, mine, theirs)
         }) {
             return None;
@@ -166,11 +175,26 @@ fn equal_constants<T: Target>(ssa: &SsaFunction<T>, mine: SsaVarId, theirs: SsaV
     matches!((constant(mine), constant(theirs)), (Some(first), Some(second)) if first == second)
 }
 
+/// Whether `var` has a declared non-floating layout, so negating a `BranchCmp`
+/// relation is exact (`!(a < b) == (a >= b)` fails on IEEE NaNs).
+fn is_total_order_operand<T: Target>(
+    ssa: &SsaFunction<T>,
+    var: SsaVarId,
+    ptr_size: PointerSize,
+) -> bool {
+    ssa.variable(var)
+        .and_then(|v| T::type_layout(v.var_type(), ptr_size))
+        .is_some_and(|layout| !layout.is_floating())
+}
+
 /// Whether the arms' last operations `mine` and `theirs` leave alike: one
 /// jump to one block, or one test sending each block what the other sends
 /// it, its comparison the same, its operands swapped, or the negation with
-/// the targets swapped. `same` says whether two operands are one.
+/// the targets swapped (only for totally ordered non-floating operands).
+/// `same` says whether two operands are one.
 fn leave_alike<T: Target>(
+    ssa: &SsaFunction<T>,
+    ptr_size: PointerSize,
     mine: &SsaOp<T>,
     theirs: &SsaOp<T>,
     same: impl Fn(SsaVarId, SsaVarId) -> bool,
@@ -214,6 +238,15 @@ fn leave_alike<T: Target>(
             let cmp_for_ours = if (true_target, false_target) == (other_true, other_false) {
                 *other_cmp
             } else if (true_target, false_target) == (other_false, other_true) {
+                // IEEE-754 comparisons are partial orders when NaN is possible:
+                // `!(x < y)` is true for NaN whereas `x >= y` is false.
+                if !is_total_order_operand(ssa, *left, ptr_size)
+                    || !is_total_order_operand(ssa, *right, ptr_size)
+                    || !is_total_order_operand(ssa, *other_left, ptr_size)
+                    || !is_total_order_operand(ssa, *other_right, ptr_size)
+                {
+                    return false;
+                }
                 other_cmp.negated()
             } else {
                 return false;
@@ -293,10 +326,13 @@ where
         let mut merged = false;
         let mut declined = Declines::new();
         // Each merge leaves a block unreached, so there are at most as many as
-        // blocks; between two, each branch is declined at most once.
+        // blocks; between two, each branch is declined at most once. Each
+        // search reads the whole function, so the interrupt is asked before
+        // each: what a stopped run left is discarded with it.
+        let ptr_size = env.context().machine().ptr_size;
         let mut merges = ssa.block_count();
-        while merges > 0 {
-            let Some(arms) = Arms::find(ssa, &declined) else {
+        while merges > 0 && !env.context().interrupted() {
+            let Some(arms) = Arms::find(ssa, &declined, ptr_size) else {
                 break;
             };
             let outcome = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {

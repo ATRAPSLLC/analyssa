@@ -11,7 +11,7 @@ use crate::{
     analysis::exceptions::FinallyFlow,
     ir::{
         function::{SsaEditor, SsaFunction},
-        ops::SsaOp,
+        ops::{SsaOp, SsaSuccessors},
     },
     target::Target,
 };
@@ -80,7 +80,7 @@ fn redirect_is_consistent<T: Target>(
 
 /// A block whose terminator was redirected: the block, then its successors
 /// before and after.
-type Redirected = (usize, Vec<usize>, Vec<usize>);
+type Redirected = (usize, SsaSuccessors, SsaSuccessors);
 
 /// Rewrites every edge into a trampoline chain to go straight to where the
 /// chain ends, keeping the destination's phis consistent.

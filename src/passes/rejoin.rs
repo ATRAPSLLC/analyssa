@@ -26,8 +26,18 @@
 //! - **The header and the path compute values only, none from a value the
 //!   second loop changes**: re-taken after a second trip, they compute what
 //!   they computed when the test left.
+//! - **The second loop is the compiler's copy of the first**: the two do the
+//!   same work, each call, memory access and other effect of one the other's
+//!   in the same order, of one kind and callee. Only what they compute with
+//!   may differ, the guard's own state on one side and the second loop's on
+//!   the other: GCC's split `va_arg` loop loads each argument and adds it in
+//!   both, from the register area in the first and from the stack in the
+//!   second. Two loops the source wrote one after the other are no copy:
+//!   dash's `readcmd` sets each variable from a field, calling for its text,
+//!   and then only nulls the rest, and rejoined it would print a test the
+//!   binary does not run round a loop the source does not have.
 
-use std::{collections::BTreeSet, iter};
+use std::{collections::BTreeSet, iter, mem};
 
 use crate::{
     Result,
@@ -37,17 +47,24 @@ use crate::{
     },
     graph::{
         NodeId, Predecessors,
-        algorithms::{DominatorTree, compute_dominators},
+        algorithms::{DominatorTree, reverse_postorder},
     },
     ir::{
         function::{SsaEditOptions, SsaFunction},
-        ops::SsaOp,
+        ops::{Callee, SsaOp},
         variable::SsaVarId,
     },
     passes::declines::Declines,
     scheduling::{FunctionPass, ModificationScope, PassEnv},
-    target::Target,
+    target::{Target, TargetTypes},
 };
+
+/// One effect of a loop's work ([`Split::work`]): the operation's kind, and
+/// a direct call's callee.
+type Effect<'a, T> = (
+    mem::Discriminant<SsaOp<T>>,
+    Option<&'a <T as TargetTypes>::MethodRef>,
+);
 
 /// A loop split from another at its header's test.
 #[derive(Debug)]
@@ -72,12 +89,13 @@ impl Split {
     /// `declined` names.
     fn find<T: Target>(ssa: &SsaFunction<T>, declined: &Declines<usize>) -> Option<Self> {
         let cfg = SsaCfg::from_ssa(ssa);
-        let dominators = compute_dominators(&cfg, NodeId::new(0));
+        let dominators = cfg.dominators();
         let loops = detect_loops(&cfg, &dominators);
+        let order = reverse_postorder(&cfg, NodeId::new(0));
         loops
             .iter()
             .filter(|first| !declined.contains(&first.header.index()))
-            .find_map(|first| Self::of(ssa, &cfg, &dominators, &loops, first))
+            .find_map(|first| Self::of(ssa, &cfg, &dominators, &loops, &order, first))
     }
 
     /// The second loop `first`'s header test leaves for, where it was split
@@ -87,6 +105,7 @@ impl Split {
         cfg: &SsaCfg<'_, T>,
         dominators: &DominatorTree,
         loops: &LoopForest,
+        order: &[NodeId],
         first: &LoopInfo,
     ) -> Option<Self> {
         let header = first.header.index();
@@ -188,6 +207,11 @@ impl Split {
                 return None;
             }
         }
+        // The second loop is the compiler's copy of the first: the same work,
+        // effect for effect.
+        if Self::work(ssa, order, first) != Self::work(ssa, order, second) {
+            return None;
+        }
         let entering: Vec<usize> = predecessors(header)
             .into_iter()
             .filter(|pred| !inside(*pred))
@@ -201,6 +225,38 @@ impl Split {
             second_latches,
             continues,
         })
+    }
+
+    /// The work `looped` does, in `order`, the function's blocks in reverse
+    /// postorder: each operation of its blocks with an effect, a call, a
+    /// memory access or a trap, by its kind, and a direct call by its callee
+    /// too. Each block's terminator is the loop's shape, not its work.
+    fn work<'a, T: Target>(
+        ssa: &'a SsaFunction<T>,
+        order: &[NodeId],
+        looped: &LoopInfo,
+    ) -> Vec<Effect<'a, T>> {
+        order
+            .iter()
+            .filter(|block| looped.contains(**block))
+            .filter_map(|block| ssa.block(block.index()))
+            .flat_map(|block| {
+                let rows = block.instructions();
+                rows.split_last().map_or(rows, |(_, body)| body).iter()
+            })
+            .map(|row| row.op())
+            .filter(|op| !op.is_pure())
+            .map(|op| {
+                let callee = match op {
+                    SsaOp::Call(call) => match &call.callee {
+                        Callee::Direct(method) | Callee::Virtual(method) => Some(method),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                (mem::discriminant(op), callee)
+            })
+            .collect()
     }
 }
 
@@ -272,9 +328,11 @@ where
         let mut rejoined = false;
         let mut declined = Declines::new();
         // Each rejoin leaves one loop fewer, so there are at most as many as
-        // blocks; between two, each loop is declined at most once.
+        // blocks; between two, each loop is declined at most once. Each
+        // search reads the whole function, so the interrupt is asked before
+        // each: what a stopped run left is discarded with it.
         let mut rejoins = ssa.block_count();
-        while rejoins > 0 {
+        while rejoins > 0 && !env.context().interrupted() {
             let Some(split) = Split::find(ssa, &declined) else {
                 break;
             };

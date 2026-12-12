@@ -26,14 +26,14 @@
 use rustc_hash::FxHashMap;
 
 use crate::{
-    Result,
+    Error, Result,
     analysis::{
         loopanalyzer::SsaLoopAnalysis,
         loops::{InductionUpdateKind, InductionVar, LoopInfo},
     },
     events::EventKind,
     ir::{
-        function::{SsaEditOptions, SsaEditor, SsaFunction},
+        function::{Restating, SsaEditOptions, SsaEditor, SsaFunction},
         instruction::SsaInstruction,
         ops::{CmpKind, SsaOp},
         phi::{PhiNode, PhiOperand},
@@ -126,6 +126,9 @@ struct Rebase {
     start: (SsaVarId, usize),
     /// Its step, and the block that edge leaves.
     step: (SsaVarId, usize),
+    /// Where the step is defined: its block holds every test of it and the
+    /// edge back, or leads to them.
+    stepping: Site,
     /// The constant each step adds.
     stride: i64,
     /// The constant every use adds.
@@ -206,6 +209,7 @@ impl Rebase {
             counter: induction.phi_result,
             start: (induction.init_value, induction.init_block.index()),
             step: (induction.update_value, induction.update_block.index()),
+            stepping: ssa.definition_position(induction.update_value)?,
             stride,
             bias: bias?,
             uses,
@@ -348,6 +352,7 @@ impl Rebase {
         let header = self.header;
         let (start, entered) = self.start;
         let (step, stepped) = self.step;
+        let stepping = self.stepping;
         let offset = self.bias.checked_neg();
         let Some(offset) = offset else {
             return Ok(false);
@@ -359,7 +364,7 @@ impl Rebase {
                 editor.create_fresh_variable(origin, 0, site, ty.clone())
             };
             let rebased = fresh(editor, DefSite::phi(header), &ty);
-            let rebased_step = fresh(editor, DefSite::instruction(stepped, 0), &ty);
+            let rebased_step = fresh(editor, DefSite::instruction(stepping.0, stepping.1), &ty);
             // Each test's constant, shifted by the bias, by the value it
             // replaces.
             let shifted: Vec<(SsaVarId, SsaVarId, ConstValue<T>)> = tested
@@ -483,47 +488,70 @@ impl Rebase {
             }
             // Then the rows a rebase adds: the start plus the bias and the
             // shifted constants where the loop is entered from, and the fresh
-            // step beside the old one.
+            // step in the old one's block. Each does, rebased, the work of the
+            // instruction that defined what it rebases, and stands there: the
+            // start's, each constant's, the old step's. A start no instruction
+            // defines, a phi's or the function's input, is no one's.
+            let defining = |editor: &SsaEditor<'_, T>, value: SsaVarId| {
+                editor
+                    .function()
+                    .get_definition_instruction(value)
+                    .map_or_else(T::synthetic_instruction, |row| row.original().clone())
+            };
+            let starting = defining(editor, start);
             let bias_const = fresh(editor, DefSite::instruction(entered, 0), &ty);
             let rebased_start = fresh(editor, DefSite::instruction(entered, 0), &ty);
             editor.insert_before_terminator(
                 entered,
-                SsaInstruction::synthetic(SsaOp::Const {
-                    dest: bias_const,
-                    value: bias,
-                }),
+                SsaInstruction::new(
+                    starting.clone(),
+                    SsaOp::Const {
+                        dest: bias_const,
+                        value: bias,
+                    },
+                ),
             )?;
             editor.insert_before_terminator(
                 entered,
-                SsaInstruction::synthetic(SsaOp::Add {
-                    dest: rebased_start,
-                    left: start,
-                    right: bias_const,
-                    flags: None,
-                }),
+                SsaInstruction::new(
+                    starting,
+                    SsaOp::Add {
+                        dest: rebased_start,
+                        left: start,
+                        right: bias_const,
+                        flags: None,
+                    },
+                ),
             )?;
-            for (_, var, value) in shifted {
+            for (constant, var, value) in shifted {
+                let tested = defining(editor, constant);
                 editor.insert_before_terminator(
                     entered,
-                    SsaInstruction::synthetic(SsaOp::Const { dest: var, value }),
+                    SsaInstruction::new(tested, SsaOp::Const { dest: var, value }),
                 )?;
             }
-            let stride_const = fresh(editor, DefSite::instruction(stepped, 0), &ty);
-            editor.insert_before_terminator(
-                stepped,
-                SsaInstruction::synthetic(SsaOp::Const {
-                    dest: stride_const,
-                    value: stride,
-                }),
-            )?;
-            editor.insert_before_terminator(
-                stepped,
-                SsaInstruction::synthetic(SsaOp::Add {
+            // The fresh step does the old one's work, in its block, as late
+            // as what reads it there allows: ahead of its first test there,
+            // or of the block's end, ahead of the edge back and of every test
+            // elsewhere as the old step is. Any earlier, it would be live
+            // beside the counter it steps wherever that is read after it.
+            let Some(block) = editor.function().block(stepping.0) else {
+                return Err(Error::new(format!("missing block B{}", stepping.0)));
+            };
+            let latest = block.ahead_of_readers(rebased_step, stepping.1.saturating_add(1));
+            let mut steps = Restating::of(editor.function(), stepping, latest);
+            let stride_const = steps.define(editor, &ty, |dest| SsaOp::Const {
+                dest,
+                value: stride,
+            })?;
+            steps.insert(
+                editor,
+                SsaOp::Add {
                     dest: rebased_step,
                     left: rebased,
                     right: stride_const,
                     flags: None,
-                }),
+                },
             )?;
             let mut phi = PhiNode::new(rebased, origin);
             phi.add_operand(PhiOperand::new(rebased_start, entered));
@@ -598,6 +626,186 @@ where
         match rebase {
             Some(rebase) => rebase.apply(ssa, env),
             None => Ok(false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::context::AnalysisContext,
+        events::EventLog,
+        ir::{block::SsaBlock, ops::AccessQualifiers, variable::VariableOrigin},
+        testing::{FactfulTarget, MACHINE, MockType, assert_mock_valid_full},
+    };
+
+    /// A loop storing `j - 1` while `j`, from 1, is not 32 after its step,
+    /// every row at its own address: the entry (block 0) loads the base and
+    /// sets the start, the body (block 1) stores, steps and tests, and the
+    /// exit (block 2) returns. With `latched`, the body's test continues to
+    /// a block of its own (block 3) that jumps back, as a loop whose step and
+    /// test are not where the edge back leaves.
+    fn counted(latched: bool) -> SsaFunction<FactfulTarget> {
+        let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(1, 0);
+        let value = |ssa: &mut SsaFunction<FactfulTarget>, site, ty| {
+            ssa.create_variable(VariableOrigin::Phi, 0, site, ty)
+        };
+        let row = DefSite::instruction;
+        let base = value(&mut ssa, row(0, 0), MockType::Ptr);
+        let one = value(&mut ssa, row(0, 1), MockType::I64);
+        let counter = value(&mut ssa, DefSite::phi(1), MockType::I64);
+        let minus_one = value(&mut ssa, row(1, 0), MockType::I64);
+        let index = value(&mut ssa, row(1, 1), MockType::I64);
+        let stride = value(&mut ssa, row(1, 3), MockType::I64);
+        let next = value(&mut ssa, row(1, 4), MockType::I64);
+        let limit = value(&mut ssa, row(1, 5), MockType::I64);
+        let back = if latched { 3 } else { 1 };
+        let constant = |dest, value| SsaOp::Const {
+            dest,
+            value: ConstValue::I64(value),
+        };
+        let mut entry = SsaBlock::new(0);
+        for op in [
+            SsaOp::LoadArg {
+                dest: base,
+                arg_index: 0,
+            },
+            constant(one, 1),
+            SsaOp::Jump { target: 1 },
+        ] {
+            entry.add_instruction(SsaInstruction::synthetic(op));
+        }
+        ssa.add_block(entry);
+        let mut body = SsaBlock::new(1);
+        let mut phi = PhiNode::new(counter, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(one, 0));
+        phi.add_operand(PhiOperand::new(next, back));
+        body.add_phi(phi);
+        for op in [
+            constant(minus_one, -1),
+            SsaOp::Add {
+                dest: index,
+                left: counter,
+                right: minus_one,
+                flags: None,
+            },
+            SsaOp::StoreIndirect {
+                addr: base,
+                value: index,
+                value_type: MockType::I64,
+                access: AccessQualifiers::FLAT,
+            },
+            constant(stride, 1),
+            SsaOp::Add {
+                dest: next,
+                left: counter,
+                right: stride,
+                flags: None,
+            },
+            constant(limit, 32),
+            SsaOp::BranchCmp {
+                left: next,
+                right: limit,
+                cmp: CmpKind::Ne,
+                unsigned: false,
+                true_target: back,
+                false_target: 2,
+            },
+        ] {
+            body.add_instruction(SsaInstruction::synthetic(op));
+        }
+        ssa.add_block(body);
+        let mut exit = SsaBlock::new(2);
+        exit.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(exit);
+        if latched {
+            let mut latch = SsaBlock::new(3);
+            latch.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+            ssa.add_block(latch);
+        }
+        ssa.recompute_uses();
+        FactfulTarget::lift(&mut ssa);
+        ssa
+    }
+
+    /// `ssa` rebased: the pass reports the change, and what it leaves is
+    /// valid SSA.
+    fn rebased(mut ssa: SsaFunction<FactfulTarget>) -> SsaFunction<FactfulTarget> {
+        let log: EventLog<FactfulTarget> = EventLog::new();
+        assert_eq!(
+            InductionRebasePass::new().run(
+                &mut ssa,
+                &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE))
+            ),
+            Ok(true),
+            "{ssa}"
+        );
+        ssa.recompute_uses();
+        assert_mock_valid_full(&ssa, "rebased");
+        ssa
+    }
+
+    /// **A rebased counter's rows stand at what they rebase.** The rebase
+    /// starts a fresh counter at `1 - 1`, tests its step against `32 - 1`,
+    /// and steps it as `j` stepped. The start and its bias stand at the
+    /// constant the old counter started from, the shifted constant at the one
+    /// it shifts, and the fresh step and its stride at the old step. Stated
+    /// at no instruction, a host placed the start's at the entry's last row
+    /// and the step's at the loop's test.
+    #[test]
+    fn a_rebased_counters_rows_stand_at_what_they_rebase() {
+        let ssa = rebased(counted(false));
+        let unsourced = FactfulTarget::unsourced(&ssa);
+        assert!(
+            unsourced.is_empty(),
+            "rows of no instruction: {unsourced:?}\n{ssa}"
+        );
+        let standing = |address: u64| {
+            ssa.blocks()
+                .iter()
+                .flat_map(|block| block.instructions())
+                .filter(|row| *row.original() == address)
+                .count()
+        };
+        let address = FactfulTarget::address;
+        assert_eq!(
+            standing(address(0, 1)),
+            3,
+            "the start, its bias, its sum\n{ssa}"
+        );
+        assert_eq!(standing(address(1, 5)), 2, "the limit and its shift\n{ssa}");
+        assert_eq!(
+            standing(address(1, 4)),
+            3,
+            "the step, the fresh one, its stride\n{ssa}"
+        );
+    }
+
+    /// **The fresh step stands right ahead of its test.** The old step's
+    /// block holds the test and leads to the edge back: the fresh step is
+    /// defined there as late as the test allows, ahead of it and of every
+    /// way back, and is live beside no read of the counter it steps. Placed
+    /// where the edge back leaves, a test ahead of that read it before it was
+    /// defined; placed right after the old step, it was live beside the
+    /// counter's reads between them, and leaving SSA kept both.
+    #[test]
+    fn a_rebased_step_stands_right_ahead_of_its_test() {
+        for latched in [false, true] {
+            let ssa = rebased(counted(latched));
+            let rows = ssa.block(1).map(SsaBlock::instructions).unwrap_or_default();
+            let tested = match rows.last().map(SsaInstruction::op) {
+                Some(SsaOp::BranchCmp { left, .. }) => Some(*left),
+                _ => None,
+            };
+            let stepped = rows
+                .iter()
+                .position(|row| tested.is_some() && row.op().dest() == tested);
+            assert_eq!(
+                stepped,
+                rows.len().checked_sub(2),
+                "latched {latched}: the step tested stands right ahead of its test\n{ssa}"
+            );
         }
     }
 }

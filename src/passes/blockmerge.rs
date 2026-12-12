@@ -43,7 +43,6 @@ use crate::{
     analysis::{budget::Budget, cfg::SsaCfg},
     bitset::BitSet,
     events::EventKind,
-    graph::algorithms::strongly_connected_components,
     ir::{
         function::{SsaEditOptions, SsaEditor, SsaFunction},
         ops::SsaOp,
@@ -384,8 +383,10 @@ where
 /// `B` with that successor `B` whenever `B` has exactly one predecessor. A pair
 /// is skipped when either endpoint is an exception-region boundary (a region
 /// start must not absorb an outside predecessor; a region end must not absorb an
-/// outside successor), when `B` can reach `A` - a back edge, i.e. a loop, which
-/// merging would collapse - or when `B` is empty. The entry block is given a
+/// outside successor), or when `B` is empty. A pair inside a loop merges like
+/// any other: `B`, entered from `A` alone, is no loop's header, so the header
+/// and the back edge stay, and a loop of `A` and `B` alone becomes one block
+/// that jumps to itself. The entry block is given a
 /// phantom predecessor so it is never seen as having a single one. Each
 /// surviving pair is merged by `coalesce_unconditional_successor`, which appends
 /// `B` into `A` and converts `B`'s single-edge phis to copies.
@@ -418,22 +419,12 @@ where
         let mut iteration_merges: usize = 0;
 
         let block_count = ssa.block_count();
-        // Predecessor counts (edge multiplicity included) and each block's
-        // strongly connected component, from one CFG view per iteration. For an
-        // edge A -> B, B reaches A exactly when the two share a component, so
-        // the back-edge test is a comparison instead of a walk per pair.
+        // Predecessor counts, edge multiplicity included, from one CFG view per
+        // iteration.
         let cfg = SsaCfg::from_ssa(ssa);
         let mut pred_counts: Vec<usize> = (0..block_count)
             .map(|block| cfg.block_predecessors(block).len())
             .collect();
-        let mut component: Vec<usize> = vec![usize::MAX; block_count];
-        for (id, members) in strongly_connected_components(&cfg).iter().enumerate() {
-            for node in members {
-                if let Some(slot) = component.get_mut(node.index()) {
-                    *slot = id;
-                }
-            }
-        }
         drop(cfg);
         if let Some(c) = pred_counts.get_mut(0) {
             *c = c.saturating_add(1);
@@ -456,9 +447,6 @@ where
                 continue;
             }
             if no_merge_from.contains(a_idx) || no_merge_into.contains(b_idx) {
-                continue;
-            }
-            if component.get(a_idx) == component.get(b_idx) {
                 continue;
             }
             let b_empty = ssa.block(b_idx).is_none_or(|b| b.instructions().is_empty());
@@ -603,7 +591,7 @@ mod tests {
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
-            ops::SsaOp,
+            ops::{SsaOp, kinds::CmpKind},
             phi::{PhiNode, PhiOperand},
             value::ConstValue,
             variable::{DefSite, SsaVarId, VariableOrigin},
@@ -668,6 +656,7 @@ mod tests {
             handler_range: BlockRange::new(2, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -734,6 +723,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: BlockRange::new(2, 3),
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -876,6 +866,96 @@ mod tests {
             ) == Ok(true)
         });
         assert!(changed, "sequential blocks should coalesce");
+    }
+
+    /// **A block inside a loop entered from its predecessor alone merges into
+    /// it.** A loop's header `B1` holds its counter's phi and jumps to `B2`,
+    /// which counts and branches back to `B1` or out: `B2`, entered from `B1`
+    /// alone, is no header, and merging it leaves the loop one block that
+    /// branches to itself, its phi now fed by its own back edge. A flattened
+    /// dispatcher's test then sits in the block its state's phi is in, where
+    /// threading reads the state an edge brings.
+    #[test]
+    fn a_block_inside_a_loop_merges_into_its_sole_predecessor() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 6);
+        let start = local_at(&mut ssa, 0, 0, 0);
+        let counter = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
+        let one = local_at(&mut ssa, 2, 2, 0);
+        let next = local_at(&mut ssa, 3, 2, 1);
+        let ten = local_at(&mut ssa, 4, 2, 2);
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: start,
+            value: ConstValue::I32(0),
+        }));
+        b0.add_instruction(instr(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+        let mut b1 = SsaBlock::new(1);
+        let mut phi = PhiNode::new(counter, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(start, 0));
+        phi.add_operand(PhiOperand::new(next, 2));
+        b1.add_phi(phi);
+        b1.add_instruction(instr(SsaOp::Jump { target: 2 }));
+        ssa.add_block(b1);
+        let mut b2 = SsaBlock::new(2);
+        b2.add_instruction(instr(SsaOp::Const {
+            dest: one,
+            value: ConstValue::I32(1),
+        }));
+        b2.add_instruction(instr(SsaOp::Add {
+            dest: next,
+            left: counter,
+            right: one,
+            flags: None,
+        }));
+        b2.add_instruction(instr(SsaOp::Const {
+            dest: ten,
+            value: ConstValue::I32(10),
+        }));
+        b2.add_instruction(instr(SsaOp::BranchCmp {
+            left: next,
+            right: ten,
+            cmp: CmpKind::Lt,
+            unsigned: false,
+            true_target: 1,
+            false_target: 3,
+        }));
+        ssa.add_block(b2);
+        let mut b3 = SsaBlock::new(3);
+        b3.add_instruction(instr(SsaOp::returns(Some(next))));
+        ssa.add_block(b3);
+        ssa.recompute_uses();
+
+        let log: EventLog<MockTarget> = EventLog::new();
+        assert!(run_mock_pass_boundary(
+            &mut ssa,
+            "loop body coalescing",
+            |ssa| {
+                BlockMergingPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            }
+        ));
+        let header = ssa
+            .blocks()
+            .iter()
+            .position(|block| !block.phi_nodes().is_empty())
+            .expect("the header keeps its phi");
+        let Some(SsaOp::BranchCmp {
+            true_target,
+            false_target,
+            ..
+        }) = ssa
+            .block(header)
+            .and_then(|block| block.control_terminator())
+        else {
+            panic!("the header ends in the loop's test: {ssa}");
+        };
+        assert!(
+            *true_target == header || *false_target == header,
+            "the loop is one block branching to itself: {ssa}"
+        );
     }
 
     /// A block that absorbs its successor stands for the host blocks of both.
@@ -1408,6 +1488,7 @@ mod tests {
             handler_range: BlockRange::new(3, 4),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1469,6 +1550,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 

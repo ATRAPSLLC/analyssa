@@ -3,7 +3,7 @@
 //!
 //! # Algorithm
 //!
-//! 1. Analyze the loop structure using [`LoopAnalyzer`].
+//! 1. Analyze the loop structure using [`FunctionAnalyses::loops`].
 //! 2. Process loops innermost-first so hoisted values are available to
 //!    outer loops in subsequent passes.
 //! 3. For each loop with a valid preheader:
@@ -40,7 +40,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Result,
-    analysis::{loopanalyzer::LoopAnalyzer, loops::LoopInfo},
+    analysis::{cache::FunctionAnalyses, loops::LoopInfo, numbering::ConstantNumbers},
     events::EventKind,
     facts::Derivation,
     graph::NodeId,
@@ -127,6 +127,7 @@ impl<T: Target> HoistPlanner<'_, T> {
 
         let phi_back_edge_operands = self.phi_back_edge_operands();
         let back_edge_tainted = self.back_edge_tainted(&phi_back_edge_operands);
+        let constants = self.constants(&invariants);
         let mut hoistable: Vec<_> = invariants
             .into_iter()
             .filter(|(block_idx, instr_idx)| {
@@ -286,6 +287,44 @@ impl<T: Target> HoistPlanner<'_, T> {
         }
         hoistable.retain(|position| kept.contains(position));
 
+        // A value only constants compute costs the loop nothing to compute where
+        // the code computes it: moved on its own, it would only stand apart from
+        // the instruction that computes it, and the copies of it the loop
+        // computes in several places would become one value shared across them.
+        // It moves only with a moved computation that reads it, which the
+        // preheader then holds every operand of.
+        let instruction = |&(block_idx, instr_idx): &(usize, usize)| {
+            self.ssa
+                .block(block_idx)
+                .and_then(|block| block.instruction(instr_idx))
+        };
+        let computes_constant = |position: &(usize, usize)| {
+            instruction(position)
+                .is_some_and(|instr| instr.defs().any(|dest| constants.contains(dest)))
+        };
+        let mut read: FxHashSet<(usize, usize)> = FxHashSet::default();
+        let mut reading: Vec<(usize, usize)> = hoistable
+            .iter()
+            .copied()
+            .filter(|position| !computes_constant(position))
+            .collect();
+        while let Some(position) = reading.pop() {
+            let mut operands = Vec::new();
+            if let Some(instr) = instruction(&position) {
+                instr.op().for_each_use(|operand| operands.push(operand));
+            }
+            for operand in operands {
+                if let Some(&producer) = producers.get(&operand)
+                    && kept.contains(&producer)
+                    && computes_constant(&producer)
+                    && read.insert(producer)
+                {
+                    reading.push(producer);
+                }
+            }
+        }
+        hoistable.retain(|position| !computes_constant(position) || read.contains(position));
+
         if hoistable.is_empty() {
             return None;
         }
@@ -425,6 +464,28 @@ impl<T: Target> HoistPlanner<'_, T> {
         }
 
         invariants.into_iter().collect()
+    }
+
+    /// The values of `invariants` that only constants compute: constant
+    /// expressions ([`ConstantNumbers`]), wherever what they read is defined.
+    fn constants(&self, invariants: &[(usize, usize)]) -> VarSet {
+        let mut numbers = ConstantNumbers::default();
+        let mut constants = VarSet::default();
+        for &(block_idx, instr_idx) in invariants {
+            let Some(instr) = self
+                .ssa
+                .block(block_idx)
+                .and_then(|block| block.instruction(instr_idx))
+            else {
+                continue;
+            };
+            for dest in instr.defs() {
+                if numbers.number(self.ssa, dest).is_some() {
+                    constants.insert(dest);
+                }
+            }
+        }
+        constants
     }
 
     /// Tests whether an invariant instruction is *safe* to hoist out of the loop.
@@ -755,7 +816,7 @@ where
     }
 
     fn modification_scope(&self) -> ModificationScope {
-        ModificationScope::CfgModifying
+        ModificationScope::InstructionsOnly
     }
 
     /// Returns this pass's human-readable description.
@@ -783,26 +844,26 @@ where
     ///
     /// `true` if any instruction was hoisted.
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
-        let forest = LoopAnalyzer::new(ssa).analyze();
+        let forest = FunctionAnalyses::new(ssa, env.context()).loops().clone();
         if forest.is_empty() {
             return Ok(false);
         }
-        // A forest none of whose loops has anything to hoist from the function
-        // as it stands is nothing to rewrite: in the session each loop plans
-        // against the function the loops before it left, which no hoist then
-        // changed. No session, whose verification of the function as it stands
-        // no change of this pass asks for.
+        // Plan lazily until the first loop with hoistable instructions is found,
+        // avoiding opening an edit session on no-op runs while reusing the first
+        // loop's plan instead of recomputing it inside the session.
+        let ordered = forest.by_depth_descending();
         let unedited: &SsaFunction<T> = ssa;
-        if forest.by_depth_descending().into_iter().all(|loop_info| {
+        let first_hoist = ordered.iter().enumerate().find_map(|(idx, loop_info)| {
             HoistPlanner {
                 ssa: unedited,
                 loop_info,
             }
             .plan()
-            .is_none()
-        }) {
+            .map(|plan| (idx, plan))
+        });
+        let Some((first_idx, first_plan)) = first_hoist else {
             return Ok(false);
-        }
+        };
 
         // One edit scope for the whole forest, not one per loop.
         //
@@ -819,13 +880,19 @@ where
         // normalization fixpoint re-runs the pass, so the lost work is recovered on
         // the next iteration.
         let mut total_hoisted: usize = 0;
+        let mut first_plan = Some(first_plan);
         let result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
-            for loop_info in forest.by_depth_descending() {
-                let planner = HoistPlanner {
-                    ssa: editor.function(),
-                    loop_info,
+            for (idx, &loop_info) in ordered.iter().enumerate().skip(first_idx) {
+                let plan = if idx == first_idx {
+                    first_plan.take()
+                } else {
+                    HoistPlanner {
+                        ssa: editor.function(),
+                        loop_info,
+                    }
+                    .plan()
                 };
-                let Some(plan) = planner.plan() else {
+                let Some(plan) = plan else {
                     continue;
                 };
 
@@ -1064,7 +1131,13 @@ mod tests {
     /// Builds: preheader (B0) → header (B1: branch cond → body or exit)
     /// Body (B2) contains invariant expression, latches back to header
     fn build_simple_loop() -> SsaFunction<MockTarget> {
-        let mut ssa = SsaFunction::new(0, 5);
+        let mut ssa = SsaFunction::new(1, 5);
+        let argument = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
         let base = local_at(&mut ssa, 0, 0, 0);
         let one = local_at(&mut ssa, 1, 0, 1);
         let cond = local_at(&mut ssa, 2, 0, 2);
@@ -1077,9 +1150,9 @@ mod tests {
         let iv = local_at(&mut ssa, 4, 1, 0);
 
         let mut b0 = SsaBlock::new(0);
-        b0.add_instruction(instr(SsaOp::Const {
+        b0.add_instruction(instr(SsaOp::Copy {
             dest: base,
-            value: ConstValue::I32(10),
+            src: argument,
         }));
         b0.add_instruction(instr(SsaOp::Const {
             dest: one,
@@ -1144,13 +1217,19 @@ mod tests {
     #[test]
     fn a_calls_clobber_is_not_hoisted() {
         let mut ssa = build_simple_loop();
-        let clobbered = SsaVarId::from_index(3);
+        let clobbered = ssa
+            .variables()
+            .iter()
+            .find(|var| var.origin() == VariableOrigin::Local(3))
+            .map(|var| var.id())
+            .expect("the fixture defines local 3");
         if let Some(body) = ssa.block_mut(2)
             && let Some(first) = body.instructions_mut().first_mut()
         {
             *first = instr(SsaOp::CallClobber {
                 outputs: vec![clobbered],
                 machine: None,
+                callee_defined: false,
             });
         }
         ssa.assign_instr_ids();
@@ -1452,10 +1531,145 @@ mod tests {
         assert!(!changed, "loop without preheader should not hoist");
     }
 
+    /// **What only constants compute stays where the loop computes it.** A
+    /// constant, a sum of two, a product of that sum with one of them and a
+    /// sum with a constant the preheader defines are values the loop computes
+    /// for nothing: each stays in the body, beside the instruction that
+    /// computes it. A sum of the function's argument with the second constant
+    /// is invariant too: it moves to the preheader, and the constant it reads
+    /// with it, where the sums in the loop read it too.
+    #[test]
+    fn what_only_constants_compute_stays_in_the_loop() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 9);
+        let argument = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let outside = local_at(&mut ssa, 0, 0, 0);
+        let cond = local_at(&mut ssa, 1, 0, 1);
+        let first = local_at(&mut ssa, 2, 2, 0);
+        let second = local_at(&mut ssa, 3, 2, 1);
+        let sum = local_at(&mut ssa, 4, 2, 2);
+        let product = local_at(&mut ssa, 5, 2, 3);
+        let with_outside = local_at(&mut ssa, 6, 2, 4);
+        let with_argument = local_at(&mut ssa, 7, 2, 5);
+
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: outside,
+            value: ConstValue::I32(0x1_1120),
+        }));
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: cond,
+            value: ConstValue::I32(1),
+        }));
+        b0.add_instruction(instr(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+
+        let mut b1 = SsaBlock::new(1);
+        b1.add_instruction(instr(SsaOp::Branch {
+            condition: cond,
+            true_target: 2,
+            false_target: 3,
+        }));
+        ssa.add_block(b1);
+
+        let mut b2 = SsaBlock::new(2);
+        b2.add_instruction(instr(SsaOp::Const {
+            dest: first,
+            value: ConstValue::I32(0x1_1120),
+        }));
+        b2.add_instruction(instr(SsaOp::Const {
+            dest: second,
+            value: ConstValue::I32(0x81),
+        }));
+        b2.add_instruction(instr(SsaOp::Add {
+            dest: sum,
+            left: first,
+            right: second,
+            flags: None,
+        }));
+        b2.add_instruction(instr(SsaOp::Mul {
+            dest: product,
+            left: sum,
+            right: first,
+            flags: None,
+        }));
+        b2.add_instruction(instr(SsaOp::Add {
+            dest: with_outside,
+            left: outside,
+            right: second,
+            flags: None,
+        }));
+        b2.add_instruction(instr(SsaOp::Add {
+            dest: with_argument,
+            left: argument,
+            right: second,
+            flags: None,
+        }));
+        b2.add_instruction(instr(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b2);
+
+        let mut b3 = SsaBlock::new(3);
+        b3.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(b3);
+        ssa.recompute_uses();
+
+        let log: EventLog<MockTarget> = EventLog::new();
+        let changed = run_mock_pass_boundary(&mut ssa, "LICM of constants", |ssa| {
+            LicmPass.run(
+                ssa,
+                &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
+            ) == Ok(true)
+        });
+        assert!(changed, "the sum with the argument moves: {ssa:?}");
+        let defined_in = |block: usize, var: SsaVarId| {
+            ssa.block(block).is_some_and(|block| {
+                block
+                    .instructions()
+                    .iter()
+                    .any(|instr| instr.defs().any(|dest| dest == var))
+            })
+        };
+        for (name, var) in [
+            ("a constant", first),
+            ("their sum", sum),
+            ("its product with one", product),
+            ("a sum with the preheader's constant", with_outside),
+        ] {
+            assert!(defined_in(2, var), "{name} stays in the loop: {ssa:?}");
+        }
+        let hoisted = ssa.block(0).is_some_and(|block| {
+            block.instructions().iter().any(|instr| {
+                let mut reads_argument = false;
+                instr
+                    .op()
+                    .for_each_use(|operand| reads_argument |= operand == argument);
+                matches!(instr.op(), SsaOp::Add { .. }) && reads_argument
+            })
+        });
+        assert!(
+            hoisted,
+            "the sum with the argument moves to the preheader: {ssa:?}"
+        );
+        assert!(
+            defined_in(0, second),
+            "and the constant it reads with it: {ssa:?}"
+        );
+    }
+
     /// Multiple invariants in one loop body are all hoisted in a single run.
     #[test]
     fn hoist_multiple_invariants() {
-        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 5);
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 5);
+        let argument = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
         let a = local_at(&mut ssa, 0, 0, 0);
         let b = local_at(&mut ssa, 1, 0, 1);
         let cond = local_at(&mut ssa, 2, 0, 2);
@@ -1463,9 +1677,9 @@ mod tests {
         let inv2 = local_at(&mut ssa, 4, 2, 1);
 
         let mut b0 = SsaBlock::new(0);
-        b0.add_instruction(instr(SsaOp::Const {
+        b0.add_instruction(instr(SsaOp::Copy {
             dest: a,
-            value: ConstValue::I32(3),
+            src: argument,
         }));
         b0.add_instruction(instr(SsaOp::Const {
             dest: b,
@@ -1527,7 +1741,13 @@ mod tests {
     /// preheader.
     #[test]
     fn independent_loops_all_hoist_in_one_run() {
-        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 6);
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 6);
+        let argument = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
         let a = local_at(&mut ssa, 0, 0, 0);
         let b = local_at(&mut ssa, 1, 0, 1);
         let cond = local_at(&mut ssa, 2, 0, 2);
@@ -1535,9 +1755,9 @@ mod tests {
         let inv2 = local_at(&mut ssa, 4, 5, 0);
 
         let mut b0 = SsaBlock::new(0);
-        b0.add_instruction(instr(SsaOp::Const {
+        b0.add_instruction(instr(SsaOp::Copy {
             dest: a,
-            value: ConstValue::I32(3),
+            src: argument,
         }));
         b0.add_instruction(instr(SsaOp::Const {
             dest: b,

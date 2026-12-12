@@ -57,7 +57,12 @@
 //!   any access that may name them, so only an overwrite before it leaves
 //!   ends one. A call's own argument bytes are such an overwrite where they
 //!   reach that high: an Arm `_start` pushes `stack_end` into the word it
-//!   popped `argc` from, and the call passing it owns the word.
+//!   popped `argc` from, and the call passing it owns the word. The stack
+//!   arguments the host states the callers pass
+//!   ([`FunctionFacts::stack_arguments`]) are the function's own instead:
+//!   no caller reads its callee's parameters back, so a store into a
+//!   parameter's slot is dead where only the function's leaving follows it,
+//!   unless a tail call hands the slot on.
 //!
 //! # Scope
 //!
@@ -116,37 +121,44 @@
 //! frame with nothing after it to fault in its place; a fault there is a stack
 //! overflow, which this pass does not preserve.
 
-use std::{cmp::Reverse, collections::BTreeSet, sync::Arc};
+use std::{cmp::Reverse, collections::BTreeSet, iter, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    BitSet, Result,
+    BitSet, FunctionFacts, Result,
     analysis::{
-        address::AddressBase,
-        budget::{Budget, Exhaustion, Unfinished},
+        address::AddressWalk,
         cfg::SsaCfg,
         context::AnalysisContext,
         exceptions::FunctionRoots,
         faultless::{Faultless, FaultlessReads},
-        frame::{CellKey, FrameAnchors, FrameEscape},
+        frame::{CellKey, FrameAnchors},
         image::{ImageData, ImageRead},
-        memory::{IndirectLocation, MemoryDefSite, MemoryLocation, MemoryOp, MemorySsa},
+        memory::{
+            IndirectLocation, MemoryDefSite, MemoryLocation, MemoryLocator, MemoryOp, MemorySsa,
+        },
+        pointsto::Footprint,
     },
+    budget::{Allowance, Budget, Exhaustion, Unfinished},
     events::EventKind,
+    graph::{NodeId, algorithms::DominatorTree},
+    interrupt::{Interrupted, Probe},
     ir::{
-        function::{SsaEditOptions, SsaEditor, SsaFunction},
+        function::{Restating, SsaEditOptions, SsaEditor, SsaFunction},
         instruction::{InstrId, InstructionRole, SsaInstruction},
         ops::{
-            AccessMode, AccessQualifiers, SsaEffectKind, SsaOp, VectorMaskMode, VectorPackKind,
-            VectorSegmentLayout,
+            AccessMode, AccessQualifiers, CallInputKey, SsaEffectKind, SsaOp, VectorMaskMode,
+            VectorPackKind, VectorSegmentLayout,
         },
         phi::PhiOperand,
         value::ConstValue,
-        variable::{DefSite, SsaVarId, VariableOrigin},
+        variable::SsaVarId,
     },
+    passes::promotion::CellPromotion,
+    pointer::PointerSize,
     scheduling::{FunctionPass, ModificationScope, PassEnv},
-    target::{Endianness, Target, VectorLaneKind, VectorShape},
+    target::{Endianness, Target, TargetTypes, VectorLaneKind, VectorShape},
 };
 
 /// One stored value of a load several stores tile.
@@ -299,8 +311,8 @@ struct Fold<T: Target> {
 /// proves a pointer-wide cell holds an address.
 type ImageValues<T> = (
     Vec<(SsaVarId, ConstValue<T>)>,
-    <T as Target>::Type,
-    Option<<T as Target>::Type>,
+    <T as TargetTypes>::Type,
+    Option<<T as TargetTypes>::Type>,
 );
 
 /// A masked read of the image whose mask, and what its inactive lanes keep,
@@ -524,12 +536,11 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     ///
     /// # Arguments
     ///
-    fn image_folds(&self) -> (Vec<Fold<T>>, Option<Exhaustion>) {
+    fn image_folds(&self, spent: &mut usize) -> (Vec<Fold<T>>, Option<Exhaustion>) {
         let Some(image) = self.context.image() else {
             return (Vec::new(), None);
         };
         let mut folds = Vec::new();
-        let mut spent = 0usize;
         for op in self.mem_ssa.operations() {
             let location = match op {
                 MemoryOp::Load { location, .. } | MemoryOp::Read { location, .. } => location,
@@ -560,12 +571,12 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                 continue;
             };
             let Some((values, read_type, dest_type)) =
-                self.image_values(read, bytes, address, extent, image)
+                self.image_values(read, &bytes, address, extent, image)
             else {
                 continue;
             };
-            spent = spent.saturating_add(len);
-            if let Some(exhaustion) = self.context.budget().check(Budget::ImageBytes, spent) {
+            *spent = spent.saturating_add(len);
+            if let Some(exhaustion) = self.context.budget().check(Budget::ImageBytes, *spent) {
                 return (folds, Some(exhaustion));
             }
             folds.push(Fold {
@@ -759,7 +770,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     ///
     /// A load is kept when its result is dead only because it may fault, and a
     /// cell the image places cannot: the loader maps it. Neither can the first
-    /// word of an import the loader must bind ([`Target::symbol_bound`]), whose
+    /// word of an import the loader must bind ([`TargetSymbols::symbol_bound`](crate::target::TargetSymbols::symbol_bound)), whose
     /// storage it mapped before the function ran: a function that never returns
     /// loads `__stack_chk_guard` for a canary no check reads. Kept, a dead load held
     /// up the branch it sat under - `uidget`'s `if (reg_4 == *(0x250b0)) { }`,
@@ -799,7 +810,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
             }
         }
         let mut dead = Vec::new();
-        let mut faultless = FaultlessReads::new(self.ssa, ptr_size, image, *self.context);
+        let mut faultless = FaultlessReads::new(self.ssa, image, *self.context);
         for op in self.mem_ssa.operations() {
             let MemoryOp::Load {
                 location,
@@ -858,7 +869,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     /// Plans each block independently ([`Self::block`]), reading what each
     /// instruction does to memory from the operations indexed by position.
     /// Cross-block forwarding is not lost by this per-block split: a value
-    /// reaching a block from a dominating store is recovered by
+    /// reaching a block from a dominating store or load is recovered by
     /// [`Self::seed_from_dominator`].
     ///
     /// # Returns
@@ -868,18 +879,15 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
         let order = self.context.machine().byte_order;
 
         let graph = SsaCfg::from_ssa(self.ssa);
-        let stack = self
+        let dominators = graph.dominators();
+        let anchors = self
             .ssa
             .entry_stack_pointer()
-            .map(|entry| FrameEscape::of(self.ssa, entry));
+            .map(|entry| FrameAnchors::kept(self.ssa, entry, self.context.machine().ptr_size));
+        let loaded = LoadedVersions::of(self.mem_ssa, &dominators, anchors.as_deref());
         let mut rewrites = Vec::new();
         for block_idx in 0..self.ssa.block_count() {
-            self.block(
-                graph.roots(),
-                stack.as_ref().map(FrameEscape::derived),
-                (block_idx, order),
-                &mut rewrites,
-            );
+            self.block(graph.roots(), &loaded, (block_idx, order), &mut rewrites);
         }
         self.frame_exit_dead_stores(&graph, &mut rewrites);
         // A rejoined copy writes every part at its last store, so a part whose
@@ -921,16 +929,16 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
         let Some(entry_stack_pointer) = self.ssa.entry_stack_pointer() else {
             return;
         };
-        let anchors = FrameAnchors::of(self.ssa, entry_stack_pointer, ptr_size);
+        let anchors = FrameAnchors::kept(self.ssa, entry_stack_pointer, ptr_size);
         let cells = FrameCells::collect(self.ssa, self.mem_ssa, &anchors);
         if cells.is_empty() {
             return;
         }
-        let escape = FrameEscape::of(self.ssa, entry_stack_pointer);
         let frame = FramePrivacy {
             anchors: &anchors,
-            derived: escape.derived(),
-            escapes: escape.escapes(),
+            escapes: true,
+            memory: self.mem_ssa,
+            position: None,
         };
         let already_dead: FxHashSet<(usize, usize)> = rewrites
             .iter()
@@ -944,7 +952,22 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                 | Rewrite::Rejoin { .. } => None,
             })
             .collect();
-        let liveness = FrameLiveness::solve(self.ssa, graph, &self.by_position, &cells, frame);
+        let released = self
+            .context
+            .machine()
+            .red_zone
+            .map(|red_zone| cells.released(self.ssa, &anchors, (ptr_size, red_zone)))
+            .unwrap_or_default();
+        let Some(liveness) = FrameLiveness::solve(
+            self.ssa,
+            graph,
+            &self.by_position,
+            (&cells, &released),
+            frame,
+            self.context.probe(),
+        ) else {
+            return;
+        };
         liveness.for_each_dead_store(|block, instr| {
             if !already_dead.contains(&(block, instr)) {
                 rewrites.push(Rewrite::DeadStore { block, instr });
@@ -960,11 +983,12 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     /// `pending_stores`, the unread must-aliasing stores a later store could kill.
     /// A load whose location is available becomes a [`Rewrite::Forward`]; a store
     /// that overwrites an unread must-aliasing store makes it a
-    /// [`Rewrite::DeadStore`]. Every load, store, read-write, and barrier then
-    /// invalidates whatever it may-aliases so no value is carried across an access
-    /// whose effect is not covered. The `available` map is seeded from dominating
-    /// stores by [`MemoryPlanner::seed_from_dominator`] before the walk, which is what lets a load
-    /// be served across block boundaries.
+    /// [`Rewrite::DeadStore`]. Every store, write, call and barrier then
+    /// invalidates every location it gives a new version
+    /// ([`MemorySsa::redefines`]), so no value is carried across an access whose
+    /// effect is not covered. The `available` map is seeded from dominating
+    /// stores and loads by [`MemoryPlanner::seed_from_dominator`] before the
+    /// walk, which is what lets a load be served across block boundaries.
     ///
     /// # Arguments
     ///
@@ -975,7 +999,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     fn block(
         &self,
         roots: &FunctionRoots,
-        stack: Option<&FxHashSet<SsaVarId>>,
+        loaded: &LoadedVersions,
         (block_idx, order): (usize, Option<Endianness>),
         rewrites: &mut Vec<Rewrite<T>>,
     ) {
@@ -992,7 +1016,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
         let mut pending_stores: Vec<(MemoryLocation<T>, usize)> = Vec::new();
         let mut rejoining = Rejoining::new(self.mem_ssa);
 
-        self.seed_from_dominator(block_idx, &mut available);
+        self.seed_from_dominator(block_idx, loaded, &mut available);
 
         for (instr_idx, instruction) in block.instructions().iter().enumerate() {
             // A throw from here reaches a handler with every pending store still
@@ -1124,15 +1148,15 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                     // The load stands between it and any store before, which it
                     // reads, so no other rule ends that store for this one; a
                     // store of the value a store put there is that store's
-                    // overwrite instead, and ends it. The stack is an address
-                    // derived from the entry stack pointer; memory the function
-                    // was handed may be a device's, whose write-back may act, and
-                    // stays.
-                    if let MemoryLocation::Indirect(cell) = location
-                        && cell
-                            .base
-                            .value()
-                            .is_some_and(|base| stack.is_some_and(|stack| stack.contains(&base)))
+                    // overwrite instead, and ends it. The stack is every byte
+                    // the store may write lying in the frame or the caller's
+                    // bytes above it ([`Footprint::is_stack`]); memory the
+                    // function was handed may be a device's, whose write-back
+                    // may act, and stays.
+                    if self
+                        .mem_ssa
+                        .footprint(location)
+                        .is_some_and(Footprint::is_stack)
                         && lookup_available(&available, location) == Some(*value)
                         && matches!(
                             self.ssa.get_definition(*value),
@@ -1158,10 +1182,13 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                             instr: dead_instr,
                         });
                     }
-                    // Anything this store could touch has unknown contents after
-                    // it.
-                    available.retain(|(known, _)| !self.mem_ssa.may_alias(known, location));
-                    parts.retain(|(known, _, _)| !self.mem_ssa.may_alias(known, location));
+                    // Anything this store gave a new version has unknown contents
+                    // after it.
+                    available
+                        .retain(|(known, _)| !self.mem_ssa.redefines(known, block_idx, instr_idx));
+                    parts.retain(|(known, _, _)| {
+                        !self.mem_ssa.redefines(known, block_idx, instr_idx)
+                    });
                     // A store this one only partially overlaps is not provably
                     // dead: part of it survives. Dropping the candidate is the
                     // conservative answer.
@@ -1196,8 +1223,11 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                     pending_stores
                         .retain(|(pending, _)| !self.mem_ssa.may_alias(pending, location));
                     rejoining.read(location);
-                    available.retain(|(known, _)| !self.mem_ssa.may_alias(known, location));
-                    parts.retain(|(known, _, _)| !self.mem_ssa.may_alias(known, location));
+                    available
+                        .retain(|(known, _)| !self.mem_ssa.redefines(known, block_idx, instr_idx));
+                    parts.retain(|(known, _, _)| {
+                        !self.mem_ssa.redefines(known, block_idx, instr_idx)
+                    });
                     // A segment store writes each element of its extent with a
                     // lane of one of its values.
                     parts.extend(segment_parts(self.ssa, instruction.op(), location));
@@ -1209,12 +1239,25 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                     pending_stores.clear();
                     rejoining.clear();
                 }
-                MemoryOp::Call { .. } => {
-                    // A call its host described. What it reads observes every
-                    // pending store that may alias it, so none of those is dead;
-                    // what it may write has unknown contents after it. A stated
-                    // write kills no pending store: it may not happen, and one it
-                    // does not read stays a candidate for a later overwrite.
+                MemoryOp::Initializing { .. } => {
+                    // A type initializer runs as a call does: nothing survives
+                    // it. The access after it leaves its field holding what it
+                    // read or wrote, which a later read takes.
+                    available.clear();
+                    parts.clear();
+                    pending_stores.clear();
+                    rejoining.clear();
+                    if let Some((field, value)) = op.held() {
+                        set_available(&mut available, field.clone(), value);
+                    }
+                }
+                MemoryOp::Accesses { .. } => {
+                    // A call its host described, or a block or object
+                    // operation. What it reads observes every pending store
+                    // that may alias it, so none of those is dead; what it may
+                    // write has unknown contents after it. Its write kills no
+                    // pending store: a call's may not happen, and one it does
+                    // not read stays a candidate for a later overwrite.
                     // Escaped memory is none of the frame's own cells while no
                     // address of the frame leaves ([`MemorySsa::may_alias`]).
                     for read in op.read_locations() {
@@ -1222,16 +1265,18 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
                             .retain(|(pending, _)| !self.mem_ssa.may_alias(pending, read));
                     }
                     rejoining.clear();
-                    for written in op.defined_locations() {
-                        available.retain(|(known, _)| !self.mem_ssa.may_alias(known, written));
-                        parts.retain(|(known, _, _)| !self.mem_ssa.may_alias(known, written));
-                    }
+                    available
+                        .retain(|(known, _)| !self.mem_ssa.redefines(known, block_idx, instr_idx));
+                    parts.retain(|(known, _, _)| {
+                        !self.mem_ssa.redefines(known, block_idx, instr_idx)
+                    });
                 }
             }
         }
     }
 
-    /// Seeds `available` with values reaching this block from a dominating store.
+    /// Seeds `available` with values reaching this block from a dominating
+    /// store, or read by a load in a dominating block.
     ///
     /// Safe because a memory definition versions *every location it may alias*, not
     /// only the one it names (see `MemorySsa::rename_block`). So a location's
@@ -1254,6 +1299,7 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
     fn seed_from_dominator(
         &self,
         block_idx: usize,
+        loaded: &LoadedVersions,
         available: &mut Vec<(MemoryLocation<T>, SsaVarId)>,
     ) {
         for (location, site) in self.mem_ssa.entry_definitions(block_idx) {
@@ -1268,11 +1314,17 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
             if store_block == block_idx {
                 continue;
             }
-            let Some(MemoryOp::Store {
-                location: stored_location,
-                value,
-                ..
-            }) = self.by_position.get(&(store_block, store_instr)).copied()
+            // A store leaves the value it wrote, as does a static access after
+            // the type initializer it runs ([`MemoryOp::held`]).
+            let Some((stored_location, value)) = self
+                .by_position
+                .get(&(store_block, store_instr))
+                .and_then(|operation| match operation {
+                    MemoryOp::Store {
+                        location, value, ..
+                    } => Some((location, *value)),
+                    other => other.held(),
+                })
             else {
                 continue;
             };
@@ -1286,43 +1338,94 @@ impl<'a, T: Target> MemoryPlanner<'a, T> {
             // cheap insurance. A phi or the function's entry defines a value as
             // well as an instruction does: an incoming register spilled across a
             // call is one.
-            if !self.ssa.is_defined(*value) {
+            if !self.ssa.is_defined(value) {
                 continue;
             }
-            set_available(available, location.clone(), *value);
+            set_available(available, location.clone(), value);
+        }
+        // A load in a dominating block that read the version entering this
+        // one read what the cell still holds here: `-O0` code reloads its
+        // loop counter in every block that uses it. Only a cell of the
+        // function's own frame ([`LoadedVersions::of`]).
+        for (location, _) in self.mem_ssa.entry_definitions(block_idx) {
+            if lookup_available(available, location).is_some() {
+                continue;
+            }
+            let Some(id) = self.mem_ssa.location_id(location) else {
+                continue;
+            };
+            let Some(version) = self.mem_ssa.version_before_id(id, block_idx, 0) else {
+                continue;
+            };
+            if let Some(value) = loaded.reaching(id, version, block_idx)
+                && self.ssa.is_defined(value)
+            {
+                set_available(available, location.clone(), value);
+            }
         }
     }
 }
 
-/// Whether `read` may name a cell of the function's own frame.
+/// The values the function's loads of its own frame cells read, by the
+/// version of the cell each read, so that a block can take up what a
+/// dominating load read of the version that enters it.
 ///
-/// The provenance question `IndirectLocation::may_alias` cannot ask: it is a
-/// pure function on two locations, so two distinct SSA roots always may-alias.
-/// Here the root is available, and with it the fact that a pointer which reached
-/// the function from outside was formed before this frame existed.
-///
-/// A managed location - an instance field, a static field, an array element -
-/// names no frame cell, and answering `false` for it is not a relaxation:
-/// [`FrameAnchors::cell`] requires the *stored* location to be indirect, and a
-/// managed location is not raw memory an indirect access reaches. Every other
-/// location may: an indirect one whose base could hold a frame address, and
-/// [`MemoryLocation::Unknown`], which is what an access Memory SSA does not
-/// place - an atomic, a vector load or gather, a block copy, a string
-/// instruction - classifies to.
-///
-/// # Arguments
-///
-/// * `read` - The access being tested.
-/// * `frame` - What is known about this function's frame.
-fn reads_this_frame<T: Target>(read: &MemoryLocation<T>, frame: FramePrivacy<'_>) -> bool {
-    match read {
-        MemoryLocation::Indirect(cell) => frame.may_name_frame(cell.base),
-        MemoryLocation::InstanceField(..)
-        | MemoryLocation::StaticField(_)
-        | MemoryLocation::ArrayElement(..) => false,
-        MemoryLocation::Unknown => true,
-        // Everything but the cells whose address the function kept to itself.
-        MemoryLocation::Escaped => frame.escapes,
+/// A frame cell is the function's own storage: a reload of one is the
+/// compiler keeping a value it could have kept in a register, which is why
+/// `-O0` code reloads its loop counter in every block. A read of any other
+/// memory, a global or a field, is the program's: `uidget` in `which` tests
+/// `current_user.home` and reads it again to free it, two reads, and the
+/// listing keeps both, as the block-local walk keeps a load another block
+/// repeats.
+struct LoadedVersions<'d> {
+    /// Each load's block and result, by the read cell's id and version, in
+    /// the order the loads stand in the function.
+    by_version: FxHashMap<(usize, u32), Vec<(usize, SsaVarId)>>,
+    /// The function's dominator tree.
+    dominators: &'d DominatorTree,
+}
+
+impl<'d> LoadedVersions<'d> {
+    /// Indexes every load `mem_ssa` classifies of a cell of the frame
+    /// `anchors` places, under `dominators`: none where the function has no
+    /// frame anchors.
+    fn of<T: Target>(
+        mem_ssa: &MemorySsa<T>,
+        dominators: &'d DominatorTree,
+        anchors: Option<&FrameAnchors>,
+    ) -> Self {
+        let mut by_version: FxHashMap<(usize, u32), Vec<(usize, SsaVarId)>> = FxHashMap::default();
+        for operation in mem_ssa.operations() {
+            if let MemoryOp::Load { location, dest, .. } = operation
+                && anchors.is_some_and(|anchors| anchors.cell(location).is_some())
+                && let Some(id) = mem_ssa.location_id(location)
+                && let Some(version) =
+                    mem_ssa.version_before_id(id, operation.block(), operation.instr())
+            {
+                by_version
+                    .entry((id, version))
+                    .or_default()
+                    .push((operation.block(), *dest));
+            }
+        }
+        Self {
+            by_version,
+            dominators,
+        }
+    }
+
+    /// The result of the first load of the cell `id` that read `version` in
+    /// a block strictly dominating `block`, which every path to `block`
+    /// passes with that version still the cell's.
+    fn reaching(&self, id: usize, version: u32, block: usize) -> Option<SsaVarId> {
+        self.by_version
+            .get(&(id, version))?
+            .iter()
+            .find_map(|&(at, value)| {
+                self.dominators
+                    .strictly_dominates(NodeId::new(at), NodeId::new(block))
+                    .then_some(value)
+            })
     }
 }
 
@@ -1344,13 +1447,106 @@ struct FrameCells {
     /// save ([`InstructionRole::Save`]): the register saves, which no callee
     /// reads.
     saves: BTreeSet<usize>,
+    /// The bit past the cells that stands for each cell holding a save and
+    /// data both, by the cell's position: MSVC pushes an argument into the
+    /// slot a register was saved in once the restores have popped it. A read
+    /// of the frame's objects - a call, escaped memory, an access through
+    /// another base or an index - reads such a cell by this bit, and a read
+    /// at a fixed offset by the cell's own: a save store is live where the
+    /// cell's own bit is, and any other where either is, so that the
+    /// argument keeps no save alive ([`Self::object_reads`]).
+    objects: FxHashMap<usize, usize>,
     /// The positions of the caller's cells ([`FrameAnchors::caller_cell`]):
     /// live wherever the function leaves, and read by every access that may
-    /// name them, the ones through a pointer from outside included.
+    /// name them, the ones through a pointer from outside included. As wide
+    /// as a liveness set ([`Self::len`]). The stack arguments the callers
+    /// pass ([`FunctionFacts::stack_arguments`]) are the function's, not
+    /// theirs: no caller reads its callee's parameters back, so they are
+    /// live where the function leaves only where a tail call hands them on,
+    /// and read from outside only where an address of the frame left.
     callers: BitSet,
+    /// The interned locations ([`MemorySsa::location_id`]) of the stores to
+    /// each cell, indexed as `cells`: what Memory SSA is asked whether an
+    /// access placed at no fixed offset from an anchor may touch
+    /// ([`Self::aliased`]). [`usize::MAX`] for a store it interned none for,
+    /// which every access may touch.
+    stored: Vec<Vec<usize>>,
+    /// The cell each store through a bounded index may write, its span
+    /// ([`FrameAnchors::span`]), by the store's `(block, instr)`.
+    spans: FxHashMap<(usize, usize), usize>,
 }
 
 impl FrameCells {
+    /// The cells each instruction setting the stack pointer releases
+    /// ([`InstructionRole::StackPointer`]), by the instruction's
+    /// `(block, instr)`: the function's own cells of the anchor its result is
+    /// measured from that lie wholly more than the machine's red zone
+    /// ([`Machine::red_zone`](crate::analysis::Machine::red_zone)) below that
+    /// result. A store into one, unread when the stack pointer rises past it,
+    /// is lost there.
+    ///
+    /// The caller's cells stay the caller's: what a function releases above
+    /// the stack pointer it was entered with is the convention's to say, and
+    /// none is released here. A result no anchor places releases nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The function.
+    /// * `anchors` - The values the frame is addressed from.
+    /// * `ptr_size`, `red_zone` - The target pointer width, which an address
+    ///   wraps at, and the bytes below the stack pointer the platform keeps.
+    fn released<T: Target>(
+        &self,
+        ssa: &SsaFunction<T>,
+        anchors: &FrameAnchors,
+        (ptr_size, red_zone): (PointerSize, u32),
+    ) -> FxHashMap<(usize, usize), Vec<usize>> {
+        let walk = AddressWalk::new(ssa, ptr_size);
+        let mut released = FxHashMap::default();
+        for (block_idx, block) in ssa.blocks().iter().enumerate() {
+            for (instr_idx, instruction) in block.instructions().iter().enumerate() {
+                if instruction.role() != Some(InstructionRole::StackPointer) {
+                    continue;
+                }
+                let Some(pointer) = instruction.op().dest() else {
+                    continue;
+                };
+                let address = walk.normalize(pointer);
+                if address.index.is_some() {
+                    continue;
+                }
+                let Some((anchor, at)) = address
+                    .base
+                    .value()
+                    .filter(|base| anchors.contains(*base))
+                    .and_then(|base| anchors.canonical(base, address.offset_bits))
+                else {
+                    continue;
+                };
+                let Some(floor) = i64::from(red_zone)
+                    .checked_mul(8)
+                    .and_then(|kept| at.checked_sub(kept))
+                else {
+                    continue;
+                };
+                let cells: Vec<usize> = self
+                    .cells
+                    .iter()
+                    .zip(&self.ends)
+                    .enumerate()
+                    .filter(|(position, (cell, end))| {
+                        cell.anchor == anchor && **end <= floor && !self.callers.contains(*position)
+                    })
+                    .map(|(position, _)| position)
+                    .collect();
+                if !cells.is_empty() {
+                    released.insert((block_idx, instr_idx), cells);
+                }
+            }
+        }
+        released
+    }
+
     /// Collects the frame cells, and the caller's, written by `mem_ssa`'s
     /// stores.
     ///
@@ -1363,9 +1559,12 @@ impl FrameCells {
         mem_ssa: &MemorySsa<T>,
         anchors: &FrameAnchors,
     ) -> Self {
-        // Each store's cell, whether the host declared the store a save, and
-        // whether the cell is the caller's, whose stores save nothing.
-        let stores: Vec<(CellKey, bool, bool)> = mem_ssa
+        // Each store's cell, whether the host declared the store a save,
+        // whether the cell is the caller's, whose stores save nothing, and the
+        // location Memory SSA interned for the store. A stack argument is a
+        // cell above the entry stack pointer, but the function's own.
+        let arguments = ssa.facts().stack_arguments().and_then(|area| area.bits());
+        let stores: Vec<(CellKey, bool, bool, usize)> = mem_ssa
             .operations()
             .iter()
             .filter_map(|op| match op {
@@ -1374,24 +1573,68 @@ impl FrameCells {
                     block,
                     instr,
                     ..
-                } => anchors
-                    .cell(location)
-                    .map(|cell| {
-                        let save = ssa
-                            .block(*block)
-                            .and_then(|body| body.instructions().get(*instr))
-                            .is_some_and(|store| store.role() == Some(InstructionRole::Save));
-                        (cell, save, false)
-                    })
-                    .or_else(|| {
-                        anchors
-                            .caller_cell(location)
-                            .map(|cell| (cell, false, true))
-                    }),
+                } => {
+                    let id = mem_ssa.location_id(location).unwrap_or(usize::MAX);
+                    anchors
+                        .cell(location)
+                        .map(|cell| {
+                            let save = ssa
+                                .block(*block)
+                                .and_then(|body| body.instructions().get(*instr))
+                                .is_some_and(|store| store.role() == Some(InstructionRole::Save));
+                            (cell, save, false, id)
+                        })
+                        .or_else(|| {
+                            let passed = arguments
+                                .clone()
+                                .is_some_and(|bits| anchors.always_within(location, bits));
+                            anchors
+                                .caller_cell(location)
+                                .map(|cell| (cell, false, !passed, id))
+                        })
+                }
                 _ => None,
             })
             .collect();
-        let mut cells: Vec<CellKey> = stores.iter().map(|(cell, _, _)| *cell).collect();
+        // Each store through a bounded index, by position, with the span it
+        // may write and its interned location.
+        let span_stores: Vec<((usize, usize), CellKey, usize)> = mem_ssa
+            .operations()
+            .iter()
+            .filter_map(|op| {
+                let MemoryOp::Store {
+                    location,
+                    block,
+                    instr,
+                    ..
+                } = op
+                else {
+                    return None;
+                };
+                let bound = mem_ssa.index_bound(*block, *instr)?;
+                let (anchor, start, end) = anchors.span(location, bound)?;
+                let size_bits = u32::try_from(end.checked_sub(start)?).ok()?;
+                let id = mem_ssa.location_id(location).unwrap_or(usize::MAX);
+                Some((
+                    (*block, *instr),
+                    CellKey {
+                        anchor,
+                        offset_bits: start,
+                        size_bits,
+                    },
+                    id,
+                ))
+            })
+            .collect();
+        let stores: Vec<(CellKey, bool, bool, usize)> = stores
+            .into_iter()
+            .chain(
+                span_stores
+                    .iter()
+                    .map(|&(_, cell, id)| (cell, false, false, id)),
+            )
+            .collect();
+        let mut cells: Vec<CellKey> = stores.iter().map(|(cell, ..)| *cell).collect();
         cells.sort_unstable();
         cells.dedup();
         let ends = cells
@@ -1409,19 +1652,41 @@ impl FrameCells {
             .max()
             .unwrap_or(0);
         let mut holds_data: BTreeSet<usize> = BTreeSet::new();
-        let mut callers = BitSet::new(cells.len());
-        for (cell, save, caller) in &stores {
+        let mut holds_saves: BTreeSet<usize> = BTreeSet::new();
+        let mut caller_cells: Vec<usize> = Vec::new();
+        let mut stored: Vec<Vec<usize>> = vec![Vec::new(); cells.len()];
+        for (cell, save, caller, id) in &stores {
             if let Some(&position) = positions.get(cell) {
-                if !save {
+                if *save {
+                    holds_saves.insert(position);
+                } else {
                     holds_data.insert(position);
                 }
                 if *caller {
-                    callers.insert(position);
+                    caller_cells.push(position);
+                }
+                if let Some(ids) = stored.get_mut(position)
+                    && !ids.contains(id)
+                {
+                    ids.push(*id);
                 }
             }
         }
         let saves = (0..cells.len())
             .filter(|position| !holds_data.contains(position))
+            .collect();
+        let objects: FxHashMap<usize, usize> = holds_saves
+            .intersection(&holds_data)
+            .zip(cells.len()..)
+            .map(|(&cell, bit)| (cell, bit))
+            .collect();
+        let mut callers = BitSet::new(cells.len().saturating_add(objects.len()));
+        for position in caller_cells {
+            callers.insert(position);
+        }
+        let spans = span_stores
+            .iter()
+            .filter_map(|&(at, cell, _)| Some((at, *positions.get(&cell)?)))
             .collect();
         Self {
             cells,
@@ -1429,7 +1694,10 @@ impl FrameCells {
             positions,
             widest_bits,
             saves,
+            objects,
             callers,
+            stored,
+            spans,
         }
     }
 
@@ -1463,7 +1731,7 @@ impl FrameCells {
     fn inside<T: Target>(
         &self,
         location: &MemoryLocation<T>,
-        frame: FramePrivacy<'_>,
+        frame: FramePrivacy<'_, T>,
     ) -> Vec<usize> {
         let MemoryLocation::Indirect(access) = location else {
             return Vec::new();
@@ -1486,16 +1754,57 @@ impl FrameCells {
     }
 
     /// What a call nobody described reads of the frame, and what escaped
-    /// memory holds of it: every cell but the register saves.
+    /// memory holds of it: every object of it, and no register save
+    /// ([`Self::object_reads`]).
     fn read_by_call(&self) -> CellEffect {
-        if self.saves.is_empty() {
-            return CellEffect::ReadsAll;
+        self.objects_of(CellEffect::ReadsAll)
+    }
+
+    /// The bits a read of the frame's objects sets for the cells at
+    /// `positions`: none for a register save, the object bit of a cell
+    /// holding a save and data both ([`Self::objects`]), and any other
+    /// cell's own, in ascending order.
+    fn object_reads(&self, positions: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        let mut bits: Vec<usize> = positions
+            .into_iter()
+            .filter(|position| !self.saves.contains(position))
+            .map(|position| self.objects.get(&position).copied().unwrap_or(position))
+            .collect();
+        bits.sort_unstable();
+        bits.dedup();
+        bits
+    }
+
+    /// `effect` as a read of the frame's objects ([`Self::object_reads`]):
+    /// a write unchanged.
+    fn objects_of(&self, effect: CellEffect) -> CellEffect {
+        let bits = match effect {
+            CellEffect::ReadsAll if self.saves.is_empty() && self.objects.is_empty() => {
+                return CellEffect::ReadsAll;
+            }
+            CellEffect::ReadsAll => self.object_reads(0..self.cells.len()),
+            CellEffect::Reads(read) => self.object_reads(read),
+            effect => return effect,
+        };
+        if bits.is_empty() {
+            CellEffect::None
+        } else {
+            CellEffect::Reads(bits)
         }
-        CellEffect::Reads(
-            (0..self.cells.len())
-                .filter(|position| !self.saves.contains(position))
-                .collect(),
-        )
+    }
+
+    /// The cells at `positions` with the object bits of those that have one
+    /// ([`Self::objects`]): what a write of them replaces.
+    fn with_objects(&self, positions: &[usize]) -> Vec<usize> {
+        positions
+            .iter()
+            .copied()
+            .chain(
+                positions
+                    .iter()
+                    .filter_map(|position| self.objects.get(position).copied()),
+            )
+            .collect()
     }
 
     /// Whether no store writes the frame at all.
@@ -1503,79 +1812,137 @@ impl FrameCells {
         self.cells.is_empty()
     }
 
-    /// The number of cells, and so the width of a liveness set.
+    /// The width of a liveness set: a bit per cell, and an object bit per
+    /// cell holding a save and data both ([`Self::objects`]).
     fn len(&self) -> usize {
-        self.cells.len()
+        self.cells.len().saturating_add(self.objects.len())
     }
 
-    /// What reading `read` does to the frame cells.
+    /// The cells an access to `read` may touch where nothing places it at a
+    /// fixed offset from an anchor, as Memory SSA answers it
+    /// ([`MemorySsa::may_alias`]): each cell a store to which may alias it,
+    /// but a register save, which is no object - its restore reads it at a
+    /// fixed offset from an anchor.
     ///
-    /// Exactly the cells `read` may alias, when it may name the frame at all
-    /// ([`reads_this_frame`]); when it cannot, it may still name the caller's
-    /// memory, through a pointer from outside or as escaped memory, and so
-    /// reads every cell of the caller's ([`Self::read_outside`]). A read
-    /// through the entry stack pointer with a known extent is answered from
-    /// the sorted cells, by the same extent comparison
-    /// [`IndirectLocation::may_alias`](crate::analysis::memory::IndirectLocation::may_alias)
-    /// makes, among the cells of the read's anchor, and each cell of another
-    /// anchor the bounds on the two anchors' places let it reach. A read at no
-    /// fixed offset from an anchor (another base, or an index term) reads an
-    /// object, and so reads what a call reads ([`Self::read_by_call`]): every
-    /// cell but the register saves. A read of no stated width reads from its
-    /// offset up ([`FrameAnchors::reach`]), an object, and so no register
-    /// save. Every other read that may name the
-    /// frame may alias every cell: an access that wraps the address space
-    /// defeats the offset comparison.
+    /// Memory SSA sets a frame cell apart from escaped memory, and from an
+    /// access through a pointer the function was handed, where no address of
+    /// the frame leaves the function, and where the points-to relation places
+    /// the cell where no address that does reaches: outside every escaped
+    /// object the host knows, and below each byte an address into no such
+    /// object escaped from
+    /// ([`PointsTo::has_escaped`](crate::analysis::pointsto::PointsTo::has_escaped)).
+    /// An access through a pointer the frame's address reached by memory is
+    /// placed where the relation says it points.
     ///
     /// # Arguments
     ///
     /// * `read` - The location read.
     /// * `frame` - What is known about this function's frame.
-    fn read_by<T: Target>(&self, read: &MemoryLocation<T>, frame: FramePrivacy<'_>) -> CellEffect {
-        if !reads_this_frame(read, frame) {
-            return match read {
-                MemoryLocation::Indirect(access) if access.address_space.is_some() => {
-                    CellEffect::None
-                }
-                MemoryLocation::Indirect(_) | MemoryLocation::Escaped | MemoryLocation::Unknown => {
-                    self.read_outside()
-                }
-                MemoryLocation::InstanceField(..)
-                | MemoryLocation::StaticField(_)
-                | MemoryLocation::ArrayElement(..) => CellEffect::None,
-            };
+    fn aliased<T: Target>(
+        &self,
+        read: &MemoryLocation<T>,
+        frame: FramePrivacy<'_, T>,
+    ) -> CellEffect {
+        let memory = frame.memory;
+        let read_id = memory.location_id(read);
+        let may_touch = |id: usize| match read_id {
+            Some(read_id) => memory.may_alias_ids(read_id, id),
+            None => memory
+                .location_by_id(id)
+                .is_none_or(|stored| memory.may_alias(read, stored)),
+        };
+        let cells: Vec<usize> = self.object_reads(
+            self.stored
+                .iter()
+                .enumerate()
+                .filter(|(_, ids)| ids.iter().copied().any(may_touch))
+                .map(|(position, _)| position),
+        );
+        if cells.is_empty() {
+            CellEffect::None
+        } else {
+            CellEffect::Reads(cells)
         }
+    }
+
+    /// What reading `read` does to the frame cells.
+    ///
+    /// A managed location - an instance field, a static field, an array
+    /// element - names no frame cell: [`FrameAnchors::cell`] requires the
+    /// stored location to be indirect, and a managed location is not raw
+    /// memory an indirect access reaches. [`MemoryLocation::Unknown`], what an
+    /// access Memory SSA does not place classifies to, may read every cell.
+    /// Escaped memory, and an access placed at no fixed offset from an anchor
+    /// (through another base, or with an index term nothing bounds), read
+    /// what Memory SSA says they may alias ([`Self::aliased`]). A read
+    /// through an anchor and an index the memory bounds where it is made
+    /// ([`MemorySsa::index_bound`]) reads the bytes the bound places it in
+    /// ([`FrameAnchors::span`]), as a read at a fixed offset reads its
+    /// extent: MSVC's `local_10[i]` under `i <u 4` reads its four words and
+    /// no cell beside them, and, an object, no register save within them. A
+    /// read
+    /// through the entry stack pointer with a known extent is answered from
+    /// the sorted cells, by the same extent comparison
+    /// [`IndirectLocation::may_alias`](crate::analysis::memory::IndirectLocation::may_alias)
+    /// makes, among the cells of the read's anchor, and each cell of another
+    /// anchor the bounds on the two anchors' places let it reach. A read of
+    /// no stated width reads from its offset up ([`FrameAnchors::reach`]), an
+    /// object, and so no register save. An access that wraps the address
+    /// space defeats the offset comparison, and may alias every cell.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The location read.
+    /// * `frame` - What is known about this function's frame.
+    fn read_by<T: Target>(
+        &self,
+        read: &MemoryLocation<T>,
+        frame: FramePrivacy<'_, T>,
+    ) -> CellEffect {
         let access = match read {
             MemoryLocation::Indirect(access) => access,
-            // Escaped memory is the objects the function let addresses of go,
-            // and a register save is none: its restore reads it at a fixed
-            // offset from an anchor. So it reads what a call reads.
-            MemoryLocation::Escaped => return self.read_by_call(),
-            _ => return CellEffect::ReadsAll,
+            // Before an address of the frame left the function, escaped memory
+            // holds none of its cells: what anything outside reads there is
+            // the caller's.
+            MemoryLocation::Escaped if !frame.escapes => return self.read_outside(),
+            MemoryLocation::Escaped => return self.aliased(read, frame),
+            MemoryLocation::Unknown => return CellEffect::ReadsAll,
+            MemoryLocation::InstanceField(..)
+            | MemoryLocation::StaticField(_)
+            | MemoryLocation::ArrayElement(..) => return CellEffect::None,
         };
         // Every cell is in the default space, and distinct spaces never alias.
         if access.address_space.is_some() {
             return CellEffect::None;
         }
-        // An access not placed at a fixed offset from an anchor reads an
-        // object: through an address that escaped, when the function did not
-        // form its base from its own stack pointer, or as an element of one or
-        // through a pointer walking one, when it did. The register saves are
-        // no object - their restores read them at fixed offsets from an anchor
-        // - so it reads what a call reads.
+        // An access placed at no fixed offset from an anchor, nor at one an
+        // index its bound places it within, reads an object, whichever
+        // Memory SSA places it in ([`Self::aliased`]).
         if access
             .base
             .value()
-            .filter(|base| frame.anchors.contains(*base) && access.index.is_none())
+            .filter(|base| frame.anchors.contains(*base))
             .is_none()
         {
-            return self.read_by_call();
+            return self.aliased(read, frame);
         }
-        if access.crosses_wrap_boundary() {
-            return CellEffect::ReadsAll;
-        }
-        let Some((anchor, start, end)) = frame.anchors.reach(read) else {
-            return CellEffect::ReadsAll;
+        let (anchor, start, end) = if access.index.is_some() {
+            let spanned = frame
+                .position
+                .and_then(|(block, instr)| frame.memory.index_bound(block, instr))
+                .and_then(|bound| frame.anchors.span(read, bound));
+            match spanned {
+                Some(span) => span,
+                None => return self.aliased(read, frame),
+            }
+        } else {
+            if access.crosses_wrap_boundary() {
+                return CellEffect::ReadsAll;
+            }
+            match frame.anchors.reach(read) {
+                Some(reach) => reach,
+                None => return CellEffect::ReadsAll,
+            }
         };
         let floor = start.saturating_sub(self.widest_bits);
         let first = self
@@ -1607,11 +1974,25 @@ impl FrameCells {
                 })
                 .map(|(position, _)| position),
         );
+        // A read through an index reads an object, whatever its bound places
+        // it in, and a register save is none: its restore reads it at a fixed
+        // offset from an anchor ([`Self::aliased`]).
+        if access.index.is_some() {
+            read_cells = self.object_reads(read_cells);
+        }
         // What a read of no stated width reaches is an object, from its
         // address up, and a register save is none: its restore reads it at a
-        // fixed offset from an anchor.
+        // fixed offset from an anchor. Where the points-to relation knows
+        // the object the address points into, the read stays in it, as the
+        // address's escape does ([`Self::aliased`]).
         if access.size_bits.is_none() {
-            read_cells.retain(|cell| !self.saves.contains(cell));
+            read_cells = self.object_reads(read_cells);
+            match self.aliased(read, frame) {
+                CellEffect::Reads(placed) => {
+                    read_cells.retain(|cell| placed.binary_search(cell).is_ok());
+                }
+                _ => read_cells.clear(),
+            }
         }
         read_cells.sort_unstable();
         if read_cells.is_empty() {
@@ -1635,6 +2016,15 @@ enum CellEffect {
     /// Overwrites exactly this cell, so no earlier value of it is read past
     /// here.
     Overwrites(usize),
+    /// Overwrites exactly this cell with a register save
+    /// ([`InstructionRole::Save`]): live only where a read at a fixed offset
+    /// reads it, which no read of the frame's objects is
+    /// ([`FrameCells::objects`]).
+    Saves(usize),
+    /// May write some of this cell - the span a store through a bounded
+    /// index reaches - so an earlier value of the rest of it may still be
+    /// read past here.
+    MayWrite(usize),
 }
 
 impl CellEffect {
@@ -1663,7 +2053,7 @@ impl CellEffect {
     fn union(self, other: Self) -> Self {
         match (self, other) {
             (Self::None, effect) | (effect, Self::None) => match effect {
-                Self::Overwrites(_) => Self::None,
+                Self::Overwrites(_) | Self::Saves(_) | Self::MayWrite(_) => Self::None,
                 effect => effect,
             },
             (Self::ReadsAll, _) | (_, Self::ReadsAll) => Self::ReadsAll,
@@ -1673,9 +2063,14 @@ impl CellEffect {
                 left.dedup();
                 Self::Reads(left)
             }
-            (Self::Reads(cells), Self::Overwrites(_))
-            | (Self::Overwrites(_), Self::Reads(cells)) => Self::Reads(cells),
-            (Self::Overwrites(_), Self::Overwrites(_)) => Self::None,
+            (Self::Reads(cells), Self::Overwrites(_) | Self::Saves(_) | Self::MayWrite(_))
+            | (Self::Overwrites(_) | Self::Saves(_) | Self::MayWrite(_), Self::Reads(cells)) => {
+                Self::Reads(cells)
+            }
+            (
+                Self::Overwrites(_) | Self::Saves(_) | Self::MayWrite(_),
+                Self::Overwrites(_) | Self::Saves(_) | Self::MayWrite(_),
+            ) => Self::None,
         }
     }
 }
@@ -1714,7 +2109,8 @@ enum BlockExit {
 /// function leaves and before a must-aliasing store overwrites it. Reads are
 /// what may alias the cell and may name the frame ([`FrameCells::read_by`]),
 /// every barrier (a callee reads its stack arguments from this region), and
-/// every exit whose continuation is unknown. A cell of the caller's memory is
+/// every exit whose continuation is unknown. A cell of the caller's memory,
+/// but for the stack arguments the callers pass, is
 /// read by the function leaving as well: every return, every throw, and every
 /// call an exception may unwind out of ([`SsaOp::may_unwind`]), but for the
 /// bytes that call itself replaces, which hold nothing of this function's
@@ -1758,15 +2154,18 @@ impl<'a> FrameLiveness<'a> {
     /// * `ssa` - The SSA function being analyzed.
     /// * `graph` - The exception-aware CFG of `ssa`.
     /// * `by_position` - Classified memory operations indexed by `(block, instr)`.
-    /// * `cells` - The frame cells whose liveness is tracked.
+    /// * `cells` - The frame cells whose liveness is tracked, and the ones
+    ///   each instruction setting the stack pointer releases
+    ///   ([`FrameCells::released`]).
     /// * `frame` - What is known about this function's frame.
     fn solve<T: Target>(
         ssa: &SsaFunction<T>,
         graph: &SsaCfg<'_, T>,
         by_position: &FxHashMap<(usize, usize), &MemoryOp<T>>,
-        cells: &'a FrameCells,
-        frame: FramePrivacy<'_>,
-    ) -> Self {
+        (cells, released): (&'a FrameCells, &FxHashMap<(usize, usize), Vec<usize>>),
+        frame: FramePrivacy<'_, T>,
+        probe: Probe<'_>,
+    ) -> Option<Self> {
         let block_count = ssa.block_count();
         let width = cells.len();
         let roots = graph.roots();
@@ -1805,8 +2204,12 @@ impl<'a> FrameLiveness<'a> {
                 .filter_map(|(instr, instruction)| {
                     // Cells the instruction replaces after its reads without
                     // being a store of them: the bytes a described call's callee
-                    // owns and writes.
-                    let mut replaces: Vec<usize> = Vec::new();
+                    // owns and writes, and those the stack pointer rises past.
+                    let frame = frame.at(block_idx, instr);
+                    let mut replaces: Vec<usize> = released
+                        .get(&(block_idx, instr))
+                        .cloned()
+                        .unwrap_or_default();
                     let effect = match by_position.get(&(block_idx, instr)) {
                         Some(MemoryOp::Load { location, dest, .. })
                             if !read_values.contains(dest)
@@ -1814,11 +2217,12 @@ impl<'a> FrameLiveness<'a> {
                         {
                             CellEffect::None
                         }
-                        // An access Memory SSA could not place - a block copy, a
-                        // string instruction - still reads through its own
-                        // address operands, and when the function formed none of
-                        // them from its stack pointer it reaches the frame only
-                        // as a pointer from outside does.
+                        // An access Memory SSA does not place - an atomic one -
+                        // still reads through its own address operand, and when
+                        // the function did not form it from its stack pointer
+                        // it reaches the frame only as a pointer from outside
+                        // does: what escaped memory holds of it, the objects
+                        // whose addresses left.
                         Some(
                             MemoryOp::Load {
                                 location: MemoryLocation::Unknown,
@@ -1829,11 +2233,7 @@ impl<'a> FrameLiveness<'a> {
                                 ..
                             },
                         ) if frame.reads_only_foreign_addresses(instruction.op()) => {
-                            if frame.escapes {
-                                cells.read_by_call()
-                            } else {
-                                cells.read_outside()
-                            }
+                            cells.read_by(&MemoryLocation::Escaped, frame)
                         }
                         Some(
                             MemoryOp::Load { location, .. }
@@ -1865,13 +2265,15 @@ impl<'a> FrameLiveness<'a> {
                         Some(MemoryOp::Barrier { effects, .. })
                             if effects.kind == SsaEffectKind::Fence =>
                         {
-                            if frame.escapes {
-                                cells.read_by_call()
-                            } else {
-                                cells.read_outside()
-                            }
+                            cells.read_by(&MemoryLocation::Escaped, frame)
                         }
                         Some(MemoryOp::Barrier { .. }) => cells.read_by_call(),
+                        // A type initializer is handed no arguments: it reads
+                        // a cell of the frame only through an address of the
+                        // frame that escaped, as a fence's observer does.
+                        Some(MemoryOp::Initializing { .. }) => {
+                            cells.read_by(&MemoryLocation::Escaped, frame)
+                        }
                         // A write that reads nothing observes no store, and at
                         // a location nothing places it overwrites no cell for
                         // certain: a move into a special register (`msr
@@ -1882,12 +2284,14 @@ impl<'a> FrameLiveness<'a> {
                         // stack, the host must state as the argument area or
                         // carry as operands. A write it states of other memory
                         // overwrites nothing for certain: it may not happen.
+                        // A block or object operation reads the extents its
+                        // addresses and size place, and owns no bytes.
                         //
                         // The bytes the callee owns are read and written as it
                         // says, whatever its other accesses would reach of
                         // them, and the ones it writes hold nothing of this
                         // function's after it.
-                        Some(MemoryOp::Call {
+                        Some(MemoryOp::Accesses {
                             accesses, owned, ..
                         }) => {
                             let reads = |accesses: &[(MemoryLocation<T>, AccessMode)]| {
@@ -1901,28 +2305,38 @@ impl<'a> FrameLiveness<'a> {
                                 .iter()
                                 .flat_map(|(location, _)| cells.inside(location, frame))
                                 .collect();
-                            replaces = owned
-                                .iter()
-                                .filter(|(_, access)| *access == AccessMode::Write)
-                                .flat_map(|(location, _)| cells.inside(location, frame))
-                                .collect();
+                            replaces.extend(
+                                owned
+                                    .iter()
+                                    .filter(|(_, access)| *access == AccessMode::Write)
+                                    .flat_map(|(location, _)| cells.inside(location, frame)),
+                            );
                             // The frame bytes a call names are the stack it
                             // reads as its arguments, and a register save is
                             // none: a call reading every byte above the ones it
                             // passes, as one nothing bounds does, keeps the
                             // saves no more than a barrier does.
-                            let saves: Vec<usize> = cells.saves.iter().copied().collect();
                             reads(accesses)
-                                .without(&inside, cells.len())
-                                .union(reads(owned).without(&saves, cells.len()))
+                                .without(&cells.with_objects(&inside), cells.len())
+                                .union(cells.objects_of(reads(owned)))
                         }
-                        Some(MemoryOp::Store { location, .. }) => cells
-                            .written(location, frame.anchors)
-                            .map_or(CellEffect::None, CellEffect::Overwrites),
+                        Some(MemoryOp::Store { location, .. }) => {
+                            match cells.written(location, frame.anchors) {
+                                Some(cell) if instruction.role() == Some(InstructionRole::Save) => {
+                                    CellEffect::Saves(cell)
+                                }
+                                Some(cell) => CellEffect::Overwrites(cell),
+                                None => cells
+                                    .spans
+                                    .get(&(block_idx, instr))
+                                    .map_or(CellEffect::None, |&cell| CellEffect::MayWrite(cell)),
+                            }
+                        }
                         None => CellEffect::None,
                     };
                     let throws = instruction.may_throw();
                     let unwinds = instruction.op().may_unwind();
+                    let replaces = cells.with_objects(&replaces);
                     (effect != CellEffect::None || !replaces.is_empty() || throws).then_some(Step {
                         instr,
                         effect,
@@ -1964,36 +2378,44 @@ impl<'a> FrameLiveness<'a> {
             exits,
             live_in,
         };
-        liveness.iterate(ssa);
-        liveness
+        if !liveness.iterate(ssa, graph, probe) {
+            return None;
+        }
+        Some(liveness)
     }
 
     /// Iterates block transfer functions until no block's entry set grows.
     ///
     /// The sets only grow from empty and every transfer is monotone, so a
     /// union into the entry set is the whole update, and the solve ends after
-    /// at most one growth per cell per block.
+    /// at most one growth per cell per block. Returns `false` if interrupted.
     ///
     /// # Arguments
     ///
     /// * `ssa` - The SSA function being analyzed.
-    fn iterate<T: Target>(&mut self, ssa: &SsaFunction<T>) {
+    /// * `graph` - Its exception-aware CFG, whose predecessors of a block are
+    ///   what a growth of the block's entry set is carried back to: the blocks
+    ///   transferring to it, and for a handler the blocks throwing to it.
+    /// * `probe` - Cooperative interrupt probe polled at worklist steps.
+    fn iterate<T: Target>(
+        &mut self,
+        ssa: &SsaFunction<T>,
+        graph: &SsaCfg<'_, T>,
+        probe: Probe<'_>,
+    ) -> bool {
         let block_count = self.live_in.len();
-        let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); block_count];
-        for (block, (named, handlers)) in self.successors.iter().zip(&self.handlers).enumerate() {
-            for successor in named.iter().chain(handlers) {
-                if let Some(slot) = predecessors.get_mut(*successor) {
-                    slot.push(block);
-                }
-            }
-        }
         let mut queued = vec![true; block_count];
         // Popped from the back, so the last block is solved first: the usual
         // order for a backward problem over blocks laid out in program order.
         let mut worklist: Vec<usize> = (0..block_count)
             .filter(|b| ssa.block(*b).is_some())
             .collect();
+        let mut steps = 0usize;
         while let Some(block) = worklist.pop() {
+            if probe.interrupted_at(steps) {
+                return false;
+            }
+            steps = steps.saturating_add(1);
             if let Some(slot) = queued.get_mut(block) {
                 *slot = false;
             }
@@ -2005,7 +2427,7 @@ impl<'a> FrameLiveness<'a> {
             if !grew {
                 continue;
             }
-            for predecessor in predecessors.get(block).map_or(&[][..], Vec::as_slice) {
+            for predecessor in graph.block_predecessors(block) {
                 if let Some(slot) = queued.get_mut(*predecessor)
                     && !*slot
                 {
@@ -2014,6 +2436,7 @@ impl<'a> FrameLiveness<'a> {
                 }
             }
         }
+        true
     }
 
     /// The union of the entry sets of `blocks`; every cell for a block the
@@ -2089,12 +2512,29 @@ impl<'a> FrameLiveness<'a> {
                     }
                 }
                 CellEffect::ReadsAll => live.fill(),
-                CellEffect::Overwrites(cell) => {
-                    on_store(step.instr, live.contains(*cell));
-                    if *cell < live.len() {
-                        live.remove(*cell);
+                CellEffect::Overwrites(cell) | CellEffect::Saves(cell) => {
+                    let object = self.cells.objects.get(cell).copied();
+                    let read = live.contains(*cell)
+                        || (!matches!(step.effect, CellEffect::Saves(_))
+                            && object.is_some_and(|bit| live.contains(bit)));
+                    on_store(step.instr, read);
+                    for bit in iter::once(*cell).chain(object) {
+                        if bit < live.len() {
+                            live.remove(bit);
+                        }
                     }
                 }
+                // Dead when nothing reads its span after it; it leaves the
+                // span's earlier contents live where they were.
+                CellEffect::MayWrite(cell) => on_store(
+                    step.instr,
+                    live.contains(*cell)
+                        || self
+                            .cells
+                            .objects
+                            .get(cell)
+                            .is_some_and(|bit| live.contains(*bit)),
+                ),
             }
             // A throw here leaves before this instruction's write lands, with
             // every earlier value still in place for the handler to read.
@@ -2144,72 +2584,67 @@ impl<'a> FrameLiveness<'a> {
 }
 
 /// What is known about who can name the function's own frame.
-#[derive(Debug, Clone, Copy)]
-struct FramePrivacy<'a> {
+struct FramePrivacy<'a, T: Target> {
     /// The values the frame is addressed from.
     anchors: &'a FrameAnchors,
-    /// Every value derived from the entry stack pointer.
-    derived: &'a FxHashSet<SsaVarId>,
-    /// Whether any of them may leave the function.
+    /// Whether an address of the frame may have left the function where the
+    /// access asked about is made ([`Self::at`]): whether escaped memory, which
+    /// an access no location places reads through addresses that hold none
+    /// of the frame, holds any of its cells. So it may before one is named.
     escapes: bool,
+    /// The function's memory, which says what an access placed at no fixed
+    /// offset from an anchor may touch ([`FrameCells::aliased`]).
+    memory: &'a MemorySsa<T>,
+    /// The `(block, instr)` of the access asked about ([`Self::at`]), whose
+    /// index the memory bounds ([`MemorySsa::index_bound`]). `None` before
+    /// one is named.
+    position: Option<(usize, usize)>,
 }
 
-impl FramePrivacy<'_> {
-    /// Whether an access through `base` may name a cell of this frame.
-    ///
-    /// `true` whenever the address could have escaped, and whenever the base is
-    /// itself frame-derived - the function naming its own frame is the case this
-    /// must not rule out, and it reaches the frame by whatever route, not only as
-    /// the entry stack pointer itself. `PtrToInt` and back is one such route, and
-    /// testing equality with the entry pointer alone would dismiss it, in the
-    /// unsound direction. Otherwise the base is a pointer that reached the
-    /// function from outside, and the frame did not exist when it was formed.
-    ///
-    /// An absolute address is a number fixed before the frame existed too: it
-    /// names the frame only as far as anything can once the frame's address
-    /// has escaped.
-    ///
-    /// # Arguments
-    ///
-    /// * `base` - What the access being tested is measured from.
-    fn may_name_frame(self, base: AddressBase) -> bool {
-        self.escapes
-            || base
-                .value()
-                .is_some_and(|value| self.derived.contains(&value))
+impl<T: Target> Clone for FramePrivacy<'_, T> {
+    fn clone(&self) -> Self {
+        *self
     }
+}
 
-    /// Whether `op` reads memory only through addresses it names as operands,
-    /// none of them one the function formed from its own stack pointer.
-    ///
-    /// Answered for the operations whose read addresses are operands: a block
-    /// or object copy reads its source, a string instruction reads through its
-    /// inputs (its counts and accumulators among them, which are no frame
-    /// address either), and a single-address access through its address. Any
-    /// other operation, and one that reads through no address at all, is
-    /// `false`.
+impl<T: Target> Copy for FramePrivacy<'_, T> {}
+
+impl<'a, T: Target> FramePrivacy<'a, T> {
+    /// The frame as the instruction at `instr` of `block` finds it: escaped
+    /// only where an address of it has left the function by then, as the
+    /// relation the memory was placed by says ([`MemorySsa::frame_left`]);
+    /// escaped where the memory was placed by none.
+    fn at(self, block: usize, instr: usize) -> Self {
+        Self {
+            escapes: self
+                .memory
+                .frame_left()
+                .is_none_or(|left| left.at(block, instr)),
+            position: Some((block, instr)),
+            ..self
+        }
+    }
+}
+
+impl<T: Target> FramePrivacy<'_, T> {
+    /// Whether `op` reads memory through the one address it names, and that
+    /// address holds no address of the frame, as the relation the memory was
+    /// placed by says ([`PointsTo::holds_frame_address`](crate::analysis::pointsto::PointsTo::holds_frame_address)): an
+    /// atomic access, which Memory SSA places nowhere because what another
+    /// thread stored may be seen across it ([`MemoryLocator::classify`](crate::analysis::memory::MemoryLocator::classify)). Any
+    /// other operation, and one that reads through no address, is `false`.
     ///
     /// # Arguments
     ///
     /// * `op` - The reading operation.
-    fn reads_only_foreign_addresses<T: Target>(self, op: &SsaOp<T>) -> bool {
-        let addresses: Vec<SsaVarId> = match op {
-            SsaOp::CopyBlk { src_addr, .. }
-            | SsaOp::MoveBlk { src_addr, .. }
-            | SsaOp::CopyObj { src_addr, .. } => vec![*src_addr],
-            SsaOp::CompareBlk(data) => vec![data.left, data.right],
-            SsaOp::ScanBlk { address, .. } | SsaOp::LoadBlk { address, .. } => vec![*address],
-            _ => op
-                .memory_effect()
-                .filter(|effect| effect.reads)
-                .map(|effect| effect.addr)
-                .into_iter()
-                .collect(),
-        };
-        !addresses.is_empty()
-            && addresses
-                .iter()
-                .all(|address| !self.derived.contains(address))
+    fn reads_only_foreign_addresses(self, op: &SsaOp<T>) -> bool {
+        op.memory_effect()
+            .filter(|effect| effect.reads)
+            .is_some_and(|effect| {
+                self.memory
+                    .points_to()
+                    .is_some_and(|relation| !relation.holds_frame_address(effect.addr))
+            })
     }
 }
 
@@ -2251,10 +2686,11 @@ fn narrowed_read<T: Target>(
     (held_bits > read_bits && read_bits <= 64).then_some((read, read_bits))
 }
 
-/// Replaces the load at `at` by the composition of `pieces`: each stored value
-/// read as an integer of the width its store wrote, widened to `bits`, shifted to the bit
-/// its lowest bit lands on, and the pieces or-ed together; the load's result is
-/// that integer read as `read_type`. A load wider than a machine word (an x87
+/// Replaces the load at position `instr` of `block` by the composition of
+/// `pieces`: each stored value read as an integer of the width its store
+/// wrote, widened to `bits`, shifted to the bit its lowest bit lands on, and
+/// the pieces or-ed together; the load's result is that integer read as
+/// `read_type`. A load wider than a machine word (an x87
 /// extended float, a vector) is the pieces concatenated, low part first
 /// ([`concatenate_load`]).
 ///
@@ -2310,31 +2746,17 @@ fn compose_load<T: Target>(
         };
         typed.push((value, shift, held, narrow));
     }
-    let mut at = instr;
-    let mut emit = |editor: &mut SsaEditor<'_, T>,
-                    ty: T::Type,
-                    op: &dyn Fn(SsaVarId) -> SsaOp<T>|
-     -> Result<SsaVarId> {
-        let value = editor.create_fresh_variable(
-            VariableOrigin::Phi,
-            0,
-            DefSite::instruction(block, at),
-            ty,
-        );
-        editor.insert_instruction(block, at, SsaInstruction::synthetic(op(value)))?;
-        at = at.saturating_add(1);
-        Ok(value)
-    };
+    let mut rows = Restating::of(editor.function(), (block, instr), instr);
     let mut combined: Option<SsaVarId> = None;
     for (value, shift, held, narrow) in typed {
         let as_integer = if held == narrow {
             value
         } else {
-            emit(editor, narrow.clone(), &|dest| {
+            rows.define(editor, &narrow, |dest| {
                 SsaOp::reinterpretation(dest, value, narrow.clone(), &held)
             })?
         };
-        let widened = emit(editor, wide.clone(), &|dest| SsaOp::IntConv {
+        let widened = rows.define(editor, &wide, |dest| SsaOp::IntConv {
             dest,
             operand: as_integer,
             target: wide.clone(),
@@ -2344,11 +2766,11 @@ fn compose_load<T: Target>(
         let placed = if shift == 0 {
             widened
         } else {
-            let amount = emit(editor, amount_type.clone(), &|dest| SsaOp::Const {
+            let amount = rows.define(editor, &amount_type, |dest| SsaOp::Const {
                 dest,
                 value: ConstValue::I32(i32::try_from(shift).unwrap_or(i32::MAX)),
             })?;
-            emit(editor, wide.clone(), &|dest| SsaOp::Shl {
+            rows.define(editor, &wide, |dest| SsaOp::Shl {
                 dest,
                 value: widened,
                 amount,
@@ -2357,7 +2779,7 @@ fn compose_load<T: Target>(
         };
         combined = Some(match combined {
             None => placed,
-            Some(acc) => emit(editor, wide.clone(), &|dest| SsaOp::Or {
+            Some(acc) => rows.define(editor, &wide, |dest| SsaOp::Or {
                 dest,
                 left: acc,
                 right: placed,
@@ -2370,17 +2792,18 @@ fn compose_load<T: Target>(
     };
     editor.replace_instruction_op(
         block,
-        at,
+        rows.at(),
         SsaOp::reinterpretation(dest, combined, read_type.clone(), &wide),
     )?;
     Ok(true)
 }
 
-/// Replaces the load at `at` by `pieces` concatenated, low part first: what a
-/// load as wide as no integer reads of the stores that tile it. Each piece
-/// is its value, read as the integer its store wrote where it states no type;
-/// each running concatenation short of the whole is an integer of its width,
-/// or a vector of its bytes, and the whole is `read_type`.
+/// Replaces the load at position `instr` of `block` by `pieces`
+/// concatenated, low part first: what a load as wide as no integer reads of
+/// the stores that tile it. Each piece is its value, read as the integer its
+/// store wrote where it states no type; each running concatenation short of
+/// the whole is an integer of its width, or a vector of its bytes, and the
+/// whole is `read_type`.
 ///
 /// Every type is settled before anything is inserted, so a concatenation
 /// either happens whole or not at all.
@@ -2441,25 +2864,11 @@ fn concatenate_load<T: Target>(
         };
         running.push(Some(ty));
     }
-    let mut at = instr;
-    let mut emit = |editor: &mut SsaEditor<'_, T>,
-                    ty: T::Type,
-                    op: &dyn Fn(SsaVarId) -> SsaOp<T>|
-     -> Result<SsaVarId> {
-        let value = editor.create_fresh_variable(
-            VariableOrigin::Phi,
-            0,
-            DefSite::instruction(block, at),
-            ty,
-        );
-        editor.insert_instruction(block, at, SsaInstruction::synthetic(op(value)))?;
-        at = at.saturating_add(1);
-        Ok(value)
-    };
+    let mut rows = Restating::of(editor.function(), (block, instr), instr);
     let mut combined: Option<SsaVarId> = None;
     for (index, ((value, _, held, narrow), running)) in typed.into_iter().zip(running).enumerate() {
         let piece = match narrow {
-            Some(narrow) if !T::is_unknown(&held) => emit(editor, narrow.clone(), &|dest| {
+            Some(narrow) if !T::is_unknown(&held) => rows.define(editor, &narrow, |dest| {
                 SsaOp::reinterpretation(dest, value, narrow.clone(), &held)
             })?,
             _ => value,
@@ -2469,7 +2878,7 @@ fn concatenate_load<T: Target>(
             Some(low) if index == last => {
                 editor.replace_instruction_op(
                     block,
-                    at,
+                    rows.at(),
                     SsaOp::VectorConcat {
                         dest,
                         left: low,
@@ -2483,7 +2892,7 @@ fn concatenate_load<T: Target>(
                 let Some(ty) = running else {
                     return Ok(false);
                 };
-                emit(editor, ty.clone(), &|dest| SsaOp::VectorConcat {
+                rows.define(editor, &ty, |dest| SsaOp::VectorConcat {
                     dest,
                     left: low,
                     right: piece,
@@ -2964,8 +3373,8 @@ fn segment_parts<T: Target>(
     parts
 }
 
-/// Replaces the load at `at` by `bits` from bit `from` of `value`
-/// ([`sliced_from`]): the lane a reinterpretation of a vector in lanes that
+/// Replaces the load at position `instr` of `block` by `bits` from bit
+/// `from` of `value` ([`sliced_from`]): the lane a reinterpretation of a vector in lanes that
 /// wide holds there, an integer shifted down and narrowed, or, for a value no
 /// integer holds, its bits sliced, read as `read_type`.
 ///
@@ -2994,21 +3403,7 @@ fn slice_load<T: Target>(
     let Some(size) = T::bit_width(&held) else {
         return Ok(false);
     };
-    let mut at = instr;
-    let mut emit = |editor: &mut SsaEditor<'_, T>,
-                    ty: T::Type,
-                    op: &dyn Fn(SsaVarId) -> SsaOp<T>|
-     -> Result<SsaVarId> {
-        let fresh = editor.create_fresh_variable(
-            VariableOrigin::Phi,
-            0,
-            DefSite::instruction(block, at),
-            ty,
-        );
-        editor.insert_instruction(block, at, SsaInstruction::synthetic(op(fresh)))?;
-        at = at.saturating_add(1);
-        Ok(fresh)
-    };
+    let mut rows = Restating::of(editor.function(), (block, instr), instr);
     if T::vector_shape(&held).is_some() {
         let lanes = size.checked_div(bits).unwrap_or(0);
         let Some(view) =
@@ -3021,19 +3416,19 @@ fn slice_load<T: Target>(
         else {
             return Ok(false);
         };
-        let relaid = emit(editor, view.clone(), &|dest| SsaOp::VectorReinterpret {
+        let relaid = rows.define(editor, &view, |dest| SsaOp::VectorReinterpret {
             dest,
             value,
             target_type: view.clone(),
         })?;
-        let lane = emit(editor, lane_type.clone(), &|dest| SsaOp::VectorExtract {
+        let lane = rows.define(editor, &lane_type, |dest| SsaOp::VectorExtract {
             dest,
             vector: relaid,
             lane: from.checked_div(bits).unwrap_or(0),
         })?;
         editor.replace_instruction_op(
             block,
-            at,
+            rows.at(),
             SsaOp::reinterpretation(dest, lane, read_type.clone(), &lane_type),
         )?;
         return Ok(true);
@@ -3047,17 +3442,17 @@ fn slice_load<T: Target>(
         let Some(count) = T::integer_type(32, false) else {
             return Ok(false);
         };
-        let offset = emit(editor, count.clone(), &|dest| SsaOp::Const {
+        let offset = rows.define(editor, &count, |dest| SsaOp::Const {
             dest,
             value: ConstValue::U32(from),
         })?;
-        let length = emit(editor, count.clone(), &|dest| SsaOp::Const {
+        let length = rows.define(editor, &count, |dest| SsaOp::Const {
             dest,
             value: ConstValue::U32(bits),
         })?;
         editor.replace_instruction_op(
             block,
-            at,
+            rows.at(),
             SsaOp::VectorSlice {
                 dest,
                 vector: value,
@@ -3071,18 +3466,18 @@ fn slice_load<T: Target>(
     let as_integer = if held == wide {
         value
     } else {
-        emit(editor, wide.clone(), &|dest| {
+        rows.define(editor, &wide, |dest| {
             SsaOp::reinterpretation(dest, value, wide.clone(), &held)
         })?
     };
     let shifted = if from == 0 {
         as_integer
     } else {
-        let amount = emit(editor, amount_type.clone(), &|dest| SsaOp::Const {
+        let amount = rows.define(editor, &amount_type, |dest| SsaOp::Const {
             dest,
             value: ConstValue::I32(i32::try_from(from).unwrap_or(i32::MAX)),
         })?;
-        emit(editor, wide.clone(), &|dest| SsaOp::Shr {
+        rows.define(editor, &wide, |dest| SsaOp::Shr {
             dest,
             value: as_integer,
             amount,
@@ -3090,7 +3485,7 @@ fn slice_load<T: Target>(
             flags: None,
         })?
     };
-    let narrowed = emit(editor, narrow.clone(), &|dest| SsaOp::IntConv {
+    let narrowed = rows.define(editor, &narrow, |dest| SsaOp::IntConv {
         dest,
         operand: shifted,
         target: narrow.clone(),
@@ -3099,7 +3494,7 @@ fn slice_load<T: Target>(
     })?;
     editor.replace_instruction_op(
         block,
-        at,
+        rows.at(),
         SsaOp::reinterpretation(dest, narrowed, read_type.clone(), &narrow),
     )?;
     Ok(true)
@@ -3285,12 +3680,14 @@ where
                 }
                 None => editor.replace_instruction_op(fold.block, fold.instr, op)?,
             }
-            for (offset, (dest, value)) in (1usize..).zip(values) {
-                editor.insert_instruction(
-                    fold.block,
-                    fold.instr.saturating_add(offset),
-                    SsaInstruction::synthetic(SsaOp::Const { dest, value }),
-                )?;
+            // The load's other results, after it.
+            let mut rows = Restating::of(
+                editor.function(),
+                (fold.block, fold.instr),
+                fold.instr.saturating_add(1),
+            );
+            for (dest, value) in values {
+                rows.insert(editor, SsaOp::Const { dest, value })?;
             }
             image_folds = image_folds.saturating_add(1);
         }
@@ -3529,12 +3926,40 @@ where
     /// `true` if any load was forwarded or folded, or any dead store removed.
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let context = env.context();
+        // Every rewrite is of a load, a read or a store: one is folded,
+        // forwarded or removed, and a store is what a load is forwarded from
+        // and what dies. A static access that may run its type's initializer
+        // is one where the function's memory knows the initializer has run.
+        // A function with none of them, whatever else it does to memory, has
+        // nothing for the pass to do.
+        let locator = MemoryLocator::new(ssa, context.machine());
+        let rewritable = ssa.iter_blocks().any(|(block_idx, block)| {
+            block
+                .instructions()
+                .iter()
+                .enumerate()
+                .any(|(instr, instruction)| {
+                    matches!(
+                        locator.classify(instruction.op(), block_idx, instr),
+                        Some(
+                            MemoryOp::Load { .. }
+                                | MemoryOp::Read { .. }
+                                | MemoryOp::Store { .. }
+                                | MemoryOp::Initializing { .. }
+                        )
+                    )
+                })
+        });
+        if !rewritable {
+            return Ok(false);
+        }
         // Folding first, to its own fixpoint. A folded load is the constant it
         // read, and an address built from that constant only then names the cell
         // every other copy of it names: planned together, a store through one
         // copy of a literal-pool address and a load through another were never
         // matched, and `uidget` stored `0` and read it back.
         let mut changed = false;
+        let mut image_bytes_spent = 0usize;
         // The Memory SSA of the function the last round left unfolded, which is the
         // one the rewrites are planned over: the function has not changed since.
         // The first round reads the one the passes before this one left true.
@@ -3553,7 +3978,8 @@ where
             if let Some(exhaustion) = mem_ssa.coarsened() {
                 env.exhausted(exhaustion);
             }
-            let (folds, exhaustion) = MemoryPlanner::new(ssa, &mem_ssa, context).image_folds();
+            let (folds, exhaustion) =
+                MemoryPlanner::new(ssa, &mem_ssa, context).image_folds(&mut image_bytes_spent);
             if let Some(exhaustion) = exhaustion {
                 env.exhausted(exhaustion);
                 return Ok(changed | apply_rewrites(ssa, env, Vec::new(), folds));
@@ -3568,7 +3994,9 @@ where
         };
         // Every read the image maps whole is kept with the function: a later step
         // that no longer has the image knows it cannot fault.
-        if let Some(image) = context.image() {
+        if size_of::<T::FunctionFacts>() > 0
+            && let Some(image) = context.image()
+        {
             let mapped: Vec<(u64, u64)> = mem_ssa
                 .operations()
                 .iter()
@@ -3581,7 +4009,9 @@ where
                 })
                 .collect();
             for (address, len) in mapped {
-                ssa.update_facts(|facts| T::record_mapped_read(facts, address, len));
+                if ssa.update_facts(|facts| T::record_mapped_read(facts, address, len)) {
+                    changed = true;
+                }
             }
         }
         let rewrites = {
@@ -3624,8 +4054,229 @@ where
             rewrites
         };
         if rewrites.is_empty() {
-            return Ok(changed);
+            // Nothing a dominating store or load answers: what is left is the
+            // loads that read a frame cell through a merge.
+            let Some(entry_stack_pointer) = ssa.entry_stack_pointer() else {
+                return Ok(changed);
+            };
+            let anchors = FrameAnchors::kept(ssa, entry_stack_pointer, context.machine().ptr_size);
+            // A plan the interrupt stopped is not applied: the run it is part
+            // of fails.
+            let Ok(promotion) = CellPromotion::plan(ssa, &mem_ssa, &anchors, context.probe())
+            else {
+                return Ok(changed);
+            };
+            return Ok(promotion.apply(ssa, env) || changed);
         }
         Ok(apply_rewrites(ssa, env, rewrites, Vec::new()) || changed)
+    }
+}
+
+/// What [`release_execution_operands`] removed with the operands it released.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    /// How many definitions went with the operands.
+    pub removed: usize,
+    /// The budgets the analyses the removals were judged by ran out of, each
+    /// once at the greatest demand: each left in place what only it would
+    /// have shown unread.
+    pub exhausted: Vec<Exhaustion>,
+}
+
+/// Drops the operands only static execution reads and removes the computation,
+/// loads and frame saves that existed only for them.
+///
+/// # Errors
+///
+/// Returns an error if repairing the function after removals fails, or
+/// [`Interrupted`] if `context`'s interrupt stopped an analysis.
+pub fn release_execution_operands<T: Target>(
+    ssa: &mut SsaFunction<T>,
+    context: &AnalysisContext<'_>,
+    execution_input: impl Fn(CallInputKey) -> bool,
+) -> Result<Option<Released>> {
+    let refused = Allowance::new(*context.budget());
+    let finished = |unfinished: Option<Unfinished>| -> Result<bool> {
+        match unfinished {
+            None => Ok(true),
+            Some(Unfinished::Exhausted(exhaustion)) => {
+                refused.refuse(exhaustion);
+                Ok(false)
+            }
+            Some(Unfinished::Interrupted) => Err(Interrupted.into()),
+        }
+    };
+    let releases = ssa
+        .iter_instructions()
+        .any(|(_, _, instruction)| match instruction.op() {
+            SsaOp::Return { transfer, .. } => transfer.is_some(),
+            SsaOp::IndirectBranch { state, .. } => !state.is_empty(),
+            SsaOp::Call(call) => call
+                .implicit_inputs
+                .iter()
+                .any(|input| execution_input(input.key)),
+            _ => false,
+        });
+    if !releases {
+        let _ = ssa.strip_execution_operands(execution_input);
+        return Ok(None);
+    }
+    let before = MemorySsa::build(ssa, context);
+    finished(before.unfinished())?;
+    let dead_before = dead_frame_stores(ssa, &before, context);
+    let mut released = ssa.strip_execution_operands(execution_input);
+    if released.is_empty() {
+        return Ok(None);
+    }
+    let released_with = |removed: usize| {
+        Ok(Some(Released {
+            removed,
+            exhausted: refused.exhausted(),
+        }))
+    };
+    let options = SsaEditOptions::new();
+    let mut reached: BTreeSet<InstrId> = BTreeSet::new();
+    let mut removed = 0usize;
+    loop {
+        let mut walked: BTreeSet<SsaVarId> = BTreeSet::new();
+        while let Some(value) = released.pop() {
+            if !walked.insert(value) {
+                continue;
+            }
+            let Some(recorded) = ssa.recorded_definition(value) else {
+                continue;
+            };
+            if let Some(id) = recorded.instruction().id() {
+                reached.insert(id);
+            }
+            recorded.op().for_each_use(|read| released.push(read));
+        }
+        let mut unchanged: Option<MemorySsa<T>> = None;
+        loop {
+            let memory = MemorySsa::build(ssa, context);
+            let (loads, unfinished) = unread_loads(ssa, &memory, context);
+            finished(unfinished)?;
+            let mut sites: Vec<(usize, usize)> = Vec::new();
+            for (block_idx, block) in ssa.blocks().iter().enumerate() {
+                for (instr_idx, instruction) in block.instructions().iter().enumerate() {
+                    let op = instruction.op();
+                    let removable = op.dest().is_some_and(|dest| {
+                        (op.effects().removable_when_unused() && !matches!(op, SsaOp::Pop { .. }))
+                            || loads.contains(&dest)
+                    });
+                    if removable && instruction.id().is_some_and(|id| reached.contains(&id)) {
+                        sites.push((block_idx, instr_idx));
+                    }
+                }
+            }
+            if sites.is_empty() {
+                unchanged = Some(memory);
+                break;
+            }
+            let mut round = 0;
+            ssa.edit(options, |editor| {
+                round = editor.remove_unread_instructions(sites).len();
+                Ok(())
+            })?;
+            if round == 0 {
+                break;
+            }
+            removed = removed.saturating_add(round);
+        }
+        if removed == 0 {
+            return released_with(0);
+        }
+        let memory = unchanged.unwrap_or_else(|| MemorySsa::build(ssa, context));
+        if !finished(memory.unfinished())? {
+            return released_with(removed);
+        }
+        let saves: BTreeSet<InstrId> = dead_frame_stores(ssa, &memory, context)
+            .difference(&dead_before)
+            .copied()
+            .collect();
+        let mut sites: Vec<(usize, usize)> = Vec::new();
+        for (block_idx, block) in ssa.blocks().iter().enumerate() {
+            for (instr_idx, instruction) in block.instructions().iter().enumerate() {
+                if instruction.id().is_some_and(|id| saves.contains(&id)) {
+                    sites.push((block_idx, instr_idx));
+                    instruction.op().for_each_use(|read| released.push(read));
+                }
+            }
+        }
+        if sites.is_empty() {
+            return released_with(removed);
+        }
+        let mut round = 0;
+        let report = ssa.edit(options, |editor| {
+            round = editor.remove_unread_instructions(sites).len();
+            Ok(())
+        })?;
+        if round == 0 {
+            return released_with(removed);
+        }
+        removed = removed.saturating_add(round);
+        released = report.variables.remap_ids(released);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::cache::MemorySsaOf,
+        events::NullListener,
+        ir::{
+            Callee,
+            function::SsaFunctionBuilder,
+            ops::{AtomicAccessWidth, AtomicOrdering, FenceKind},
+        },
+        testing::{MACHINE, MockTarget, MockType, mock_i32, mock_ptr},
+    };
+
+    /// A function that calls, exchanges a word atomically and fences, and
+    /// with `stores` stores to the word too, returning what it exchanged.
+    fn calls_and_barriers(stores: bool) -> SsaFunction<MockTarget> {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 4);
+        builder
+            .in_block(0, |block| {
+                let addr = block.const_value(mock_ptr(), ConstValue::NativeUInt(0x1000))?;
+                let value = block.const_i32(mock_i32(), 100)?;
+                block.call_void(Callee::Direct(7), vec![addr])?;
+                if stores {
+                    block.store_indirect(addr, value, MockType::I32)?;
+                }
+                let old = block.atomic_exchange(
+                    mock_i32(),
+                    addr,
+                    value,
+                    AtomicOrdering::AcqRel,
+                    AtomicAccessWidth::Bits32,
+                    AccessQualifiers::FLAT,
+                )?;
+                block.fence(FenceKind::Acquire)?;
+                block.ret(Some(old))
+            })
+            .unwrap();
+        builder.finish().unwrap()
+    }
+
+    /// **A function that neither loads, reads nor stores is left without
+    /// building its memory.** Its call, atomic exchange and fence touch
+    /// memory, but nothing of them is folded, forwarded or removed: the pass
+    /// changes nothing and keeps no memory SSA of it. The control: the same
+    /// function with a store has its memory built and kept.
+    #[test]
+    fn a_function_of_calls_and_barriers_builds_no_memory() {
+        for (stores, kept) in [(false, 0), (true, 1)] {
+            let mut ssa = calls_and_barriers(stores);
+            let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+            let changed = MemoryOptimizationPass.run(&mut ssa, &env);
+            assert_eq!(changed, Ok(false), "{ssa}");
+            assert_eq!(
+                ssa.analyses().kept_keys::<MemorySsaOf<MockTarget>>(),
+                kept,
+                "stores: {stores}"
+            );
+        }
     }
 }

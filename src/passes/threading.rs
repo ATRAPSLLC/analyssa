@@ -5,14 +5,14 @@
 //!
 //! For each block ending in a conditional transfer:
 //!
-//! 1. **Evaluate predecessor**: use [`SsaEvaluator`] to compute concrete
+//! 1. **Evaluate predecessor**: use [`ConcreteStepper`] to compute concrete
 //!    values for all variables at the end of the predecessor block.
-//! 2. **Resolve phis**: set the evaluator's predecessor context so phi
+//! 2. **Resolve phis**: set the stepper's predecessor context so phi
 //!    nodes in the branch block are resolved to the value coming from that
 //!    specific predecessor.
 //! 3. **Evaluate condition**: if the condition variable resolves to a
-//!    concrete constant (via [`SsaEvaluator::get_concrete`] or
-//!    [`SsaEvaluator::resolve_with_trace`]), the branch target is known.
+//!    concrete constant (via [`ConcreteStepper::get_concrete`] or
+//!    [`ConcreteStepper::resolve_with_trace`]), the branch target is known.
 //! 4. **Redirect**: retarget the predecessor's arm (or arms) naming the
 //!    branch block to the proven target, bypassing the branch. Only those
 //!    arms change: a predecessor ending in a `Branch`, `BranchCmp`,
@@ -42,7 +42,7 @@ use std::{
 };
 
 use crate::{
-    Result,
+    Error, Result,
     analysis::{
         budget::{Budget, Exhaustion},
         cfg::SsaCfg,
@@ -50,20 +50,22 @@ use crate::{
         consts::Machine,
         decide::taken_target_known,
         defuse::DefUseIndex,
-        evaluator::SsaEvaluator,
+        guarded::GuardRefinement,
         loops::{Cycles, LoopForest, detect_loops},
         range::ValueRange,
+        ranges::ValueRanges,
+        stepper::ConcreteStepper,
     },
     events::EventKind,
-    graph::{NodeId, RootedGraph, algorithms::compute_dominators},
+    facts::Derivation,
+    graph::NodeId,
     ir::{
         function::{SsaEditOptions, SsaEditor, SsaFunction, StorageSlots, ValueUpdate},
-        ops::SsaOp,
+        ops::{SsaOp, kinds::OperandRole},
         phi::{PhiNode, PhiOperand},
         value::ConstValue,
         variable::{DefSite, SsaVarId, UseSite},
     },
-    passes::{guarded::GuardRefinement, ranges::ValueRanges},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -99,8 +101,63 @@ fn loops_entered_aside(loops: &LoopForest, source: usize, target: usize) -> Vec<
         .collect()
 }
 
+/// One step of computing again, at a reroute's source, what the bypassed
+/// path computes ([`Recompute`]), in the order the path runs.
+enum RecomputeStep<T: Target> {
+    /// A path phi, which on the rerouted edge is the operand arriving from the
+    /// block before it: the source for the path's first block.
+    Phi {
+        /// The phi's result.
+        result: SsaVarId,
+        /// Its operand on this edge.
+        operand: SsaVarId,
+    },
+    /// A computation of the path, done again over the values this edge
+    /// carries: the instruction, by block and position, and its operation.
+    Compute {
+        /// Where the path computes it, as `(block, index)`.
+        at: (usize, usize),
+        /// Its operation.
+        op: SsaOp<T>,
+    },
+}
+
+/// What a reroute computes again at its source: every pure computation of the
+/// bypassed path, over the values the rerouted edge carries, and which of them
+/// the region the reroute reaches reads.
+///
+/// A flattened dispatcher's head converts the state and also computes what a
+/// case reads past it - RV64's `(i < n)` that the loop's test takes on to the
+/// next block. Bypassed, the head no longer computes it on that edge, so the
+/// source computes it instead, and the reconstruction joins the two
+/// definitions where the edges meet.
+struct Recompute<T: Target> {
+    /// The path's phis and computations, in the order the path runs.
+    steps: Vec<RecomputeStep<T>>,
+    /// The computed values a block the reroute reaches reads past the path.
+    read_off: Vec<SsaVarId>,
+}
+
+impl<T: Target> Recompute<T> {
+    /// `op` over the values a rerouted edge carries: each operand it reads
+    /// that `on_edge` names is replaced by what it names, all at once, so a
+    /// value one operand is replaced by is never replaced again where it is
+    /// itself named.
+    fn carried(op: &SsaOp<T>, on_edge: &BTreeMap<SsaVarId, SsaVarId>) -> SsaOp<T> {
+        let mut copy = op.clone();
+        copy.visit_operands_mut(|role, operand| {
+            if role == OperandRole::Use
+                && let Some(carried) = on_edge.get(operand)
+            {
+                *operand = *carried;
+            }
+        });
+        copy
+    }
+}
+
 /// One predecessor's reroute past one path.
-struct Reroute {
+struct Reroute<T: Target> {
     /// The last block on the bypassed path, whose edge into the target is the
     /// one the new edge is modelled on.
     last: usize,
@@ -111,6 +168,8 @@ struct Reroute {
     repairs: Vec<Repair>,
     /// The blocks the reroute bypasses, in walk order.
     path: Vec<usize>,
+    /// What the source computes again of what the path computes.
+    recompute: Recompute<T>,
 }
 
 /// Test whether a path can be bypassed without losing a value something reads.
@@ -126,9 +185,10 @@ struct Reroute {
 ///
 /// Within that region the two kinds of definition are judged differently:
 ///
-/// * A value the path **computes** may not be read there at all: on the
-///   rerouted edge nothing defines it, and a join where one arm computed it
-///   and the other did not has no value to give the other arm.
+/// * A value the path **computes** is computed again at the source, over the
+///   values the rerouted edge carries ([`Recompute`]): on that edge nothing on
+///   the path defines it, and the reconstruction joins the source's
+///   definition with the path's where the edges meet.
 /// * A **phi result** may, on the terms [`Analysis::repairs`] states: a phi is not
 ///   work the path does but the name a variable carries on this edge, and the
 ///   reroute answers for it by reconstructing that value at the target.
@@ -149,20 +209,23 @@ struct Reroute {
 ///
 /// # Returns
 ///
-/// The values the reroute must reconstruct at the target, or `None` when the
-/// predecessor may not be rerouted past this path at all.
+/// The values the reroute must reconstruct at the target, with what the
+/// source computes again of the path, or `None` when the predecessor may not
+/// be rerouted past this path at all.
 fn is_safe_to_bypass_path<T: Target>(
     analysis: &Analysis<'_, T>,
     source: usize,
     path: &[usize],
     target: usize,
-) -> Option<Vec<Repair>> {
+) -> Option<(Vec<Repair>, Recompute<T>)> {
     let (ssa, cfg) = (analysis.ssa, analysis.cfg);
     let on_path: BTreeSet<usize> = path.iter().copied().collect();
     if on_path.contains(&target) {
         return None;
     }
     let mut computed = BTreeSet::new();
+    let mut steps = Vec::new();
+    let mut arriving = source;
 
     for &block_idx in path {
         let block = ssa.block(block_idx)?;
@@ -170,37 +233,58 @@ fn is_safe_to_bypass_path<T: Target>(
         if !block.control_terminator().is_some_and(is_path_link) {
             return None;
         }
+        for phi in block.phi_nodes() {
+            if let Some(operand) = phi.operand_from(arriving) {
+                steps.push(RecomputeStep::Phi {
+                    result: phi.result(),
+                    operand: operand.value(),
+                });
+            }
+        }
         for (instr_idx, instr) in block.instructions().iter().enumerate() {
             if instr_idx == terminator_idx {
                 continue;
             }
-            if !instr.op().is_pure() || analysis.slots.written_by(ssa, instr.op()) {
+            if !instr.op().is_pure()
+                || instr.op().may_throw()
+                || analysis.slots.written_by(ssa, instr.op())
+            {
                 return None;
             }
             computed.extend(instr.defs());
+            steps.push(RecomputeStep::Compute {
+                at: (block_idx, instr_idx),
+                op: instr.op().clone(),
+            });
         }
+        arriving = block_idx;
     }
 
     let repairs = analysis.repairs(source, path, &on_path, &computed)?;
 
-    // A value the path computes may not be read where the reroute arrives
-    // without the path having run. A read on the path itself is answered as
-    // before, so the region the reroute changes is walked only when one lies
-    // off it, and only as far as the first such read.
-    let readers: Vec<Rc<BTreeSet<usize>>> = computed
+    // A value the path computes and a block the reroute reaches reads past
+    // the path is computed again at the source. A read on the path itself is
+    // answered as before, so the region the reroute changes is walked only
+    // for a value read off it, and only as far as the first such read.
+    let read_off_path: Vec<SsaVarId> = computed
         .iter()
-        .map(|local| analysis.readers(*local))
-        .filter(|readers| read_off(readers, &on_path))
-        .collect();
-    if !readers.is_empty()
-        && reaches_without_path(cfg, target, &on_path, |block| {
-            readers.iter().any(|readers| readers.contains(&block))
+        .copied()
+        .filter(|local| {
+            let readers = analysis.readers(*local);
+            read_off(&readers, &on_path)
+                && reaches_without_path(cfg, target, &on_path, |block| readers.contains(&block))
         })
-    {
-        return None;
-    }
+        .collect();
+    let recompute = Recompute {
+        steps: if read_off_path.is_empty() {
+            Vec::new()
+        } else {
+            steps
+        },
+        read_off: read_off_path,
+    };
 
-    Some(repairs)
+    Some((repairs, recompute))
 }
 
 /// Whether a value read in the blocks `readers` is read anywhere off the
@@ -620,7 +704,7 @@ impl PathFacts<'_> {
 
 /// What a walk of one threadable path found: the blocks it bypasses, the block
 /// it ends at, and the values the reroute has to reconstruct there.
-type ThreadedPath = (Vec<usize>, usize, Vec<Repair>);
+type ThreadedPath<T> = (Vec<usize>, usize, Vec<Repair>, Recompute<T>);
 
 /// Every definition a phi stands for, whatever the reroute: the operands its
 /// expansion through phis lands on, by the block each arrives from.
@@ -753,7 +837,7 @@ fn thread_path<T: Target>(
     pred_block: usize,
     first: usize,
     terminator: &SsaOp<T>,
-) -> Option<ThreadedPath> {
+) -> Option<ThreadedPath<T>> {
     let Analysis {
         ssa,
         ranges,
@@ -768,7 +852,7 @@ fn thread_path<T: Target>(
     // blocks' values in scope. Building a fresh evaluator per hop, as deciding
     // a single block does, leaves them out and the walk stops at the first
     // link.
-    let mut eval = SsaEvaluator::new(ssa, machine);
+    let mut eval = ConcreteStepper::new(ssa, machine);
     eval.evaluate_block(pred_block);
 
     let mut facts = PathFacts {
@@ -864,8 +948,10 @@ fn thread_path<T: Target>(
         {
             continue;
         }
-        if let Some(repairs) = is_safe_to_bypass_path(analysis, pred_block, prefix, target) {
-            return Some((prefix.to_vec(), target, repairs));
+        if let Some((repairs, recompute)) =
+            is_safe_to_bypass_path(analysis, pred_block, prefix, target)
+        {
+            return Some((prefix.to_vec(), target, repairs, recompute));
         }
     }
     None
@@ -915,7 +1001,7 @@ fn alias_phis<T: Target>(
 fn next_on_path<T: Target>(
     link: &SsaOp<T>,
     ssa: &SsaFunction<T>,
-    eval: &mut SsaEvaluator<'_, T>,
+    eval: &mut ConcreteStepper<'_, T>,
     facts: &PathFacts<'_>,
 ) -> Option<usize> {
     if let SsaOp::Jump { target } = link {
@@ -927,7 +1013,7 @@ fn next_on_path<T: Target>(
         // [`PathFacts`].
         eval.get_concrete(var)
             .and_then(ConstValue::as_i64)
-            .or_else(|| eval.resolve_with_trace(var).and_then(|e| e.as_i64()))
+            .or_else(|| eval.resolve_with_trace(var).and_then(|v| v.as_i64()))
             .map(|value| (ValueRange::constant(value), Congruence::exact(value)))
             .or_else(|| facts.known(var))
     })
@@ -1009,8 +1095,9 @@ fn is_conditional_transfer<T: Target>(op: &SsaOp<T>) -> bool {
 fn apply_threading<T>(
     editor: &mut SsaEditor<T>,
     pred_block: usize,
-    reroutes: &BTreeMap<usize, Reroute>,
+    reroutes: &BTreeMap<usize, Reroute<T>>,
     carried: &mut BTreeMap<SsaVarId, Carried>,
+    recomputed: &mut BTreeMap<SsaVarId, Vec<(usize, SsaVarId)>>,
     env: &PassEnv<'_, T>,
 ) -> bool
 where
@@ -1060,10 +1147,8 @@ where
             reroute(true_target);
             reroute(false_target);
         }
-        SsaOp::Switch {
-            targets, default, ..
-        } => {
-            targets.iter_mut().for_each(reroute);
+        SsaOp::Switch { cases, default, .. } => {
+            cases.targets_mut().for_each(reroute);
             reroute(default);
         }
         _ => return false,
@@ -1079,6 +1164,17 @@ where
     editor.retarget_passed(pred_block, |edge| {
         Some(accepted.get(&edge).copied().unwrap_or(edge))
     });
+    // What the source computes again of each bypassed path, before its
+    // terminator, over the values its rerouted edge carries; reported with
+    // the repairs, for the one reconstruction.
+    for (branch_block, ..) in &phi_operands {
+        if let Some(reroute) = reroutes.get(branch_block)
+            && !reroute.recompute.read_off.is_empty()
+            && recompute_at(editor, pred_block, &reroute.recompute, recomputed).is_err()
+        {
+            return false;
+        }
+    }
     // The edges this rewrite adds, and what each carries for the values the
     // bypassed path was producing. Reported rather than acted on: the session's
     // single reconstruction at the end sees every new edge at once.
@@ -1127,6 +1223,78 @@ where
     true
 }
 
+/// Computes again at the end of `source`, before its terminator, what a
+/// bypassed path computes ([`Recompute`]), each computation over the values
+/// the rerouted edge carries: a path phi is its operand on that edge, a value
+/// the path computed is its copy here. Records, for each value a block the
+/// reroute reaches reads past the path, the copy `source` defines.
+///
+/// Each copy is a duplicate of the path's instruction
+/// ([`SsaEditor::duplicate_instruction`]): the same host instruction, which
+/// the function records it was copied from. A host that judges an
+/// instruction by the code it was decoded from - code a program rewrote
+/// before running it - judges the copy as it judges the original.
+///
+/// # Errors
+///
+/// Returns an error if a copy cannot be inserted.
+fn recompute_at<T: Target>(
+    editor: &mut SsaEditor<T>,
+    source: usize,
+    recompute: &Recompute<T>,
+    recomputed: &mut BTreeMap<SsaVarId, Vec<(usize, SsaVarId)>>,
+) -> Result<()> {
+    let mut on_edge: BTreeMap<SsaVarId, SsaVarId> = BTreeMap::new();
+    for step in &recompute.steps {
+        match step {
+            RecomputeStep::Phi { result, operand } => {
+                let value = on_edge.get(operand).copied().unwrap_or(*operand);
+                on_edge.insert(*result, value);
+            }
+            RecomputeStep::Compute { at, op } => {
+                let mut copy = Recompute::carried(op, &on_edge);
+                for defined in op.defs() {
+                    let Some((origin, ty)) = editor
+                        .function()
+                        .variable(defined)
+                        .map(|variable| (variable.origin(), variable.var_type().clone()))
+                    else {
+                        return Err(Error::new(format!("{defined} has no type")));
+                    };
+                    let at = editor
+                        .function()
+                        .block(source)
+                        .map_or(0, |block| block.instructions().len());
+                    // The value the bypassed path produced, rebuilt on the
+                    // rerouted edge: what the host knows of it is true here.
+                    let rebuilt = editor.derive_variable(
+                        defined,
+                        origin,
+                        0,
+                        DefSite::instruction(source, at),
+                        ty,
+                        Derivation::Reconstruction,
+                    );
+                    copy.replace_def(defined, rebuilt);
+                    on_edge.insert(defined, rebuilt);
+                }
+                let before_terminator = editor
+                    .function()
+                    .block(source)
+                    .map_or(0, |block| block.instructions().len().saturating_sub(1));
+                editor.duplicate_instruction(*at, (source, before_terminator))?;
+                editor.replace_instruction_op(source, before_terminator, copy)?;
+            }
+        }
+    }
+    for value in &recompute.read_off {
+        if let Some(copy) = on_edge.get(value) {
+            recomputed.entry(*value).or_default().push((source, *copy));
+        }
+    }
+    Ok(())
+}
+
 /// The reroutes of `pred_block` its rewrite applies, as
 /// `(branch_block, last_on_path, new_target, needs_operand)`: the one
 /// statement of which reroutes are applied, read by the planning (the
@@ -1151,7 +1319,7 @@ fn accepted_phi_operands<T: Target>(
     ssa: &SsaFunction<T>,
     pred_block: usize,
     original: &SsaOp<T>,
-    reroutes: &BTreeMap<usize, Reroute>,
+    reroutes: &BTreeMap<usize, Reroute<T>>,
 ) -> Vec<(usize, usize, usize, bool)> {
     // Per (target, phi index), the value this predecessor's edge will carry.
     let mut planned: BTreeMap<(usize, usize), SsaVarId> = BTreeMap::new();
@@ -1251,7 +1419,7 @@ where
     /// Run jump threading on `ssa`.
     ///
     /// For each predecessor of each branch block, evaluates the path from the
-    /// predecessor through the branch using [`SsaEvaluator`] and redirects
+    /// predecessor through the branch using [`ConcreteStepper`] and redirects
     /// the predecessor's terminator when the condition is provably constant.
     ///
     /// # Arguments
@@ -1301,7 +1469,7 @@ where
         // predecessor, which branch block each of its arms is rerouted past and
         // where to. Keyed by predecessor so that one predecessor with arms into two
         // threadable blocks gets one rewrite covering both.
-        let mut threadings: BTreeMap<usize, BTreeMap<usize, Reroute>> = BTreeMap::new();
+        let mut threadings: BTreeMap<usize, BTreeMap<usize, Reroute<T>>> = BTreeMap::new();
         // The reroutes past a test that asks one thing, each with the block whose
         // every way in must be rerouted too for it to stay: `(predecessor, branch
         // block, head)`. One that enters a loop past its head names the head; one
@@ -1313,7 +1481,7 @@ where
         // changed - so the pass-group transaction rebuilds, verifies and re-runs
         // the group for a rewrite of code that never executes.
         // The dominator tree knows which blocks the entry reaches.
-        let dominators = compute_dominators(&cfg, cfg.entry());
+        let dominators = cfg.dominators();
         let reachable = |block: usize| dominators.is_reachable(NodeId::new(block));
         // The loops as they stand, which no reroute may enter anywhere but at
         // their heads.
@@ -1352,7 +1520,7 @@ where
                 // The path is walked before it is judged: how far this
                 // predecessor's constants carry decides which blocks are being
                 // skipped, and the safety question is about all of them together.
-                let Some((path, target, repairs)) =
+                let Some((path, target, repairs, recompute)) =
                     thread_path(&analysis, *pred_idx, block_idx, &terminator)
                 else {
                     continue;
@@ -1402,6 +1570,7 @@ where
                         target,
                         repairs,
                         path,
+                        recompute,
                     },
                 );
             }
@@ -1480,9 +1649,17 @@ where
         // this pass should not assume succeeded.
         let result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
             let mut carried: BTreeMap<SsaVarId, Carried> = BTreeMap::new();
+            let mut recomputed: BTreeMap<SsaVarId, Vec<(usize, SsaVarId)>> = BTreeMap::new();
             for (pred_block, reroutes) in &threadings {
                 if !reroutes.is_empty()
-                    && apply_threading(editor, *pred_block, reroutes, &mut carried, env)
+                    && apply_threading(
+                        editor,
+                        *pred_block,
+                        reroutes,
+                        &mut carried,
+                        &mut recomputed,
+                        env,
+                    )
                 {
                     changed = true;
                 }
@@ -1492,12 +1669,19 @@ where
             // with all of them: reconstructing per predecessor would have the
             // second reroute re-deriving a value the first had already
             // replaced.
+            // A value a source computed again is defined there and where the
+            // path still computes it, which [`ValueUpdate`] counts as its own.
             let updates: Vec<ValueUpdate> = carried
                 .iter()
                 .map(|(value, carried)| ValueUpdate {
                     value: *value,
                     definitions: carried.definitions(),
                 })
+                .chain(
+                    recomputed
+                        .into_iter()
+                        .map(|(value, definitions)| ValueUpdate { value, definitions }),
+                )
                 .collect();
             if !updates.is_empty() {
                 editor.reconstruct_values(&updates)?;
@@ -1539,6 +1723,7 @@ mod tests {
         analysis::{budget::WorkBudget, context::AnalysisContext},
         events::{EventKind, EventLog},
         ir::{
+            SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
@@ -1671,6 +1856,7 @@ mod tests {
             handler_range: BlockRange::new(7, 8),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1799,6 +1985,153 @@ mod tests {
         );
     }
 
+    /// **A path that computes a value the target reads is bypassed, the value
+    /// computed again at the source.** A dispatcher's head tests its state and
+    /// also computes what the case reads past it, `x = a + a`: the entry's
+    /// state `1` decides the test, so the entry goes straight to the case,
+    /// computing `x` itself, and the case reads whichever definition reached
+    /// it. The control: a computation that may trap (`a / a`) is not done
+    /// again where the program did not do it, and the entry keeps its edge.
+    #[test]
+    fn a_path_computing_what_its_target_reads_is_bypassed_and_recomputed() {
+        let entry_after = |trapping: bool| {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 6);
+            let a = ssa.create_variable(
+                VariableOrigin::EntryLiveIn,
+                0,
+                DefSite::entry(),
+                MockType::I32,
+            );
+            let entered = local_at(&mut ssa, 0, 0, 0);
+            let state = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
+            let x = local_at(&mut ssa, 1, 1, 0);
+            let one = local_at(&mut ssa, 2, 1, 1);
+            let looped = local_at(&mut ssa, 3, 3, 0);
+            let mut entry = SsaBlock::new(0);
+            entry.add_instruction(instr(SsaOp::Const {
+                dest: entered,
+                value: ConstValue::I32(1),
+            }));
+            entry.add_instruction(instr(SsaOp::Jump { target: 1 }));
+            ssa.add_block(entry);
+            let mut head = SsaBlock::new(1);
+            let mut phi = PhiNode::new(state, VariableOrigin::Phi);
+            phi.add_operand(PhiOperand::new(entered, 0));
+            phi.add_operand(PhiOperand::new(looped, 3));
+            head.add_phi(phi);
+            head.add_instruction(instr(if trapping {
+                SsaOp::Div {
+                    dest: x,
+                    left: a,
+                    right: a,
+                    unsigned: false,
+                    flags: None,
+                }
+            } else {
+                SsaOp::Add {
+                    dest: x,
+                    left: a,
+                    right: a,
+                    flags: None,
+                }
+            }));
+            head.add_instruction(instr(SsaOp::Const {
+                dest: one,
+                value: ConstValue::I32(1),
+            }));
+            head.add_instruction(instr(SsaOp::BranchCmp {
+                left: state,
+                right: one,
+                cmp: CmpKind::Eq,
+                unsigned: false,
+                true_target: 2,
+                false_target: 4,
+            }));
+            ssa.add_block(head);
+            let mut case = SsaBlock::new(2);
+            case.add_instruction(instr(SsaOp::returns(Some(x))));
+            ssa.add_block(case);
+            let mut back = SsaBlock::new(3);
+            back.add_instruction(instr(SsaOp::Const {
+                dest: looped,
+                value: ConstValue::I32(0),
+            }));
+            back.add_instruction(instr(SsaOp::Jump { target: 1 }));
+            ssa.add_block(back);
+            let mut other = SsaBlock::new(4);
+            other.add_instruction(instr(SsaOp::Jump { target: 3 }));
+            ssa.add_block(other);
+            ssa.recompute_uses();
+            threaded(ssa)
+        };
+        let blocks = entry_after(false);
+        assert!(
+            matches!(blocks.first(), Some(Some(SsaOp::Jump { target: 2 }))),
+            "the entry goes straight to the case: {blocks:?}"
+        );
+        let blocks = entry_after(true);
+        assert!(
+            matches!(blocks.first(), Some(Some(SsaOp::Jump { target: 1 }))),
+            "control: a trapping computation keeps the entry's edge: {blocks:?}"
+        );
+    }
+
+    /// **A computation done again on a rerouted edge reads every operand as
+    /// the edge carries it, all at once.** Where the edge carries `a` as `b`
+    /// and `b` as `c` - a path phi whose operand on the edge is another path
+    /// phi's result - `a + b` is `b + c`: replaced one after the other, `a`
+    /// would become `b` and then `c` with the real `b`, `c + c`.
+    #[test]
+    fn a_recomputed_operation_reads_its_operands_as_the_edge_carries_them_at_once() {
+        let (a, b, c, dest) = (
+            SsaVarId::from_index(1),
+            SsaVarId::from_index(2),
+            SsaVarId::from_index(3),
+            SsaVarId::from_index(4),
+        );
+        let on_edge = BTreeMap::from([(a, b), (b, c)]);
+        let carried = Recompute::<MockTarget>::carried(
+            &SsaOp::Add {
+                dest,
+                left: a,
+                right: b,
+                flags: None,
+            },
+            &on_edge,
+        );
+        assert_eq!(
+            carried,
+            SsaOp::Add {
+                dest,
+                left: b,
+                right: c,
+                flags: None,
+            }
+        );
+        // The control: replacing one operand after the other reads `b` twice
+        // as `c`.
+        let mut sequential = SsaOp::<MockTarget>::Add {
+            dest,
+            left: a,
+            right: b,
+            flags: None,
+        };
+        for used in [a, b] {
+            if let Some(carried) = on_edge.get(&used) {
+                sequential.replace_uses(used, *carried);
+            }
+        }
+        assert_eq!(
+            sequential,
+            SsaOp::Add {
+                dest,
+                left: c,
+                right: c,
+                flags: None,
+            }
+        );
+    }
+
     /// A `Switch` on a state that is constant on the incoming edge is threaded
     /// to its case.
     ///
@@ -1828,7 +2161,7 @@ mod tests {
         b1.add_phi(phi);
         b1.add_instruction(instr(SsaOp::Switch {
             value: state,
-            targets: vec![2, 3, 4],
+            cases: SwitchCases::dense(vec![2, 3, 4]),
             default: 5,
         }));
         ssa.add_block(b1);
@@ -1896,7 +2229,7 @@ mod tests {
             }));
             b1.add_instruction(instr(SsaOp::Switch {
                 value: state,
-                targets: vec![2, 3, 4],
+                cases: SwitchCases::dense(vec![2, 3, 4]),
                 default: 5,
             }));
             ssa.add_block(b1);
@@ -1960,7 +2293,7 @@ mod tests {
         b1.add_phi(phi);
         b1.add_instruction(instr(SsaOp::Switch {
             value: state,
-            targets: vec![2, 3, 4],
+            cases: SwitchCases::dense(vec![2, 3, 4]),
             default: 5,
         }));
         b1.provenance_mut().carry(0x20);
@@ -2017,7 +2350,7 @@ mod tests {
         b1.add_phi(phi);
         b1.add_instruction(instr(SsaOp::Switch {
             value: state,
-            targets: vec![2, 3],
+            cases: SwitchCases::dense(vec![2, 3]),
             default: 3,
         }));
         ssa.add_block(b1);
@@ -2045,6 +2378,7 @@ mod tests {
             handler_range: BlockRange::new(PROTECTED_END, PROTECTED_END + 1),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -2422,7 +2756,7 @@ mod tests {
 
     /// Runs `ssa` from its entry and returns the value it returns.
     fn returned(ssa: &SsaFunction<MockTarget>) -> Option<ConstValue<MockTarget>> {
-        let mut evaluator = SsaEvaluator::new(ssa, MACHINE);
+        let mut evaluator = ConcreteStepper::new(ssa, MACHINE);
         let trace = evaluator.execute_from_entry(1_000);
         let last = trace.last_block()?;
         match ssa.block(last)?.control_terminator()? {

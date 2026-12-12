@@ -88,10 +88,7 @@ use crate::{
         loops::detect_loops,
     },
     bitset::BitSet,
-    graph::{
-        NodeId, Predecessors, Successors,
-        algorithms::{DominatorTree, compute_dominators},
-    },
+    graph::{NodeId, Predecessors, Successors, algorithms::DominatorTree},
     interrupt::{Interrupt, Probe},
     ir::{
         function::{Again, Fingerprint, Refutation, SsaEditOptions, SsaFunction, Unsettled},
@@ -1128,7 +1125,7 @@ impl<'a, T: Target> Moot<'a, T> {
     /// The first test of `ssa` whose outcome changes nothing, and the arm it
     /// goes on to, within `steps` events, which it spends.
     ///
-    /// A test `ssa` holds a refutation for ([`SsaFunction::refutations`]) is
+    /// A test `ssa` holds a refutation for ([`SsaFunction::refutation`]) is
     /// not searched while the blocks that search read read as they did: its
     /// arms still differ there. One whose search ran out of steps, read the
     /// same with no more steps left than it had, runs out again, and the
@@ -1150,7 +1147,7 @@ impl<'a, T: Target> Moot<'a, T> {
         // read of the image is reported where it goes, which the memory pass
         // does and an arm dropped here would not; any other load may fault,
         // and is an effect, as dead-code elimination keeps it.
-        let mut faultless = FaultlessReads::new(ssa, context.machine().ptr_size, None, *context);
+        let mut faultless = FaultlessReads::new(ssa, None, *context);
         let mut values = FxHashSet::default();
         for (block, body) in ssa.blocks().iter().enumerate() {
             for (row, instruction) in body.instructions().iter().enumerate() {
@@ -1161,7 +1158,7 @@ impl<'a, T: Target> Moot<'a, T> {
         }
         let cfg = SsaCfg::from_ssa(ssa);
         let merges = merges(&cfg);
-        let dominators = compute_dominators(&cfg, NodeId::new(0));
+        let dominators = cfg.dominators();
         let reached = |from: usize| -> BitSet {
             let mut seen = BitSet::new(ssa.block_count());
             let mut stack = vec![from];
@@ -1222,7 +1219,7 @@ impl<'a, T: Target> Moot<'a, T> {
                 continue;
             }
             let question = question(shape, test, on_true, on_false);
-            if let Some(known) = ssa.refutations().get(question)
+            if let Some(known) = ssa.refutation(question)
                 && known.content() == content(ssa, known.read())
             {
                 // Asked again of what it read, the search ends as it did,
@@ -2418,7 +2415,7 @@ where
         while drops > 0 {
             let found = Moot::find(ssa, env.context(), &mut steps, &mut learned, &declined);
             for (question, refutation) in learned.drain(..) {
-                ssa.refutations_mut().record(question, refutation);
+                ssa.record_refutation(question, refutation);
             }
             let Some((test, kept, stands_for)) = found else {
                 break;
@@ -2520,15 +2517,21 @@ fn content<T: Target>(ssa: &SsaFunction<T>, blocks: &[usize]) -> u128 {
             return Site::Unknown;
         };
         if blocks.binary_search(&def.block()).is_ok() {
-            let block = ssa.block(def.block());
-            let place = match def.index() {
-                Some(row) => block
-                    .and_then(|data| data.instructions().get(row))
-                    .and_then(|data| data.op().defs().position(|defined| defined == value)),
-                None => block.and_then(|data| data.phi_position(value)),
+            let place = if let Some(recorded) = ssa.recorded_definition(value) {
+                recorded
+                    .op()
+                    .defs()
+                    .position(|defined| defined == value)
+                    .map(|place| (Some(recorded.instruction_index()), place))
+            } else if def.index().is_none() {
+                ssa.block(def.block())
+                    .and_then(|data| data.phi_position(value))
+                    .map(|place| (None, place))
+            } else {
+                None
             };
-            if let Some(place) = place {
-                return Site::Read(def.block(), def.index(), place);
+            if let Some((index, place)) = place {
+                return Site::Read(def.block(), index, place);
             }
         }
         let next = outside.len();
@@ -2874,7 +2877,7 @@ mod tests {
         let ssa = lone_loops(2);
         let cfg = SsaCfg::from_ssa(&ssa);
         let merges = merges(&cfg);
-        let dominators = compute_dominators(&cfg, NodeId::new(0));
+        let dominators = cfg.dominators();
         let ahead = BitSet::new(ssa.block_count());
         let values = FxHashSet::default();
         let mut search = Moot::new(&ssa, &dominators, &merges, 0, ahead, usize::MAX, &values);
@@ -2929,7 +2932,7 @@ mod tests {
         let ssa = lone_loops(2);
         let cfg = SsaCfg::from_ssa(&ssa);
         let merges = merges(&cfg);
-        let dominators = compute_dominators(&cfg, NodeId::new(0));
+        let dominators = cfg.dominators();
         let ahead = BitSet::new(ssa.block_count());
         let values = FxHashSet::default();
         let mut search = Moot::new(&ssa, &dominators, &merges, 0, ahead, usize::MAX, &values);
@@ -2996,7 +2999,7 @@ mod tests {
             .collect();
         assert!(!reading_out.is_empty());
         for (question, refutation) in learned {
-            ssa.refutations_mut().record(question, refutation);
+            ssa.record_refutation(question, refutation);
         }
 
         // Reused, the refutations spend what their searches spent, so a
@@ -3057,7 +3060,7 @@ mod tests {
     /// with more steps searches again.
     #[test]
     fn a_search_that_ran_out_is_searched_again_only_with_more_steps() {
-        let mut ssa = diamonds(8);
+        let ssa = diamonds(8);
         let (whole, found, _) = search_with(&ssa, usize::MAX);
         assert!(found, "with every step it wants the test is moot");
         let needed = usize::MAX - whole;
@@ -3067,7 +3070,7 @@ mod tests {
         assert_eq!(learned.len(), 1);
         assert_eq!(learned[0].1.ended(), Unsettled::RanOut(short));
         for (question, refutation) in learned {
-            ssa.refutations_mut().record(question, refutation);
+            ssa.record_refutation(question, refutation);
         }
 
         for fewer in [short, short - 1] {

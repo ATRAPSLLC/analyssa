@@ -140,19 +140,14 @@ fn find_same_target_branches<T: Target>(
                             None
                         }
                     }
-                    (
-                        SsaOp::Switch {
-                            targets, default, ..
-                        },
-                        None,
-                    ) => {
-                        if targets.iter().all(|t| *t == *default) {
+                    (SsaOp::Switch { cases, default, .. }, None) => {
+                        if cases.targets().all(|t| t == *default) {
                             return Some((block_idx, *default));
                         }
                         let default_ultimate = resolve_chain(trampolines, *default);
-                        targets
-                            .iter()
-                            .all(|t| resolve_chain(trampolines, *t) == default_ultimate)
+                        cases
+                            .targets()
+                            .all(|t| resolve_chain(trampolines, t) == default_ultimate)
                             .then_some((block_idx, default_ultimate))
                     }
                     _ => None,
@@ -489,6 +484,7 @@ mod tests {
         analysis::context::AnalysisContext,
         events::EventLog,
         ir::{
+            SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
@@ -585,6 +581,7 @@ mod tests {
                     handler_range: BlockRange::new(handler.0, handler.1),
                     filter_range: None,
                     selector: None,
+                    guards_itself: false,
                 };
             ssa.set_exception_handlers(vec![finally((7, 8), (8, 9)), finally((3, 9), (9, 10))]);
         }
@@ -629,7 +626,7 @@ mod tests {
         assert!(
             ssa.block(4)
                 .and_then(SsaBlock::control_terminator)
-                .is_some_and(|op| op.successors() == [10]),
+                .is_some_and(|op| op.successors()[..] == [10]),
             "control: {ssa}"
         );
     }
@@ -912,6 +909,7 @@ mod tests {
             handler_range: BlockRange::new(PROTECTED_END, PROTECTED_END + 1),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -992,6 +990,7 @@ mod tests {
             handler_range: BlockRange::new(2, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1381,7 +1380,7 @@ mod tests {
         }));
         b0.add_instruction(instr(SsaOp::Switch {
             value: val,
-            targets: vec![1, 1, 1],
+            cases: SwitchCases::dense(vec![1, 1, 1]),
             default: 1,
         }));
         ssa.add_block(b0);

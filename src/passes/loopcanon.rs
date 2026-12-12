@@ -563,13 +563,6 @@ where
     }
 }
 
-/// Re-export the predicates pass struct (defined in
-/// [`crate::passes::predicates`]) and add an [`FunctionPass`] impl. The
-/// struct is `OpaquePredicatePass<T>`; analyssa's blanket below makes it fit
-/// any host, since a [`FunctionPass`] is not
-/// bound to one.
-pub use crate::passes::predicates::OpaquePredicatePass;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +631,7 @@ mod tests {
             handler_range: BlockRange::new(PROTECTED.1, PROTECTED.1 + 1),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 

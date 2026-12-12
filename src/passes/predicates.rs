@@ -53,15 +53,15 @@ use crate::{
         SsaCfg,
         address::AddressWalk,
         congruence::Congruence,
+        consts::ConstEvaluator,
         decide::{Known, decide_operands},
         defuse::DefUseIndex,
-        evaluator::SsaEvaluator,
         guards::{Definitions, GuardFacts, JoinSelect},
         range::ValueRange,
     },
     events::EventKind,
     ir::{
-        function::{SsaEditOptions, SsaFunction},
+        function::{Restating, SsaEditOptions, SsaFunction},
         instruction::SsaInstruction,
         ops::{SsaOp, kinds::CmpKind, native::FlagCondition},
         phi::{PhiNode, PhiOperand},
@@ -147,8 +147,8 @@ struct DefinitionCache<T: Target> {
     phi_defs: VarSet,
     /// Variables known to be non-null (produced by `NewObj`, `NewArr`, `Box`,
     /// `LoadToken`, or an image object's address, a symbol constant the
-    /// target places, [`Target::symbol_address`], or one the host proves
-    /// bound, [`Target::symbol_bound`]).
+    /// target places, [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address), or one the host proves
+    /// bound, [`TargetSymbols::symbol_bound`](crate::target::TargetSymbols::symbol_bound)).
     non_null_vars: VarSet,
     /// Computed [`ValueRange`]s for each variable. Constants get exact
     /// ranges, array lengths get non-negative ranges.
@@ -208,6 +208,7 @@ impl<T: Target> DefinitionCache<T> {
                     match op {
                         SsaOp::NewObj { .. }
                         | SsaOp::NewArr { .. }
+                        | SsaOp::AllocObj { .. }
                         | SsaOp::Box { .. }
                         | SsaOp::LoadToken { .. } => {
                             // Non-null tracked separately (not a numeric range)
@@ -571,7 +572,7 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     /// variable, so nothing in this pass ever saw it - yet it is the same
     /// question `Ceq`/`Clt`/`Cgt` ask, and the same three analyses answer it.
     /// `Le` and `Ge` have no analysis of their own and are the negations of
-    /// `Gt` and `Lt`, the framing `analysis::evaluator::evaluate_comparison`
+    /// `Gt` and `Lt`, the framing `ConstValue::relation`
     /// already uses.
     ///
     /// A value compared with itself is decided by the relation alone, as the
@@ -1759,9 +1760,7 @@ where
     /// read-only pass over every block to *collect* (never apply during the walk)
     /// four kinds of rewrite: branch simplifications from resolved conditions,
     /// comparison replacements for opaque predicates that fold to a constant,
-    /// algebraic comparison simplifications, and phi-to-constant replacements. An
-    /// unresolved branch condition falls back to a symbolic [`SsaEvaluator`] that
-    /// is built and fully evaluated exactly once, then reused across branches.
+    /// algebraic comparison simplifications, and phi-to-constant replacements.
     /// Because a CFG-changing branch simplification invalidates the instruction
     /// and phi indices gathered from the pre-edit graph, any collected comparison
     /// and phi rewrites are dropped whenever branch simplifications exist, to be
@@ -1805,12 +1804,9 @@ where
         // Collect phi replacements
         let mut phi_replacements: Vec<(usize, SsaVarId, ConstValue<T>)> = Vec::new();
 
-        // Symbolic evaluator for branch conditions, built lazily and evaluated
-        // over every block exactly once. A fresh evaluator per unresolved branch,
-        // re-evaluating blocks `0..=block_idx`, would be O(branches * blocks);
-        // one forward pass suffices because SSA values are single-assignment, so
-        // evaluating later blocks never changes an earlier branch condition.
-        let mut branch_evaluator = None;
+        // Demand-driven constant & known-bits evaluator for unresolved branch
+        // conditions, built lazily and shared across branches.
+        let mut const_eval: Option<ConstEvaluator<'_, T>> = None;
 
         // Predecessor relation and the facts guards give the blocks they enter,
         // for the correlated-condition rule below. Built once: it is a CSR pair
@@ -1900,36 +1896,29 @@ where
             {
                 // Check phi constants first
                 if let Some(const_val) = phi_constants.get(condition) {
-                    let is_true = const_val.as_bool().unwrap_or(false)
-                        || const_val.as_i64().is_some_and(|v| v != 0);
-                    if is_true {
-                        branch_simplifications.push((block_idx, *true_target, true));
-                    } else {
-                        branch_simplifications.push((block_idx, *false_target, false));
+                    match const_val.as_bool() {
+                        Some(true) => {
+                            branch_simplifications.push((block_idx, *true_target, true));
+                        }
+                        Some(false) => {
+                            branch_simplifications.push((block_idx, *false_target, false));
+                        }
+                        None => {}
                     }
                     // Can't use continue with iter_blocks in a for loop, collect the data
                 } else {
                     let mut result = analyzer.analyze_branch(*condition, &mut visited);
 
-                    // If pattern matching couldn't determine the result, try the
-                    // shared symbolic evaluator (built and fully evaluated once).
                     if result == PredicateResult::Unknown {
-                        let evaluator = branch_evaluator.get_or_insert_with(|| {
-                            let mut e = SsaEvaluator::new(ssa, machine);
-                            for idx in 0..ssa.block_count() {
-                                e.evaluate_block(idx);
-                            }
-                            e
-                        });
-                        result = match evaluator.get(*condition) {
-                            Some(expr) if expr.is_constant() => {
-                                if expr.as_constant().is_some_and(ConstValue::is_zero) {
-                                    PredicateResult::AlwaysFalse
-                                } else {
-                                    PredicateResult::AlwaysTrue
-                                }
-                            }
-                            Some(_) | None => PredicateResult::Unknown,
+                        let evaluator =
+                            const_eval.get_or_insert_with(|| ConstEvaluator::new(ssa, machine));
+                        result = match evaluator
+                            .evaluate_var(*condition)
+                            .and_then(|value| value.as_bool())
+                        {
+                            Some(true) => PredicateResult::AlwaysTrue,
+                            Some(false) => PredicateResult::AlwaysFalse,
+                            None => PredicateResult::Unknown,
                         };
                     }
 
@@ -2053,6 +2042,9 @@ where
             || !select_reads.is_empty()
             || !join_selects.is_empty()
             || !decided_operands.is_empty();
+        if !has_changes {
+            return Ok(false);
+        }
 
         let edit_result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
             // Apply branch simplifications
@@ -2197,12 +2189,10 @@ where
                     });
                 }
                 editor.replace_instruction_op(block_idx, instr_idx, op)?;
-                for constant in constants.into_iter().rev() {
-                    editor.insert_instruction(
-                        block_idx,
-                        instr_idx,
-                        SsaInstruction::synthetic(constant),
-                    )?;
+                // Part of the reader's work: its operands, stated.
+                let mut rows = Restating::of(editor.function(), (block_idx, instr_idx), instr_idx);
+                for constant in constants {
+                    rows.insert(editor, constant)?;
                 }
                 env.record(EventKind::ConstantFolded)
                     .location(block_idx)
@@ -3369,7 +3359,9 @@ mod tests {
         );
     }
 
-    /// Builds `(<doubling> + 1) & 1 == 1` and reports whether it was proved.
+    /// Builds `(<doubling> + 1) & 1 == 1` and reports what the pass decided of
+    /// its branch: `Some(true)` where it proved the test holds, `Some(false)`
+    /// where it proved it fails, `None` where it left the branch.
     ///
     /// `shape` selects how `2 * v` is written: `self_add` is `v + v` (x86),
     /// `shift` is `v << 1` (aarch64, mips), and `variable_shift` is `v << w`
@@ -3381,7 +3373,7 @@ mod tests {
     ///
     /// `signed_rem` and `unsigned_rem` keep the `v + v` doubling and spell the
     /// low-bit test `% 2` instead of `& 1`, signed and unsigned.
-    fn odd_lowbit_is_proved(shape: &str) -> bool {
+    fn odd_lowbit_decided(shape: &str) -> Option<bool> {
         let mut ssa = SsaFunction::new(0, 8);
         let seed_a = local_at(&mut ssa, 0, 0, 0);
         let seed_b = local_at(&mut ssa, 1, 1, 0);
@@ -3571,14 +3563,20 @@ mod tests {
         ssa.recompute_uses();
         let log: EventLog<MockTarget> = EventLog::new();
         let method = 0u32;
-        run_predicates(&mut ssa, "odd low bit", &method, &log)
+        run_predicates(&mut ssa, "odd low bit", &method, &log);
+        match ssa.block(2).and_then(SsaBlock::control_terminator) {
+            Some(SsaOp::Jump { target: 3 }) => Some(true),
+            Some(SsaOp::Jump { target: 4 }) => Some(false),
+            _ => None,
+        }
     }
 
     /// An odd low bit narrowed to one bit and zero-extended back is still `1`.
     #[test]
     fn an_odd_low_bit_zero_extended_from_one_bit_is_proved() {
-        assert!(
-            odd_lowbit_is_proved("bit_zero_extended"),
+        assert_eq!(
+            odd_lowbit_decided("bit_zero_extended"),
+            Some(true),
             "zero-extending the single set bit gives 1"
         );
     }
@@ -3587,8 +3585,9 @@ mod tests {
     /// `-1`, and `== 1` is false for every input.
     #[test]
     fn an_odd_low_bit_sign_extended_from_one_bit_is_not_proved_one() {
-        assert!(
-            !odd_lowbit_is_proved("bit_sign_extended"),
+        assert_eq!(
+            odd_lowbit_decided("bit_sign_extended"),
+            Some(false),
             "sign-extending the single set bit gives -1, not 1"
         );
     }
@@ -3597,8 +3596,9 @@ mod tests {
     /// value plus one is odd, so its low bit is set for every input.
     #[test]
     fn an_odd_low_bit_from_a_self_add_is_proved() {
-        assert!(
-            odd_lowbit_is_proved("self_add"),
+        assert_eq!(
+            odd_lowbit_decided("self_add"),
+            Some(true),
             "`((v + v) + 1) & 1 == 1` must be proved constant"
         );
     }
@@ -3607,8 +3607,9 @@ mod tests {
     /// doubling, which a detector keyed on the self-add alone would miss.
     #[test]
     fn an_odd_low_bit_from_a_shift_is_proved() {
-        assert!(
-            odd_lowbit_is_proved("shift"),
+        assert_eq!(
+            odd_lowbit_decided("shift"),
+            Some(true),
             "`((v << 1) + 1) & 1 == 1` must be proved constant"
         );
     }
@@ -3617,8 +3618,9 @@ mod tests {
     /// `0` and leaves `v` as it was, so the low bit is not known.
     #[test]
     fn a_shift_by_the_full_width_does_not_prove_a_low_bit() {
-        assert!(
-            !odd_lowbit_is_proved("shift_by_width"),
+        assert_eq!(
+            odd_lowbit_decided("shift_by_width"),
+            None,
             "`((v << 32) + 1) & 1 == 1` depends on `v` and must not fold"
         );
     }
@@ -3627,8 +3629,9 @@ mod tests {
     /// not the constant underneath the conversion.
     #[test]
     fn a_shift_count_behind_a_truncation_is_not_read_through_it() {
-        assert!(
-            !odd_lowbit_is_proved("shift_by_truncated"),
+        assert_eq!(
+            odd_lowbit_decided("shift_by_truncated"),
+            None,
             "`((v << conv.u8(256)) + 1) & 1 == 1` depends on `v` and must not fold"
         );
     }
@@ -3637,8 +3640,9 @@ mod tests {
     /// decided.
     #[test]
     fn a_signed_remainder_of_an_odd_value_is_not_proved_one() {
-        assert!(
-            !odd_lowbit_is_proved("signed_rem"),
+        assert_eq!(
+            odd_lowbit_decided("signed_rem"),
+            None,
             "signed `((v + v) + 1) % 2 == 1` is false for negative `v` and must not fold"
         );
     }
@@ -3647,8 +3651,9 @@ mod tests {
     /// signed case above.
     #[test]
     fn an_unsigned_remainder_of_an_odd_value_is_proved_one() {
-        assert!(
-            odd_lowbit_is_proved("unsigned_rem"),
+        assert_eq!(
+            odd_lowbit_decided("unsigned_rem"),
+            Some(true),
             "unsigned `((v + v) + 1) % 2 == 1` must be proved constant"
         );
     }
@@ -3657,8 +3662,9 @@ mod tests {
     /// `w` may be zero - so nothing about the low bit follows.
     #[test]
     fn a_variable_shift_does_not_prove_a_low_bit() {
-        assert!(
-            !odd_lowbit_is_proved("variable_shift"),
+        assert_eq!(
+            odd_lowbit_decided("variable_shift"),
+            None,
             "`v << w` for unknown `w` proves no parity and must not fold"
         );
     }
@@ -4407,6 +4413,77 @@ mod tests {
         );
     }
 
+    /// **The constant a decided read reads stands at its reader.** `x == 7`
+    /// taken, the return of `x` reads `7`: the constant goes in just before
+    /// the return and does part of its work, so it stands at the return.
+    /// Stated at no instruction, a host placed it at the instruction before,
+    /// the comparison's block having none in the return's.
+    #[test]
+    fn the_constant_a_decided_read_reads_stands_at_the_reader() {
+        let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(1, 2);
+        let x = ssa.create_variable(
+            VariableOrigin::Local(0),
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let seven = ssa.create_variable(
+            VariableOrigin::Local(1),
+            0,
+            DefSite::instruction(0, 1),
+            MockType::I32,
+        );
+        let mut b0 = SsaBlock::new(0);
+        for op in [
+            SsaOp::LoadArg {
+                dest: x,
+                arg_index: 0,
+            },
+            SsaOp::Const {
+                dest: seven,
+                value: ConstValue::I32(7),
+            },
+            SsaOp::BranchCmp {
+                left: x,
+                right: seven,
+                cmp: CmpKind::Eq,
+                unsigned: false,
+                true_target: 1,
+                false_target: 2,
+            },
+        ] {
+            b0.add_instruction(instr(op));
+        }
+        ssa.add_block(b0);
+        for index in [1, 2] {
+            let mut returns = SsaBlock::new(index);
+            returns.add_instruction(instr(SsaOp::returns(Some(x))));
+            ssa.add_block(returns);
+        }
+        ssa.recompute_uses();
+        FactfulTarget::lift(&mut ssa);
+        let log: EventLog<FactfulTarget> = EventLog::new();
+        assert_eq!(
+            OpaquePredicatePass::new().run(
+                &mut ssa,
+                &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE))
+            ),
+            Ok(true)
+        );
+        let rows: Vec<(u64, bool)> = ssa
+            .block(1)
+            .map(|block| {
+                block
+                    .instructions()
+                    .iter()
+                    .map(|row| (*row.original(), matches!(row.op(), SsaOp::Const { .. })))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let returns = FactfulTarget::address(1, 0);
+        assert_eq!(rows, [(returns, true), (returns, false)], "{ssa}");
+    }
+
     /// `jz L; jnz L`: the second branch is entered knowing the first was false,
     /// so it goes to `L` unconditionally and the junk behind it is unreachable.
     ///
@@ -4621,6 +4698,7 @@ mod tests {
                 handler_range: BlockRange::new(subject, subject.saturating_add(1)),
                 filter_range: None,
                 selector: None,
+                guards_itself: false,
             }]);
         }
         ssa.recompute_uses();
