@@ -2786,7 +2786,7 @@ impl<'a, T: Target> Scan<'a, T> {
                                 && self.ssa.block(def_block).is_some_and(|body| {
                                     body.instructions()
                                         .iter()
-                                        .take(facts.def_index as usize + 1)
+                                        .take((facts.def_index as usize).saturating_add(1))
                                         .any(SsaInstruction::may_throw)
                                 })
                         });

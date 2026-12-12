@@ -1125,7 +1125,7 @@ impl<T: Target> Observations<T> {
         let end = address.checked_add(key.len);
         // A visit before read something other than a symbol here, into the
         // runs of its instruction's reads: no value is common to every visit.
-        let mixed = trace.clean_headers().into_iter().any(|header| {
+        let mixed = trace.clean_headers().any(|header| {
             self.loop_reads
                 .get(&header)
                 .and_then(|reads| reads.runs.get(&(key.block, key.instruction, produces)))

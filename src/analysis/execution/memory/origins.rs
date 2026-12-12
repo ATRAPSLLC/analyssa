@@ -35,7 +35,7 @@ impl ImageOrigins {
                 };
                 let start = address.offset().cast_unsigned();
                 let end = last.cast_unsigned();
-                let past = |last: u64| u128::from(last) + 1;
+                let past = |last: u64| u128::from(last).saturating_add(1);
                 if start <= end {
                     self.changed.insert(u128::from(start)..past(end));
                 } else {
@@ -62,10 +62,12 @@ impl ImageOrigins {
         if self.unknown {
             // A write nothing placed may have reached any other byte.
             self.unknown = false;
-            self.changed.insert(0..u128::from(u64::MAX) + 1);
+            self.changed
+                .insert(0..u128::from(u64::MAX).saturating_add(1));
         }
         self.changed.remove(
-            u128::from(address.offset().cast_unsigned())..u128::from(last.cast_unsigned()) + 1,
+            u128::from(address.offset().cast_unsigned())
+                ..u128::from(last.cast_unsigned()).saturating_add(1),
         );
     }
 
@@ -90,7 +92,7 @@ impl ImageOrigins {
         let start = u128::from(address.offset().cast_unsigned());
         !self
             .changed
-            .overlaps(start..u128::from(last.cast_unsigned()) + 1)
+            .overlaps(start..u128::from(last.cast_unsigned()).saturating_add(1))
     }
 
     /// The unsigned image offsets a write reached, as inclusive stretches in

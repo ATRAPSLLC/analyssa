@@ -558,7 +558,7 @@ impl ResultFlag {
             Self::NegationBorrow {
                 operand,
                 set_when_borrowing,
-            } => zero(bits(operand)?).map(|zero| !zero == set_when_borrowing),
+            } => zero(bits(operand)?).map(|zero| zero != set_when_borrowing),
             Self::Overflow {
                 left,
                 right,
