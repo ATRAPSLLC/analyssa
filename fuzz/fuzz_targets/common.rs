@@ -7,18 +7,24 @@
 //! sites. Those are exactly the shapes a hostile or misread binary produces, and
 //! the shapes the verifier exists to report rather than crash on.
 
+#![allow(dead_code)]
+
+use std::{collections::BTreeMap, sync::OnceLock};
+
 use analyssa::{
+    analysis::AnalysisContext,
     ir::{
         block::SsaBlock,
         exception::{BlockRange, SsaExceptionHandler},
-        function::SsaFunction,
+        function::{SsaConstructOptions, SsaFunction},
         instruction::SsaInstruction,
-        ops::SsaOp,
+        ops::{CmpKind, SsaOp, SwitchCases},
         phi::{PhiNode, PhiOperand},
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
-    testing::{MockTarget, MockType},
+    passes,
+    testing::{MACHINE, MockTarget, MockType, Rewrite, sample_ops},
 };
 use arbitrary::{Arbitrary, Unstructured};
 
@@ -44,6 +50,7 @@ pub struct FuzzHandler {
     pub handler_len: u8,
     pub filter_start: u8,
     pub filter_len: u8,
+    pub guards_itself: bool,
 }
 
 #[derive(Debug, Arbitrary)]
@@ -56,23 +63,83 @@ pub struct FuzzBlock {
 #[derive(Debug, Arbitrary)]
 pub struct FuzzPhi {
     pub result: u8,
-    pub operands: Vec<(u8, u8)>,
+    pub operands: Vec<(u8, u8, bool)>,
 }
 
 #[derive(Debug, Arbitrary)]
 pub enum FuzzInstr {
-    Const { dest: u8, value: i32 },
-    Add { dest: u8, left: u8, right: u8 },
-    Sub { dest: u8, left: u8, right: u8 },
-    Copy { dest: u8, src: u8 },
+    Const {
+        dest: u8,
+        value: i32,
+    },
+    Add {
+        dest: u8,
+        left: u8,
+        right: u8,
+    },
+    Sub {
+        dest: u8,
+        left: u8,
+        right: u8,
+    },
+    Copy {
+        dest: u8,
+        src: u8,
+    },
     Nop,
+    /// One operation of every kind the IR has ([`sample_ops`]), the
+    /// `index`th, its operands renamed in turn to `operands`: divisions and
+    /// shifts, conversions, memory, calls, vectors, floats, atomics, flags
+    /// and terminators placed anywhere in a block.
+    Sample {
+        index: u16,
+        operands: Vec<u8>,
+    },
+}
+
+/// Every operation [`FuzzInstr::Sample`] chooses from, built once.
+fn samples() -> &'static [SsaOp<MockTarget>] {
+    static SAMPLES: OnceLock<Vec<SsaOp<MockTarget>>> = OnceLock::new();
+    SAMPLES.get_or_init(sample_ops)
 }
 
 #[derive(Debug, Arbitrary)]
 pub enum FuzzTerminator {
-    Return { value: Option<u8> },
-    Jump { target: u8 },
-    Branch { condition: u8, t: u8, f: u8 },
+    Return {
+        value: Option<u8>,
+    },
+    Jump {
+        target: u8,
+    },
+    Branch {
+        condition: u8,
+        t: u8,
+        f: u8,
+    },
+    BranchCmp {
+        left: u8,
+        right: u8,
+        cmp: u8,
+        unsigned: bool,
+        t: u8,
+        f: u8,
+    },
+    Switch {
+        value: u8,
+        targets: Vec<u8>,
+        default: u8,
+    },
+    Leave {
+        target: u8,
+    },
+    Throw {
+        exception: u8,
+    },
+    Rethrow,
+    IndirectBranch {
+        target: u8,
+        possible: Vec<u8>,
+    },
 }
 
 fn var(index: u8) -> SsaVarId {
@@ -101,48 +168,122 @@ pub fn build(spec: &FuzzFunction) -> SsaFunction<MockTarget> {
 
         for phi_spec in &block_spec.phis {
             let mut phi = PhiNode::new(var(phi_spec.result), VariableOrigin::Phi);
-            for &(value, pred) in &phi_spec.operands {
-                phi.add_operand(PhiOperand::new(var(value), usize::from(pred)));
+            for &(value, pred, exceptional) in &phi_spec.operands {
+                let operand = if exceptional {
+                    PhiOperand::exceptional(var(value), usize::from(pred))
+                } else {
+                    PhiOperand::new(var(value), usize::from(pred))
+                };
+                phi.add_operand(operand);
             }
             block.add_phi(phi);
         }
 
         for instr in &block_spec.instructions {
-            let op = match *instr {
+            let op = match instr {
                 FuzzInstr::Const { dest, value } => SsaOp::Const {
-                    dest: var(dest),
-                    value: ConstValue::I32(value),
+                    dest: var(*dest),
+                    value: ConstValue::I32(*value),
                 },
                 FuzzInstr::Add { dest, left, right } => SsaOp::Add {
-                    dest: var(dest),
-                    left: var(left),
-                    right: var(right),
+                    dest: var(*dest),
+                    left: var(*left),
+                    right: var(*right),
                     flags: None,
                 },
                 FuzzInstr::Sub { dest, left, right } => SsaOp::Sub {
-                    dest: var(dest),
-                    left: var(left),
-                    right: var(right),
+                    dest: var(*dest),
+                    left: var(*left),
+                    right: var(*right),
                     flags: None,
                 },
                 FuzzInstr::Copy { dest, src } => SsaOp::Copy {
-                    dest: var(dest),
-                    src: var(src),
+                    dest: var(*dest),
+                    src: var(*src),
                 },
                 FuzzInstr::Nop => SsaOp::Nop,
+                FuzzInstr::Sample { index, operands } => {
+                    let samples = samples();
+                    let Some(mut op) = usize::from(*index)
+                        .checked_rem(samples.len())
+                        .and_then(|at| samples.get(at))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let mut at = 0usize;
+                    op.visit_operands_mut(|_, value| {
+                        if let Some(id) = at
+                            .checked_rem(operands.len())
+                            .and_then(|at| operands.get(at))
+                        {
+                            *value = var(*id);
+                        }
+                        at = at.wrapping_add(1);
+                    });
+                    op
+                }
             };
             block.add_instruction(SsaInstruction::synthetic(op));
         }
 
-        let terminator = match block_spec.terminator {
+        let terminator = match &block_spec.terminator {
             FuzzTerminator::Return { value } => SsaOp::returns(value.map(var)),
             FuzzTerminator::Jump { target } => SsaOp::Jump {
-                target: usize::from(target),
+                target: usize::from(*target),
             },
             FuzzTerminator::Branch { condition, t, f } => SsaOp::Branch {
-                condition: var(condition),
-                true_target: usize::from(t),
-                false_target: usize::from(f),
+                condition: var(*condition),
+                true_target: usize::from(*t),
+                false_target: usize::from(*f),
+            },
+            FuzzTerminator::BranchCmp {
+                left,
+                right,
+                cmp,
+                unsigned,
+                t,
+                f,
+            } => {
+                let kind = match cmp % 6 {
+                    0 => CmpKind::Eq,
+                    1 => CmpKind::Ne,
+                    2 => CmpKind::Lt,
+                    3 => CmpKind::Le,
+                    4 => CmpKind::Gt,
+                    _ => CmpKind::Ge,
+                };
+                SsaOp::BranchCmp {
+                    left: var(*left),
+                    right: var(*right),
+                    cmp: kind,
+                    unsigned: *unsigned,
+                    true_target: usize::from(*t),
+                    false_target: usize::from(*f),
+                }
+            }
+            FuzzTerminator::Switch {
+                value,
+                targets,
+                default,
+            } => SsaOp::Switch {
+                value: var(*value),
+                cases: SwitchCases::dense(
+                    targets.iter().take(8).map(|&t| usize::from(t)).collect(),
+                ),
+                default: usize::from(*default),
+            },
+            FuzzTerminator::Leave { target } => SsaOp::Leave {
+                target: usize::from(*target),
+            },
+            FuzzTerminator::Throw { exception } => SsaOp::Throw {
+                exception: var(*exception),
+            },
+            FuzzTerminator::Rethrow => SsaOp::Rethrow,
+            FuzzTerminator::IndirectBranch { target, possible } => SsaOp::IndirectBranch {
+                target: var(*target),
+                resolved_targets: possible.iter().take(8).map(|&t| usize::from(t)).collect(),
+                state: Box::default(),
             },
         };
         block.add_instruction(SsaInstruction::synthetic(terminator));
@@ -168,6 +309,7 @@ pub fn build(spec: &FuzzFunction) -> SsaFunction<MockTarget> {
                 handler_length: 0,
                 class_token_or_filter: 0,
                 selector: None,
+                guards_itself: handler.guards_itself,
                 protected_range: range(handler.try_start, handler.try_len),
                 handler_range: range(handler.handler_start, handler.handler_len),
                 filter_range: range(handler.filter_start, handler.filter_len),
@@ -197,4 +339,29 @@ pub fn from_bytes(data: &[u8]) -> Option<SsaFunction<MockTarget>> {
         return None;
     }
     Some(build(&spec))
+}
+
+/// Runs the normalization passes and the repairs a scheduler applies after a
+/// pass over `ssa`, each on its own copy, so one pass's rewrite cannot mask
+/// another's crash.
+///
+/// A pass must not panic on malformed IR; the checked-edit boundary may
+/// reject an edit, but the process survives.
+pub fn exercise(ssa: &SsaFunction<MockTarget>) {
+    for rewrite in Rewrite::all() {
+        let _ = rewrite.apply(ssa);
+    }
+    let _ = passes::ranges::analyze(ssa, &AnalysisContext::new(MACHINE), &BTreeMap::new());
+
+    let mut repaired = ssa.clone();
+    repaired.repair_ssa();
+
+    let mut rebuilt = ssa.clone();
+    let _ = rebuilt.construct_ssa(&SsaConstructOptions::default());
+
+    let mut canonical = ssa.clone();
+    canonical.canonicalize();
+
+    let mut entry = ssa.clone();
+    let _ = entry.ensure_entry_has_no_predecessors();
 }
