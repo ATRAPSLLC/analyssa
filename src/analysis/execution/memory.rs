@@ -4521,23 +4521,23 @@ impl Memory {
                             // The same byte, of a number stored whole on one
                             // path and on its own on the other.
                             (Some(l), Some(r)) if l.agrees(r) => l.byte().map(Cell::Byte),
-                            (Some(_), Some(_))
-                                if let Some(piece) = numbers.and_then(|numbers| {
-                                    self.named_alike(other, (root, offset), numbers)
-                                }) =>
-                            {
-                                Some(piece)
+                            (l, r) => {
+                                // A piece both paths name alike, else the
+                                // offsets under one root both may lie at.
+                                let alike = match (l, r) {
+                                    (Some(l), Some(r)) => numbers
+                                        .and_then(|numbers| {
+                                            self.named_alike(other, (root, offset), numbers)
+                                        })
+                                        .or_else(|| l.join_within(r, numeric)),
+                                    _ => None,
+                                };
+                                alike.or_else(|| {
+                                    (l.is_some_and(Cell::may_reference_stack)
+                                        || r.is_some_and(Cell::may_reference_stack))
+                                    .then_some(Cell::StackBits)
+                                })
                             }
-                            (Some(l), Some(r)) if let Some(within) = l.join_within(r, numeric) => {
-                                Some(within)
-                            }
-                            (l, r)
-                                if l.is_some_and(Cell::may_reference_stack)
-                                    || r.is_some_and(Cell::may_reference_stack) =>
-                            {
-                                Some(Cell::StackBits)
-                            }
-                            _ => None,
                         }
                     };
                     if check_heap_refs {
