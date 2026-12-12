@@ -6,11 +6,13 @@ use crate::{
     events::NullListener,
     ir::function::SsaFunction,
     passes::{
-        AlgebraicSimplificationPass, BlockMergingPass, ControlFlowSimplificationPass,
-        CopyPropagationPass, DeadCodeEliminationPass, GlobalValueNumberingPass,
-        InductionRebasePass, JumpThreadingPass, LicmPass, LoopCanonicalizationPass,
-        MemoryOptimizationPass, OpaquePredicatePass, ReassociationPass, StrengthReductionPass,
-        ValueRangePropagationPass,
+        AlgebraicSimplificationPass, ArmMergingPass, BlockMergingPass, ConstantCallTargetPass,
+        ControlFlowSimplificationPass, CopyPropagationPass, DeadCodeEliminationPass,
+        DemandedBitsPass, DuplicateMergingPass, EqualityPropagationPass, GlobalValueNumberingPass,
+        IdleLoopPass, InductionRebasePass, JumpThreadingPass, LicmPass, LoopCanonicalizationPass,
+        LoopRejoiningPass, MemoryOptimizationPass, MootTestPass, OpaquePredicatePass,
+        ReassociationPass, StrengthReductionPass, SwitchBoundsPass, UnflatteningPass,
+        UnreadPassthroughPass, ValueRangePropagationPass,
     },
     scheduling::{FunctionPass, PassEnv},
     testing::{MACHINE, MockTarget},
@@ -48,6 +50,17 @@ impl Rewrite {
             rewrite("strength", Box::new(StrengthReductionPass)),
             rewrite("loopcanon", Box::new(LoopCanonicalizationPass)),
             rewrite("rebase", Box::new(InductionRebasePass)),
+            rewrite("arms", Box::new(ArmMergingPass)),
+            rewrite("calltarget", Box::new(ConstantCallTargetPass)),
+            rewrite("demand", Box::new(DemandedBitsPass)),
+            rewrite("unthread", Box::new(DuplicateMergingPass::new())),
+            rewrite("equalities", Box::new(EqualityPropagationPass)),
+            rewrite("idle", Box::new(IdleLoopPass)),
+            rewrite("rejoin", Box::new(LoopRejoiningPass)),
+            rewrite("moot", Box::new(MootTestPass)),
+            rewrite("switchbounds", Box::new(SwitchBoundsPass)),
+            rewrite("unflatten", Box::new(UnflatteningPass::new())),
+            rewrite("passthrough", Box::new(UnreadPassthroughPass)),
         ]
     }
 
@@ -64,7 +77,9 @@ impl Rewrite {
         let mut copy = ssa.clone();
         let method = 0u32;
         let env = PassEnv::new(&method, &NullListener, AnalysisContext::new(MACHINE));
-        let _ = self.pass.run(&mut copy, &env);
+        if matches!(self.pass.run(&mut copy, &env), Ok(true)) && !self.pass.repairs_ssa() {
+            copy.repair_ssa();
+        }
         copy
     }
 }

@@ -8,8 +8,8 @@
 //! SSA and computes something else. [`Differential`] runs both versions on a
 //! spread of inputs and compares what they did.
 //!
-//! The operation semantics are [`SsaEvaluator`]'s, the one scalar kernel every
-//! fold goes through. Memory and calls are this module's: a byte-addressed
+//! The operation semantics are [`ConcreteStepper`]'s, backed by the shared
+//! `Machine` scalar kernel every fold goes through. Memory and calls are this module's: a byte-addressed
 //! memory whose unwritten bytes read a fixed pattern of their address, fields
 //! and static fields read a fixed pattern of their name, and a call returns a
 //! fixed pattern of its callee and arguments. Every run of the same function
@@ -31,7 +31,7 @@ use crate::{
     analysis::{
         Machine,
         consts::Destination,
-        evaluator::{ControlFlow, EvaluatorConfig, SsaEvaluator},
+        stepper::{ConcreteStepper, ControlFlow},
     },
     ir::{
         evaluation::Evaluation,
@@ -234,8 +234,8 @@ struct Run<'a, T: Target> {
     ssa: &'a SsaFunction<T>,
     /// The machine the values are computed on.
     machine: Machine,
-    /// The evaluator holding the values.
-    evaluator: SsaEvaluator<'a, T>,
+    /// The stepper holding concrete values.
+    evaluator: ConcreteStepper<'a, T>,
     /// The memory written so far.
     memory: Memory,
     /// The calls made so far.
@@ -246,11 +246,7 @@ impl<'a, T: Target> Run<'a, T> {
     /// A run of `ssa` on `inputs`: every value the function reads and nothing
     /// in it defines is an input.
     fn new(ssa: &'a SsaFunction<T>, machine: Machine, inputs: Inputs) -> Self {
-        let mut evaluator = SsaEvaluator::new(ssa, machine).with_config(
-            EvaluatorConfig::new()
-                .with_path_tracking()
-                .with_strict_phi(),
-        );
+        let mut evaluator = ConcreteStepper::new(ssa, machine).with_strict_phi(true);
         let mut defined = BTreeSet::new();
         let mut read = BTreeSet::new();
         for block in ssa.blocks() {
@@ -486,6 +482,7 @@ impl<'a, T: Target> Run<'a, T> {
                         transfer
                             .target
                             .iter()
+                            .chain(&transfer.stack)
                             .chain(transfer.handover.iter().map(|input| &input.value))
                     });
                     let returned = value

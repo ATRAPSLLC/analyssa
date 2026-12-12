@@ -17,7 +17,7 @@ use crate::{
         block::SsaBlock,
         function::{SsaConstructOptions, SsaFunction},
         instruction::SsaInstruction,
-        ops::{AccessQualifiers, SsaOp},
+        ops::{AccessQualifiers, SsaOp, SwitchCases},
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
@@ -482,7 +482,7 @@ impl Program {
         let default = arms.first().copied().unwrap_or(join);
         self.op(SsaOp::Switch {
             value,
-            targets,
+            cases: SwitchCases::dense(targets),
             default,
         });
         for arm in arms {
