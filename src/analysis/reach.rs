@@ -15,31 +15,31 @@
 //! addresses of its image and what the image already states about them.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     ops::Range,
+    sync::Arc,
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     analysis::{
-        address::{AddressBase, AddressWalk},
+        address::{AddressBase, AddressExpr, AddressWalk},
         budget::{Allowance, Budget, Exhaustion, Unfinished},
         cfg::SsaCfg,
         context::AnalysisContext,
         image::{ImageData, Mutability},
-        memory::MemorySsa,
+        loops::{Cycles, LoopInfo, detect_loops},
+        memory::{IndirectLocation, MemorySsa},
         pointsto::{PointsTo, UNKNOWN_LOC},
         range::ValueRange,
+        ranges::{self, GuardedRanges, ValueRanges},
     },
-    graph::{
-        RootedGraph,
-        algorithms::{DominatorTree, compute_dominators},
-    },
+    graph::{Adjacency, NodeId, Successors, algorithms::DominatorTree},
     interrupt::{Interrupted, Probe},
     ir::{CmpKind, PhiOperand, SsaFunction, SsaOp, SsaVarId, ops::AddressedAccess},
-    passes::ranges::{self, GuardedRanges, ValueRanges},
     pointer::PointerSize,
     target::Target,
 };
@@ -63,6 +63,743 @@ pub struct Reach {
     pub walk: Option<usize>,
     /// The access.
     pub access: AddressedAccess,
+}
+
+/// A walk a function makes over an object it is handed, as far as a count it
+/// is handed: `p[i]` for every `i` the loop counts while `i < n`, or a
+/// pointer stepped from `p` until it meets `p + n`. Every element on the way
+/// is one the walk may touch, so the bytes from `p + offset`, `count + extra`
+/// elements long or [`Self::cap`] where that is fewer, are one object's, as a
+/// walk from a constant address proves its object's ([`Reaches`]); what `p`
+/// and `n` are is each caller's to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CountedWalk {
+    /// The pointer the function is handed, which the walk is measured from.
+    pub pointer: SsaVarId,
+    /// The count it is handed, in elements.
+    pub count: SsaVarId,
+    /// The bytes of one element.
+    pub element_bytes: u64,
+    /// Where the walk's first element begins, in bytes past
+    /// [`Self::pointer`].
+    pub offset: i64,
+    /// The elements the walk touches beyond [`Self::count`]: where its
+    /// counter starts and whether its comparison reads it before its step
+    /// (`for (i = 1; ...; ) p[i - 1]` tested before the step is `0`).
+    pub extra: i64,
+    /// The most elements it touches whatever the count, where another
+    /// comparison the loop needs to go on bounds its counter by a constant
+    /// (`i != 64`).
+    pub cap: Option<u64>,
+}
+
+/// A comparison a loop needs to hold to go on: `left cmp right`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Holds {
+    /// The value compared.
+    left: SsaVarId,
+    /// How.
+    cmp: CmpKind,
+    /// Whether the order is unsigned.
+    unsigned: bool,
+    /// What it is compared with.
+    right: SsaVarId,
+}
+
+impl Holds {
+    /// The comparison stated the other way round.
+    fn swapped(self) -> Self {
+        Self {
+            left: self.right,
+            cmp: self.cmp.swapped(),
+            right: self.left,
+            ..self
+        }
+    }
+
+    /// Every comparison the block `exiting` needs to hold to stay in its
+    /// loop (`stays`, of a block), where its branch decides on comparisons
+    /// the loop needs all of: a comparison, its negation, a conjunction of
+    /// them a branch takes when they hold, as `ceq`, `bool.not`, `and`, `or`
+    /// and a `select` of one and none spell them. `None` where any part of
+    /// the decision is something else: one the loop needs only some of, or a
+    /// value no comparison states, says nothing of where it stops.
+    fn going_on<T: Target>(
+        ir: &SsaFunction<T>,
+        exiting: usize,
+        stays: &dyn Fn(usize) -> bool,
+    ) -> Option<Vec<Self>> {
+        let (condition, goes_on_when) = match ir.block(exiting)?.control_terminator()? {
+            SsaOp::BranchCmp {
+                left,
+                right,
+                cmp,
+                unsigned,
+                true_target,
+                false_target,
+            } => {
+                let held = Self {
+                    left: *left,
+                    cmp: *cmp,
+                    unsigned: *unsigned,
+                    right: *right,
+                };
+                return match (stays(*true_target), stays(*false_target)) {
+                    (true, false) => Some(vec![held]),
+                    (false, true) => Some(vec![Self {
+                        cmp: cmp.negated(),
+                        ..held
+                    }]),
+                    _ => None,
+                };
+            }
+            SsaOp::Branch {
+                condition,
+                true_target,
+                false_target,
+            } => match (stays(*true_target), stays(*false_target)) {
+                (true, false) => (*condition, true),
+                (false, true) => (*condition, false),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // Each value the decision needs nonzero (`true`) or zero (`false`),
+        // read on a stack of its own, its depth the binary's.
+        let mut held = Vec::new();
+        let mut pending = vec![(condition, goes_on_when)];
+        let mut read = 0usize;
+        while let Some((value, nonzero)) = pending.pop() {
+            read = read.saturating_add(1);
+            if read > 64 {
+                return None;
+            }
+            let compared = |left: SsaVarId, cmp: CmpKind, unsigned: bool, right: SsaVarId| Self {
+                left,
+                cmp: if nonzero { cmp } else { cmp.negated() },
+                unsigned,
+                right,
+            };
+            match ir.get_definition(value)? {
+                SsaOp::Clt {
+                    left,
+                    right,
+                    unsigned,
+                    ..
+                } => held.push(compared(*left, CmpKind::Lt, *unsigned, *right)),
+                SsaOp::Cgt {
+                    left,
+                    right,
+                    unsigned,
+                    ..
+                } => held.push(compared(*left, CmpKind::Gt, *unsigned, *right)),
+                SsaOp::Ceq { left, right, .. } => {
+                    // A truth compared with none is its negation.
+                    let truth = |operand: SsaVarId| {
+                        matches!(
+                            ir.get_definition(operand),
+                            Some(
+                                SsaOp::Clt { .. }
+                                    | SsaOp::Cgt { .. }
+                                    | SsaOp::Ceq { .. }
+                                    | SsaOp::BoolNot { .. }
+                                    | SsaOp::Select { .. }
+                                    | SsaOp::And { .. }
+                                    | SsaOp::Or { .. }
+                            )
+                        )
+                    };
+                    if ir.const_i64(*right) == Some(0) && truth(*left) {
+                        pending.push((*left, !nonzero));
+                    } else if ir.const_i64(*left) == Some(0) && truth(*right) {
+                        pending.push((*right, !nonzero));
+                    } else {
+                        held.push(compared(*left, CmpKind::Eq, false, *right));
+                    }
+                }
+                SsaOp::BoolNot { value, .. } => pending.push((*value, !nonzero)),
+                SsaOp::And { left, right, .. } if nonzero => {
+                    pending.push((*left, true));
+                    pending.push((*right, true));
+                }
+                SsaOp::Or { left, right, .. } if !nonzero => {
+                    pending.push((*left, false));
+                    pending.push((*right, false));
+                }
+                SsaOp::Select {
+                    condition,
+                    true_val,
+                    false_val,
+                    ..
+                } => match (ir.const_i64(*true_val), ir.const_i64(*false_val)) {
+                    (Some(chosen), Some(0)) if chosen != 0 => pending.push((*condition, nonzero)),
+                    (Some(0), Some(other)) if other != 0 => pending.push((*condition, !nonzero)),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        Some(held)
+    }
+}
+
+impl CountedWalk {
+    /// Every counted walk `ir` makes over a value it is handed
+    /// ([`SsaFunction::is_entry_defined`]), counted by another it is handed.
+    ///
+    /// A loop each of whose exits decides to stay on comparisons of one
+    /// induction alone, through equalities, negations, conjunctions,
+    /// disjunctions and selections of them: of a counter from a constant
+    /// stepped by `1`, below or unequal to the handed count, and below or
+    /// unequal to constants, which cap it; each access at the handed pointer
+    /// plus the counter times a stride walks that many elements. Or of a
+    /// pointer stepped by an element from the handed one, unequal to or below
+    /// unsigned the handed one plus the count's elements, read or written
+    /// through.
+    ///
+    /// The last element is the bound's, less one for each of a comparison
+    /// that reads the counter after its step and one that runs before the
+    /// access in the trip; an access whose block is neither before nor after
+    /// every exit's (each dominating the other) may not run on the last trip,
+    /// and walks nothing. A loop that needs anything else to stay (an element
+    /// it read, a value it computed) may stop short of the count, and is no
+    /// walk: the elements it was handed past where it stops are no part of
+    /// what it proves.
+    #[must_use]
+    pub fn of<T: Target>(ir: &SsaFunction<T>, ptr_size: PointerSize) -> BTreeSet<Self> {
+        let walk = AddressWalk::new(ir, ptr_size);
+        let cfg = SsaCfg::from_ssa(ir);
+        let dominators = cfg.dominators();
+        let loops = detect_loops(&cfg, &dominators);
+        let mut found = BTreeSet::new();
+        for info in loops.loops() {
+            let Some(counted) = CountedLoop::of(ir, ptr_size, &|_| None, info) else {
+                continue;
+            };
+            let (phi, induction) = (counted.phi, counted.induction);
+            for (block, data) in ir.blocks().iter().enumerate() {
+                let Some(orders) = counted.ordered(block, &dominators) else {
+                    continue;
+                };
+                for instruction in data.instructions() {
+                    instruction.op().for_each_addressed_access(|access| {
+                        let address = walk.normalize(access.addr);
+                        let walked = match induction.start {
+                            Start::Number(first) if induction.step == 1 => {
+                                Self::counted(ir, &orders, phi, induction.stepped, first, &address)
+                            }
+                            Start::Value { base, offset }
+                                if Self::is_handed(ir, base)
+                                    && (address.base == AddressBase::Value(phi)
+                                        || address.base
+                                            == AddressBase::Value(induction.stepped)) =>
+                            {
+                                Self::walked_to_end(
+                                    ir,
+                                    &walk,
+                                    &orders,
+                                    phi,
+                                    induction,
+                                    base,
+                                    offset,
+                                    &|value| Self::handed(ir, value),
+                                )
+                            }
+                            _ => None,
+                        };
+                        if let Some(walked) = walked {
+                            found.insert(walked);
+                        }
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// How far the last trip's element lies past a comparison's bound, by
+    /// whether the comparison reads the counter before its step and runs
+    /// after the access in the trip: the bound itself read before the step
+    /// after the access, one less for each of a read after the step and a
+    /// test before the access.
+    fn past_bound(before_step: bool, after_access: bool) -> i64 {
+        match (before_step, after_access) {
+            (true, true) => 0,
+            (true, false) | (false, true) => -1,
+            (false, false) => -2,
+        }
+    }
+
+    /// The walk an access at `address` makes, indexed by a counter whose
+    /// phi is `phi` and whose step is `stepped`, from `first`, where every
+    /// exit's comparisons (`orders`: whether the test runs after the access,
+    /// and what it needs) bound the counter by one handed count and by
+    /// constants alone.
+    fn counted<T: Target>(
+        ir: &SsaFunction<T>,
+        orders: &[(bool, &[Holds])],
+        phi: SsaVarId,
+        stepped: SsaVarId,
+        first: i64,
+        address: &AddressExpr,
+    ) -> Option<Self> {
+        let (AddressBase::Value(pointer), Some(index)) = (address.base, address.index) else {
+            return None;
+        };
+        // An index of the counter after its step lands an element further.
+        let ahead = match ir.unconverted(index) {
+            source if source == phi => 0,
+            source if source == stepped => 1,
+            _ => return None,
+        };
+        let stride = i64::try_from(address.stride_bytes)
+            .ok()
+            .filter(|stride| *stride > 0)?;
+        if !Self::is_handed(ir, pointer) {
+            return None;
+        }
+        let ((count, past), cap) =
+            Self::counter_bound(ir, orders, phi, stepped, &|value| Self::handed(ir, value))?;
+        let elements = |last: i64| last.checked_sub(first)?.checked_add(1);
+        let cap = match cap {
+            Some(last) => Some(u64::try_from(elements(last)?).ok()?),
+            None => None,
+        };
+        let offset = first
+            .checked_add(ahead)?
+            .checked_mul(stride)?
+            .checked_add(whole_bytes(address.offset_bits)?)?;
+        Some(Self {
+            pointer,
+            count,
+            element_bytes: address.stride_bytes,
+            offset,
+            extra: elements(past)?,
+            cap,
+        })
+    }
+
+    /// What every exit's comparisons (`orders`: whether the test runs after
+    /// the access, and what it needs) bound a counter whose phi is `phi` and
+    /// whose step is `stepped` by: one count `handed` reads the function
+    /// was handed, with how far the last trip's value lies past it
+    /// ([`Self::past_bound`]), the least where several compare it, and the
+    /// last value constants let it reach, which cap it. `None` where a
+    /// comparison is of anything else, or none is of a handed count.
+    fn counter_bound<T: Target>(
+        ir: &SsaFunction<T>,
+        orders: &[(bool, &[Holds])],
+        phi: SsaVarId,
+        stepped: SsaVarId,
+        handed: &dyn Fn(SsaVarId) -> Option<SsaVarId>,
+    ) -> Option<((SsaVarId, i64), Option<i64>)> {
+        let mut count: Option<(SsaVarId, i64)> = None;
+        let mut cap: Option<i64> = None;
+        for &(after, held) in orders {
+            for holds in held {
+                let (bound, before_step) =
+                    [*holds, holds.swapped()].into_iter().find_map(|oriented| {
+                        let source = ir.unconverted(oriented.left);
+                        ((source == phi || source == stepped)
+                            && matches!(oriented.cmp, CmpKind::Lt | CmpKind::Ne))
+                        .then_some((oriented.right, source == phi))
+                    })?;
+                let past = Self::past_bound(before_step, after);
+                if let Some(handed) = handed(bound) {
+                    count = match count {
+                        Some((known, _)) if known != handed => return None,
+                        Some((known, known_past)) => Some((known, known_past.min(past))),
+                        None => Some((handed, past)),
+                    };
+                } else {
+                    let last = ir.const_i64(bound)?.checked_add(past)?;
+                    cap = Some(cap.map_or(last, |known| known.min(last)));
+                }
+            }
+        }
+        Some((count?, cap))
+    }
+
+    /// The walk of a pointer stepped by `induction` from `base` plus
+    /// `offset`, read or written through by an access every exit's test is
+    /// ordered with (`orders`), where every comparison is of the walker with
+    /// `base` plus a count of its elements `handed` reads the function was
+    /// handed, unequal or below unsigned.
+    #[allow(clippy::too_many_arguments)]
+    fn walked_to_end<T: Target>(
+        ir: &SsaFunction<T>,
+        walk: &AddressWalk<'_, T>,
+        orders: &[(bool, &[Holds])],
+        phi: SsaVarId,
+        induction: Induction,
+        base: SsaVarId,
+        offset: i64,
+        handed: &dyn Fn(SsaVarId) -> Option<SsaVarId>,
+    ) -> Option<Self> {
+        let mut walked: Option<Self> = None;
+        for &(after, held) in orders {
+            for holds in held {
+                let (oriented, before_step) =
+                    [*holds, holds.swapped()].into_iter().find_map(|oriented| {
+                        let source = ir.unconverted(oriented.left);
+                        ((source == phi || source == induction.stepped)
+                            && (oriented.cmp == CmpKind::Ne
+                                || (oriented.cmp == CmpKind::Lt && oriented.unsigned)))
+                            .then_some((oriented, source == phi))
+                    })?;
+                let end = walk.normalize(oriented.right);
+                let (AddressBase::Value(end_base), Some(index)) = (end.base, end.index) else {
+                    return None;
+                };
+                let count = handed(index)?;
+                let element = i64::try_from(end.stride_bytes).ok()?;
+                let past = whole_bytes(end.offset_bits)?.checked_sub(offset)?;
+                if end_base != base
+                    || element != induction.step
+                    || element <= 0
+                    || past.checked_rem(element) != Some(0)
+                {
+                    return None;
+                }
+                // The walker's last place is the end's, as a counter's last
+                // value is its bound's ([`Self::past_bound`]), from its first.
+                let extra = past
+                    .checked_div(element)?
+                    .checked_add(Self::past_bound(before_step, after))?
+                    .checked_add(1)?;
+                let this = Self {
+                    pointer: base,
+                    count,
+                    element_bytes: end.stride_bytes,
+                    offset,
+                    extra,
+                    cap: None,
+                };
+                match walked {
+                    Some(known) if known.count != this.count => return None,
+                    Some(known) if known.extra <= this.extra => {}
+                    _ => walked = Some(this),
+                }
+            }
+        }
+        walked
+    }
+
+    /// Whether `value` is one the function is handed: defined at its entry.
+    fn is_handed<T: Target>(ir: &SsaFunction<T>, value: SsaVarId) -> bool {
+        ir.variable(value)
+            .is_some_and(|variable| ir.is_entry_defined(variable))
+    }
+
+    /// The value the function is handed that `value` is, through the
+    /// copies and zero-extensions a count passes on its way to a comparison,
+    /// which keep its value.
+    fn handed<T: Target>(ir: &SsaFunction<T>, value: SsaVarId) -> Option<SsaVarId> {
+        let mut at = value;
+        // A malformed chain of conversions round a cycle ends within the
+        // variable count.
+        for _ in 0..ir.variable_count() {
+            at = match ir.get_definition(at) {
+                Some(SsaOp::Copy { src, .. })
+                | Some(SsaOp::IntConv {
+                    operand: src,
+                    unsigned: true,
+                    ..
+                }) => *src,
+                _ => break,
+            };
+        }
+        Self::is_handed(ir, at).then_some(at)
+    }
+}
+
+/// A loop each of whose exits decides to stay on comparisons alone
+/// ([`Holds::going_on`]), the first of them of an induction its header steps
+/// at one of its latches: the loops [`CountedWalk`] and [`CountedRuns`]
+/// count.
+struct CountedLoop<'l> {
+    /// The loop.
+    info: &'l LoopInfo,
+    /// What each block it may leave from needs to stay in it.
+    exits: Vec<(usize, Vec<Holds>)>,
+    /// The induction's phi.
+    phi: SsaVarId,
+    /// The induction.
+    induction: Induction,
+}
+
+impl<'l> CountedLoop<'l> {
+    /// The loop `info` is, where its exits count it: every one decides on
+    /// comparisons, and the first of them tests an induction of its header,
+    /// a list read an argument at a time moving as far as `steps` says
+    /// ([`Induction::of`]).
+    fn of<T: Target>(
+        ir: &SsaFunction<T>,
+        ptr_size: PointerSize,
+        steps: &dyn Fn(&T::Type) -> Option<i64>,
+        info: &'l LoopInfo,
+    ) -> Option<Self> {
+        let header = info.header.index();
+        let stays = |block: usize| info.contains(NodeId::new(block));
+        // What each exit needs to stay; every one must say.
+        let mut exiting: Vec<usize> = info
+            .exits
+            .iter()
+            .map(|exit| exit.exiting_block.index())
+            .collect();
+        exiting.sort_unstable();
+        exiting.dedup();
+        let exits = exiting
+            .iter()
+            .map(|block| Some((*block, Holds::going_on(ir, *block, &stays)?)))
+            .collect::<Option<Vec<(usize, Vec<Holds>)>>>()?;
+        let walk = AddressWalk::new(ir, ptr_size);
+        let none = BTreeMap::new();
+        // The induction the first comparison tests, which every other must
+        // test too.
+        let (phi, induction) = exits.iter().flat_map(|(_, held)| held).find_map(|holds| {
+            [*holds, holds.swapped()].into_iter().find_map(|oriented| {
+                let tested = ir.unconverted(oriented.left);
+                // A list read past an argument is the list it read, moved.
+                let phi = match ir.get_definition(tested) {
+                    Some(SsaOp::ArgStep { next, list, .. }) if *next == tested => *list,
+                    _ => match walk.normalize(tested).base {
+                        AddressBase::Value(phi) => phi,
+                        _ => return None,
+                    },
+                };
+                let induction = Induction::of(ir, ptr_size, &none, steps, phi)?;
+                (induction.header == header && info.latches.contains(&NodeId::new(induction.latch)))
+                    .then_some((phi, induction))
+            })
+        })?;
+        Some(Self {
+            info,
+            exits,
+            phi,
+            induction,
+        })
+    }
+
+    /// How each exit's test is ordered with `block`, by `dominators`:
+    /// whether it runs after the block in every trip, with what it needs;
+    /// `None` where `block` is no block of the loop, or an exit's test is
+    /// neither after nor before it.
+    fn ordered(&self, block: usize, dominators: &DominatorTree) -> Option<Vec<(bool, &[Holds])>> {
+        if !self.info.contains(NodeId::new(block)) {
+            return None;
+        }
+        self.exits
+            .iter()
+            .map(|(exit, held)| {
+                let after =
+                    block == *exit || dominators.dominates(NodeId::new(block), NodeId::new(*exit));
+                let before = dominators.dominates(NodeId::new(*exit), NodeId::new(block));
+                (after || before).then_some((after, held.as_slice()))
+            })
+            .collect()
+    }
+}
+
+/// How many times a block of a loop runs each time the loop is entered:
+/// `count + extra`, as many as a count the function is handed
+/// ([`SsaFunction::is_entry_defined`]) says and a constant more, for every
+/// count that makes that at least one and that `bits` holds.
+///
+/// The loop may read the count converted: an `int` arriving in a 64-bit
+/// register is cut to 32 bits before it is compared. It counts what the
+/// conversions leave, which is the count itself for every count that is no
+/// negative number below the signed maximum of the narrowest width it
+/// passes, `bits`.
+///
+/// Where the count is less, the loop's own tests need not say: a test of
+/// inequality after the step goes round until the counter wraps, and only a
+/// test before the loop keeps it out. What keeps it out is the caller's to
+/// read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CountedRuns {
+    /// The loop's header.
+    pub header: usize,
+    /// The count the function is handed.
+    pub count: SsaVarId,
+    /// The narrowest width the loop reads the count at, through the
+    /// conversions on its way to a comparison; its own where there are
+    /// none.
+    pub bits: u32,
+    /// The runs beyond the count.
+    pub extra: i64,
+}
+
+impl CountedRuns {
+    /// The runs of every block of a loop of `ir` that holds no other loop,
+    /// where the loop's exits count them.
+    ///
+    /// Each exit decides to stay on comparisons of one induction alone, as
+    /// [`CountedWalk::of`] reads them: of a counter from a constant stepped
+    /// by `1`, below or unequal to the handed count; of one from the handed
+    /// count moved by a constant, stepped by `-1`, above or unequal to a
+    /// constant; or of a value defined outside the loop stepped by a
+    /// constant, unequal to or below unsigned that value plus the handed
+    /// count of steps. A list read an argument at a time ([`SsaOp::ArgStep`])
+    /// steps as far as `steps` says an argument of the type read moves it,
+    /// which is its ABI's to say.
+    ///
+    /// A block runs once in every trip that goes round where it lies on
+    /// every way round, before each latch and on no cycle of its own, and on
+    /// the last trip where the test that ends it runs after the block: the
+    /// last value its induction takes there is the bound's, less one for a
+    /// test that reads the induction after its step and one more for a test
+    /// that runs before the block, and the loop stops at the first test that
+    /// fails. A block neither after nor before
+    /// every exit's test has no count of runs.
+    #[must_use]
+    pub fn of<T: Target>(
+        ir: &SsaFunction<T>,
+        ptr_size: PointerSize,
+        steps: &dyn Fn(&T::Type) -> Option<i64>,
+    ) -> BTreeMap<usize, Self> {
+        let walk = AddressWalk::new(ir, ptr_size);
+        let cfg = SsaCfg::from_ssa(ir);
+        let dominators = cfg.dominators();
+        let loops = detect_loops(&cfg, &dominators);
+        let mut found = BTreeMap::new();
+        for info in loops.loops().iter().filter(|info| info.is_innermost()) {
+            let Some(counted) = CountedLoop::of(ir, ptr_size, steps, info) else {
+                continue;
+            };
+            let header = info.header.index();
+            let (phi, induction) = (counted.phi, counted.induction);
+            // The loop's blocks with the ways back to its header cut: a block
+            // on a cycle of these runs more than once in a trip. Scope the
+            // adjacency graph to only the loop's blocks rather than the full
+            // function so each innermost loop pays O(|loop|) instead of O(|V|).
+            let loop_blocks: Vec<usize> = info.body.iter().collect();
+            let mut local_index: BTreeMap<usize, usize> = BTreeMap::new();
+            for (local, &block) in loop_blocks.iter().enumerate() {
+                local_index.insert(block, local);
+            }
+            let cut = Adjacency::from_rows(loop_blocks.len(), |local, row| {
+                let Some(&from) = loop_blocks.get(local) else {
+                    return;
+                };
+                row.extend(cfg.successors(NodeId::new(from)).filter_map(|to| {
+                    (to != info.header)
+                        .then(|| local_index.get(&to.index()).copied())
+                        .flatten()
+                }));
+            });
+            let cycles = Cycles::of(&cut);
+            let outside = |value: SsaVarId| {
+                ir.variable(value).is_some_and(|variable| {
+                    ir.is_entry_defined(variable)
+                        || !info.contains(NodeId::new(variable.def_site().block()))
+                })
+            };
+            for (local, &block) in loop_blocks.iter().enumerate() {
+                if cycles.cycle(local).is_some()
+                    || !info
+                        .latches
+                        .iter()
+                        .all(|latch| dominators.dominates(NodeId::new(block), *latch))
+                {
+                    continue;
+                }
+                let Some(orders) = counted.ordered(block, &dominators) else {
+                    continue;
+                };
+                // The narrowest width any comparison reads the count at.
+                let narrowest = Cell::new(u32::MAX);
+                let handed = |value: SsaVarId| {
+                    // The count read through conversions of any widths, at
+                    // the narrowest of them.
+                    let count = ir.unconverted(value);
+                    let bits = ir.unconverted_width(value)?;
+                    if !CountedWalk::is_handed(ir, count) {
+                        return None;
+                    }
+                    narrowest.set(narrowest.get().min(bits));
+                    Some(count)
+                };
+                let runs = match induction.start {
+                    Start::Number(first) if induction.step == 1 => {
+                        CountedWalk::counter_bound(ir, &orders, phi, induction.stepped, &handed)
+                            .and_then(|((count, past), cap)| {
+                                let extra = past.checked_add(1)?.checked_sub(first)?;
+                                cap.is_none().then_some((count, extra))
+                            })
+                    }
+                    Start::Value { base, offset } if induction.step == -1 => {
+                        handed(base).and_then(|count| {
+                            Self::counted_down(ir, &orders, phi, induction.stepped, count, offset)
+                        })
+                    }
+                    Start::Value { base, offset } if induction.step > 0 && outside(base) => {
+                        CountedWalk::walked_to_end(
+                            ir, &walk, &orders, phi, induction, base, offset, &handed,
+                        )
+                        .filter(|walked| walked.cap.is_none())
+                        .map(|walked| (walked.count, walked.extra))
+                    }
+                    _ => None,
+                };
+                if let Some((count, extra)) = runs {
+                    found.insert(
+                        block,
+                        Self {
+                            header,
+                            count,
+                            bits: narrowest.get(),
+                            extra,
+                        },
+                    );
+                }
+            }
+        }
+        found
+    }
+
+    /// The runs of a block whose exits' tests (`orders`) bound a counter
+    /// from the handed `count` moved by `offset`, stepped down by one, with
+    /// constants it stays above or unequal to: `count + offset - bound`, and
+    /// one more for the value the last trip reads, less what each test
+    /// leaves out ([`CountedWalk::past_bound`]); the least of them where
+    /// several test it.
+    fn counted_down<T: Target>(
+        ir: &SsaFunction<T>,
+        orders: &[(bool, &[Holds])],
+        phi: SsaVarId,
+        stepped: SsaVarId,
+        count: SsaVarId,
+        offset: i64,
+    ) -> Option<(SsaVarId, i64)> {
+        let mut extra: Option<i64> = None;
+        for &(after, held) in orders {
+            for holds in held {
+                let (oriented, before_step) =
+                    [*holds, holds.swapped()].into_iter().find_map(|oriented| {
+                        let source = ir.unconverted(oriented.left);
+                        (source == phi || source == stepped).then_some((oriented, source == phi))
+                    })?;
+                let bound = ir.const_i64(oriented.right)?;
+                // An order read unsigned is the signed one while the counter
+                // stays at or above a bound that is no negative number.
+                let stays_above = match oriented.cmp {
+                    CmpKind::Ne => true,
+                    CmpKind::Gt => !oriented.unsigned || bound >= 0,
+                    _ => false,
+                };
+                if !stays_above {
+                    return None;
+                }
+                let runs = offset
+                    .checked_sub(bound)?
+                    .checked_add(CountedWalk::past_bound(before_step, after))?
+                    .checked_add(1)?;
+                extra = Some(extra.map_or(runs, |known| known.min(runs)));
+            }
+        }
+        Some((count, extra?))
+    }
 }
 
 /// Where a value may point: a constant address moved by any of the multiples
@@ -124,6 +861,13 @@ enum Start {
     },
     /// A number.
     Number(i64),
+    /// A value the function computes or is handed, moved by a constant.
+    Value {
+        /// The value.
+        base: SsaVarId,
+        /// The displacement from it, in bytes.
+        offset: i64,
+    },
 }
 
 impl Start {
@@ -139,6 +883,13 @@ impl Start {
                 },
             ) => at == other_at && space == other_space,
             (Self::Number(one), Self::Number(other)) => one == other,
+            (
+                Self::Value { base, offset },
+                Self::Value {
+                    base: other_base,
+                    offset: other_offset,
+                },
+            ) => base == other_base && offset == other_offset,
             _ => false,
         }
     }
@@ -157,6 +908,85 @@ struct Induction {
     stepped: SsaVarId,
     /// The block the stepped value comes back from.
     latch: usize,
+}
+
+impl Induction {
+    /// The induction `value` is, where it is one: `phi(start, value + step)`,
+    /// every operand but one the one start, a constant address (a value
+    /// `constants` holds one in), a number or another value moved by a
+    /// constant, and the one left stepping the phi itself by a constant from
+    /// the block that closes the loop: by adding it, or by reading the next
+    /// argument of the list the phi is ([`SsaOp::ArgStep`]), which moves it
+    /// as far as `steps` says an argument of its type moves a list.
+    fn of<T: Target>(
+        ir: &SsaFunction<T>,
+        ptr_size: PointerSize,
+        constants: &BTreeMap<SsaVarId, u64>,
+        steps: &dyn Fn(&T::Type) -> Option<i64>,
+        value: SsaVarId,
+    ) -> Option<Self> {
+        let (header, phi) = ir.find_phi_defining(value)?;
+        let mut start: Option<Start> = None;
+        let mut step: Option<(SsaVarId, usize, i64)> = None;
+        for operand in phi.operands() {
+            if let Some(SsaOp::ArgStep { next, list, ty, .. }) = ir.get_definition(operand.value())
+                && *next == operand.value()
+                && *list == value
+            {
+                if step.is_some() {
+                    return None;
+                }
+                let bytes = steps(ty).filter(|bytes| *bytes != 0)?;
+                step = Some((operand.value(), operand.predecessor(), bytes));
+                continue;
+            }
+            let address = AddressWalk::new(ir, ptr_size).normalize(operand.value());
+            if address.index.is_some() {
+                return None;
+            }
+            if address.base == AddressBase::Value(value) {
+                if step.is_some() {
+                    return None;
+                }
+                let bytes = whole_bytes(address.offset_bits).filter(|bytes| *bytes != 0)?;
+                step = Some((operand.value(), operand.predecessor(), bytes));
+                continue;
+            }
+            let from = if address.base.is_absolute()
+                && let Some(held) = constants.get(&address.root)
+            {
+                let offset = whole_bytes(address.root_offset_bits)?;
+                Start::Address {
+                    root: address.root,
+                    offset,
+                    at: held.checked_add_signed(offset)?,
+                    space: address.base,
+                }
+            } else if let Some(number) = ir.const_i64(operand.value()) {
+                Start::Number(number)
+            } else if let AddressBase::Value(base) = address.base {
+                Start::Value {
+                    base,
+                    offset: whole_bytes(address.offset_bits)?,
+                }
+            } else {
+                return None;
+            };
+            match start {
+                Some(known) if !known.same_place(&from) => return None,
+                Some(_) => {}
+                None => start = Some(from),
+            }
+        }
+        let (stepped, latch, step) = step?;
+        Some(Self {
+            header,
+            start: start?,
+            step,
+            stepped,
+            latch,
+        })
+    }
 }
 
 /// The step two movements together land on: the greatest common divisor of
@@ -183,7 +1013,7 @@ pub struct IndexBounds<'a, T: Target> {
     results: Option<&'a BTreeMap<SsaVarId, ValueRange>>,
     /// The function's value ranges and dominators once asked, or why the
     /// fixpoint gave none, which bounds nothing.
-    ranges: Option<Result<(ValueRanges, DominatorTree), Unfinished>>,
+    ranges: Option<Result<(ValueRanges, Arc<DominatorTree>), Unfinished>>,
 }
 
 impl<'a, T: Target> IndexBounds<'a, T> {
@@ -241,7 +1071,7 @@ impl<'a, T: Target> IndexBounds<'a, T> {
                 let none = BTreeMap::new();
                 let ranges = ranges::analyze(ir, &context, results.unwrap_or(&none))?;
                 let cfg = SsaCfg::from_ssa(ir);
-                Ok((ranges, compute_dominators(&cfg, cfg.entry())))
+                Ok((ranges, cfg.dominators()))
             })
             .as_ref()
             .ok()?;
@@ -1254,10 +2084,11 @@ impl<'a, T: Target> Reaches<'a, T> {
         }
         Some(origins)
     }
+
     /// The values the load defining `base` may read, where the points-to
-    /// relation says ([`PointsTo`]): those each store that may write a cell it
-    /// reads wrote, a field of a record read back through a pointer to the
-    /// record. `None` where a cell it reads escaped, which holds anything
+    /// relation says ([`PointsTo`]): those each store that may write a byte
+    /// it reads wrote ([`PointsTo::may_overlap`]), a field of a record read
+    /// back through a pointer to the record. `None` where a cell it reads escaped, which holds anything
     /// ([`UNKNOWN_LOC`]), where a write that may reach one stores no stated
     /// value, or where the cells hold something those stores did not write (a
     /// block copy).
@@ -1269,13 +2100,14 @@ impl<'a, T: Target> Reaches<'a, T> {
             .block(site.block())?
             .instructions()
             .get(site.index()?)?;
-        let mut address = None;
+        let mut read = None;
         load.op().for_each_addressed_access(|access| {
             if access.reads && access.value == Some(base) {
-                address = Some(access.addr);
+                read = Some((access.addr, access.width_bits));
             }
         });
-        let cells = points_to.get(address?.as_u32());
+        let (address, width_bits) = read?;
+        let cells = points_to.get(address.as_u32());
         if cells.is_empty() || cells.iter().any(|cell| points_to.cell(*cell).is_none()) {
             return None;
         }
@@ -1286,6 +2118,11 @@ impl<'a, T: Target> Reaches<'a, T> {
         if held.contains(&UNKNOWN_LOC) {
             return None;
         }
+        // An access through `pointer` of `width_bits`.
+        let through = |pointer: SsaVarId, width_bits: Option<u32>| {
+            IndirectLocation::new(pointer, None, 0, 0, width_bits, None, self.ptr_size)
+        };
+        let reads = through(address, width_bits);
         let mut written = Vec::new();
         let mut unknown = false;
         for instruction in self
@@ -1300,8 +2137,10 @@ impl<'a, T: Target> Reaches<'a, T> {
                 }
                 // A pointer that may be anywhere reaches what escaped, which
                 // holds anything and was turned away above: a cell held in no
-                // escaped memory is written only through pointers to it.
-                if points_to.get(access.addr.as_u32()).is_disjoint(cells) {
+                // escaped memory is written only by accesses that may touch
+                // one of its bytes, through a pointer at it or at another cell
+                // the write's bytes reach.
+                if !points_to.may_overlap(&through(access.addr, access.width_bits), &reads) {
                     return;
                 }
                 match access.value.filter(|_| !access.reads) {
@@ -1332,56 +2171,6 @@ impl<'a, T: Target> Reaches<'a, T> {
         let memory = self.loaded.memory?;
         let site = self.ir.variable(base)?.def_site();
         memory.stored_values(self.ir, site.block(), site.index()?)
-    }
-
-    /// The induction `value` is, where it is one: `phi(start, value + step)`,
-    /// every operand but one the one start, a constant address or a number,
-    /// and the one left stepping the phi itself by a constant from the block
-    /// that closes the loop.
-    fn induction(&self, value: SsaVarId) -> Option<Induction> {
-        let (header, phi) = self.ir.find_phi_defining(value)?;
-        let mut start: Option<Start> = None;
-        let mut step: Option<(SsaVarId, usize, i64)> = None;
-        for operand in phi.operands() {
-            let address = AddressWalk::new(self.ir, self.ptr_size).normalize(operand.value());
-            if address.index.is_some() {
-                return None;
-            }
-            if address.base == AddressBase::Value(value) {
-                if step.is_some() {
-                    return None;
-                }
-                let bytes = whole_bytes(address.offset_bits).filter(|bytes| *bytes != 0)?;
-                step = Some((operand.value(), operand.predecessor(), bytes));
-                continue;
-            }
-            let from = if address.base.is_absolute()
-                && let Some(held) = self.constants.get(&address.root)
-            {
-                let offset = whole_bytes(address.root_offset_bits)?;
-                Start::Address {
-                    root: address.root,
-                    offset,
-                    at: held.checked_add_signed(offset)?,
-                    space: address.base,
-                }
-            } else {
-                Start::Number(self.ir.const_i64(operand.value())?)
-            };
-            match start {
-                Some(known) if !known.same_place(&from) => return None,
-                Some(_) => {}
-                None => start = Some(from),
-            }
-        }
-        let (stepped, latch, step) = step?;
-        Some(Induction {
-            header,
-            start: start?,
-            step,
-            stepped,
-            latch,
-        })
     }
 
     /// The most steps `walk` takes past its start, where the block that
@@ -1415,7 +2204,8 @@ impl<'a, T: Target> Reaches<'a, T> {
                 let AddressBase::Value(stepped) = address.base else {
                     return None;
                 };
-                let counter = self.induction(stepped)?;
+                let counter =
+                    Induction::of(self.ir, self.ptr_size, self.constants, &|_| None, stepped)?;
                 (address.index.is_none()
                     && counter.stepped == tested
                     && counter.header == walk.header
@@ -1446,6 +2236,9 @@ impl<'a, T: Target> Reaches<'a, T> {
                 let top = i128::from(self.ptr_size.mask_unsigned(u64::MAX));
                 (i128::from(at), i128::from(end_at), (0, top))
             }
+            // A walk from a value is bounded by what that value is, which a
+            // number alone does not say ([`CountedWalk`]).
+            Start::Value { .. } => return None,
             Start::Number(first) => {
                 let width = self
                     .ir
@@ -1514,7 +2307,7 @@ impl<'a, T: Target> Reaches<'a, T> {
     /// Where the pointer `walker` walks, where a loop moves it from one
     /// constant address in constant steps a comparison ends ([`Self::trip`]).
     fn walked(&self, walker: SsaVarId) -> Option<Origin> {
-        let walk = self.induction(walker)?;
+        let walk = Induction::of(self.ir, self.ptr_size, self.constants, &|_| None, walker)?;
         let Start::Address { root, offset, .. } = walk.start else {
             return None;
         };
@@ -1548,14 +2341,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::{budget::WorkBudget, image::ImageRegion, pointsto::analyze_function},
+        analysis::{budget::WorkBudget, pointsto::analyze_function},
         ir::{
             CallData, Callee, ConstValue, PhiNode, PhiOperand, SsaBlock, SsaInstruction,
             ops::AccessQualifiers,
             variable::{DefSite, VariableOrigin},
         },
-        target::Endianness,
-        testing::{MACHINE, MockTarget, MockType, TripsAt},
+        testing::{BytesImage, MACHINE, MockTarget, MockType, TripsAt},
     };
 
     const TABLE: u32 = 0x1_142c;
@@ -1575,47 +2367,25 @@ mod tests {
         /// Where the function's parameters point, as a host bound them.
         parameters: BTreeMap<SsaVarId, Vec<AddressOrigin>>,
         /// The image the function reads, where it reads one.
-        image: Option<Got>,
+        image: Option<BytesImage>,
         /// The range a host states for each call's result.
         results: BTreeMap<SsaVarId, ValueRange>,
     }
 
-    /// A global offset table at [`GOT`]: words holding addresses, read-only
-    /// where `sealed`, and writable otherwise.
-    struct Got {
-        cells: BTreeMap<u64, u64>,
-        sealed: bool,
-    }
-
     const GOT: u32 = 0x2_fd54;
 
-    impl ImageData for Got {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-
-        fn region(&self, address: u64) -> Option<ImageRegion> {
-            let start = u64::from(GOT);
-            (start..start + 0x2ac)
-                .contains(&address)
-                .then(|| ImageRegion {
-                    start,
-                    end: start + 0x2ac,
-                    mutability: if self.sealed {
-                        Mutability::ReadOnly
-                    } else {
-                        Mutability::Writable
-                    },
-                })
-        }
-
-        fn bytes(&self, _address: u64, _len: usize) -> Option<&[u8]> {
-            None
-        }
-
-        fn address_at(&self, address: u64, len: u64) -> Option<u64> {
-            self.cells.get(&address).copied().filter(|_| len == 4)
-        }
+    /// A global offset table at [`GOT`]: words holding addresses, read-only
+    /// where `sealed`, and writable otherwise.
+    fn got(cells: &[(u64, u64)], sealed: bool) -> BytesImage {
+        let mutability = if sealed {
+            Mutability::ReadOnly
+        } else {
+            Mutability::Writable
+        };
+        cells.iter().fold(
+            BytesImage::new().with_unread_span(u64::from(GOT), 0x2ac, mutability),
+            |image, &(cell, address)| image.with_address(cell, 4, address),
+        )
     }
 
     impl Built {
@@ -1719,6 +2489,22 @@ mod tests {
                 value_type: ty,
                 access: AccessQualifiers::FLAT,
             })
+        }
+
+        /// The function's argument `index`, of type `ty`: a value it is
+        /// handed.
+        fn argument(&mut self, index: u16, ty: MockType) -> SsaVarId {
+            self.ir
+                .create_variable(VariableOrigin::Argument(index), 0, DefSite::entry(), ty)
+        }
+
+        /// The counted walks of the finished function ([`CountedWalk::of`]).
+        fn counted_walks(mut self) -> BTreeSet<CountedWalk> {
+            for block in self.blocks {
+                self.ir.add_block(block);
+            }
+            self.ir.recompute_uses();
+            CountedWalk::of(&self.ir, MACHINE.ptr_size)
         }
 
         /// The reaches of the finished function, its symbols the constants,
@@ -1883,7 +2669,12 @@ mod tests {
     /// A byte read by a signed character through `->syntax` of a record that
     /// is one of two the function allocates on its stack, each holding one
     /// table's `+ 129`, as dash's `readtoken1` reads `synstack->syntax`.
-    fn record_syntax_read(points_to: bool) -> Vec<(u64, Range<i64>, u64, Option<usize>)> {
+    /// With `realigned`, the first record's address rounded down to 4 is
+    /// written that table's `+ 129` after it.
+    fn record_syntax_read(
+        points_to: bool,
+        realigned: Option<u32>,
+    ) -> Vec<(u64, Range<i64>, u64, Option<usize>)> {
         let mut built = Built::new(3);
         let size = built.number(0, 40);
         let mut entered = Vec::new();
@@ -1904,6 +2695,26 @@ mod tests {
                     access: AccessQualifiers::FLAT,
                 },
             );
+            if let Some(table) = realigned.filter(|_| block == 0) {
+                let mask = built.number(block, -4);
+                let aligned = built.define(block, MockType::Ptr, |dest| SsaOp::And {
+                    dest,
+                    left: record,
+                    right: mask,
+                    flags: None,
+                });
+                let address = built.symbol(block, table);
+                let base = built.step(block, address, None, 0, 129);
+                built.push(
+                    block,
+                    SsaOp::StoreIndirect {
+                        addr: aligned,
+                        value: base,
+                        value_type: MockType::Ptr,
+                        access: AccessQualifiers::FLAT,
+                    },
+                );
+            }
             built.push(block, SsaOp::Jump { target: 2 });
             entered.push((record, block));
         }
@@ -1932,13 +2743,30 @@ mod tests {
     #[test]
     fn a_table_a_record_holds_reaches_what_its_address_would() {
         assert_eq!(
-            record_syntax_read(true),
+            record_syntax_read(true, None),
             vec![
                 (u64::from(TABLE), 1..257, 1, None),
                 (0x1_1328, 1..257, 1, None)
             ]
         );
-        assert_eq!(record_syntax_read(false), vec![], "the control");
+        assert_eq!(record_syntax_read(false, None), vec![], "the control");
+    }
+
+    /// **A write through any of several bytes of a record is one to its
+    /// field.** The first record's address rounded down to 4 may be any of
+    /// the 4 bytes up to its own, a cell of its own, and the word written
+    /// through it may be the first field's bytes: the field read back may be
+    /// the third table's `+ 129` as well, and the read reaches its bytes too.
+    #[test]
+    fn a_write_through_any_of_several_bytes_of_a_record_is_one_to_its_field() {
+        assert_eq!(
+            record_syntax_read(true, Some(0x1_2000)),
+            vec![
+                (u64::from(TABLE), 1..257, 1, None),
+                (0x1_2000, 1..257, 1, None),
+                (0x1_1328, 1..257, 1, None),
+            ]
+        );
     }
 
     /// **A call returns what its callee is stated to.** `readtoken1` reads
@@ -2182,13 +3010,13 @@ mod tests {
         const OTHER: u32 = 0x1_1224;
         let read_in = |sealed: bool, context: &AnalysisContext<'_>| {
             let mut built = Built::new(4);
-            built.image = Some(Got {
-                cells: BTreeMap::from([
+            built.image = Some(got(
+                &[
                     (u64::from(GOT) + 400, u64::from(TABLE)),
                     (u64::from(GOT) + 476, u64::from(OTHER)),
-                ]),
+                ],
                 sealed,
-            });
+            ));
             let selector = built.value(MockType::I32);
             let zero = built.number(0, 0);
             built.push(
@@ -2529,5 +3357,401 @@ mod tests {
         assert!(names_walk(255, CmpKind::Ne, false).is_empty());
         assert!(names_walk(256, CmpKind::Lt, false).is_empty());
         assert!(names_walk(256, CmpKind::Gt, true).is_empty());
+    }
+
+    /// A loop over `p[i]` for `i` from `first` stepped by `1` while the
+    /// closing comparison `cmp` of `i + 1` with `n` lets it go on, `p` and
+    /// `n` handed to the function, or `n` a constant where `constant`; with
+    /// the handed values.
+    fn indexed_loop(
+        first: i32,
+        cmp: CmpKind,
+        constant: bool,
+    ) -> (BTreeSet<CountedWalk>, SsaVarId, SsaVarId) {
+        let mut built = Built::new(3);
+        let pointer = built.argument(0, MockType::Ptr);
+        let handed = built.argument(1, MockType::I32);
+        let count = if constant {
+            built.number(0, 16)
+        } else {
+            handed
+        };
+        let start = built.number(0, first);
+        built.push(0, SsaOp::Jump { target: 1 });
+        let index =
+            built
+                .ir
+                .create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
+        let element = built.step(1, pointer, Some(index), 4, 0);
+        built.load(1, element, MockType::I32);
+        let one = built.number(1, 1);
+        let next = built.define(1, MockType::I32, |dest| SsaOp::Add {
+            dest,
+            left: index,
+            right: one,
+            flags: None,
+        });
+        built.push(
+            1,
+            SsaOp::BranchCmp {
+                left: next,
+                right: count,
+                cmp,
+                unsigned: false,
+                true_target: 1,
+                false_target: 2,
+            },
+        );
+        built.push(2, SsaOp::returns(None));
+        let mut phi = PhiNode::new(index, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(start, 0));
+        phi.add_operand(PhiOperand::new(next, 1));
+        if let Some(block) = built.blocks.get_mut(1) {
+            block.add_phi(phi);
+        }
+        (built.counted_walks(), pointer, handed)
+    }
+
+    /// **A loop over a handed pointer as far as a handed count walks its
+    /// object.** `for (i = 0; i < n; i++) p[i]` touches every 4-byte element
+    /// from `p` to `p + n`, on inequality as on an order; from `1` it starts
+    /// an element in and touches one fewer. The controls: a constant bound is
+    /// the caller's to know nothing of, and an order that does not end the
+    /// walk bounds nothing.
+    #[test]
+    fn a_loop_over_a_handed_pointer_as_far_as_a_handed_count_walks_its_object() {
+        for cmp in [CmpKind::Lt, CmpKind::Ne] {
+            let (walks, pointer, count) = indexed_loop(0, cmp, false);
+            assert_eq!(
+                walks,
+                BTreeSet::from([CountedWalk {
+                    pointer,
+                    count,
+                    element_bytes: 4,
+                    offset: 0,
+                    extra: 0,
+                    cap: None,
+                }]),
+                "{cmp:?}"
+            );
+        }
+        // From 1 the walk starts an element in and touches one fewer.
+        let (walks, pointer, count) = indexed_loop(1, CmpKind::Lt, false);
+        assert_eq!(
+            walks,
+            BTreeSet::from([CountedWalk {
+                pointer,
+                count,
+                element_bytes: 4,
+                offset: 4,
+                extra: -1,
+                cap: None,
+            }]),
+            "from 1"
+        );
+        assert!(
+            indexed_loop(0, CmpKind::Lt, true).0.is_empty(),
+            "a constant bound"
+        );
+        assert!(indexed_loop(0, CmpKind::Gt, false).0.is_empty(), "no end");
+    }
+
+    /// A pointer stepped by `step` from `p` while it differs from
+    /// `p + n * 2` (its element), reading what it points at; with the handed
+    /// values.
+    fn walked_pointer(step: i64) -> (BTreeSet<CountedWalk>, SsaVarId, SsaVarId) {
+        let mut built = Built::new(3);
+        let pointer = built.argument(0, MockType::Ptr);
+        let count = built.argument(1, MockType::I32);
+        let end = built.step(0, pointer, Some(count), 2, 0);
+        built.push(0, SsaOp::Jump { target: 1 });
+        let walker = built.phi(1);
+        built.load(1, walker, MockType::I16);
+        let next = built.step(1, walker, None, 0, step);
+        built.push(
+            1,
+            SsaOp::BranchCmp {
+                left: next,
+                right: end,
+                cmp: CmpKind::Ne,
+                unsigned: true,
+                true_target: 1,
+                false_target: 2,
+            },
+        );
+        built.push(2, SsaOp::returns(None));
+        built.close(1, walker, &[(pointer, 0), (next, 1)]);
+        (built.counted_walks(), pointer, count)
+    }
+
+    /// **A pointer walked from a handed one to the end a handed count
+    /// places walks the object.** The control: a pointer stepping over two
+    /// elements at a time never meets the end exactly, and is no counted
+    /// walk.
+    #[test]
+    fn a_pointer_walked_to_the_end_a_handed_count_places_walks_its_object() {
+        let (walks, pointer, count) = walked_pointer(2);
+        assert_eq!(
+            walks,
+            BTreeSet::from([CountedWalk {
+                pointer,
+                count,
+                element_bytes: 2,
+                offset: 0,
+                extra: 0,
+                cap: None,
+            }])
+        );
+        assert!(
+            walked_pointer(4).0.is_empty(),
+            "control: two elements a step"
+        );
+    }
+
+    /// `ob_emit`'s loop: a counter from `1` reading `p[i - 1]`, going on
+    /// while `i < n` and `i != 64`, read before its step, through the
+    /// `select`s and the `and` x86-64's `-O2` spells it with; where `data`,
+    /// also while the byte read is not zero.
+    fn capped_loop(data: bool) -> (BTreeSet<CountedWalk>, SsaVarId, SsaVarId) {
+        let mut built = Built::new(3);
+        let pointer = built.argument(0, MockType::Ptr);
+        let count = built.argument(1, MockType::I32);
+        let one = built.number(0, 1);
+        built.push(0, SsaOp::Jump { target: 1 });
+        let index =
+            built
+                .ir
+                .create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
+        let element = built.step(1, pointer, Some(index), 1, -1);
+        let byte = built.load(1, element, MockType::U8);
+        let truth = |built: &mut Built, condition: SsaVarId| {
+            let yes = built.number(1, 1);
+            let no = built.number(1, 0);
+            built.define(1, MockType::I32, |dest| SsaOp::Select {
+                dest,
+                condition,
+                true_val: yes,
+                false_val: no,
+            })
+        };
+        let below = built.define(1, MockType::I32, |dest| SsaOp::Clt {
+            dest,
+            left: index,
+            right: count,
+            unsigned: true,
+            signaling: false,
+        });
+        let below = truth(&mut built, below);
+        let limit = built.number(1, 64);
+        let at_limit = built.define(1, MockType::I32, |dest| SsaOp::Ceq {
+            dest,
+            left: index,
+            right: limit,
+            signaling: false,
+        });
+        let short = built.define(1, MockType::I32, |dest| SsaOp::BoolNot {
+            dest,
+            value: at_limit,
+        });
+        let short = truth(&mut built, short);
+        let mut both = built.define(1, MockType::I32, |dest| SsaOp::And {
+            dest,
+            left: below,
+            right: short,
+            flags: None,
+        });
+        if data {
+            let zero = built.number(1, 0);
+            let ended = built.define(1, MockType::I32, |dest| SsaOp::Ceq {
+                dest,
+                left: byte,
+                right: zero,
+                signaling: false,
+            });
+            let going = built.define(1, MockType::I32, |dest| SsaOp::BoolNot {
+                dest,
+                value: ended,
+            });
+            let going = truth(&mut built, going);
+            both = built.define(1, MockType::I32, |dest| SsaOp::And {
+                dest,
+                left: both,
+                right: going,
+                flags: None,
+            });
+        }
+        let step = built.number(1, 1);
+        let next = built.define(1, MockType::I32, |dest| SsaOp::Add {
+            dest,
+            left: index,
+            right: step,
+            flags: None,
+        });
+        let none = built.number(1, 0);
+        let stop = built.define(1, MockType::I32, |dest| SsaOp::Ceq {
+            dest,
+            left: both,
+            right: none,
+            signaling: false,
+        });
+        built.push(
+            1,
+            SsaOp::Branch {
+                condition: stop,
+                true_target: 2,
+                false_target: 1,
+            },
+        );
+        built.push(2, SsaOp::returns(None));
+        let mut phi = PhiNode::new(index, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(one, 0));
+        phi.add_operand(PhiOperand::new(next, 1));
+        if let Some(block) = built.blocks.get_mut(1) {
+            block.add_phi(phi);
+        }
+        (built.counted_walks(), pointer, count)
+    }
+
+    /// **A loop that needs its count and a constant to go on walks as far
+    /// as the fewer allows.** `ob_emit` copies `p[i - 1]` for `i` from `1`
+    /// while `i < n` and `i != 64`, read before the step: `n` bytes from `p`,
+    /// at most 64. The control: a loop that also stops at a zero byte may
+    /// stop short of `n`, and proves nothing of it.
+    #[test]
+    fn a_loop_needing_its_count_and_a_constant_walks_as_far_as_the_fewer_allows() {
+        let (walks, pointer, count) = capped_loop(false);
+        assert_eq!(
+            walks,
+            BTreeSet::from([CountedWalk {
+                pointer,
+                count,
+                element_bytes: 1,
+                offset: 0,
+                extra: 0,
+                cap: Some(64),
+            }])
+        );
+        assert!(
+            capped_loop(true).0.is_empty(),
+            "control: a data-dependent stop"
+        );
+    }
+
+    /// A counter from `0` indexing `p[i]`, built two ways: `top`, tested in
+    /// the header before the access (`while (i < n) { p[i]; i++; }`); or
+    /// tested after it in two exits, `i + 1 < n` then `i + 1 != 64`, as
+    /// i386's `-O2` spells `ob_emit`'s loop.
+    fn exited_loop(top: bool) -> (BTreeSet<CountedWalk>, SsaVarId, SsaVarId) {
+        let mut built = Built::new(4);
+        let pointer = built.argument(0, MockType::Ptr);
+        let count = built.argument(1, MockType::I32);
+        let zero = built.number(0, 0);
+        built.push(0, SsaOp::Jump { target: 1 });
+        let index =
+            built
+                .ir
+                .create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
+        // Both shapes come back to the header from block 2.
+        let back = 2;
+        let next = if top {
+            built.push(
+                1,
+                SsaOp::BranchCmp {
+                    left: index,
+                    right: count,
+                    cmp: CmpKind::Lt,
+                    unsigned: true,
+                    true_target: 2,
+                    false_target: 3,
+                },
+            );
+            let element = built.step(2, pointer, Some(index), 2, 0);
+            built.load(2, element, MockType::I16);
+            let one = built.number(2, 1);
+            let next = built.define(2, MockType::I32, |dest| SsaOp::Add {
+                dest,
+                left: index,
+                right: one,
+                flags: None,
+            });
+            built.push(2, SsaOp::Jump { target: 1 });
+            next
+        } else {
+            let element = built.step(1, pointer, Some(index), 2, 0);
+            built.load(1, element, MockType::I16);
+            let one = built.number(1, 1);
+            let next = built.define(1, MockType::I32, |dest| SsaOp::Add {
+                dest,
+                left: index,
+                right: one,
+                flags: None,
+            });
+            built.push(
+                1,
+                SsaOp::BranchCmp {
+                    left: next,
+                    right: count,
+                    cmp: CmpKind::Ge,
+                    unsigned: true,
+                    true_target: 3,
+                    false_target: 2,
+                },
+            );
+            let limit = built.number(2, 64);
+            built.push(
+                2,
+                SsaOp::BranchCmp {
+                    left: next,
+                    right: limit,
+                    cmp: CmpKind::Ne,
+                    unsigned: false,
+                    true_target: 1,
+                    false_target: 3,
+                },
+            );
+            next
+        };
+        built.push(3, SsaOp::returns(None));
+        let mut phi = PhiNode::new(index, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(zero, 0));
+        phi.add_operand(PhiOperand::new(next, back));
+        if let Some(block) = built.blocks.get_mut(1) {
+            block.add_phi(phi);
+        }
+        (built.counted_walks(), pointer, count)
+    }
+
+    /// **Every exit's test bounds the walk, by where it runs in the trip.**
+    /// A loop tested before its access touches as many elements as one
+    /// tested after it reading the counter after its step: `n` either way.
+    /// Two exits, one on the count and one on a constant, bound it by both.
+    #[test]
+    fn every_exit_bounds_a_walk_by_where_it_runs_in_the_trip() {
+        let (walks, pointer, count) = exited_loop(true);
+        assert_eq!(
+            walks,
+            BTreeSet::from([CountedWalk {
+                pointer,
+                count,
+                element_bytes: 2,
+                offset: 0,
+                extra: 0,
+                cap: None,
+            }]),
+            "tested before the access"
+        );
+        let (walks, pointer, count) = exited_loop(false);
+        assert_eq!(
+            walks,
+            BTreeSet::from([CountedWalk {
+                pointer,
+                count,
+                element_bytes: 2,
+                offset: 0,
+                extra: 0,
+                cap: Some(64),
+            }]),
+            "two exits"
+        );
     }
 }

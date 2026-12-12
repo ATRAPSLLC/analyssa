@@ -8,10 +8,10 @@
 //! The joins are kept with their direction, from the value joined to the value
 //! it becomes, so a walk can follow a value only where it flows (what an entry
 //! value becomes) or both ways (every name of one variable). A caller adds the
-//! joins it knows besides (the members of one storage web, a step by a
-//! constant) and leaves out the phi operands it knows are another value on
-//! their edge (one a branch proves null), and says which values a walk may
-//! enter.
+//! joins it knows besides (a step by a constant) and the groups it knows are
+//! one variable (the members of one storage web), leaves out the phi operands
+//! it knows are another value on their edge (one a branch proves null), and
+//! says which values a walk may enter.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -31,13 +31,18 @@ pub enum JoinDirection {
 }
 
 /// The joins of one function's values, each from the value joined to the
-/// value it becomes.
+/// value it becomes, and the groups of values that are one variable.
 #[derive(Debug, Clone, Default)]
 pub struct JoinedValues {
     /// Each value's joins forward: the values it becomes.
     into: FxHashMap<SsaVarId, Vec<SsaVarId>>,
     /// Each value's joins backward: the values it is joined from.
     from: FxHashMap<SsaVarId, Vec<SsaVarId>>,
+    /// The groups of values one variable ([`Self::join_group`]).
+    groups: Vec<Vec<SsaVarId>>,
+    /// The groups each value is a member of, by index into
+    /// [`Self::groups`].
+    member_of: FxHashMap<SsaVarId, Vec<usize>>,
 }
 
 impl JoinedValues {
@@ -83,6 +88,31 @@ impl JoinedValues {
         self.from.entry(joined).or_default().push(source);
     }
 
+    /// Joins `values` into one group: the caller knows they are one
+    /// variable, and none of them is joined from another (the members of one
+    /// storage web).
+    ///
+    /// A walk that enters any member reaches every other one, whichever way
+    /// it goes and whichever members it refuses: joined pairwise around one
+    /// member, the others would be parted wherever the walk refuses that one,
+    /// and which member that is would be the caller's choice, not the
+    /// program's.
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - The values that are one variable.
+    pub fn join_group(&mut self, values: impl IntoIterator<Item = SsaVarId>) {
+        let group: Vec<SsaVarId> = values.into_iter().collect();
+        if group.len() < 2 {
+            return;
+        }
+        let index = self.groups.len();
+        for member in &group {
+            self.member_of.entry(*member).or_default().push(index);
+        }
+        self.groups.push(group);
+    }
+
     /// The values a walk from `starts` reaches, each once, in the order it
     /// enters them, the starts left out: the walk follows each join
     /// `direction` names, and enters a value only where `enters` admits it,
@@ -117,7 +147,8 @@ impl JoinedValues {
         reached
     }
 
-    /// Pushes the values `value` is joined to, the way `direction` names.
+    /// Pushes the values `value` is joined to, the way `direction` names,
+    /// and the other members of its groups, which have no direction.
     fn push_neighbours(
         &self,
         value: SsaVarId,
@@ -127,6 +158,15 @@ impl JoinedValues {
         pending.extend(self.into.get(&value).into_iter().flatten());
         if direction == JoinDirection::Both {
             pending.extend(self.from.get(&value).into_iter().flatten());
+        }
+        for group in self.member_of.get(&value).into_iter().flatten() {
+            pending.extend(
+                self.groups
+                    .get(*group)
+                    .into_iter()
+                    .flatten()
+                    .filter(|member| **member != value),
+            );
         }
     }
 }
@@ -245,6 +285,34 @@ mod tests {
         assert!(
             kept.reached([entry], JoinDirection::Into, |_| true)
                 .contains(&left)
+        );
+    }
+    /// **A group's members reach each other past any member refused.** The
+    /// four values `0..4` are one variable and the walk refuses `1`: from
+    /// `0` it reaches `2` and `3`, whichever member the group was listed
+    /// from, and the same both ways and into. The control joins them pairwise
+    /// around `1`, the first listed: the refusal parts them.
+    #[test]
+    fn a_groups_members_reach_each_other_past_a_refused_one() {
+        let values = [0, 1, 2, 3].map(SsaVarId::from_index);
+        let [first, refused, third, fourth] = values;
+        for listed in [values, [refused, first, fourth, third]] {
+            let mut joined = JoinedValues::default();
+            joined.join_group(listed);
+            for direction in [JoinDirection::Both, JoinDirection::Into] {
+                let mut reached = joined.reached([first], direction, |value| value != refused);
+                reached.sort_unstable();
+                assert_eq!(reached, vec![third, fourth], "{listed:?} {direction:?}");
+            }
+        }
+        let mut pairwise = JoinedValues::default();
+        for member in [first, third, fourth] {
+            pairwise.join(refused, member);
+        }
+        assert!(
+            pairwise
+                .reached([first], JoinDirection::Both, |value| value != refused)
+                .is_empty()
         );
     }
 }

@@ -57,12 +57,16 @@ use std::{
 use rustc_hash::FxHashMap;
 
 use crate::{
-    analysis::budget::{Allowance, Budget, WorkBudget},
+    analysis::{
+        budget::{Allowance, Budget, WorkBudget},
+        consts::{Machine, TypeQueries, scalar::OperationLayout},
+    },
     ir::{
         SsaFunction,
-        function::{FunctionState, Kept},
+        function::PartSet,
         integer::{BitWidth, IntegerBits},
         ops::SsaOp,
+        store::Analysis,
         value::ConstValue,
         variable::SsaVarId,
     },
@@ -263,18 +267,15 @@ impl<T: Target> DemandSolver<'_, T> {
 /// clear and which certainly set. A bit in neither may be either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnownBits {
-    /// The bits certainly clear.
-    zeros: u64,
-    /// The bits certainly set.
-    ones: u64,
-    /// The value's width, at most 64 bits.
-    width: u32,
+    /// The bits certainly clear and certainly set, at most 64 of them: the
+    /// shared fact every transfer reads and gives ([`IntegerBits`]).
+    bits: IntegerBits,
 }
 
 impl KnownBits {
     /// The bits known of `value` from what `ssa`'s own definitions state, no
     /// constant handed in beside them: the same answer as a [`Reader`] with
-    /// none, kept with the function ([`KeptBits`]), so each value is read
+    /// none, kept with the function, so each value is read
     /// once while the function stands, however many questions reach it, and
     /// no question is bounded. `None` where `value` is no integer of at most
     /// 64 bits.
@@ -283,120 +284,104 @@ impl KnownBits {
     ///
     /// * `ssa` - The function.
     /// * `value` - The value asked about.
+    /// * `machine` - The target the function runs on, whose rules each
+    ///   operation's bits follow ([`Machine::evaluate_integer_bits`]).
     #[must_use]
-    pub fn of<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId) -> Option<Self> {
+    pub fn of<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId, machine: Machine) -> Option<Self> {
         let none = BTreeMap::new();
-        let unbounded =
-            Allowance::new(WorkBudget::DEFAULT.with_limit(Budget::BitReads, usize::MAX));
-        let mut reads = Reads::new(ssa, &none, &unbounded);
-        ssa.kept_bits().kept.read(ssa.state(), |known| {
-            reads.known = mem::take(known);
-            let found = reads.bits(value);
-            *known = mem::take(&mut reads.known);
-            found
-        })
+        let bounded = Allowance::new(WorkBudget::DEFAULT);
+        let mut reads = Reads::new(ssa, &none, &bounded, machine);
+        ssa.analyses()
+            .read::<BitsOf, _>(ssa.state(), machine, |known| {
+                reads.known = mem::take(known);
+                let found = reads.bits(value);
+                *known = mem::take(&mut reads.known);
+                found
+            })
     }
 
-    /// Nothing known of a value `width` bits wide.
-    const fn unknown(width: u32) -> Self {
-        Self {
-            zeros: 0,
-            ones: 0,
-            width,
-        }
+    /// The number `value` always is: the constant it is, whatever its type
+    /// (a count a pointer-typed register holds), or the value every bit of
+    /// it is known to have ([`Self::of`], [`Self::value`]), a field written
+    /// and read back whatever its container held among them. `None` where
+    /// some bit may be either.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The function.
+    /// * `value` - The value asked about.
+    /// * `machine` - The target the function runs on.
+    #[must_use]
+    pub fn settled<T: Target>(
+        ssa: &SsaFunction<T>,
+        value: SsaVarId,
+        machine: Machine,
+    ) -> Option<u64> {
+        ssa.const_u64(value)
+            .or_else(|| Self::of(ssa, value, machine).and_then(Self::value))
+    }
+
+    /// Nothing known of a value `width` bits wide; `None` for a width of
+    /// no value this view holds.
+    fn unknown(width: u32) -> Option<Self> {
+        Self::narrow(IntegerBits::unknown(width)?)
     }
 
     /// The value `bits` at `width`, every bit known.
-    const fn constant(bits: u64, width: u32) -> Self {
-        let mask = BitWidth::new(width).mask();
-        Self {
-            zeros: !bits & mask,
-            ones: bits & mask,
+    fn constant(bits: u64, width: u32) -> Option<Self> {
+        Self::narrow(IntegerBits::constant(
             width,
-        }
+            u128::from(bits & BitWidth::new(width).mask()),
+        )?)
+    }
+
+    /// The value's width.
+    const fn width(self) -> u32 {
+        self.bits.width()
     }
 
     /// The value, when every bit of it is known.
     #[must_use]
-    pub const fn value(self) -> Option<u64> {
-        if self.zeros | self.ones == BitWidth::new(self.width).mask() {
-            Some(self.ones)
-        } else {
-            None
-        }
+    pub fn value(self) -> Option<u64> {
+        u64::try_from(self.bits.value()?).ok()
     }
 
     /// The bits the value can have set.
     #[must_use]
-    pub const fn possibly_set(self) -> u64 {
-        BitWidth::new(self.width).low_bits(!self.zeros)
+    pub fn possibly_set(self) -> u64 {
+        u64::try_from(self.bits.mask() & !self.bits.zeros()).unwrap_or(u64::MAX)
     }
 
     /// Whether the value is never zero: some bit of it is known set.
     #[must_use]
     pub const fn never_zero(self) -> bool {
-        self.ones != 0
+        self.bits.ones() != 0
     }
 
     /// Whether bit `bit` is known clear.
     const fn clear_at(self, bit: u32) -> bool {
-        match 1u64.checked_shl(bit) {
-            Some(at) => self.zeros & at != 0,
+        match 1u128.checked_shl(bit) {
+            Some(at) => self.bits.zeros() & at != 0,
             None => false,
         }
     }
 
     /// Whether bit `bit` is known set.
     const fn set_at(self, bit: u32) -> bool {
-        match 1u64.checked_shl(bit) {
-            Some(at) => self.ones & at != 0,
+        match 1u128.checked_shl(bit) {
+            Some(at) => self.bits.ones() & at != 0,
             None => false,
         }
     }
 
-    /// Projects this bounded public analysis view into the shared transfer core.
-    fn wide(self) -> Option<IntegerBits> {
-        IntegerBits::new(self.width, u128::from(self.zeros), u128::from(self.ones))
+    /// The shared fact this view holds.
+    const fn wide(self) -> IntegerBits {
+        self.bits
     }
 
-    /// Projects shared facts back without broadening the analysis's public width contract.
+    /// The view of `bits`, where it is at most 64 bits wide.
     fn narrow(bits: IntegerBits) -> Option<Self> {
-        if bits.width() > 64 {
-            return None;
-        }
-        Some(Self {
-            zeros: u64::try_from(bits.zeros()).ok()?,
-            ones: u64::try_from(bits.ones()).ok()?,
-            width: bits.width(),
-        })
-    }
-
-    /// Applies one shared binary transfer at the attested common width.
-    fn combined(
-        self,
-        other: Self,
-        width: u32,
-        transfer: impl FnOnce(IntegerBits, IntegerBits) -> Option<IntegerBits>,
-    ) -> Option<Self> {
-        if self.width != width || other.width != width {
-            return None;
-        }
-        Self::narrow(transfer(self.wide()?, other.wide()?)?)
-    }
-
-    /// Moves known bits left using the shared fixed-width transfer.
-    fn shifted_left(self, amount: u32) -> Option<Self> {
-        Self::narrow(self.wide()?.shifted_left(amount))
-    }
-
-    /// Moves known bits right with the declared zero or sign fill.
-    fn shifted_right(self, amount: u32, unsigned: bool) -> Option<Self> {
-        Self::narrow(self.wide()?.shifted_right(amount, unsigned))
-    }
-
-    /// Truncates or extends known bits through the shared integer layout.
-    fn converted(self, width: u32, unsigned: bool) -> Option<Self> {
-        Self::narrow(self.wide()?.converted(width, unsigned)?)
+        (bits.width() <= 64).then_some(Self { bits })
     }
 }
 
@@ -433,21 +418,26 @@ pub struct Reader<'a, T: Target> {
     constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
     /// The values each question may read, and what was refused.
     allowance: &'a Allowance,
+    /// The target, whose rules each operation's bits follow.
+    machine: Machine,
 }
 
 impl<'a, T: Target> Reader<'a, T> {
     /// Reads the values of `ssa`, with `constants` known, each question
-    /// within `allowance`'s [`Budget::BitReads`].
+    /// within `allowance`'s [`Budget::BitReads`], each operation's bits by
+    /// `machine`'s rules ([`Machine::evaluate_integer_bits`]).
     #[must_use]
     pub const fn new(
         ssa: &'a SsaFunction<T>,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
         allowance: &'a Allowance,
+        machine: Machine,
     ) -> Self {
         Self {
             ssa,
             constants,
             allowance,
+            machine,
         }
     }
 
@@ -463,7 +453,7 @@ impl<'a, T: Target> Reader<'a, T> {
     /// most 64 bits.
     #[must_use]
     pub fn known_bits(&self, value: SsaVarId) -> Option<KnownBits> {
-        Reads::new(self.ssa, self.constants, self.allowance).bits(value)
+        Reads::new(self.ssa, self.constants, self.allowance, self.machine).bits(value)
     }
 
     /// Returns the constant `op`'s result is, when every bit of it is known
@@ -494,7 +484,7 @@ impl<'a, T: Target> Reader<'a, T> {
             } => *dest,
             _ => return None,
         };
-        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance, self.machine);
         let width = reader.width(dest)?;
         let bits = reader.result(op, width)?.value()?;
         ConstValue::from_bits_of_type(bits, self.ssa.variable(dest)?.var_type())
@@ -503,7 +493,11 @@ impl<'a, T: Target> Reader<'a, T> {
     /// Returns `op` rewritten to the one value every bit of its result that is not
     /// known copies, at the same position, when that value has no bit the result
     /// does not copy: the value itself, or its zero-extension or truncation to the
-    /// result's width.
+    /// result's width. A sign extension stays one where the value's sign bit is
+    /// known clear, so the two read the same bits: the rewrite skips what lies
+    /// between the operation and the value, and states the extension the
+    /// operation does, a word sign-extended into its register as the
+    /// architecture holds it (`srliw`'s `sext.64(w >> 16)`).
     ///
     /// A one-bit flag written into a status register and read back out is the
     /// flag, whatever else the register held, through every shift, mask and
@@ -521,7 +515,7 @@ impl<'a, T: Target> Reader<'a, T> {
     /// computed from more than one, copies a bit of another value or of the same
     /// value at another position, is fixed to other than the value's bit there,
     /// the value has a bit the result drops, or `op` already is a conversion of
-    /// it.
+    /// it or of a reinterpretation of it.
     #[must_use]
     pub fn copied_value(&self, op: &SsaOp<T>) -> Option<SsaOp<T>> {
         let dest = match op {
@@ -537,7 +531,7 @@ impl<'a, T: Target> Reader<'a, T> {
             } => *dest,
             _ => return None,
         };
-        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance, self.machine);
         let width = reader.width(dest)?;
         let known = reader.result(op, width)?;
         let origins = reader.result_origins(op, width)?;
@@ -565,6 +559,31 @@ impl<'a, T: Target> Reader<'a, T> {
         }
         let held = reader.bits(source)?;
         let source_width = reader.width(source)?;
+        // A conversion of the value's reinterpretation, an operand holding the
+        // value's every bit where the value holds it, already is a conversion
+        // of the value: `sext.64(conv.i32.un(w))` reads `w` as `sext.64(w)`
+        // does. Read past the reinterpretation, it would part from the
+        // reinterpretation's other readers, which compute again what this one
+        // computes.
+        if let SsaOp::IntConv { operand, .. } = op
+            && reader.width(*operand) == Some(source_width)
+            && let (Some(origins), Some(kept)) = (reader.origins(*operand), reader.bits(*operand))
+            && (0..source_width).all(|bit| {
+                match usize::try_from(bit).ok().and_then(|at| origins.get(at)) {
+                    Some(BitFrom::Copy {
+                        source: from,
+                        bit: at,
+                    }) => *from == source && *at == bit,
+                    Some(BitFrom::Known) => {
+                        (kept.clear_at(bit) && held.clear_at(bit))
+                            || (kept.set_at(bit) && held.set_at(bit))
+                    }
+                    _ => false,
+                }
+            })
+        {
+            return None;
+        }
         // Every bit the value can have is one the result copies.
         if (0..source_width).any(|bit| !held.clear_at(bit) && copies(bit) != Some(source)) {
             return None;
@@ -583,12 +602,20 @@ impl<'a, T: Target> Reader<'a, T> {
         let rewrite = if source_width == width {
             SsaOp::Copy { dest, src: source }
         } else {
+            let sign_extends = matches!(
+                op,
+                SsaOp::IntConv {
+                    unsigned: false,
+                    ..
+                }
+            ) && source_width < width
+                && held.clear_at(source_width.saturating_sub(1));
             SsaOp::IntConv {
                 dest,
                 operand: source,
                 target: self.ssa.variable(dest)?.var_type().clone(),
                 overflow_check: false,
-                unsigned: true,
+                unsigned: !sign_extends,
             }
         };
         (rewrite != *op).then_some(rewrite)
@@ -613,7 +640,7 @@ impl<'a, T: Target> Reader<'a, T> {
     #[must_use]
     pub fn copied_field(&self, value: SsaVarId) -> Option<(SsaVarId, u32)> {
         let op = self.ssa.get_definition(value)?;
-        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance, self.machine);
         let width = reader.width(value)?;
         let origins = reader.result_origins(op, width)?;
         if origins.len() != usize::try_from(width).ok()? {
@@ -725,7 +752,7 @@ impl<'a, T: Target> Reader<'a, T> {
                 _ => terms.push(term),
             }
         }
-        let mut reader = Reads::new(self.ssa, self.constants, self.allowance);
+        let mut reader = Reads::new(self.ssa, self.constants, self.allowance, self.machine);
         let mut holding = terms.iter().copied().filter(|&term| {
             reader
                 .bits(term)
@@ -762,14 +789,15 @@ impl<'a, T: Target> Reader<'a, T> {
 }
 
 /// The bits known of one function's values from its own definitions alone
-/// ([`KnownBits::of`]), kept with the function
-/// ([`SsaFunction::kept_bits`]) as of the state they were read in, in one
-/// store the function and its copies share ([`Clone`]); a question of another
-/// state starts the store over.
-#[derive(Default, Clone)]
-pub struct KeptBits {
-    /// The bits read, by value, of one state.
-    kept: Kept<FunctionState, ReadBits>,
+/// ([`KnownBits::of`]) as the function keeps them
+/// ([`AnalysisStore`](crate::ir::store::AnalysisStore)), by value, for the
+/// target they were read on: each value read once per state of the function.
+struct BitsOf;
+
+impl Analysis for BitsOf {
+    type Kept = ReadBits;
+    type Key = Machine;
+    const READS: PartSet = PartSet::COMPUTATION;
 }
 
 /// The bits a [`Reads`] has read, by value: `None` for a value that is no
@@ -792,14 +820,18 @@ struct Reads<'a, T: Target> {
     known: ReadBits,
     /// Where each bit of a value comes from, low bit first, read so far.
     origins: BTreeMap<SsaVarId, Option<Vec<BitFrom>>>,
+    /// The target, whose rules each operation's bits follow.
+    machine: Machine,
 }
 
 impl<'a, T: Target> Reads<'a, T> {
-    /// A reader of `ssa`'s values, with `constants` known.
+    /// A reader of `ssa`'s values, with `constants` known, by `machine`'s
+    /// rules.
     const fn new(
         ssa: &'a SsaFunction<T>,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
         allowance: &'a Allowance,
+        machine: Machine,
     ) -> Self {
         Self {
             ssa,
@@ -809,6 +841,7 @@ impl<'a, T: Target> Reads<'a, T> {
             spent: false,
             known: BTreeMap::new(),
             origins: BTreeMap::new(),
+            machine,
         }
     }
 
@@ -859,18 +892,17 @@ impl<'a, T: Target> Reads<'a, T> {
             let known = match (self.constants.get(&next), self.ssa.get_definition(next)) {
                 (Some(constant), _) => constant
                     .as_u64_bits()
-                    .map(|bits| KnownBits::constant(bits, width)),
-                (None, Some(op)) => Some(
-                    self.read_result(op, width, &mut missing)
-                        .unwrap_or(KnownBits::unknown(width)),
-                ),
-                (None, None) => Some(KnownBits::unknown(width)),
+                    .and_then(|bits| KnownBits::constant(bits, width)),
+                (None, Some(op)) => self
+                    .read_result(op, width, &mut missing)
+                    .or_else(|| KnownBits::unknown(width)),
+                (None, None) => KnownBits::unknown(width),
             };
             if missing.is_empty() || missing.iter().any(|value| waiting.contains(value)) {
                 let known = if missing.is_empty() {
                     known
                 } else {
-                    Some(KnownBits::unknown(width))
+                    KnownBits::unknown(width)
                 };
                 self.known.insert(next, known);
                 waiting.remove(&next);
@@ -916,68 +948,36 @@ impl<'a, T: Target> Reads<'a, T> {
     /// The bits known of `op`'s result, `width` bits wide, from the bits
     /// already known of its operands: `None` where one is not answered yet,
     /// added to `missing`.
+    ///
+    /// A constant is its bits; every other operation's are what the
+    /// machine's one transfer gives from its operands'
+    /// ([`Machine::evaluate_integer_bits`]), so the reader follows every
+    /// operation the machine does, as the machine does.
     fn read_result(
         &self,
         op: &SsaOp<T>,
         width: u32,
         missing: &mut Vec<SsaVarId>,
     ) -> Option<KnownBits> {
-        Some(match op {
-            SsaOp::Const { value, .. } => KnownBits::constant(value.as_u64_bits()?, width),
-            SsaOp::Copy { src, .. } => self.read(*src, missing)?,
-            SsaOp::And { left, right, .. } => {
-                let (left, right) = (self.read(*left, missing)?, self.read(*right, missing)?);
-                left.combined(right, width, IntegerBits::and)?
-            }
-            SsaOp::Or { left, right, .. } => {
-                let (left, right) = (self.read(*left, missing)?, self.read(*right, missing)?);
-                left.combined(right, width, IntegerBits::or)?
-            }
-            SsaOp::Xor { left, right, .. } => {
-                let (left, right) = (self.read(*left, missing)?, self.read(*right, missing)?);
-                left.combined(right, width, IntegerBits::xor)?
-            }
-            SsaOp::Not { operand, .. } => {
-                let operand = self.read(*operand, missing)?;
-                if operand.width != width {
-                    return None;
+        if let SsaOp::Const { value, .. } = op {
+            return KnownBits::constant(value.as_u64_bits()?, width);
+        }
+        let layout = OperationLayout::of(self.ssa, op, self.machine);
+        let types = TypeQueries::ordinary(self.machine.ptr_size);
+        let bits = self.machine.evaluate_integer_bits(
+            op,
+            layout.destination,
+            |operand, _| match self.known.get(&operand) {
+                Some(known) => known.map(KnownBits::wide),
+                None => {
+                    missing.push(operand);
+                    None
                 }
-                KnownBits::narrow(operand.wide()?.inverted())?
-            }
-            SsaOp::Shl { value, amount, .. } => {
-                let amount = self.amount(*amount, width, missing)?;
-                self.read(*value, missing)?.shifted_left(amount)?
-            }
-            SsaOp::Shr {
-                value,
-                amount,
-                unsigned,
-                ..
-            } => {
-                let amount = self.amount(*amount, width, missing)?;
-                self.read(*value, missing)?
-                    .shifted_right(amount, *unsigned)?
-            }
-            SsaOp::IntConv {
-                operand,
-                overflow_check: false,
-                unsigned,
-                ..
-            } => self.read(*operand, missing)?.converted(width, *unsigned)?,
-            // Either value: a bit is known where both know it alike.
-            SsaOp::Select {
-                true_val,
-                false_val,
-                ..
-            } => {
-                let (chosen, other) = (
-                    self.read(*true_val, missing)?,
-                    self.read(*false_val, missing)?,
-                );
-                chosen.combined(other, width, IntegerBits::join)?
-            }
-            _ => return None,
-        })
+            },
+            |operand| layout.operand(self.ssa, operand),
+            &types,
+        )?;
+        KnownBits::narrow(bits).filter(|known| known.width() == width)
     }
 
     /// Where each bit of `value` comes from, low bit first: a known bit is
@@ -1171,7 +1171,7 @@ mod tests {
     use super::*;
     use crate::{
         ir::{SsaDefSpec, SsaFunctionBuilder, variable::SsaVariable},
-        testing::{MockTarget, MockType, mock_i32},
+        testing::{MACHINE, MockTarget, MockType, mock_i32},
     };
 
     /// **The bits kept with a function are the function's as it stands.**
@@ -1198,8 +1198,9 @@ mod tests {
             .expect("build block");
         let mut ssa = builder.finish().expect("finish");
         let (r, half, masked) = found.expect("the mask");
-        let set =
-            |ssa: &SsaFunction<MockTarget>| KnownBits::of(ssa, masked).map(KnownBits::possibly_set);
+        let set = |ssa: &SsaFunction<MockTarget>| {
+            KnownBits::of(ssa, masked, MACHINE).map(KnownBits::possibly_set)
+        };
         assert_eq!(set(&ssa), Some(0xff));
         let copy = ssa.clone();
         assert_eq!(set(&copy), Some(0xff), "a copy reads the same");
@@ -1265,9 +1266,9 @@ mod tests {
                 let default = Allowance::new(WorkBudget::DEFAULT);
                 (
                     masked,
-                    Reader::new(&ssa, &constants, &every).redundant_mask(&op),
+                    Reader::new(&ssa, &constants, &every, MACHINE).redundant_mask(&op),
                     every.exhausted(),
-                    Reader::new(&ssa, &constants, &default).redundant_mask(&op),
+                    Reader::new(&ssa, &constants, &default, MACHINE).redundant_mask(&op),
                     default.exhausted(),
                 )
             })
@@ -1488,14 +1489,25 @@ mod tests {
         };
         let (ssa, op, constants) = built(-2);
         assert_eq!(
-            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).copied_value(&op),
+            Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
+            )
+            .copied_value(&op),
             None
         );
         let (ssa, op, constants) = built(0);
         assert!(
             matches!(
-                Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
-                    .copied_value(&op),
+                Reader::new(
+                    &ssa,
+                    &constants,
+                    &Allowance::new(WorkBudget::DEFAULT),
+                    MACHINE
+                )
+                .copied_value(&op),
                 Some(SsaOp::IntConv { .. })
             ),
             "the control: or 0 is the extension"
@@ -1509,7 +1521,13 @@ mod tests {
     fn a_mask_over_a_smaller_mask_is_its_operand() {
         let (ssa, op, converted, constants) = fixture(31, MockType::U8, true, 31);
         assert_eq!(
-            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
+            )
+            .redundant_mask(&op),
             Some(converted)
         );
     }
@@ -1520,7 +1538,13 @@ mod tests {
     fn a_mask_narrower_than_its_operand_stays() {
         let (ssa, op, _, constants) = fixture(31, MockType::U8, true, 15);
         assert_eq!(
-            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
+            )
+            .redundant_mask(&op),
             None
         );
     }
@@ -1531,14 +1555,130 @@ mod tests {
     fn a_sign_extension_that_can_fill_ones_keeps_the_mask() {
         let (ssa, op, _, constants) = fixture(-1, MockType::I64, false, 0xff);
         assert_eq!(
-            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
+            )
+            .redundant_mask(&op),
             None
         );
         let (ssa, op, converted, constants) = fixture(0x7f, MockType::I64, false, 0xff);
         assert_eq!(
-            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
+            )
+            .redundant_mask(&op),
             Some(converted)
         );
+    }
+
+    /// Builds `extend.64(widen.32(w))`, `w` the 16-bit `(r & mask) >> 1` (an
+    /// arithmetic shift, which the reader takes as a value of its own, as it
+    /// takes what a load or a call gives) and `widen` a zero extension, or a
+    /// reinterpretation of `w` as 16 bits where `reinterpret`; `extend` is a
+    /// zero extension where `unsigned`. Returns the function, `extend`'s op
+    /// and the value `w`.
+    fn extended_word(
+        mask: i16,
+        reinterpret: bool,
+        unsigned: bool,
+    ) -> (SsaFunction<MockTarget>, SsaOp<MockTarget>, SsaVarId) {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 1);
+        let mut found = None;
+        builder
+            .in_block(0, |block| {
+                let half = SsaDefSpec::tmp(MockType::I16);
+                let r = block.emit_def(SsaDefSpec::argument(0, MockType::I16), |dest| {
+                    SsaOp::LoadArg { dest, arg_index: 0 }
+                })?;
+                let keep = block.emit_def(half.clone(), |dest| SsaOp::Const {
+                    dest,
+                    value: ConstValue::I16(mask),
+                })?;
+                let masked = block.and(half.clone(), r, keep)?;
+                let one = block.emit_def(half.clone(), |dest| SsaOp::Const {
+                    dest,
+                    value: ConstValue::I16(1),
+                })?;
+                let word = block.shr(half, masked, one, false)?;
+                let widened_to = if reinterpret {
+                    MockType::U16
+                } else {
+                    MockType::U32
+                };
+                let widened =
+                    block.conv(SsaDefSpec::tmp(widened_to), word, widened_to, false, true)?;
+                let extended = block.conv(
+                    SsaDefSpec::tmp(MockType::I64),
+                    widened,
+                    MockType::I64,
+                    false,
+                    unsigned,
+                )?;
+                found = Some((
+                    SsaOp::IntConv {
+                        dest: extended,
+                        operand: widened,
+                        target: MockType::I64,
+                        overflow_check: false,
+                        unsigned,
+                    },
+                    word,
+                ));
+                block.ret(Some(extended))?;
+                Ok(())
+            })
+            .expect("build block");
+        let ssa = builder.finish().expect("finish");
+        let (op, word) = found.expect("the extension");
+        (ssa, op, word)
+    }
+
+    /// **A rewrite past what lies between keeps the extension the operation
+    /// states.** `sext.64(zext.32(w))`, `w` a 16-bit word whose sign bit is
+    /// clear, copies `w` and is its sign extension, as the operation states,
+    /// and zero-extended it stays a zero extension. A conversion of `w`'s
+    /// reinterpretation already is a conversion of `w`: RV64's `srliw` writes
+    /// `sext.64(conv.i32.un(w >> 16))`, and read past the reinterpretation it
+    /// would part from the reinterpretation's other readers, which then
+    /// compute again what it computes. The control: a `w` whose sign bit may
+    /// be set is copied only zero-extended.
+    #[test]
+    fn a_rewrite_keeps_the_extension_the_operation_states() {
+        for (mask, reinterpret, unsigned, rewritten) in [
+            (0x7fff_i16, false, false, Some(false)),
+            (0x7fff, false, true, Some(true)),
+            (0x7fff, true, false, None),
+            (-1, false, false, Some(true)),
+        ] {
+            let (ssa, op, word) = extended_word(mask, reinterpret, unsigned);
+            let constants = constants_of(&ssa);
+            let rewrite = Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE,
+            )
+            .copied_value(&op);
+            let expected = rewritten.and_then(|unsigned| {
+                Some(SsaOp::IntConv {
+                    dest: op.dest()?,
+                    operand: word,
+                    target: MockType::I64,
+                    overflow_check: false,
+                    unsigned,
+                })
+            });
+            assert_eq!(
+                rewrite, expected,
+                "mask {mask:#x}, reinterpret {reinterpret}, unsigned {unsigned}"
+            );
+        }
     }
 
     /// Builds `select(c, a, b) & mask` over bytes, `c` a comparison of an
@@ -1595,21 +1735,38 @@ mod tests {
     fn a_select_is_known_where_both_values_agree() {
         let (ssa, op, chosen, constants) = masked_select(1, 0, 1);
         assert_eq!(
-            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
+            )
+            .redundant_mask(&op),
             Some(chosen)
         );
         let (ssa, op, _, constants) = masked_select(1, 2, 1);
         assert_eq!(
-            Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT)).redundant_mask(&op),
+            Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
+            )
+            .redundant_mask(&op),
             None
         );
         // Both values set the bit, so it is known set.
         let (ssa, _, chosen, constants) = masked_select(3, 1, 1);
-        let known = Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
-            .known_bits(chosen)
-            .expect("an integer");
+        let known = Reader::new(
+            &ssa,
+            &constants,
+            &Allowance::new(WorkBudget::DEFAULT),
+            MACHINE,
+        )
+        .known_bits(chosen)
+        .expect("an integer");
         assert_eq!(known.possibly_set(), 3);
-        assert_eq!(known.ones, 1);
+        assert_eq!(known.wide().ones(), 1);
     }
 
     /// The shapes a flag written into a status register takes when it is read
@@ -1737,8 +1894,13 @@ mod tests {
         let clear = 0x07ff_ffff;
         for shape in [ReadBack::Word, ReadBack::Extended, ReadBack::ThroughAByte] {
             let (ssa, op, q, constants) = flag_read_back(1, clear, shape);
-            let rewrite = Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
-                .copied_value(&op);
+            let rewrite = Reader::new(
+                &ssa,
+                &constants,
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE,
+            )
+            .copied_value(&op);
             let Some(SsaOp::IntConv {
                 operand,
                 unsigned: true,
@@ -1750,15 +1912,25 @@ mod tests {
             assert_eq!(operand, q);
             let (ssa, op, _, constants) = flag_read_back(1, u32::MAX, shape);
             assert_eq!(
-                Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
-                    .copied_value(&op),
+                Reader::new(
+                    &ssa,
+                    &constants,
+                    &Allowance::new(WorkBudget::DEFAULT),
+                    MACHINE
+                )
+                .copied_value(&op),
                 None,
                 "control: bit 27 kept"
             );
             let (ssa, op, _, constants) = flag_read_back(0x20, clear, shape);
             assert_eq!(
-                Reader::new(&ssa, &constants, &Allowance::new(WorkBudget::DEFAULT))
-                    .copied_value(&op),
+                Reader::new(
+                    &ssa,
+                    &constants,
+                    &Allowance::new(WorkBudget::DEFAULT),
+                    MACHINE
+                )
+                .copied_value(&op),
                 None,
                 "control: a bit dropped"
             );
@@ -1819,7 +1991,8 @@ mod tests {
             Reader::new(
                 &ssa,
                 &constants_of(&ssa),
-                &Allowance::new(WorkBudget::DEFAULT)
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
             )
             .known_constant(&read),
             Some(ConstValue::U8(3))
@@ -1829,7 +2002,8 @@ mod tests {
             Reader::new(
                 &ssa,
                 &constants_of(&ssa),
-                &Allowance::new(WorkBudget::DEFAULT)
+                &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE
             )
             .known_constant(&read),
             None
@@ -1900,6 +2074,7 @@ mod tests {
                 &ssa,
                 &constants_of(&ssa),
                 &Allowance::new(WorkBudget::DEFAULT),
+                MACHINE,
             )
             .demanded_field(&read);
             let SsaOp::And { dest, right, .. } = read else {
@@ -1927,52 +2102,72 @@ mod tests {
         );
     }
 
-    /// The bits each operation keeps, moves or fills: an `or`'s known ones,
-    /// an `xor` of known bits, a `not`, a shift's cleared and sign-filled
-    /// bits, and a conversion's cut and extension.
+    /// **The reader follows every operation the machine's transfer does.**
+    /// An argument masked to its high nibble sets nothing outside it; adding
+    /// eight sets bit 3 and carries nothing past bit 7, a sum the reader's own
+    /// transfer could not read; subtracting eight again clears the low
+    /// nibble; and a select whose condition is known reads its chosen arm,
+    /// where joining both arms knew nothing of the argument's bits.
     #[test]
-    fn each_operation_carries_the_bits_it_keeps() {
-        let known = |zeros: u64, ones: u64, width: u32| KnownBits { zeros, ones, width };
+    fn the_reader_follows_every_operation_the_machine_does() {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+        let (masked, sum, difference, chosen) = builder
+            .in_block(0, |block| {
+                let x = block.load_arg(SsaDefSpec::argument(0, MockType::I32), 0)?;
+                let nibble = block.const_i32(mock_i32(), 0xf0)?;
+                let masked = block.and(mock_i32(), x, nibble)?;
+                let eight = block.const_i32(mock_i32(), 8)?;
+                let sum = block.add(mock_i32(), masked, eight)?;
+                let difference = block.sub(mock_i32(), sum, eight)?;
+                let yes = block.const_i32(mock_i32(), 1)?;
+                let chosen = block.select(mock_i32(), yes, masked, x)?;
+                block.ret(Some(chosen))?;
+                Ok((masked, sum, difference, chosen))
+            })
+            .expect("the block builds");
+        let ssa = builder.finish().expect("the function builds");
+        let constants = BTreeMap::new();
+        let allowance = Allowance::new(WorkBudget::DEFAULT);
+        let reader = Reader::new(&ssa, &constants, &allowance, MACHINE);
+        let set = |value: SsaVarId| reader.known_bits(value).map(KnownBits::possibly_set);
+        assert_eq!(set(masked), Some(0xf0));
+        assert_eq!(set(sum), Some(0xf8), "bit 3 set, no carry past bit 7");
+        assert!(
+            reader
+                .known_bits(sum)
+                .is_some_and(|known| known.set_at(3) && known.never_zero())
+        );
+        assert_eq!(
+            set(difference).map(|bits| bits & 0x0f),
+            Some(0),
+            "the low nibble is clear again"
+        );
+        assert_eq!(
+            set(chosen),
+            Some(0xf0),
+            "the known condition chose the mask"
+        );
+    }
+
+    /// A value's possible bits and its constant: a byte known at bits 0 to 5
+    /// may have only its two top bits set, and a constant is its value.
+    #[test]
+    fn a_value_reads_its_possible_bits_and_its_constant() {
+        let known = |zeros: u64, ones: u64, width: u32| {
+            IntegerBits::new(width, u128::from(zeros), u128::from(ones))
+                .and_then(KnownBits::narrow)
+                .expect("consistent known bits")
+        };
         let byte = known(0x0f, 0x30, 8);
         assert_eq!(byte.possibly_set(), 0xf0);
         assert_eq!(byte.value(), None);
         assert_eq!(
-            byte.shifted_left(4).expect("valid scalar geometry"),
-            known(0xff, 0x00, 8)
+            KnownBits::constant(0xa5, 8).and_then(KnownBits::value),
+            Some(0xa5)
         );
         assert_eq!(
-            byte.shifted_right(4, true).expect("valid scalar geometry"),
-            known(0xf0, 0x03, 8)
+            KnownBits::constant(u64::MAX, 64).and_then(KnownBits::value),
+            Some(u64::MAX)
         );
-        // The sign is unknown, so an arithmetic shift fills nothing known.
-        assert_eq!(
-            byte.shifted_right(4, false).expect("valid scalar geometry"),
-            known(0x00, 0x03, 8)
-        );
-        let negative = known(0x00, 0x80, 8);
-        assert_eq!(
-            negative
-                .shifted_right(4, false)
-                .expect("valid scalar geometry"),
-            known(0x00, 0xf8, 8)
-        );
-        assert_eq!(
-            negative
-                .converted(16, false)
-                .expect("valid scalar geometry"),
-            known(0x0000, 0xff80, 16)
-        );
-        assert_eq!(
-            negative.converted(16, true).expect("valid scalar geometry"),
-            known(0xff00, 0x0080, 16)
-        );
-        assert_eq!(
-            known(0xff00, 0x00ff, 16)
-                .converted(8, true)
-                .expect("valid scalar geometry"),
-            known(0x00, 0xff, 8)
-        );
-        assert_eq!(KnownBits::constant(0xa5, 8).value(), Some(0xa5));
-        assert_eq!(KnownBits::constant(u64::MAX, 64).value(), Some(u64::MAX));
     }
 }

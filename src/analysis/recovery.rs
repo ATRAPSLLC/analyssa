@@ -43,9 +43,9 @@ use thiserror::Error;
 use crate::{
     BitSet,
     analysis::{
+        cache::DefUseOf,
         cfg::SsaCfg,
         context::AnalysisContext,
-        defuse::DefUseIndex,
         structure::{
             BlockSet, DEFAULT_MAX_DEPTH, HandlerFilter, ProtectedHandler, ProtectedHandlerKind,
             ProtectedRegion, StructureOptions, Structured, structure,
@@ -273,7 +273,7 @@ fn blocks_of(range: BlockRange, block_count: usize) -> BlockSet {
 pub fn condition_only_blocks<T: Target>(ssa: &SsaFunction<T>) -> BlockSet {
     let block_count = ssa.block_count();
     let mut set = BlockSet::new(block_count);
-    let defs = DefUseIndex::build(ssa);
+    let defs = DefUseOf::of(ssa, None);
 
     for (index, block) in ssa.iter_blocks() {
         if !block.has_no_phis() {
@@ -515,6 +515,7 @@ mod tests {
             handler_range: handler,
             filter_range: filter,
             selector: None,
+            guards_itself: false,
         }
     }
 

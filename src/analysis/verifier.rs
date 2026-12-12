@@ -83,9 +83,10 @@ use crate::{
         ops::{OperandRole, RuntimeValueKind, SsaOp},
         phi::{PhiNode, PhiOperand},
         variable::{DefSite, SsaVarId, SsaVariable},
+        varstore::VarMap,
     },
     target::{Target, VectorDescriptor, VectorMaskDescriptor},
-    vartables::{VarBuckets, VarTable},
+    vartables::VarBuckets,
 };
 
 mod operations;
@@ -410,6 +411,19 @@ pub enum VerifierError {
     UnregisteredVariable {
         /// Variable referenced by IR but absent from the function's registry.
         var: SsaVarId,
+    },
+    /// A value whose recorded definition site names another place than where
+    /// it is defined ([`SsaFunction::misplaced_definitions`]): a reader of the
+    /// record reads another instruction's position, and decides on it.
+    ///
+    /// [`SsaFunction::misplaced_definitions`]: crate::ir::function::SsaFunction::misplaced_definitions
+    MisplacedDefinitionSite {
+        /// The value whose record is stale.
+        var: SsaVarId,
+        /// The site the variable records.
+        recorded: DefSite,
+        /// Where the value is defined.
+        actual: DefSite,
     },
     /// A variable's recorded use list disagrees with the uses in the IR, in
     /// count or in the sites it names.
@@ -875,6 +889,14 @@ impl fmt::Display for VerifierError {
                 f,
                 "Variable {var:?} used in instruction but not in variables vec"
             ),
+            Self::MisplacedDefinitionSite {
+                var,
+                recorded,
+                actual,
+            } => write!(
+                f,
+                "{var:?} is recorded as defined at {recorded:?}, but is defined at {actual:?}"
+            ),
             Self::StaleUseList {
                 var,
                 recorded,
@@ -1187,6 +1209,8 @@ enum Check {
     RegisteredVariables,
     /// Recorded use lists match the IR.
     UseLists,
+    /// Recorded definition sites name where each value is defined.
+    DefinitionSites,
     /// Vector operations have consistent shapes.
     VectorOperations,
     /// Atomic operations have consistent ordering, width and outputs.
@@ -1210,7 +1234,7 @@ enum Check {
 }
 
 /// How many checks there are; sizes [`Findings`].
-const CHECK_COUNT: usize = 24;
+const CHECK_COUNT: usize = 25;
 
 // A check beyond the last slot would have its findings dropped.
 const _: () = assert!(Check::IdentitiesAssigned as usize + 1 == CHECK_COUNT);
@@ -1452,7 +1476,7 @@ struct Scan<'a, T: Target> {
     /// What each check found.
     found: Findings,
     /// What the scan knows of each variable id.
-    vars: VarTable<VarFacts>,
+    vars: VarMap<VarFacts>,
     /// Number of rows in the variable table.
     var_count: usize,
     /// Number of blocks.
@@ -1513,7 +1537,7 @@ impl<'a, T: Target> Scan<'a, T> {
             standard,
             full,
             found: Findings::new(),
-            vars: VarTable::new(var_count),
+            vars: VarMap::new(var_count),
             var_count,
             block_count: ssa.block_count(),
             placeholder_has_row: false,
@@ -1547,7 +1571,7 @@ impl<'a, T: Target> Scan<'a, T> {
     /// Records what the checks need to know before the first block is read.
     fn prepare(&mut self) {
         for var in self.ssa.variables() {
-            if let Some(facts) = self.vars.entry(var.id()) {
+            if let Some(facts) = self.vars.get_or_insert_with(var.id(), VarFacts::default) {
                 facts.row_block = VarFacts::narrow(var.def_site().block());
             }
             self.placeholder_has_row |= var.id().is_placeholder();
@@ -1644,7 +1668,7 @@ impl<'a, T: Target> Scan<'a, T> {
     /// * `index` - Its index among the block's phis, or among its instructions.
     /// * `is_phi` - Whether a phi defines it.
     fn scan_def(&mut self, var: SsaVarId, block_idx: usize, index: usize, is_phi: bool) {
-        let Some(facts) = self.vars.entry(var) else {
+        let Some(facts) = self.vars.get_or_insert_with(var, VarFacts::default) else {
             // The placeholder is no variable, so nothing is recorded about it;
             // a definition of it is registered only if a table row carries it.
             if self.standard && !self.placeholder_has_row {
@@ -1704,7 +1728,7 @@ impl<'a, T: Target> Scan<'a, T> {
     /// * `index` - The reader's index among the block's phis, or instructions.
     /// * `is_phi` - Whether the reader is a phi.
     fn scan_use(&mut self, var: SsaVarId, block_idx: usize, index: usize, is_phi: bool) {
-        let Some(facts) = self.vars.entry(var) else {
+        let Some(facts) = self.vars.get_or_insert_with(var, VarFacts::default) else {
             if self.standard && !is_phi {
                 self.unregistered_uses.push((block_idx, index, var));
             }
@@ -2506,6 +2530,7 @@ impl<'a, T: Target> Scan<'a, T> {
         self.check_defined_before_use();
         self.check_orphan_variables();
         self.check_use_lists();
+        self.check_definition_sites();
         if self.full {
             self.check_dominance();
         }
@@ -2637,12 +2662,25 @@ impl<'a, T: Target> Scan<'a, T> {
     /// a range narrower than the truth.
     ///
     /// [`SsaEditor`]: crate::ir::function::SsaEditor
+    fn check_definition_sites(&mut self) {
+        for misplaced in self.ssa.misplaced_definitions() {
+            self.found.push(
+                Check::DefinitionSites,
+                VerifierError::MisplacedDefinitionSite {
+                    var: misplaced.value,
+                    recorded: misplaced.recorded,
+                    actual: misplaced.actual,
+                },
+            );
+        }
+    }
+
     fn check_use_lists(&mut self) {
         // Bucket the occurrences by variable with a counting sort, which keeps
         // the whole comparison to a handful of allocations however many
         // variables the function has. An id past the dense part is a row that
         // sits in the wrong slot; the buckets keep it out of the sort's size.
-        let mut buckets = VarBuckets::build(self.vars.dense_len(), (0, 0, false), |emit| {
+        let mut buckets = VarBuckets::build(self.var_count, (0, 0, false), |emit| {
             for record in &self.use_records {
                 emit(record.var, (record.block, record.index, record.is_phi));
             }
@@ -2962,13 +3000,13 @@ mod tests {
             float::FloatRounding,
             instruction::SsaInstruction,
             ops::{
-                CarrylessPart, CmpKind, Computation, ControlEffect, FloatFunctionKind, Kernel,
-                KindedVecData, LaneControl, MemoryAccessSemantics, MemoryEffectLocation, PacKind,
-                RuntimeValueKind, SsaEffectKind, SsaEffects, SsaOp, TrapClass, VectorBinaryKind,
-                VectorCastKind, VectorCompareKind, VectorCryptoKind, VectorElement,
-                VectorElementKind, VectorFaultMode, VectorFixedKind, VectorInactivePolicy,
-                VectorMaskBinaryKind, VectorPredicateLayout, VectorReduceKind, VectorRounding,
-                VectorStatus, VectorTernaryKind, VectorUnaryKind,
+                AtomicOrdering, CarrylessPart, CmpKind, Computation, ControlEffect,
+                FloatFunctionKind, Kernel, KindedVecData, LaneControl, MemoryAccessSemantics,
+                MemoryEffectLocation, PacKind, RuntimeValueKind, SsaEffectKind, SsaEffects, SsaOp,
+                TrapClass, VectorBinaryKind, VectorCastKind, VectorCompareKind, VectorCryptoKind,
+                VectorElement, VectorElementKind, VectorFaultMode, VectorFixedKind,
+                VectorInactivePolicy, VectorMaskBinaryKind, VectorPredicateLayout,
+                VectorReduceKind, VectorRounding, VectorStatus, VectorTernaryKind, VectorUnaryKind,
             },
             variable::{DefSite, SsaVarId, VariableOrigin},
         },
@@ -2978,9 +3016,10 @@ mod tests {
 
     /// **An effect summary that contradicts itself is reported.** No typed
     /// operation derives one, which is the invariant the check guards: an
-    /// atomic effect without atomic semantics or an ordering, a fence without
-    /// fence semantics, and memory-free effects that reference memory are
-    /// each an invalid native operation, and a consistent summary is none.
+    /// atomic access without an ordering or with no direction, a fence
+    /// without fence semantics, and memory-free effects that reference memory
+    /// are each an invalid native operation, and a consistent summary, an
+    /// ordered atomic read among them, is none.
     #[test]
     fn an_effect_summary_that_contradicts_itself_is_reported() {
         let ssa = SsaFunction::<MockTarget>::new(0, 0);
@@ -2999,15 +3038,18 @@ mod tests {
                 .any(|error| matches!(error, VerifierError::InvalidNativeOperation { .. }))
         };
         assert!(invalid(SsaEffects {
-            kind: SsaEffectKind::Atomic,
+            kind: SsaEffectKind::Read,
             may_throw: false,
             memory: MemoryEffectLocation::Unknown,
-            memory_semantics: MemoryAccessSemantics::Normal,
+            memory_semantics: MemoryAccessSemantics::Atomic,
             volatile: false,
             ordering: None,
             trap: TrapClass::None,
             control: ControlEffect::None,
         }));
+        assert!(invalid(
+            SsaEffects::new(SsaEffectKind::Call, false).atomic_ordering(AtomicOrdering::Relaxed)
+        ));
         assert!(invalid(SsaEffects {
             memory_semantics: MemoryAccessSemantics::Normal,
             ..SsaEffects::new(SsaEffectKind::Fence, false)
@@ -3017,6 +3059,13 @@ mod tests {
         ));
         assert!(report(SsaEffects::pure()).is_empty());
         assert!(report(SsaEffects::new(SsaEffectKind::Write, false)).is_empty());
+        assert!(
+            report(
+                SsaEffects::new(SsaEffectKind::Read, false)
+                    .atomic_ordering(AtomicOrdering::Acquire)
+            )
+            .is_empty()
+        );
     }
 
     /// A variable nothing defines and nothing reads is cosmetic; one read with
@@ -3093,6 +3142,7 @@ mod tests {
                 handler_range: BlockRange::new(2, 3),
                 filter_range: None,
                 selector: None,
+                guards_itself: false,
             }]);
             ssa.recompute_uses();
             ssa
@@ -3171,6 +3221,7 @@ mod tests {
                 handler_range: BlockRange::new(2, 3),
                 filter_range: None,
                 selector: None,
+                guards_itself: false,
             }]);
             ssa.recompute_uses();
             ssa

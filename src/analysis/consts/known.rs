@@ -36,7 +36,7 @@ use crate::{
 /// once, and one fold answers at most [`Budget::KnownBitsQuestions`] of
 /// them: a pass asks a fold of every operation it looks at, and past them
 /// the rest are unknown, which the fold's [`Allowance`] records.
-pub struct KnownBits<'a, T: Target> {
+pub struct KnownBitsFold<'a, T: Target> {
     /// The machine the operations compute as.
     machine: Machine,
     /// The function, for the definitions.
@@ -53,14 +53,14 @@ pub struct KnownBits<'a, T: Target> {
     spent: Cell<bool>,
 }
 
-/// A question [`KnownBits`] answers: the bits of a value, from a first bit,
+/// A question [`KnownBitsFold`] answers: the bits of a value, from a first bit,
 /// so many wide.
 pub type BitsAsked = (SsaVarId, u32, u32);
 
-/// The bits [`KnownBits`] has answered, by the question.
+/// The bits [`KnownBitsFold`] has answered, by the question.
 pub type KnownAnswers = FxHashMap<BitsAsked, Option<u128>>;
 
-impl<'a, T: Target> KnownBits<'a, T> {
+impl<'a, T: Target> KnownBitsFold<'a, T> {
     /// The known bits of `ssa`'s values as `machine` computes them,
     /// `constants` known, within `allowance`.
     pub fn new(
@@ -111,7 +111,9 @@ impl<'a, T: Target> KnownBits<'a, T> {
                 open.pop();
                 continue;
             }
-            if !self.ask() {
+            // Only charge the budget once per unique question, not a second
+            // time when revisiting `next` after its sub-questions settle.
+            if !waiting.contains(&next) && !self.ask() {
                 self.memo.borrow_mut().insert(next, None);
                 break;
             }

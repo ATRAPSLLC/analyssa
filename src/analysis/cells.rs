@@ -59,11 +59,6 @@ impl<T: Target, V> MemoryCells<T, V> {
         self.values.keys().any(|known| known.may_alias(location))
     }
 
-    /// Updates or removes payloads while retaining only cells accepted by `keep`.
-    pub fn retain(&mut self, keep: impl FnMut(&MemoryLocation<T>, &mut V) -> bool) {
-        self.values.retain(keep);
-    }
-
     /// Discards every tracked store.
     pub fn clear(&mut self) {
         self.values.clear();

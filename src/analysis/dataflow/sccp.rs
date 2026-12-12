@@ -70,25 +70,23 @@
 //! Wegman & Zadeck, "Constant Propagation with Conditional Branches",
 //! ACM TOPLAS 1991.
 
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    mem,
-};
+use std::{collections::BTreeMap, mem};
 
 use crate::{
     analysis::{
         congruence::Congruence,
         consts::{Destination, Machine, OperandLayout},
-        dataflow::lattice::MeetSemiLattice,
-        decide::taken_target_known,
-        exceptions::FunctionRoots,
+        dataflow::{
+            lattice::MeetSemiLattice,
+            propagation::{Cause, Domain, Flow, Revision},
+        },
         range::ValueRange,
     },
     bitset::BitSet,
-    graph::{NodeId, RootedGraph, Successors},
+    graph::{RootedGraph, Successors},
     ir::{
-        block::SsaBlock, function::SsaFunction, instruction::SsaInstruction, ops::SsaOp,
-        phi::PhiNode, value::ConstValue, variable::SsaVarId,
+        function::SsaFunction, instruction::SsaInstruction, ops::SsaOp, phi::PhiNode,
+        value::ConstValue, variable::SsaVarId,
     },
     target::Target,
 };
@@ -125,25 +123,8 @@ use crate::{
 /// ));
 /// ```
 pub struct ConstantPropagation<T: Target> {
-    /// Current value for each SSA variable.
-    values: BTreeMap<SsaVarId, ScalarValue<T>>,
-    /// Executable CFG edges.
-    executable_edges: BTreeSet<(usize, usize)>,
-    /// Blocks that have been marked executable.
-    executable_blocks: BitSet,
-    /// SSA worklist: variables whose values have changed.
-    ssa_worklist: VecDeque<SsaVarId>,
-    /// CFG worklist: edges that have become executable.
-    cfg_worklist: VecDeque<(usize, usize)>,
-    /// The analyzed function's exception entry points, read once per run.
-    ///
-    /// Every executable block inside a protected region makes the region's
-    /// handlers executable, whatever its terminator: an instruction anywhere in
-    /// the block can throw. Taken from the function rather than the graph so
-    /// the answer does not depend on which CFG type the caller passes.
-    roots: Option<FunctionRoots>,
-    /// The machine the analysed function computes on.
-    machine: Machine,
+    /// The values the run finds, and the machine it computes them on.
+    constants: Constants<T>,
 }
 
 impl<T: Target> ConstantPropagation<T> {
@@ -155,25 +136,22 @@ impl<T: Target> ConstantPropagation<T> {
     #[must_use]
     pub fn new(machine: Machine) -> Self {
         Self {
-            values: BTreeMap::new(),
-            executable_edges: BTreeSet::new(),
-            executable_blocks: BitSet::new(0),
-            ssa_worklist: VecDeque::new(),
-            cfg_worklist: VecDeque::new(),
-            roots: None,
-            machine,
+            constants: Constants {
+                values: BTreeMap::new(),
+                machine,
+            },
         }
     }
 
     /// Runs the SCCP algorithm on the given SSA function.
     ///
-    /// Initializes the lattice and worklists, drains them to a fixpoint, then
-    /// moves the accumulated per-variable values and executable-block set out into
-    /// a [`SccpResult`], leaving `self` reusable. The CFG is taken by generic
-    /// reference rather than a concrete type so the same analysis runs over a
-    /// block-level `ControlFlowGraph`, over [`SsaCfg`](crate::analysis::SsaCfg)
-    /// and over its narrow terminator view; only
-    /// [`RootedGraph`] (for the entry) and [`Successors`] (for outgoing edges) are
+    /// The run is [`Flow`]'s, over the constants lattice: the values and the
+    /// executable blocks it settles on are moved out into a [`SccpResult`],
+    /// leaving `self` reusable. The CFG is taken by generic reference rather
+    /// than a concrete type so the same analysis runs over a block-level
+    /// `ControlFlowGraph`, over [`SsaCfg`](crate::analysis::SsaCfg) and over
+    /// its narrow terminator view; only [`RootedGraph`] (for the entry) and
+    /// [`Successors`] (for the successors of a terminator that names none) are
     /// required.
     ///
     /// # Arguments
@@ -188,50 +166,35 @@ impl<T: Target> ConstantPropagation<T> {
     where
         G: RootedGraph + Successors,
     {
-        self.initialize(ssa, cfg);
-        self.propagate(ssa, cfg);
-
+        let mut flow = Flow::start(ssa, cfg, &mut self.constants);
+        // The constants lattice is three levels deep, so the run always
+        // settles, and nothing stops it.
+        flow.settle(ssa, cfg, &mut self.constants);
         SccpResult {
-            values: mem::take(&mut self.values),
-            executable_blocks: mem::take(&mut self.executable_blocks),
+            values: mem::take(&mut self.constants.values),
+            executable_blocks: flow.into_blocks(),
         }
     }
+}
 
-    /// Initializes the lattice and seeds the worklists from the entry block.
-    ///
-    /// Clears all prior state, then gives each variable its starting lattice
-    /// value: an argument's initial definition (version 0, no defining
-    /// instruction) starts at `Bottom` because it is an external input that could
-    /// be anything, while every other variable starts at `Top` and is refined as
-    /// its defining instruction is evaluated. Without the `Bottom` seed a branch
-    /// condition derived from an argument would sit at `Top` forever - nothing
-    /// defines it - and the branch could never mark an edge executable. The entry
-    /// block is then marked executable and, crucially, its own definitions are
-    /// evaluated *before* its outgoing edges are chosen, so a constant branch
-    /// placed first (a common opaque-predicate shape) prunes its dead arm rather
-    /// than seeding both successors.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The SSA function supplying the variables and entry block.
-    /// * `cfg` - The control flow graph supplying the entry node and successors.
-    fn initialize<G>(&mut self, ssa: &SsaFunction<T>, cfg: &G)
-    where
-        G: RootedGraph + Successors,
-    {
+/// The constants lattice ([`ScalarValue`]) and its transfer: what
+/// [`ConstantPropagation`] runs.
+struct Constants<T: Target> {
+    /// Current value for each SSA variable.
+    values: BTreeMap<SsaVarId, ScalarValue<T>>,
+    /// The machine the analysed function computes on.
+    machine: Machine,
+}
+
+impl<T: Target> Domain<T> for Constants<T> {
+    /// A value nothing in the body defines (an argument, a register live on
+    /// entry, a local the entry holds) is an input: computed, and unknown
+    /// forever, so it starts at `Bottom`. Every other value starts at `Top`
+    /// until its definition is evaluated. Starting an input at `Top` would
+    /// stall a branch on it: a terminator waits for an uncomputed operand,
+    /// and an input is never computed.
+    fn start(&mut self, ssa: &SsaFunction<T>) {
         self.values.clear();
-        self.executable_edges.clear();
-        self.executable_blocks = BitSet::new(ssa.block_count());
-        self.ssa_worklist.clear();
-        self.cfg_worklist.clear();
-        self.roots = Some(FunctionRoots::of(ssa)).filter(FunctionRoots::has_flow_roots);
-
-        // A value nothing in the body defines (an argument, a register live on
-        // entry, a local the entry holds) is an input: computed, and unknown
-        // forever, so it starts at `Bottom`. Every other value starts at `Top`
-        // until its definition is evaluated. Starting an input at `Top` would
-        // stall a branch on it: `propagate_outgoing_edges` defers a branch on
-        // an uncomputed condition, and an input is never computed.
         let defined = ssa.body_definitions();
         for var in ssa.variables() {
             let initial_value = if defined.contains(var.id().index()) {
@@ -241,310 +204,54 @@ impl<T: Target> ConstantPropagation<T> {
             };
             self.values.insert(var.id(), initial_value);
         }
-
-        // Mark entry block as executable
-        let entry = cfg.entry().index();
-        self.mark_block_executable(entry);
-
-        // Process the entry block's definitions *before* deciding which of its
-        // edges are executable, then route the decision through the same
-        // `propagate_outgoing_edges` every other block uses. Seeding all
-        // successors unconditionally would mark both arms of a constant branch
-        // in the entry block executable, so SCCP could never prune one - and
-        // that is precisely the shape an opaque predicate takes when the lifter
-        // puts it first.
-        if let Some(block) = ssa.block(entry) {
-            self.process_block_definitions(block, ssa);
-            self.propagate_outgoing_edges(entry, block, ssa, cfg);
-        } else {
-            for succ in cfg.successors(cfg.entry()) {
-                self.cfg_worklist.push_back((entry, succ.index()));
-            }
-        }
     }
 
-    /// Drives both worklists to a fixpoint.
-    ///
-    /// Computes the dominator tree up front so back edges can be identified
-    /// structurally - `(u, v)` is a back edge iff `v` dominates `u`. This must be
-    /// structural, not order-based: classifying a back edge as "the target was
-    /// already executable when the edge arrived" also matches the second and every
-    /// later incoming edge of an ordinary join, and since [`Self::evaluate_phi`]
-    /// substitutes `Bottom` for back-edge operands, that mistake would collapse
-    /// every merge with two live predecessors. The loop then drains the CFG
-    /// worklist first (discovering new blocks and phi operands) and processes one
-    /// SSA change per turn, terminating only when both worklists are empty.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The SSA function whose instructions and phis are evaluated.
-    /// * `cfg` - The control flow graph, used for successor edges.
-    fn propagate<G>(&mut self, ssa: &SsaFunction<T>, cfg: &G)
-    where
-        G: RootedGraph + Successors,
-    {
-        // Process until both worklists are empty
-        loop {
-            // Process CFG worklist first (to discover new blocks)
-            while let Some((from, to)) = self.cfg_worklist.pop_front() {
-                if self.executable_edges.insert((from, to)) {
-                    // This edge became executable
-                    self.process_edge(from, to, ssa, cfg);
-                }
-            }
-
-            // Process SSA worklist
-            if let Some(var) = self.ssa_worklist.pop_front() {
-                self.process_variable_uses(var, ssa, cfg);
-            } else {
-                // Both worklists empty
-                break;
-            }
-        }
+    fn reach_phi(&mut self, phi: &PhiNode, block: usize, _ssa: &SsaFunction<T>, flow: &mut Flow) {
+        let value = self.evaluate_phi(phi, block, flow);
+        self.update_value(phi.result(), &value, flow);
     }
 
-    /// Processes a newly executable CFG edge.
-    ///
-    /// When an edge `(from, to)` becomes executable:
-    /// 1. If this is the first edge reaching `to`, mark the block executable and
-    ///    process all its definitions
-    /// 2. Re-evaluate all phi nodes in `to` since they may now have a new operand
-    ///    from the `from` block
-    /// 3. If first visit, propagate outgoing edges based on the terminator
-    ///
-    /// # Arguments
-    ///
-    /// * `from` - Source block of the newly executable edge.
-    /// * `to` - Target block of the edge.
-    /// * `ssa` - The SSA function supplying the target block's phis and definitions.
-    /// * `cfg` - The control flow graph, used when propagating `to`'s outgoing edges.
-    fn process_edge<G>(&mut self, from: usize, to: usize, ssa: &SsaFunction<T>, cfg: &G)
-    where
-        G: RootedGraph + Successors,
-    {
-        let first_visit = !self.is_block_executable(to);
-
-        if first_visit {
-            self.mark_block_executable(to);
-
-            // Process all definitions in the block
-            if let Some(block) = ssa.block(to) {
-                self.process_block_definitions(block, ssa);
-            }
-        }
-
-        // Re-evaluate phi nodes in the target block.
-        // The new edge (from, to) may contribute a new operand value.
-        if let Some(block) = ssa.block(to) {
-            for phi in block.phi_nodes() {
-                // Only re-evaluate if this phi has an operand from the `from` block
-                if phi.operand_from(from).is_some() {
-                    let new_value = self.evaluate_phi(phi, to);
-                    self.update_value(phi.result(), &new_value);
-                }
-            }
-        }
-
-        // If first visit, propagate outgoing edges based on terminator
-        if first_visit && let Some(block) = ssa.block(to) {
-            self.propagate_outgoing_edges(to, block, ssa, cfg);
-        }
-    }
-
-    /// Processes all definitions in a block (non-phi instructions).
-    ///
-    /// This evaluates each instruction and updates the value lattice for any
-    /// variables defined by the instruction.
-    fn process_block_definitions(&mut self, block: &SsaBlock<T>, ssa: &SsaFunction<T>) {
-        for instr in block.instructions() {
-            self.update_instruction_defs(instr, ssa);
-        }
-    }
-
-    /// Re-evaluates every use of a variable whose lattice value just changed.
-    ///
-    /// This is the sparse half of SCCP: rather than re-running whole blocks, it
-    /// walks `var`'s def-use chain directly. Uses in blocks not yet executable are
-    /// skipped, since their values are not yet meaningful. A phi-operand use
-    /// re-evaluates the phi; an ordinary use re-evaluates the defining
-    /// instruction, and if that instruction is a terminator its outgoing edges are
-    /// re-propagated - the change may decide a branch condition that was
-    /// undecided, or add the edges a varying condition needs.
-    ///
-    /// # Arguments
-    ///
-    /// * `var` - The variable whose value changed.
-    /// * `ssa` - The SSA function supplying the variable's use sites.
-    /// * `cfg` - The control flow graph, used when a terminator use re-propagates edges.
-    fn process_variable_uses<G>(&mut self, var: SsaVarId, ssa: &SsaFunction<T>, cfg: &G)
-    where
-        G: RootedGraph + Successors,
-    {
-        // Find all uses of this variable
-        if let Some(ssa_var) = ssa.variable(var) {
-            for use_site in ssa_var.uses() {
-                let block_id = use_site.block();
-
-                // Skip if block is not executable
-                if !self.is_block_executable(block_id) {
-                    continue;
-                }
-
-                if use_site.is_phi_operand() {
-                    // Re-evaluate the phi node
-                    if let Some(block) = ssa.block(block_id)
-                        && let Some(phi) = block.phi(use_site.index())
-                    {
-                        let new_value = self.evaluate_phi(phi, block_id);
-                        self.update_value(phi.result(), &new_value);
-                    }
-                } else {
-                    // Re-evaluate the instruction
-                    if let Some(block) = ssa.block(block_id)
-                        && let Some(instr) = block.instruction(use_site.index())
-                    {
-                        self.update_instruction_defs(instr, ssa);
-
-                        // Check if this is a branch instruction
-                        if instr.is_terminator() {
-                            self.propagate_outgoing_edges(block_id, block, ssa, cfg);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Marks a block's outgoing edges executable according to its terminator.
-    ///
-    /// This is where conditional propagation prunes dead paths. A conditional
-    /// terminator (`Branch`, `BranchCmp`, `BranchFlags`, `Switch`) is decided
-    /// by [`taken_target_known`], the one decider the range fixpoint and jump
-    /// threading ask too, of what is proved: a `Constant` is that value, a
-    /// `Bottom` nothing. While an operand the terminator reads is still `Top`
-    /// the terminator adds nothing yet: that operand's definition has not run,
-    /// and its change revisits the terminator. Decided, it adds the taken edge;
-    /// undecided (an operand varies, or is no integer), every edge. Returns and
-    /// other no-successor terminators add nothing; anything unrecognized falls
-    /// back to every CFG successor. Whatever the terminator, a block inside a
-    /// protected region also adds an edge to each handler a throw from it can
-    /// reach.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_id` - The block whose outgoing edges are being decided.
-    /// * `block` - That block, providing its control terminator.
-    /// * `ssa` - The function, for what set a flags value.
-    /// * `cfg` - The control flow graph, used for the fallback successor set.
-    fn propagate_outgoing_edges<G>(
+    /// The phi is evaluated whole again: it meets what it held, so an operand
+    /// the revision does not bring changes nothing.
+    fn revise_phi(
         &mut self,
-        block_id: usize,
-        block: &SsaBlock<T>,
+        phi: &PhiNode,
+        block: usize,
         ssa: &SsaFunction<T>,
-        cfg: &G,
-    ) where
-        G: RootedGraph + Successors,
-    {
-        match block.control_terminator() {
-            Some(
-                op @ (SsaOp::Branch { .. }
-                | SsaOp::BranchCmp { .. }
-                | SsaOp::BranchFlags { .. }
-                | SsaOp::Switch { .. }),
-            ) => {
-                if op
-                    .uses()
-                    .iter()
-                    .any(|var| matches!(self.get_value(*var), ScalarValue::Top))
-                {
-                    return;
-                }
-                let taken = taken_target_known(op, ssa, &mut |var| match self.get_value(var) {
-                    ScalarValue::Constant(constant) => constant
-                        .as_i64()
-                        .map(|value| (ValueRange::constant(value), Congruence::exact(value))),
-                    ScalarValue::Top | ScalarValue::Bottom => None,
-                });
-                match taken {
-                    Some(target) => self.add_cfg_edge(block_id, target),
-                    None => {
-                        for target in op.successors() {
-                            self.add_cfg_edge(block_id, target);
-                        }
-                    }
-                }
-            }
-            Some(SsaOp::Jump { target }) => {
-                // Unconditional jump
-                self.add_cfg_edge(block_id, *target);
-            }
-            Some(
-                SsaOp::Return { .. }
-                | SsaOp::Throw { .. }
-                | SsaOp::Rethrow
-                | SsaOp::EndFilter { .. }
-                | SsaOp::InterruptReturn
-                | SsaOp::Unreachable,
-            ) => {
-                // No successors
-            }
-            // `endfinally` resumes where the `leave` that ran the finally was
-            // going; the graph states those targets (none, for a finally only
-            // unwinding reaches). Taken as having no successors, it left all
-            // code after a `try`/`finally` unexecutable.
-            Some(SsaOp::EndFinally) => {
-                for succ in cfg.successors(NodeId::new(block_id)) {
-                    self.add_cfg_edge(block_id, succ.index());
-                }
-            }
-            _ => {
-                // Fall through or unknown terminator - add all CFG successors
-                let node = NodeId::new(block_id);
-                for succ in cfg.successors(node) {
-                    self.add_cfg_edge(block_id, succ.index());
-                }
-            }
-        }
+        flow: &mut Flow,
+        _revision: Revision,
+    ) {
+        self.reach_phi(phi, block, ssa, flow);
+    }
 
-        // A throw from anywhere in a protected block reaches its handlers,
-        // whichever way its terminator goes.
-        // (`add_cfg_edge` inlined: it would borrow all of `self` while `roots`
-        // is borrowed.)
-        if let Some(roots) = &self.roots {
-            for &handler in roots.exceptional_successors(block_id) {
-                if !self.executable_edges.contains(&(block_id, handler)) {
-                    self.cfg_worklist.push_back((block_id, handler));
-                }
-            }
+    fn evaluate(
+        &mut self,
+        instr: &SsaInstruction<T>,
+        _block: usize,
+        ssa: &SsaFunction<T>,
+        flow: &mut Flow,
+        _cause: Cause,
+    ) -> bool {
+        self.update_instruction_defs(instr, ssa, flow)
+    }
+
+    fn computed(&self, var: SsaVarId) -> bool {
+        !matches!(self.get_value(var), ScalarValue::Top)
+    }
+
+    /// A constant is proved to be itself; nothing is proved of any other
+    /// value.
+    fn known(&self, var: SsaVarId) -> Option<(ValueRange, Congruence)> {
+        match self.get_value(var) {
+            ScalarValue::Constant(constant) => constant
+                .as_i64()
+                .map(|value| (ValueRange::constant(value), Congruence::exact(value))),
+            ScalarValue::Top | ScalarValue::Bottom => None,
         }
     }
+}
 
-    /// Adds a CFG edge to the worklist if not already executable.
-    fn add_cfg_edge(&mut self, from: usize, to: usize) {
-        if !self.executable_edges.contains(&(from, to)) {
-            self.cfg_worklist.push_back((from, to));
-        }
-    }
-
-    /// Returns `true` if `block` is currently marked executable.
-    ///
-    /// Block indices flow in from terminator targets, which the IR permits to
-    /// be out of range - a terminator may reference a block that was never
-    /// recovered (common in stripped/obfuscated binaries), and the
-    /// [`crate::analysis::verifier`] explicitly tolerates such dangling
-    /// successors. The `executable_blocks` bitset is sized to exactly
-    /// `block_count`, so an out-of-range target is by definition unreachable:
-    /// report it `false` instead of indexing past the bitset and panicking.
-    fn is_block_executable(&self, block: usize) -> bool {
-        self.executable_blocks.contains(block)
-    }
-
-    /// Marks `block` executable, ignoring out-of-range indices (see
-    /// [`Self::is_block_executable`]).
-    fn mark_block_executable(&mut self, block: usize) {
-        self.executable_blocks.insert(block);
-    }
-
+impl<T: Target> Constants<T> {
     /// Evaluates a phi node to get its current value.
     ///
     /// This is the key to SCCP's precision: we only consider operands from
@@ -565,7 +272,8 @@ impl<T: Target> ConstantPropagation<T> {
     ///
     /// * `phi` - The phi node to evaluate
     /// * `block_id` - The block containing this phi node (needed to check edge executability)
-    fn evaluate_phi(&self, phi: &PhiNode, block_id: usize) -> ScalarValue<T> {
+    /// * `flow` - The run, for which edges are executable
+    fn evaluate_phi(&self, phi: &PhiNode, block_id: usize, flow: &Flow) -> ScalarValue<T> {
         let mut result = ScalarValue::Top;
         let mut has_executable_operand = false;
 
@@ -574,7 +282,7 @@ impl<T: Target> ConstantPropagation<T> {
 
             // The key SCCP insight: only consider this operand if the specific
             // edge (pred -> block_id) is executable, not just if pred is reachable.
-            if !self.executable_edges.contains(&(pred, block_id)) {
+            if !flow.edge(pred, block_id) {
                 continue;
             }
 
@@ -678,7 +386,19 @@ impl<T: Target> ConstantPropagation<T> {
     ///
     /// * `instr` - The instruction whose defined variables are updated.
     /// * `ssa` - The function declaring the destination's type.
-    fn update_instruction_defs(&mut self, instr: &SsaInstruction<T>, ssa: &SsaFunction<T>) {
+    /// * `flow` - The run, told of each value that moved.
+    ///
+    /// # Returns
+    ///
+    /// Whether the primary result of an instruction that models it alone
+    /// moved: its flags are read through it ([`Domain::evaluate`]). Each
+    /// result of one that folds them one by one is a value of its own.
+    fn update_instruction_defs(
+        &mut self,
+        instr: &SsaInstruction<T>,
+        ssa: &SsaFunction<T>,
+        flow: &mut Flow,
+    ) -> bool {
         if instr.op().folds_results() {
             let mut saw_top = false;
             let mut saw_bottom = false;
@@ -711,23 +431,25 @@ impl<T: Target> ConstantPropagation<T> {
             for def in instr.defs() {
                 match results.iter().find(|(result, _)| *result == def) {
                     Some((_, value)) => {
-                        self.update_value(def, &ScalarValue::Constant(value.clone()))
+                        self.update_value(def, &ScalarValue::Constant(value.clone()), flow)
                     }
-                    None => self.update_value(def, &unknown),
-                }
+                    None => self.update_value(def, &unknown, flow),
+                };
             }
-            return;
+            return false;
         }
         let primary = instr.op().dest();
         let value =
             self.evaluate_instruction(instr.op(), Destination::of_operation(ssa, instr.op()), ssa);
+        let mut moved = false;
         for def in instr.defs() {
             if Some(def) == primary {
-                self.update_value(def, &value);
+                moved |= self.update_value(def, &value, flow);
             } else {
-                self.update_value(def, &ScalarValue::Bottom);
+                self.update_value(def, &ScalarValue::Bottom, flow);
             }
         }
+        moved
     }
 
     /// Gets the current value of a variable.
@@ -735,28 +457,32 @@ impl<T: Target> ConstantPropagation<T> {
         self.values.get(&var).cloned().unwrap_or_default()
     }
 
-    /// Meets a new value into a variable, re-queuing its uses if it moved.
+    /// Meets a new value into a variable, recording it moved if it changed.
     ///
     /// The stored value is replaced by `old.meet(new)` rather than by `new`
     /// outright, so a variable can only ever descend the lattice
     /// (`Top -> Constant -> Bottom`). That monotonicity is what guarantees the
-    /// fixpoint terminates. The variable is pushed onto the SSA worklist only when
-    /// the meet actually changed it, avoiding redundant re-evaluation.
+    /// fixpoint terminates. The variable is recorded moved only when the meet
+    /// actually changed it, avoiding redundant re-evaluation.
     ///
     /// # Arguments
     ///
     /// * `var` - The variable to update.
     /// * `new_value` - The newly computed value to meet into the current one.
-    fn update_value(&mut self, var: SsaVarId, new_value: &ScalarValue<T>) {
+    /// * `flow` - The run, told of the move.
+    ///
+    /// # Returns
+    ///
+    /// Whether the value changed.
+    fn update_value(&mut self, var: SsaVarId, new_value: &ScalarValue<T>, flow: &mut Flow) -> bool {
         let old_value = self.values.get(&var).cloned().unwrap_or_default();
-
-        // Apply meet to move down the lattice (values can only decrease)
         let final_value = old_value.meet(new_value);
-
-        if final_value != old_value {
-            self.values.insert(var, final_value);
-            self.ssa_worklist.push_back(var);
+        if final_value == old_value {
+            return false;
         }
+        self.values.insert(var, final_value);
+        flow.moved(var);
+        true
     }
 }
 
@@ -916,6 +642,7 @@ mod tests {
     use crate::{
         analysis::{cfg::SsaCfg, dataflow::lattice::MeetSemiLattice},
         ir::{
+            SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             function::SsaFunction,
@@ -1120,6 +847,7 @@ mod tests {
             handler_range: BlockRange::new(2, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1393,7 +1121,7 @@ mod tests {
         assert_eq!(run(&compare, [5, 3]), vec![2]);
         let switch = |selector, _| SsaOp::Switch {
             value: selector,
-            targets: vec![1, 2],
+            cases: SwitchCases::dense(vec![1, 2]),
             default: 3,
         };
         assert_eq!(run(&switch, [-1, 0]), vec![3], "a negative selector");

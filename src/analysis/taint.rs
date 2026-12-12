@@ -83,7 +83,10 @@
 //! assert!(!taint.is_var_tainted(SsaVarId::from_index(10)));
 //! ```
 
-use rustc_hash::FxHashSet;
+use std::mem;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::{
     analysis::{
@@ -93,7 +96,7 @@ use crate::{
     ir::{
         function::SsaFunction,
         ops::SsaOp,
-        variable::{SsaVarId, VariableOrigin},
+        variable::{DefSite, SsaVarId, UseSite, VariableOrigin},
     },
     target::Target,
 };
@@ -375,18 +378,174 @@ impl TaintAnalysis {
     /// * `context` - The host's context: its budget bounds propagation and
     ///   its interrupt stops it.
     pub fn propagate<T: Target>(&mut self, ssa: &SsaFunction<T>, context: &AnalysisContext<'_>) {
+        // Index defs and uses directly from blocks so unregistered variable IDs
+        // (functions built without populating the variable table) still propagate.
+        let mut defs: FxHashMap<SsaVarId, DefSite> = FxHashMap::default();
+        let mut uses: FxHashMap<SsaVarId, SmallVec<[UseSite; 4]>> = FxHashMap::default();
+        for (block_idx, block) in ssa.blocks().iter().enumerate() {
+            for (phi_idx, phi) in block.phi_nodes().iter().enumerate() {
+                defs.insert(phi.result(), DefSite::phi(block_idx));
+                for operand in phi.operands() {
+                    uses.entry(operand.value())
+                        .or_default()
+                        .push(UseSite::phi_operand(block_idx, phi_idx));
+                }
+            }
+            for (instr_idx, instr) in block.instructions().iter().enumerate() {
+                instr.op().for_each_def(|dest| {
+                    defs.insert(dest, DefSite::instruction(block_idx, instr_idx));
+                });
+                instr.op().for_each_use(|var| {
+                    uses.entry(var)
+                        .or_default()
+                        .push(UseSite::instruction(block_idx, instr_idx));
+                });
+            }
+        }
+
+        let mut frontier: Vec<SsaVarId> = self.tainted_vars.iter().copied().collect();
+        let mut next_frontier: Vec<SsaVarId> = Vec::new();
         let mut iterations: usize = 0;
         let mut rounds = context.rounds(Budget::TaintRounds);
+
         while rounds.next_round() {
             iterations = iterations.saturating_add(1);
+            next_frontier.clear();
+            let mut changed = false;
 
-            // Process PHI nodes first
-            let mut changed = self.propagate_phis(ssa);
+            for var in frontier.drain(..) {
+                // 1. Definition-side propagation (backward PHI modes + backward instructions)
+                if let Some(&def_site) = defs.get(&var) {
+                    let block_idx = def_site.block();
+                    if let Some(instr_idx) = def_site.index() {
+                        if self.config.backward
+                            && let Some(instr) = ssa
+                                .block(block_idx)
+                                .and_then(|block| block.instruction(instr_idx))
+                        {
+                            instr.op().for_each_use(|use_var| {
+                                if self.tainted_vars.insert(use_var) {
+                                    next_frontier.push(use_var);
+                                    changed = true;
+                                }
+                            });
+                            if self.tainted_instrs.insert((block_idx, instr_idx)) {
+                                changed = true;
+                            }
+                        }
+                    } else if let Some(block) = ssa.block(block_idx)
+                        && let Some((phi_idx, phi)) = block
+                            .phi_nodes()
+                            .iter()
+                            .enumerate()
+                            .find(|(_, phi)| phi.result() == var)
+                    {
+                        match &self.config.phi_mode {
+                            PhiTaintMode::TaintAllOperands => {
+                                for operand in phi.operands() {
+                                    if self.tainted_vars.insert(operand.value()) {
+                                        next_frontier.push(operand.value());
+                                        changed = true;
+                                    }
+                                }
+                                if self.tainted_phis.insert((block_idx, phi_idx)) {
+                                    changed = true;
+                                }
+                            }
+                            PhiTaintMode::TaintFromPredecessors(preds) => {
+                                for operand in phi.operands() {
+                                    if preds.contains(&operand.predecessor())
+                                        && self.tainted_vars.insert(operand.value())
+                                    {
+                                        next_frontier.push(operand.value());
+                                        changed = true;
+                                    }
+                                }
+                                if self.tainted_phis.insert((block_idx, phi_idx)) {
+                                    changed = true;
+                                }
+                            }
+                            PhiTaintMode::SelectivePhi {
+                                predecessors,
+                                origin_filter,
+                            } => {
+                                let should_follow = origin_filter
+                                    .as_ref()
+                                    .is_none_or(|filter| phi.origin() == *filter);
+                                if should_follow {
+                                    for operand in phi.operands() {
+                                        if predecessors.contains(&operand.predecessor())
+                                            && self.tainted_vars.insert(operand.value())
+                                        {
+                                            next_frontier.push(operand.value());
+                                            changed = true;
+                                        }
+                                    }
+                                    if self.tainted_phis.insert((block_idx, phi_idx)) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            PhiTaintMode::TaintIfAnyOperand | PhiTaintMode::NoPropagation => {}
+                        }
+                    }
+                }
 
-            // Process instructions
-            changed |= self.propagate_instructions(ssa);
+                // 2. Use-side propagation (forward PHI mode + forward instructions + array stores + sink marking)
+                for site in uses.get(&var).map_or(&[][..], SmallVec::as_slice) {
+                    let block_idx = site.block();
+                    if site.is_phi_operand() {
+                        if matches!(self.config.phi_mode, PhiTaintMode::TaintIfAnyOperand)
+                            && let Some(phi) = ssa
+                                .block(block_idx)
+                                .and_then(|block| block.phi_nodes().get(site.index()))
+                        {
+                            let result = phi.result();
+                            if self.tainted_vars.insert(result) {
+                                next_frontier.push(result);
+                                changed = true;
+                            }
+                            if self.tainted_phis.insert((block_idx, site.index())) {
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        let instr_idx = site.index();
+                        let Some(instr) = ssa
+                            .block(block_idx)
+                            .and_then(|block| block.instruction(instr_idx))
+                        else {
+                            continue;
+                        };
+                        if self.config.forward {
+                            for def_var in instr.op().defs() {
+                                if self.tainted_vars.insert(def_var) {
+                                    next_frontier.push(def_var);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if self.config.backward
+                            && let SsaOp::StoreElement { array, .. }
+                            | SsaOp::ArrayFill { array, .. } = instr.op()
+                            && *array == var
+                        {
+                            instr.op().for_each_use(|use_var| {
+                                if self.tainted_vars.insert(use_var) {
+                                    next_frontier.push(use_var);
+                                    changed = true;
+                                }
+                            });
+                        }
+                        if self.tainted_instrs.insert((block_idx, instr_idx)) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
 
-            if !changed {
+            mem::swap(&mut frontier, &mut next_frontier);
+            if !changed || frontier.is_empty() {
                 rounds.settle();
             }
         }
@@ -400,203 +559,6 @@ impl TaintAnalysis {
             tainted_instrs: self.tainted_instrs.len(),
             tainted_phis: self.tainted_phis.len(),
         };
-    }
-
-    /// Propagates taint one step across every PHI node per the configured mode.
-    ///
-    /// Visits every PHI in every block and applies the rule selected by
-    /// [`PhiTaintMode`]: `TaintAllOperands` pushes a tainted result down to all
-    /// operands, `TaintIfAnyOperand` lifts a tainted operand up to the result,
-    /// and the predecessor-filtered modes (`TaintFromPredecessors`,
-    /// `SelectivePhi`) only cross the edges whose predecessor is in the
-    /// configured set - with `SelectivePhi` additionally skipping PHIs whose
-    /// origin does not match the filter. Any PHI that gains taint is recorded in
-    /// `tainted_phis` so callers can identify the participating merge points.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The SSA function whose PHI nodes are scanned.
-    ///
-    /// # Returns
-    ///
-    /// `true` if this step newly tainted at least one variable or PHI node.
-    fn propagate_phis<T: Target>(&mut self, ssa: &SsaFunction<T>) -> bool {
-        let mut changed = false;
-
-        for (block_idx, block) in ssa.blocks().iter().enumerate() {
-            for (phi_idx, phi) in block.phi_nodes().iter().enumerate() {
-                let result = phi.result();
-                let result_tainted = self.tainted_vars.contains(&result);
-
-                match &self.config.phi_mode {
-                    PhiTaintMode::TaintAllOperands => {
-                        // If result is tainted, all operands become tainted
-                        if result_tainted {
-                            for operand in phi.operands() {
-                                if self.tainted_vars.insert(operand.value()) {
-                                    changed = true;
-                                }
-                            }
-                            if self.tainted_phis.insert((block_idx, phi_idx)) {
-                                changed = true;
-                            }
-                        }
-                    }
-                    PhiTaintMode::TaintIfAnyOperand => {
-                        // If any operand is tainted, result becomes tainted
-                        let any_operand_tainted = phi
-                            .operands()
-                            .iter()
-                            .any(|op| self.tainted_vars.contains(&op.value()));
-
-                        if any_operand_tainted {
-                            if self.tainted_vars.insert(result) {
-                                changed = true;
-                            }
-                            if self.tainted_phis.insert((block_idx, phi_idx)) {
-                                changed = true;
-                            }
-                        }
-                    }
-                    PhiTaintMode::TaintFromPredecessors(preds) => {
-                        // Only taint operands from specific predecessors
-                        if result_tainted {
-                            for operand in phi.operands() {
-                                if preds.contains(&operand.predecessor())
-                                    && self.tainted_vars.insert(operand.value())
-                                {
-                                    changed = true;
-                                }
-                            }
-                            if self.tainted_phis.insert((block_idx, phi_idx)) {
-                                changed = true;
-                            }
-                        }
-                    }
-                    PhiTaintMode::SelectivePhi {
-                        predecessors,
-                        origin_filter,
-                    } => {
-                        // Selective backward taint for CFF analysis
-                        if result_tainted {
-                            // Check if this PHI's origin matches the filter
-                            let should_follow = origin_filter
-                                .as_ref()
-                                .is_none_or(|filter| phi.origin() == *filter);
-
-                            if should_follow {
-                                for operand in phi.operands() {
-                                    if predecessors.contains(&operand.predecessor())
-                                        && self.tainted_vars.insert(operand.value())
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                                if self.tainted_phis.insert((block_idx, phi_idx)) {
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    PhiTaintMode::NoPropagation => {
-                        // Don't propagate through PHIs
-                    }
-                }
-            }
-        }
-
-        changed
-    }
-
-    /// Propagates taint one step across every instruction.
-    ///
-    /// Scans all instructions, reusing scratch def/use buffers to avoid
-    /// per-instruction allocation. Forward propagation taints an instruction's
-    /// def when any of its uses is tainted; backward propagation taints all uses
-    /// when a def is tainted. A backward-mode special case treats a
-    /// `StoreElement` into a tainted array as tainted (and taints the stored
-    /// value and index), because protection code often fills arrays passed to
-    /// methods that are about to be removed. Finally, any instruction that merely
-    /// reads a tainted variable is marked tainted even when it defines nothing
-    /// (e.g. stores), so def-less sinks are still captured.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The SSA function whose instructions are scanned.
-    ///
-    /// # Returns
-    ///
-    /// `true` if this step newly tainted at least one variable or instruction.
-    fn propagate_instructions<T: Target>(&mut self, ssa: &SsaFunction<T>) -> bool {
-        let mut changed = false;
-
-        // Reused across instructions so each instruction does not allocate fresh
-        // def/use vectors (these are read several times per instruction below).
-        let mut defs: Vec<SsaVarId> = Vec::new();
-        let mut uses: Vec<SsaVarId> = Vec::new();
-
-        for (block_idx, instr_idx, instr) in ssa.iter_instructions() {
-            defs.clear();
-            defs.extend(instr.op().defs());
-            uses.clear();
-            instr.op().for_each_use(|u| uses.push(u));
-
-            // Forward propagation: if any USE is tainted, DEF becomes tainted
-            if self.config.forward {
-                for def_var in &defs {
-                    let uses_tainted = uses.iter().any(|u| self.tainted_vars.contains(u));
-                    if uses_tainted {
-                        if self.tainted_vars.insert(*def_var) {
-                            changed = true;
-                        }
-                        if self.tainted_instrs.insert((block_idx, instr_idx)) {
-                            changed = true;
-                        }
-                    }
-                }
-            }
-
-            // Backward propagation: if DEF is tainted, all USEs become tainted
-            if self.config.backward {
-                let def_tainted = defs.iter().any(|d| self.tainted_vars.contains(d));
-                if def_tainted {
-                    for use_var in &uses {
-                        if self.tainted_vars.insert(*use_var) {
-                            changed = true;
-                        }
-                    }
-                    if self.tainted_instrs.insert((block_idx, instr_idx)) {
-                        changed = true;
-                    }
-                }
-            }
-
-            // Array-aware propagation: if an array is tainted, all StoreElement
-            // operations to that array are also tainted (they're preparing dead data).
-            // This is critical for cleanup neutralization where protection code fills
-            // arrays that are passed to removed methods.
-            if self.config.backward
-                && let SsaOp::StoreElement { array, .. } = instr.op()
-                && self.tainted_vars.contains(array)
-                && self.tainted_instrs.insert((block_idx, instr_idx))
-            {
-                changed = true;
-                // Also taint the value and index being stored - they feed into dead code
-                for use_var in &uses {
-                    if self.tainted_vars.insert(*use_var) {
-                        changed = true;
-                    }
-                }
-            }
-
-            // Mark instruction as tainted if it uses tainted vars (even without def)
-            let uses_tainted = uses.iter().any(|u| self.tainted_vars.contains(u));
-            if uses_tainted && self.tainted_instrs.insert((block_idx, instr_idx)) {
-                changed = true;
-            }
-        }
-
-        changed
     }
 
     /// Checks if a variable is tainted.
@@ -719,9 +681,9 @@ pub fn find_blocks_jumping_to<T: Target>(ssa: &SsaFunction<T>, target: usize) ->
                     false_target,
                     ..
                 } => *true_target == target || *false_target == target,
-                SsaOp::Switch {
-                    targets, default, ..
-                } => *default == target || targets.contains(&target),
+                SsaOp::Switch { cases, default, .. } => {
+                    *default == target || cases.has_target(target)
+                }
                 _ => false,
             };
 

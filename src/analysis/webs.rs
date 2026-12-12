@@ -58,6 +58,7 @@ use crate::{
     classes::Classes,
     ir::{
         SsaFunction,
+        ops::CallEffects,
         phi::PhiOperand,
         variable::{SsaVarId, UseSite},
     },
@@ -320,7 +321,9 @@ struct Listing {
     terminators: Vec<Option<usize>>,
     /// Every instruction that may write memory, as `(block, instruction)`
     /// in block and instruction order: each may change what a slot kept in
-    /// memory holds.
+    /// memory holds. A call whose stated effects write nothing
+    /// ([`CallEffects::writes_memory`]) is none: `strlen` of a buffer leaves
+    /// every slot as it found it.
     memory_writes: Vec<(usize, usize)>,
 }
 
@@ -411,7 +414,14 @@ impl Listing {
                     .instructions()
                     .iter()
                     .enumerate()
-                    .filter(|(_, instruction)| instruction.op().effects().writes_memory())
+                    .filter(|(_, instruction)| {
+                        let op = instruction.op();
+                        op.effects().writes_memory()
+                            && op
+                                .as_call()
+                                .and_then(|call| call.effects.as_ref())
+                                .is_none_or(CallEffects::writes_memory)
+                    })
                     .map(move |(index, _)| (block, index))
             })
             .collect();
@@ -529,6 +539,10 @@ struct Interference<'a, T: Target> {
     /// first time a value is asked.
     outlasting: Option<Vec<bool>>,
 
+    /// The writes that are no reason a value kept in memory is not its
+    /// place: those that store it there, and those that cannot change it.
+    spared: Spared,
+
     /// The candidates asked about, counted for the tests.
     #[cfg(test)]
     asked: usize,
@@ -546,6 +560,8 @@ impl<'a, T: Target> Interference<'a, T> {
     /// * `conflicts` - What keeps two values apart whatever their lives.
     /// * `component` - Each value index's component: only two values of one
     ///   component are ever asked about.
+    /// * `spared` - The writes that are no reason a value kept in memory is
+    ///   not its place ([`Group::holds`], [`Group::apart`]).
     fn new(
         analysis: &'a LiveVariables,
         live: &'a Liveness,
@@ -553,6 +569,7 @@ impl<'a, T: Target> Interference<'a, T> {
         listing: &'a Listing,
         conflicts: Option<Conflicts<'a>>,
         component: &[usize],
+        spared: Spared,
     ) -> Self {
         let mut interference = Self {
             analysis,
@@ -564,6 +581,7 @@ impl<'a, T: Target> Interference<'a, T> {
             universal: vec![false; component.len()],
             kind_conflicts: FxHashMap::default(),
             outlasting: None,
+            spared,
             #[cfg(test)]
             asked: 0,
         };
@@ -1093,6 +1111,7 @@ impl<'a, T: Target> Interference<'a, T> {
         let (listing, live, analysis, defuse) =
             (self.listing, self.live, self.analysis, self.defuse);
         let writes = listing.memory_writes.as_slice();
+        let spared = mem::take(&mut self.spared);
         let mut outlasting = vec![false; self.universal.len()];
         // Live past a block that writes, it outlasts the block's last write
         // unless it is defined there at or after it.
@@ -1102,9 +1121,7 @@ impl<'a, T: Target> Interference<'a, T> {
                 .get(first..)
                 .map_or(0, |rest| rest.partition_point(|&(at, _)| at == block))
                 .saturating_add(first);
-            let last = writes
-                .get(end.saturating_sub(1))
-                .map_or(0, |&(_, index)| index);
+            let in_block = writes.get(first..end).unwrap_or_default();
             let past = live
                 .out_state(block)
                 .into_iter()
@@ -1118,6 +1135,14 @@ impl<'a, T: Target> Interference<'a, T> {
                 );
             for who in past {
                 self.count_asked();
+                // The block's last write but those that spare `who`.
+                let Some(&(_, last)) = in_block
+                    .iter()
+                    .rev()
+                    .find(|&&write| !spared.spares(who, write))
+                else {
+                    continue;
+                };
                 let born_late = defuse.def_site(who).is_some_and(|site| {
                     site.block() == block && site.index().is_some_and(|defined| defined >= last)
                 });
@@ -1149,14 +1174,16 @@ impl<'a, T: Target> Interference<'a, T> {
                     .and_then(|def| def.index())
                     .map_or(0, |index| index.saturating_add(1));
                 let at = writes.partition_point(|&write| write < (block, from));
-                if writes.get(at).is_some_and(|&(write_block, index)| {
-                    write_block == block && index < site.index()
-                }) {
+                let between = writes.get(at..).unwrap_or_default().iter().take_while(
+                    |&&(write_block, index)| write_block == block && index < site.index(),
+                );
+                if between.clone().any(|&write| !spared.spares(who, write)) {
                     *flag = true;
                     break;
                 }
             }
         }
+        self.spared = spared;
         outlasting
     }
 
@@ -1352,6 +1379,68 @@ pub struct Group {
     /// outside this group or any physical member is stale. This preserves the
     /// abstract coalescing without introducing physical writes.
     pub in_memory: bool,
+    /// The writes that store a member whole into the place, each by the
+    /// member's index and the write's block and instruction: after one, the
+    /// place holds that member, so the write is no reason the member is not
+    /// the place there ([`Self::in_memory`]). A stack protector's canary,
+    /// loaded and stored into its cell at once and compared at the end, is
+    /// the cell throughout.
+    pub holds: Vec<(usize, (usize, usize))>,
+    /// The writes that cannot change the place, by block and instruction: a
+    /// store the alias relation keeps apart from it, a global's or another
+    /// slot's, which no member is any less the place after
+    /// ([`Self::in_memory`]). A write the list does not name may change it.
+    pub apart: Vec<(usize, usize)>,
+}
+
+/// The writes that are no reason a value kept in memory is not its place
+/// there ([`Group::in_memory`]): those storing the value whole into it
+/// ([`Group::holds`]), and those that cannot change it ([`Group::apart`]).
+#[derive(Debug, Default)]
+struct Spared {
+    /// The writes storing each value into its place, by the value's index.
+    holds: FxHashMap<usize, SmallVec<[(usize, usize); 1]>>,
+    /// Each value's group, by the value's index, where the group names
+    /// writes apart from its place: an index into [`Self::apart`].
+    group: FxHashMap<usize, usize>,
+    /// Each such group's writes apart from its place, sorted.
+    apart: Vec<Vec<(usize, usize)>>,
+}
+
+impl Spared {
+    /// The writes each value of `groups` kept in memory is spared.
+    fn of(groups: &[Group]) -> Self {
+        let mut spared = Self::default();
+        for group in groups.iter().filter(|group| group.in_memory) {
+            for &(value, at) in &group.holds {
+                spared.holds.entry(value).or_default().push(at);
+            }
+            if group.apart.is_empty() {
+                continue;
+            }
+            let mut apart = group.apart.clone();
+            apart.sort_unstable();
+            apart.dedup();
+            let index = spared.apart.len();
+            spared.apart.push(apart);
+            for &value in &group.values {
+                spared.group.insert(value, index);
+            }
+        }
+        spared
+    }
+
+    /// Whether the write at `at` is no reason `who` is not its place.
+    fn spares(&self, who: SsaVarId, at: (usize, usize)) -> bool {
+        self.holds
+            .get(&who.index())
+            .is_some_and(|sites| sites.contains(&at))
+            || self
+                .group
+                .get(&who.index())
+                .and_then(|group| self.apart.get(*group))
+                .is_some_and(|apart| apart.binary_search(&at).is_ok())
+    }
 }
 
 /// The webs a [`Gathering`] found.
@@ -1573,6 +1662,7 @@ impl Gathering<'_> {
             &listing,
             self.conflicts,
             &component,
+            Spared::of(&self.groups),
         );
         let mut webs = Webs::new(count, &interference, self.anchored);
 
@@ -1797,9 +1887,11 @@ mod tests {
     use super::*;
     use crate::{
         ir::{
+            AccessMode, CallAccess, CallData, CallLocation, CallMemory, Callee, PointeeExtent,
             SsaDefSpec, SsaFunctionBuilder, SsaOp,
             block::SsaBlock,
             instruction::SsaInstruction,
+            ops::AccessQualifiers,
             value::ConstValue,
             variable::{DefSite, VariableOrigin},
         },
@@ -1909,7 +2001,8 @@ mod tests {
                 &defuse,
                 &Listing::of(&ssa, &defuse, &[]),
                 None,
-                &vec![0; ssa.variable_count()]
+                &vec![0; ssa.variable_count()],
+                Spared::default()
             )
             .interferes(counter, back_edge),
             "both are live at the loop block's exit, so they need separate locals"
@@ -1992,7 +2085,8 @@ mod tests {
                     &defuse,
                     &Listing::of(&ssa, &defuse, &[]),
                     None,
-                    &vec![0; ssa.variable_count()]
+                    &vec![0; ssa.variable_count()],
+                    Spared::default()
                 )
                 .interferes(p, r),
                 expected,
@@ -2153,6 +2247,8 @@ mod tests {
                         .map(index)
                         .collect(),
                     in_memory: false,
+                    holds: Vec::new(),
+                    apart: Vec::new(),
                 }],
                 conflicts: None,
                 must_share: &[],
@@ -2200,6 +2296,8 @@ mod tests {
             groups: vec![Group {
                 values,
                 in_memory: false,
+                holds: Vec::new(),
+                apart: Vec::new(),
             }],
             conflicts: None,
             must_share: &[],
@@ -2402,7 +2500,8 @@ mod tests {
                 &defuse,
                 &Listing::of(&ssa, &defuse, &[]),
                 None,
-                &vec![0; ssa.variable_count()]
+                &vec![0; ssa.variable_count()],
+                Spared::default()
             )
             .interferes(zero, limit),
             "neither is live where the other is defined, so they may share a local"
@@ -2414,7 +2513,8 @@ mod tests {
                 &defuse,
                 &Listing::of(&ssa, &defuse, &[]),
                 None,
-                &vec![0; ssa.variable_count()]
+                &vec![0; ssa.variable_count()],
+                Spared::default()
             )
             .interferes(zero, zero),
             "a value never interferes with itself"
@@ -2435,6 +2535,8 @@ mod tests {
             groups: vec![Group {
                 values: vec![left, result],
                 in_memory: true,
+                holds: Vec::new(),
+                apart: Vec::new(),
             }],
             conflicts: None,
             must_share: &[],
@@ -2473,6 +2575,8 @@ mod tests {
             groups: vec![Group {
                 values: values.clone(),
                 in_memory: true,
+                holds: Vec::new(),
+                apart: Vec::new(),
             }],
             conflicts: None,
             must_share: &[],
@@ -2509,10 +2613,14 @@ mod tests {
                             vec![left, result]
                         },
                         in_memory: true,
+                        holds: Vec::new(),
+                        apart: Vec::new(),
                     },
                     Group {
                         values: vec![right],
                         in_memory: true,
+                        holds: Vec::new(),
+                        apart: Vec::new(),
                     },
                 ];
                 if reverse {
@@ -2565,6 +2673,8 @@ mod tests {
             groups: vec![Group {
                 values: vec![value.index(), result.index()],
                 in_memory: true,
+                holds: Vec::new(),
+                apart: Vec::new(),
             }],
             conflicts: None,
             must_share: &[],
@@ -2733,6 +2843,8 @@ mod tests {
             vec![Group {
                 values: values.clone(),
                 in_memory: true,
+                holds: Vec::new(),
+                apart: Vec::new(),
             }],
         );
         let count = ssa.variable_count();
@@ -2749,6 +2861,110 @@ mod tests {
                 "reload {at}"
             );
         }
+    }
+
+    /// **A value stored into its own place is that place after the store.** A
+    /// reload stored back into the slot kept in memory it was read from, and
+    /// read again at the end with nothing else written, is the slot
+    /// throughout: the store is the slot taking it ([`Group::holds`]).
+    /// Without the store named, it is one more write the value outlives, and
+    /// the value is detached. Of two reloads, each stored back, the first is
+    /// still detached where its own store is named: the second's store
+    /// changes the slot before the first is read again.
+    #[test]
+    fn a_value_stored_into_its_own_place_is_that_place_after_the_store() {
+        let stores = |ssa: &SsaFunction<MockTarget>, values: &[usize]| {
+            ssa.blocks()
+                .iter()
+                .enumerate()
+                .flat_map(|(block, held)| {
+                    held.instructions()
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(at, instruction)| match instruction.op() {
+                            SsaOp::StoreIndirect { value, .. } => {
+                                Some((value.index(), (block, at)))
+                            }
+                            _ => None,
+                        })
+                })
+                .filter(|(value, _)| values.contains(value))
+                .collect::<Vec<_>>()
+        };
+        let group = |values: &[usize], holds: Vec<(usize, (usize, usize))>| {
+            vec![Group {
+                values: values.to_vec(),
+                in_memory: true,
+                holds,
+                apart: Vec::new(),
+            }]
+        };
+        let (ssa, values) = reloads_of(1);
+        let value = *values.first().expect("a reload");
+        assert!(
+            gather(&ssa, group(&values, Vec::new())).is_detached(value),
+            "control: the store unnamed"
+        );
+        assert!(!gather(&ssa, group(&values, stores(&ssa, &values))).is_detached(value));
+
+        let (ssa, values) = reloads_of(2);
+        let first = *values.first().expect("a reload");
+        assert!(
+            gather(&ssa, group(&values, stores(&ssa, &values))).is_detached(first),
+            "the second reload's store changes the slot"
+        );
+    }
+
+    /// **A write apart from a value's place is no reason it is not the place.**
+    /// A value read out of a slot kept in memory, stored through another
+    /// pointer and read again: where the store is named apart from the slot
+    /// ([`Group::apart`]) the value is the slot throughout. Unnamed, the store
+    /// may have changed the slot, and the value is detached.
+    #[test]
+    fn a_write_apart_from_a_values_place_leaves_it_the_place() {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(2, 0);
+        let value = builder
+            .in_block(0, |block| {
+                let slot = block.load_arg(SsaDefSpec::argument(0, MockType::Ptr), 0)?;
+                let other = block.load_arg(SsaDefSpec::argument(1, MockType::Ptr), 1)?;
+                let value =
+                    block.load_indirect(SsaDefSpec::tmp(MockType::I32), slot, MockType::I32)?;
+                block.store_indirect(other, value, MockType::I32)?;
+                let total = block.add(SsaDefSpec::tmp(MockType::I32), value, value)?;
+                block.ret(Some(total))?;
+                Ok(value)
+            })
+            .expect("the block builds");
+        let ssa = builder.finish().expect("the function builds");
+        let value = ssa.var_index(value).expect("a value");
+        let store = ssa
+            .blocks()
+            .iter()
+            .enumerate()
+            .flat_map(|(block, held)| {
+                held.instructions()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, instruction)| {
+                        matches!(instruction.op(), SsaOp::StoreIndirect { .. })
+                    })
+                    .map(move |(at, _)| (block, at))
+            })
+            .next()
+            .expect("the store");
+        let group = |apart: Vec<(usize, usize)>| {
+            vec![Group {
+                values: vec![value],
+                in_memory: true,
+                holds: Vec::new(),
+                apart,
+            }]
+        };
+        assert!(
+            gather(&ssa, group(Vec::new())).is_detached(value),
+            "control: the store may change the slot"
+        );
+        assert!(!gather(&ssa, group(vec![store])).is_detached(value));
     }
 
     /// Values read on both sides of stores in two blocks: `a` and `b` are
@@ -2797,8 +3013,15 @@ mod tests {
             let defuse = DefUseIndex::build_with_ops(&ssa);
             let listing = Listing::of(&ssa, &defuse, &[]);
             let component = vec![0; ssa.variable_count()];
-            let mut interference =
-                Interference::new(&analysis, &live, &defuse, &listing, None, &component);
+            let mut interference = Interference::new(
+                &analysis,
+                &live,
+                &defuse,
+                &listing,
+                None,
+                &component,
+                Spared::default(),
+            );
             let mut outlasting = 0usize;
             for index in 0..ssa.variable_count() {
                 let who = SsaVarId::from_index(index);
@@ -2811,6 +3034,72 @@ mod tests {
             }
             assert!(outlasting > 0, "some value outlives a write");
         }
+    }
+
+    /// **A call whose stated effects only read writes no memory.** A value
+    /// loaded through an argument, then a call reading what the argument
+    /// points to and writing nothing, then a return of the value: the call is
+    /// no write a slot's value could be lost across. The controls: a call
+    /// stating nothing, and one stating a write, are writes.
+    #[test]
+    fn a_call_that_only_reads_writes_no_memory() {
+        let writes = |memory: Option<CallMemory<MockTarget>>| {
+            let mut ssa = SsaFunction::<MockTarget>::new(1, 2);
+            let pointer = ssa.create_variable(
+                VariableOrigin::Argument(0),
+                0,
+                DefSite::entry(),
+                MockType::Ptr,
+            );
+            let loaded = ssa.create_variable(
+                VariableOrigin::Local(0),
+                0,
+                DefSite::instruction(0, 0),
+                MockType::I32,
+            );
+            let mut block = SsaBlock::new(0);
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::LoadIndirect {
+                dest: loaded,
+                addr: pointer,
+                value_type: MockType::I32,
+                access: AccessQualifiers::FLAT,
+            }));
+            let call = CallData::new(None, Callee::Direct(7), vec![pointer]);
+            let call = match memory {
+                Some(memory) => call.with_effects(CallEffects {
+                    memory,
+                    calls_back: false,
+                    ..CallEffects::unknown()
+                }),
+                None => call,
+            };
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::from(call)));
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(loaded))));
+            ssa.add_block(block);
+            ssa.recompute_uses();
+            let defuse = DefUseIndex::build_with_ops(&ssa);
+            Listing::of(&ssa, &defuse, &[]).memory_writes
+        };
+        let pointee = |access| {
+            CallMemory::Only(vec![CallAccess {
+                location: CallLocation::Pointee {
+                    arg: 0,
+                    extent: PointeeExtent::Unbounded,
+                },
+                access,
+            }])
+        };
+        assert_eq!(writes(Some(pointee(AccessMode::Read))), vec![]);
+        assert_eq!(
+            writes(None),
+            vec![(0, 1)],
+            "the control: a call stating nothing"
+        );
+        assert_eq!(
+            writes(Some(pointee(AccessMode::Write))),
+            vec![(0, 1)],
+            "the control: a call stating a write"
+        );
     }
 
     /// One register holding `late`, numbered first but defined third,
@@ -3071,8 +3360,15 @@ mod tests {
                 }
             }
             let component: Vec<usize> = (0..count).map(|value| classes.find(value)).collect();
-            let interference =
-                Interference::new(&analysis, &live, &defuse, &listing, None, &component);
+            let interference = Interference::new(
+                &analysis,
+                &live,
+                &defuse,
+                &listing,
+                None,
+                &component,
+                Spared::default(),
+            );
             let mut decided: Vec<(u32, u32)> = Vec::new();
             for (value, list) in interference.neighbours.iter().enumerate() {
                 let value = u32::try_from(value).expect("an index");
@@ -3107,6 +3403,8 @@ mod tests {
             vec![Group {
                 values: group,
                 in_memory: false,
+                holds: Vec::new(),
+                apart: Vec::new(),
             }],
         );
         let web = |value: SsaVarId| {
@@ -3157,6 +3455,8 @@ mod tests {
             vec![Group {
                 values: values.clone(),
                 in_memory: false,
+                holds: Vec::new(),
+                apart: Vec::new(),
             }],
         );
         let count = ssa.variable_count();

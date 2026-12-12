@@ -204,11 +204,13 @@ pub struct InductionVar {
     pub phi_result: SsaVarId,
     /// The initial value (from preheader or outside loop).
     pub init_value: SsaVarId,
-    /// The block providing the initial value.
+    /// The block the initial value comes in from: its phi operand's
+    /// predecessor, which need not be the block defining it.
     pub init_block: NodeId,
     /// The updated value (from inside loop, typically latch).
     pub update_value: SsaVarId,
-    /// The block providing the updated value.
+    /// The block the updated value comes back from: its phi operand's
+    /// predecessor, the latch, which need not be the block defining it.
     pub update_block: NodeId,
     /// The type of update operation.
     pub update_kind: InductionUpdateKind,

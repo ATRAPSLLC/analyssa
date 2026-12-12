@@ -28,7 +28,7 @@ use std::mem;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    analysis::defuse::DefUseIndex,
+    analysis::{cache::DefUseOf, defuse::DefUseIndex},
     ir::{
         function::SsaFunction,
         instruction::SsaInstruction,
@@ -159,8 +159,9 @@ pub trait CallUses<T: Target> {
     fn result_into(&self, call: &SsaInstruction<T>) -> Option<u32>;
 }
 
-/// The calls of a function as their effects state them ([`Handed::stated`]),
-/// none returning into an argument.
+/// The calls of a function as their effects state them: what each does with
+/// its arguments ([`Handed::stated`]) and the argument its result points into
+/// ([`CallEffects::result_into`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatedCalls;
 
@@ -174,8 +175,11 @@ impl<T: Target> CallUses<T> for StatedCalls {
         )
     }
 
-    fn result_into(&self, _call: &SsaInstruction<T>) -> Option<u32> {
-        None
+    fn result_into(&self, call: &SsaInstruction<T>) -> Option<u32> {
+        call.op()
+            .as_call()
+            .and_then(|call: &CallData<T>| call.effects.as_ref())
+            .and_then(|effects| effects.result_into)
     }
 }
 
@@ -191,7 +195,7 @@ pub fn handed<T: Target>(
     roots: &[SsaVarId],
     calls: &impl CallUses<T>,
 ) -> Vec<Handed> {
-    let index = DefUseIndex::build(ssa);
+    let index = DefUseOf::of(ssa, None);
     roots
         .iter()
         .map(|root| {
@@ -526,6 +530,15 @@ mod tests {
         }
     }
 
+    /// Effects that keep nothing, write through argument 0 and return an
+    /// address in it, as `stpncpy` returns the end of its copy.
+    fn returns_first() -> CallEffects<MockTarget> {
+        CallEffects {
+            result_into: Some(0),
+            ..writes_first()
+        }
+    }
+
     /// **A pointer read and written through from where it points up, and
     /// passed to a call that keeps nothing, is kept nowhere.** A load at
     /// `p + 8` and a store through `p` reach it upward, and a call that
@@ -707,9 +720,10 @@ mod tests {
         );
     }
 
-    /// The calls of a test: argument 0 returned into, as `stpncpy` returns
-    /// the end of its copy, and the elements of argument 1 read and written
-    /// through, as a formatter handed a `va_list` reaches its arguments.
+    /// The calls of a test: each as its effects state it, the argument its
+    /// result points into among it, and the elements of argument 1 read and
+    /// written through, as a formatter handed a `va_list` reaches its
+    /// arguments.
     struct Formatter;
 
     impl CallUses<MockTarget> for Formatter {
@@ -723,8 +737,8 @@ mod tests {
             }
         }
 
-        fn result_into(&self, _call: &SsaInstruction<MockTarget>) -> Option<u32> {
-            Some(0)
+        fn result_into(&self, call: &SsaInstruction<MockTarget>) -> Option<u32> {
+            StatedCalls.result_into(call)
         }
     }
 
@@ -743,7 +757,7 @@ mod tests {
                 call(
                     Some(end),
                     vec![parameters[0], parameters[1]],
-                    writes_first(),
+                    returns_first(),
                 ),
                 SsaOp::StoreIndirect {
                     addr: end,
@@ -770,7 +784,7 @@ mod tests {
         let (returned, parameters) = function(|ssa, parameters| {
             let end = value(ssa);
             vec![
-                call(Some(end), vec![parameters[0]], writes_first()),
+                call(Some(end), vec![parameters[0]], returns_first()),
                 SsaOp::returns(Some(end)),
             ]
         });
@@ -786,7 +800,7 @@ mod tests {
                 vec![parameters[0]],
                 CallEffects {
                     captures: Capture::Any,
-                    ..writes_first()
+                    ..returns_first()
                 },
             )]
         });

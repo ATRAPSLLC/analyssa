@@ -72,7 +72,7 @@ use smallvec::SmallVec;
 pub use self::raises::Mask as PredicateMask;
 use crate::{
     PointerSize,
-    analysis::budget::Allowance,
+    analysis::{budget::Allowance, flags::FlagConventions},
     ir::{
         division::DivisionRules,
         evaluation::{ArithmeticTrap, Evaluation},
@@ -110,7 +110,7 @@ pub use self::{
 };
 use self::{
     fold::{as_lanes, fold_comparison, fold_op},
-    known::KnownBits,
+    known::KnownBitsFold,
     layout::{integer_carrier, scalar_zero},
 };
 
@@ -165,6 +165,20 @@ pub struct Machine {
     ///
     /// [`AccessQualifiers::required`]: crate::ir::ops::AccessQualifiers::required
     pub misaligned: MisalignedAccess,
+    /// What the target's flags mean where architectures disagree: how a
+    /// subtraction's carry reads, what a logical operation leaves in the
+    /// carry and the overflow, and whether parity and adjust are stated.
+    pub flags: FlagConventions,
+    /// The bytes below the stack pointer the platform keeps: the red zone a
+    /// function may use without moving the stack pointer, which no signal
+    /// handler or exception dispatch writes (128 on x86-64 System V and on
+    /// Apple's arm64, none on 32-bit x86 or Windows x64). Memory past it is
+    /// released where the stack pointer rises past it
+    /// ([`InstructionRole::StackPointer`]). `None` where the host does not
+    /// state it, which releases nothing.
+    ///
+    /// [`InstructionRole::StackPointer`]: crate::ir::instruction::InstructionRole::StackPointer
+    pub red_zone: Option<u32>,
 }
 
 /// Whether an ordinary access whose address is not aligned to its size
@@ -237,6 +251,8 @@ impl Machine {
             float,
             division: DivisionRules::UNSTATED,
             misaligned: MisalignedAccess::Faults,
+            flags: FlagConventions::UNSTATED,
+            red_zone: None,
         }
     }
 
@@ -244,6 +260,37 @@ impl Machine {
     #[must_use]
     pub const fn with_division_rules(mut self, rules: DivisionRules) -> Self {
         self.division = rules;
+        self
+    }
+
+    /// Installs what the target's flags mean where architectures disagree
+    /// ([`Self::flags`]).
+    #[must_use]
+    pub const fn with_flag_conventions(mut self, conventions: FlagConventions) -> Self {
+        self.flags = conventions;
+        self
+    }
+
+    /// Whether code under `other` executes as under this machine: every rule
+    /// an instruction's result reads, all but the red zone.
+    ///
+    /// The red zone is the platform's under one function's convention, which
+    /// says what memory below its stack pointer holds once it rises, not what
+    /// an instruction computes: a System V function and an `ms_abi` one in
+    /// the same x86-64 image call each other on one machine.
+    #[must_use]
+    pub fn executes_like(&self, other: &Self) -> bool {
+        Self {
+            red_zone: other.red_zone,
+            ..*self
+        } == *other
+    }
+
+    /// Installs the bytes below the stack pointer the platform keeps
+    /// ([`Self::red_zone`]).
+    #[must_use]
+    pub const fn with_red_zone(mut self, bytes: u32) -> Self {
+        self.red_zone = Some(bytes);
         self
     }
 
@@ -1342,7 +1389,7 @@ impl Machine {
         let dest = op.dest()?;
         let dest_type = ssa.variable(dest)?.var_type();
         let width = T::bit_width(dest_type)?;
-        let computed = KnownBits::new(self, ssa, constants, allowance).defined(op, 0, width)?;
+        let computed = KnownBitsFold::new(self, ssa, constants, allowance).defined(op, 0, width)?;
         // The bits as the destination's type reads them; a width of no
         // whole bytes is the unsigned lane of that width.
         match usize::try_from(width / 8) {
@@ -1424,6 +1471,25 @@ mod tests {
     /// and both scans of `0b1011_0000` folded into destinations of 8 to 64
     /// bits, signed and unsigned, equal the constant of that type holding the
     /// count, whichever count it is: no count takes a carrier of its own.
+    /// **A red zone is no rule of execution.** Two machines differing only in
+    /// the bytes their platforms keep below the stack pointer execute alike,
+    /// as a System V function and an `ms_abi` one in one image do; the
+    /// control: a different pointer width does not.
+    #[test]
+    fn a_red_zone_is_no_rule_of_execution() {
+        let machine = Machine::new(PointerSize::Bit64, None, FloatRules::NONE);
+        assert!(
+            machine
+                .with_red_zone(128)
+                .executes_like(&machine.with_red_zone(0))
+        );
+        assert!(machine.executes_like(&machine.with_red_zone(128)));
+        assert!(
+            !machine.executes_like(&Machine::new(PointerSize::Bit32, None, FloatRules::NONE)),
+            "the control: another pointer width"
+        );
+    }
+
     #[test]
     fn a_count_is_a_literal_of_its_destinations_type() {
         let var = SsaVarId::from_index;

@@ -31,7 +31,7 @@
 //! materialisation its own unrelated base.
 //!
 //! An absolute address is in one of two spaces, and they are kept apart:
-//! [`AddressBase::Symbol`], a symbol [`Target::symbol_address`] resolved, and
+//! [`AddressBase::Symbol`], a symbol [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address) resolved, and
 //! [`AddressBase::Number`], a bare integer. A host's symbols are measured in
 //! its own space - module-relative, for one - while an integer the program
 //! computes is in whatever space the program computes in, and nothing here
@@ -47,11 +47,10 @@ use std::{cmp::Ordering, collections::BTreeMap};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    analysis::reach::greatest_common_step,
+    analysis::{frame::FrameAnchors, reach::greatest_common_step},
     ir::{
         CmpKind, ConstValue, PhiNode, SsaFunction, SsaOp, SsaVarId, VariableRole,
-        function::{FunctionState, Kept},
-        ops::AddressedAccess,
+        function::PartSet, ops::AddressedAccess, store::Analysis,
     },
     pointer::PointerSize,
     target::Target,
@@ -114,7 +113,7 @@ pub enum AddressBase {
     /// displacement.
     Value(SsaVarId),
     /// Zero of the space the host's symbols are measured in: the address was
-    /// stated as a symbol [`Target::symbol_address`] resolved.
+    /// stated as a symbol [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address) resolved.
     Symbol,
     /// Zero of the space the program computes in: the address was stated as a
     /// bare integer.
@@ -590,7 +589,7 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     /// constant byte displacement into [`AddressExpr::offset_bits`]; an `Add` of a
     /// scaled index (`Mul`/`Shl` by a constant) records the [`AddressExpr::index`].
     /// A constant ends the walk at an absolute base with the constant as the
-    /// displacement: [`AddressBase::Symbol`] for a symbol [`Target::symbol_address`]
+    /// displacement: [`AddressBase::Symbol`] for a symbol [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address)
     /// resolves, [`AddressBase::Number`] for any other constant with an integer
     /// value. Anything else - or an overflowing chain - terminates the walk
     /// with that value as the [`AddressExpr::base`]. The walk
@@ -678,8 +677,10 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     /// offset from the aligned value. That value is this anchor, and a consumer
     /// placing the frame's objects measures from it instead of from entry.
     ///
-    /// `None` where the function aligns nothing, and equally where more than one
-    /// alignment applies to an address of the frame, which is more than one
+    /// The frame's anchors' one alignment ([`FrameAnchors::alignment`]):
+    /// `None` where the function aligns nothing, and equally where more than
+    /// one alignment applies to an address of the frame, of the entry stack
+    /// pointer or of another alignment's result, which is more than one
     /// anchor and names no single space.
     ///
     /// # Arguments
@@ -687,29 +688,7 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     /// * `entry` - The stack pointer the function was entered with.
     #[must_use]
     pub fn frame_anchor(&self, entry: SsaVarId) -> Option<(SsaVarId, u64)> {
-        let mut found: Option<(SsaVarId, u64)> = None;
-        for block in self.ir.blocks() {
-            for instruction in block.instructions() {
-                let SsaOp::And {
-                    dest, left, right, ..
-                } = instruction.op()
-                else {
-                    continue;
-                };
-                let aligned = [(*left, *right), (*right, *left)]
-                    .into_iter()
-                    .filter(|(value, _)| self.normalize(*value).frame_offset_bytes(entry).is_some())
-                    .filter_map(|(_, mask)| alignment_mask(self.ir.const_i64(mask)?, self.ptr_size))
-                    .next();
-                if let Some(alignment) = aligned {
-                    if found.is_some() {
-                        return None;
-                    }
-                    found = Some((*dest, alignment));
-                }
-            }
-        }
-        found
+        FrameAnchors::kept(self.ir, entry, self.ptr_size).alignment()
     }
 
     /// Visits every use `ir` makes of an address one of `constants` states.
@@ -928,9 +907,9 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     #[must_use]
     pub fn scaled_index(&self, value: SsaVarId) -> Option<(SsaVarId, u64)> {
         self.ir
-            .address_forms()
-            .read(self.ir.state(), self.ptr_size, |_, linears| {
-                self.scaled_within(value, linears)
+            .analyses()
+            .read::<FormsOf, _>(self.ir.state(), self.ptr_size, |forms| {
+                self.scaled_within(value, &mut forms.linears)
             })
     }
 
@@ -1027,12 +1006,13 @@ impl<'a, T: Target> AddressWalk<'a, T> {
     /// normalized once, on a stack of the walk's own ([`Opened`]).
     ///
     /// The answers are the function's, kept with it as of its state
-    /// ([`AddressForms`]): a walk asked of every instruction of a function
+    /// ([`FormsOf`]): a walk asked of every instruction of a function
     /// reads each definition once.
     fn inner(&self, value: SsaVarId) -> AddressExpr {
         self.ir
-            .address_forms()
-            .read(self.ir.state(), self.ptr_size, |addresses, linears| {
+            .analyses()
+            .read::<FormsOf, _>(self.ir.state(), self.ptr_size, |forms| {
+                let Forms { addresses, linears } = forms;
                 Opened::run(
                     value,
                     addresses,
@@ -1282,44 +1262,28 @@ type Linears = FxHashMap<SsaVarId, Option<(SsaVarId, u64)>>;
 
 /// The addresses one function's values were normalized to
 /// ([`AddressWalk::normalize`]) and the terms its indices were read as
-/// ([`AddressWalk::scaled_index`]), kept with the function
-/// ([`SsaFunction::address_forms`]) as of the state and pointer width they
-/// were read in.
+/// ([`AddressWalk::scaled_index`]), as the function keeps them
+/// ([`AnalysisStore`](crate::ir::store::AnalysisStore)), by the pointer
+/// width they were read at.
 ///
 /// A pass asks the walk of every instruction it looks at, and each question
 /// reads the definitions behind it: kept, each definition is read once while
-/// the function stands, however many questions reach it. The answers of one
-/// state are kept, in one store a function and its copies share
-/// ([`Clone`]); a question of another state, or at another width, starts the
-/// store over.
-#[derive(Default, Clone)]
-pub struct AddressForms {
-    /// The answers kept, of one state and width.
-    kept: Kept<(FunctionState, PointerSize), Forms>,
+/// the function stands, however many questions reach it.
+struct FormsOf;
+
+impl Analysis for FormsOf {
+    type Kept = Forms;
+    type Key = PointerSize;
+    const READS: PartSet = PartSet::COMPUTATION;
 }
 
-/// The answers [`AddressForms`] keeps of one state of a function.
+/// The answers [`FormsOf`] keeps of one state of a function.
 #[derive(Default)]
 struct Forms {
     /// Each value's normalized address.
     addresses: FxHashMap<SsaVarId, AddressExpr>,
     /// Each term's reading as one variable times a constant.
     linears: Linears,
-}
-
-impl AddressForms {
-    /// `read` over the answers kept of `state` at `ptr_size`
-    /// ([`Kept::read`]).
-    fn read<R>(
-        &self,
-        state: FunctionState,
-        ptr_size: PointerSize,
-        read: impl FnOnce(&mut FxHashMap<SsaVarId, AddressExpr>, &mut Linears) -> R,
-    ) -> R {
-        self.kept.read((state, ptr_size), |forms| {
-            read(&mut forms.addresses, &mut forms.linears)
-        })
-    }
 }
 
 impl Opened {
@@ -1521,7 +1485,7 @@ pub fn alias_key_for_value(value: SsaVarId, keys: &BTreeMap<u32, AliasKey>) -> O
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{sync::Arc, thread};
 
     use super::*;
     use crate::{
@@ -1641,11 +1605,12 @@ mod tests {
     /// `lea ecx, [esp + 4]; and esp, -16` leaves every address below it
     /// measured from the aligned value, which is the anchor the walk reports
     /// with its alignment. A second alignment over the frame names no single
-    /// space and reports none, and so does a mask of a value that is no frame
-    /// address.
+    /// space and reports none, whether it aligns the frame again or the
+    /// first alignment's result, and so does a mask of a value that is no
+    /// frame address.
     #[test]
     fn a_prologue_that_aligns_the_stack_states_the_frames_anchor() {
-        let aligned = |masks: usize, of_the_frame: bool| {
+        let aligned = |masks: usize, of_the_frame: bool, chained: bool| {
             let mut ir = function();
             let sp = var(&mut ir, VariableOrigin::EntryLiveIn);
             let foreign = var(&mut ir, VariableOrigin::EntryLiveIn);
@@ -1670,15 +1635,19 @@ mod tests {
                 dest,
                 value: ConstValue::I32(-16),
             });
-            let masked = if of_the_frame { reserved } else { foreign };
+            let mut masked = if of_the_frame { reserved } else { foreign };
             let mut anchors = Vec::new();
             for _ in 0..masks {
-                anchors.push(define(&mut ir, &mut block, &|dest| SsaOp::And {
+                let anchor = define(&mut ir, &mut block, &|dest| SsaOp::And {
                     dest,
                     left: masked,
                     right: mask,
                     flags: None,
-                }));
+                });
+                if chained {
+                    masked = anchor;
+                }
+                anchors.push(anchor);
             }
             ir.add_block(block);
             (
@@ -1686,11 +1655,82 @@ mod tests {
                 anchors.first().copied(),
             )
         };
-        let (found, anchor) = aligned(1, true);
+        let (found, anchor) = aligned(1, true, false);
         assert_eq!(found, Some((anchor.expect("one mask"), 16)));
-        assert_eq!(aligned(2, true).0, None);
-        assert_eq!(aligned(1, false).0, None);
-        assert_eq!(aligned(0, true).0, None);
+        assert_eq!(aligned(2, true, false).0, None, "the frame aligned twice");
+        assert_eq!(aligned(2, true, true).0, None, "an alignment aligned again");
+        assert_eq!(aligned(1, false, false).0, None);
+        assert_eq!(aligned(0, true, false).0, None);
+    }
+
+    /// **A function's frame anchors are found once while it stands.** Asked
+    /// again of the same state, the anchors kept with the function are the
+    /// ones found first, and the same as finding them anew; an edit that
+    /// aligns the frame a second time starts them over, and the frame then
+    /// names no single anchor.
+    #[test]
+    fn a_functions_frame_anchors_are_found_once_while_it_stands() {
+        let mut ir = function();
+        let sp = var(&mut ir, VariableOrigin::EntryLiveIn);
+        let mut block = SsaBlock::new(0);
+        let mut position = 0usize;
+        let mut define = |ir: &mut SsaFunction<MockTarget>,
+                          block: &mut SsaBlock<MockTarget>,
+                          op: &dyn Fn(SsaVarId) -> SsaOp<MockTarget>| {
+            let dest = ir.create_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::instruction(0, position),
+                MockType::Unknown,
+            );
+            block.add_instruction(instr(op(dest)));
+            position = position.saturating_add(1);
+            dest
+        };
+        let reserved = define(&mut ir, &mut block, &|dest| ptr_add(dest, sp, None, 0, -4));
+        let mask = define(&mut ir, &mut block, &|dest| SsaOp::Const {
+            dest,
+            value: ConstValue::I32(-16),
+        });
+        let anchor = define(&mut ir, &mut block, &|dest| SsaOp::And {
+            dest,
+            left: reserved,
+            right: mask,
+            flags: None,
+        });
+        ir.add_block(block);
+
+        let first = FrameAnchors::kept(&ir, sp, PointerSize::Bit32);
+        let again = FrameAnchors::kept(&ir, sp, PointerSize::Bit32);
+        assert!(Arc::ptr_eq(&first, &again), "found once");
+        assert_eq!(first.alignment(), Some((anchor, 16)));
+        assert_eq!(
+            first.alignment(),
+            FrameAnchors::of(&ir, sp, PointerSize::Bit32).alignment()
+        );
+        assert_eq!(
+            AddressWalk::new(&ir, PointerSize::Bit32).frame_anchor(sp),
+            Some((anchor, 16)),
+            "the walk reads the kept anchors"
+        );
+
+        let mut second = SsaBlock::new(1);
+        let realigned = ir.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(1, 0),
+            MockType::Unknown,
+        );
+        second.add_instruction(instr(SsaOp::And {
+            dest: realigned,
+            left: reserved,
+            right: mask,
+            flags: None,
+        }));
+        ir.add_block(second);
+        let edited = FrameAnchors::kept(&ir, sp, PointerSize::Bit32);
+        assert!(!Arc::ptr_eq(&first, &edited), "an edit starts them over");
+        assert_eq!(edited.alignment(), None, "the frame aligned twice");
     }
 
     /// A stack pointer stepped around every call of a long function still

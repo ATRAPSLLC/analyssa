@@ -98,6 +98,9 @@ impl<D: Copy + Eq + Hash, S> ParallelCopy<D, S> {
             for read in &copy.reads {
                 if let Some(&fed) = by_dest.get(read)
                     && fed != index
+                    && feeds
+                        .get(index)
+                        .is_some_and(|feeding| !feeding.contains(&fed))
                     && let (Some(feeding), Some(reading)) =
                         (feeds.get_mut(index), readers.get_mut(fed))
                 {
@@ -107,6 +110,7 @@ impl<D: Copy + Eq + Hash, S> ParallelCopy<D, S> {
             }
         }
         let mut count: Vec<usize> = readers.iter().map(Vec::len).collect();
+        let mut broken: Vec<bool> = vec![false; pending.len()];
         let mut ready: BTreeSet<usize> = count
             .iter()
             .enumerate()
@@ -153,14 +157,25 @@ impl<D: Copy + Eq + Hash, S> ParallelCopy<D, S> {
                 && !*seen
             {
                 *seen = true;
+                // Only follow unbroken readers: a copy whose source was already
+                // moved into a temporary no longer reads any pending
+                // destination, even while its own destination still waits on
+                // other readers.
                 let Some(&next) = readers.get(at).and_then(|readers| {
-                    readers
-                        .iter()
-                        .find(|reader| pending.get(**reader).is_some_and(Option::is_some))
+                    readers.iter().find(|&&reader| {
+                        pending.get(reader).is_some_and(Option::is_some)
+                            && !broken.get(reader).copied().unwrap_or(true)
+                    })
                 }) else {
                     break;
                 };
                 at = next;
+            }
+            if let Some(flag) = broken.get_mut(at) {
+                if *flag {
+                    break;
+                }
+                *flag = true;
             }
             let Some(copy) = pending.get_mut(at).and_then(Option::as_mut) else {
                 break;
@@ -317,5 +332,42 @@ mod tests {
     fn a_copy_reading_its_own_destination_needs_no_temporary() {
         let sequenced = assert_sequenced_correctly(&[1, 2], &[(1, 1), (2, 1)]);
         assert_eq!(sequenced.len(), 2, "{sequenced:?}");
+    }
+
+    /// **Overlapping cycles that share a destination terminate and break each
+    /// cycle once.** `1` reads `2`, `2` reads both `1` and `3` (as a folded
+    /// expression does), and `3` reads `2`. Breaking `1` leaves `2` still read
+    /// by `3`, so the next break must step into `3`'s cycle rather than
+    /// re-breaking `1` forever.
+    #[test]
+    fn overlapping_cycles_terminate_and_preserve_order() {
+        let mut next = 100u32;
+        let sequenced = ParallelCopy::new([
+            (1u32, 10u32, vec![2]),
+            (2u32, 20u32, vec![1, 3, 3]),
+            (3u32, 30u32, vec![2]),
+        ])
+        .sequence(
+            || {
+                next += 1;
+                next
+            },
+            |temporary| temporary,
+        );
+        // Every destination is written exactly once, and at most two
+        // temporaries break the two overlapping cycles.
+        let temporaries = sequenced.iter().filter(|(dest, _)| *dest > 100).count();
+        assert!(
+            (1..=2).contains(&temporaries),
+            "expected 1 or 2 temporaries, got {sequenced:?}"
+        );
+        let pos = |dest: u32| sequenced.iter().position(|(d, _)| *d == dest).unwrap();
+        let src_read_pos = |src: u32| sequenced.iter().position(|(_, s)| *s == src).unwrap();
+        // Original sources (10 reads 2, 20 reads 1 & 3, 30 reads 2) are all
+        // evaluated before any destination they depend on is overwritten.
+        assert!(src_read_pos(10) < pos(2), "{sequenced:?}");
+        assert!(src_read_pos(20) < pos(1), "{sequenced:?}");
+        assert!(src_read_pos(20) < pos(3), "{sequenced:?}");
+        assert!(src_read_pos(30) < pos(2), "{sequenced:?}");
     }
 }

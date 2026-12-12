@@ -1,7 +1,8 @@
-//! PHI node analysis and placement utilities.
+//! PHI node analysis.
 //!
-//! This module provides utilities for PHI nodes in SSA form, including analysis
-//! of trivial PHIs, uniform constant detection, and pruned phi placement.
+//! This module provides utilities for PHI nodes in SSA form: analysis of
+//! trivial PHIs and uniform constant detection. Where phis go is decided by
+//! SSA construction, which every construction of the crate shares.
 //!
 //! # Analyses
 //!
@@ -13,33 +14,9 @@
 //! **Uniform constant detection**: A PHI is uniform if all its operands resolve
 //! to the same constant value. Such PHIs can be replaced with a constant assignment.
 //!
-//! # Pruned Phi Placement Algorithm
-//!
-//! The `place_pruned_phis` function implements the standard iterated dominance
-//! frontier (IDF) algorithm from Cytron et al., with liveness-based pruning:
-//!
-//! 1. **Iterated dominance frontier**: For each variable group, compute the IDF
-//!    of its definition blocks by iteratively adding frontier blocks until a
-//!    fixed point is reached. This identifies all blocks where a phi may be needed.
-//!
-//! 2. **Liveness pruning**: For each candidate phi block, check if the variable
-//!    is live-in to that block (using pre-computed `live_in` sets). If not live,
-//!    the phi is omitted (pruned SSA). This avoids dead-on-arrival phi nodes.
-//!
-//! 3. **Phi insertion**: For each surviving candidate, create a `PhiNode` with
-//!    a placeholder result ID and the appropriate `VariableOrigin`.
-//!
-//! # Exception Handler Support
-//!
-//! For exception handler blocks, Leave targets are also considered as phi placement
-//! points (handler exits merge with normal flow). The `leave_target_fn` callback
-//! provides Leave target resolution specific to the host CIL format.
-//!
 //! # Complexity
 //!
 //! Phi analysis: O(P) per phi where P is the number of operands.
-//! Phi placement: O(G * F) where G is the number of variable groups and F is the
-//! iterated dominance frontier size. Liveness pruning adds O(G * B) overhead.
 //!
 //! # Example
 //!
@@ -86,16 +63,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    BitSet,
     analysis::consts::ConstEvaluator,
-    graph::{NodeId, algorithms::DominanceFrontiers},
     ir::{
-        block::SsaBlock,
         function::SsaFunction,
         ops::SsaOp,
         phi::{PhiNode, PhiOperand},
         value::ConstValue,
-        variable::{SsaVarId, VariableOrigin},
+        variable::SsaVarId,
     },
     target::Target,
 };
@@ -396,132 +370,6 @@ impl<'a, T: Target> PhiAnalyzer<'a, T> {
 
         Some(first_value)
     }
-}
-
-/// Callback type for resolving Leave targets in exception handler blocks.
-type LeaveTargetFn<'a, T> = dyn Fn(usize, &[SsaBlock<T>]) -> Option<usize> + 'a;
-
-/// Input sets and callbacks used when placing pruned phi nodes.
-pub struct PhiPlacementConfig<'a, T: Target> {
-    /// Definition blocks for each rename group.
-    pub defs: &'a BTreeMap<u32, BTreeSet<usize>>,
-    /// The blocks each rename group is live into; a group without one is
-    /// taken as live wherever a phi would go.
-    pub live_in: &'a BTreeMap<u32, BTreeSet<usize>>,
-    /// Each block's dominance frontier.
-    pub dominance_frontiers: &'a DominanceFrontiers,
-    /// Reachable block set, or `None` to treat every block as reachable.
-    pub reachable: Option<&'a BitSet>,
-    /// Predicate that selects rename groups to process.
-    pub group_filter: &'a dyn Fn(u32) -> bool,
-    /// Maps a rename group to the origin used for inserted phi nodes.
-    pub group_to_origin: &'a dyn Fn(u32) -> VariableOrigin,
-    /// Optional callback that maps `leave` blocks to exceptional exit targets.
-    pub leave_target_fn: Option<&'a LeaveTargetFn<'a, T>>,
-}
-
-/// Places phi nodes at iterated dominance frontier blocks, pruned by liveness.
-///
-/// This implements the standard IDF phi placement algorithm from Cytron et al.,
-/// with pruning based on liveness analysis (only placing phis where the variable
-/// is live-in).
-///
-/// Data structures are keyed by `u32` group IDs. The `group_to_origin` mapping
-/// translates group IDs to `VariableOrigin` values for the created phi nodes.
-///
-/// # Arguments
-///
-/// * `blocks` - The function's blocks; placed phi nodes are inserted into these
-///   in place.
-/// * `config` - Definition/live-in/frontier sets and the group callbacks that
-///   drive placement; see [`PhiPlacementConfig`].
-///
-/// # Returns
-///
-/// A list of `(block_idx, group)` pairs for each phi node placed, in the order
-/// they were added to each block. This allows callers to associate phi nodes
-/// with their rename groups during the rename phase.
-pub fn place_pruned_phis<T: Target>(
-    blocks: &mut [SsaBlock<T>],
-    config: PhiPlacementConfig<'_, T>,
-) -> Vec<(usize, u32)> {
-    let PhiPlacementConfig {
-        defs,
-        live_in,
-        dominance_frontiers,
-        reachable,
-        group_filter,
-        group_to_origin,
-        leave_target_fn,
-    } = config;
-    let block_count = blocks.len();
-    let mut placements: Vec<(usize, u32)> = Vec::new();
-
-    for (&group, def_blocks) in defs {
-        if !group_filter(group) {
-            continue;
-        }
-
-        // Compute iterated dominance frontier: a set of the blocks it holds,
-        // where a bit per block for every group is the square of a function
-        // of many groups.
-        let mut phi_blocks: BTreeSet<usize> = BTreeSet::new();
-        let mut worklist: Vec<usize> = def_blocks.iter().copied().collect();
-
-        while let Some(block_idx) = worklist.pop() {
-            let node_id = NodeId::new(block_idx);
-            {
-                for &frontier_idx in dominance_frontiers.of(node_id.index()) {
-                    // `contains`, not `contains`: the bounds guard on the
-                    // next line does not protect this, because `is_reachable` is
-                    // evaluated first. A dominance-frontier index can exceed the
-                    // reachable set's capacity on malformed IR, and `contains`
-                    // asserts rather than answering.
-                    let is_reachable = reachable.is_none_or(|r| r.contains(frontier_idx));
-                    if frontier_idx < block_count && is_reachable && phi_blocks.insert(frontier_idx)
-                    {
-                        worklist.push(frontier_idx);
-                    }
-                }
-            }
-
-            // For exception handler blocks, use Leave targets as phi placement points
-            if let Some(leave_fn) = leave_target_fn
-                && let Some(target) = leave_fn(block_idx, blocks)
-            {
-                // Same reasoning: a `Leave` target comes from the IR and may name
-                // a block that was never recovered.
-                let is_reachable = reachable.is_none_or(|r| r.contains(target));
-                if target < block_count && is_reachable && phi_blocks.insert(target) {
-                    worklist.push(target);
-                }
-            }
-        }
-
-        // Pruned SSA: only place phi if variable is live at the frontier block.
-        // If no liveness data for this group, place unconditionally (used by
-        // converter for Stack origins that don't have liveness tracking).
-        let group_live_in = live_in.get(&group);
-
-        for &phi_block_idx in &phi_blocks {
-            if let Some(live_set) = group_live_in
-                && !live_set.contains(&phi_block_idx)
-            {
-                continue;
-            }
-
-            if let Some(block) = blocks.get_mut(phi_block_idx) {
-                let origin = group_to_origin(group);
-                // Phi result IDs are temporary placeholders; they will be replaced
-                // during the rename phase with properly allocated variable IDs.
-                let phi = PhiNode::new(SsaVarId::PLACEHOLDER, origin);
-                block.add_phi(phi);
-                placements.push((phi_block_idx, group));
-            }
-        }
-    }
-
-    placements
 }
 
 #[cfg(test)]

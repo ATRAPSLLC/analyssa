@@ -26,6 +26,7 @@ use std::{
 use crate::{
     PointerSize,
     ir::{
+        float::{FloatExceptions, FloatFormat},
         function::SsaFunction,
         integer::BitWidth,
         ops::{CmpKind, SsaOp},
@@ -97,13 +98,87 @@ use crate::{
 ///
 /// # Returns
 ///
+/// The value `value` exactly widens, with its format: `value` is a float
+/// conversion of a float to a format that includes the float's
+/// ([`FloatFormat::includes`]), so it is the same number, a signalling NaN
+/// quieted. `None` for any other value.
+#[must_use]
+pub fn exact_widening_source<T: Target>(
+    ssa: &SsaFunction<T>,
+    value: SsaVarId,
+) -> Option<(SsaVarId, FloatFormat)> {
+    let SsaOp::FloatConv {
+        operand, target, ..
+    } = ssa.recorded_definition(value)?.op()
+    else {
+        return None;
+    };
+    let wide = T::float_format(target)?;
+    let narrow = T::float_format(ssa.variable(*operand)?.var_type())?;
+    (narrow != wide && wide.includes(narrow)).then_some((*operand, narrow))
+}
+
+/// Whether `op` is a float conversion back to the format of the value its
+/// operand exactly widens ([`exact_widening_source`]): `narrow(widen(x))`
+/// with `x` of the narrow format.
+///
+/// The widened value is `x`, a signalling NaN quieted, and every such value
+/// is one of the narrow format: the narrowing rounds nothing under any mode
+/// and raises nothing (a signalling NaN raised invalid at the widening, and
+/// arrives quiet). Its value is not `x` itself: a signalling `x` comes back
+/// quiet, which is why the conversion stays.
+fn is_exact_round_trip<T: Target>(ssa: &SsaFunction<T>, op: &SsaOp<T>) -> bool {
+    let SsaOp::FloatConv {
+        operand, target, ..
+    } = op
+    else {
+        return false;
+    };
+    exact_widening_source(ssa, *operand)
+        .is_some_and(|(_, narrow)| T::float_format(target) == Some(narrow))
+}
+
+/// `op`, an exact round trip ([`is_exact_round_trip`]) that reads a rounding
+/// mode, restated reading none: it rounds nothing, so the mode it reads is
+/// no input of its result. `None` for any other operation, and for one that
+/// reads no mode already.
+fn exact_round_trip<T: Target>(ssa: &SsaFunction<T>, op: &SsaOp<T>) -> Option<SsaOp<T>> {
+    let SsaOp::FloatConv {
+        dest,
+        operand,
+        target,
+        rounding,
+        source,
+        environment,
+    } = op
+    else {
+        return None;
+    };
+    if (rounding.is_none() && environment.is_none()) || !is_exact_round_trip(ssa, op) {
+        return None;
+    }
+    Some(SsaOp::FloatConv {
+        dest: *dest,
+        operand: *operand,
+        target: target.clone(),
+        rounding: None,
+        source: *source,
+        environment: None,
+    })
+}
+
 /// The operation that should replace `op`, or `None` when nothing can be
 /// removed. Two shapes come back:
 ///
 /// - [`SsaOp::Copy`] when `op`, an integer or a float conversion, converts to
 ///   the type its operand already has, so the conversion converts nothing;
 /// - [`SsaOp::IntConv`] reading whichever variable the walk reached, when one
-///   or more links fell away.
+///   or more links fell away;
+/// - the [`SsaOp::FloatConv`] of an exact round trip, `narrow(widen(x))` with
+///   `x` of the narrow format, reading no rounding mode, and the
+///   [`SsaOp::FloatRaise`] of one raising nothing: it rounds nothing and
+///   raises nothing ([`exact_widening_source`]). It stays a conversion: a
+///   signalling `x` comes back quiet.
 ///
 /// `None` also covers every refusal - an overflow check, a width the rule
 /// cannot clear, a link whose definition is not recoverable from its def site,
@@ -160,13 +235,34 @@ pub fn collapse_conversion_chain<T: Target>(
         ..
     } = op
     {
-        return ssa
+        if ssa
             .variable(*operand)
             .is_some_and(|variable| variable.var_type() == target)
-            .then_some(SsaOp::Copy {
+        {
+            return Some(SsaOp::Copy {
                 dest: *dest,
                 src: *operand,
             });
+        }
+        return exact_round_trip(ssa, op);
+    }
+    if let SsaOp::FloatRaise {
+        dest,
+        op: raised,
+        lanes,
+        raises,
+        layout,
+    } = op
+        && !raises.is_empty()
+        && is_exact_round_trip(ssa, raised)
+    {
+        return Some(SsaOp::FloatRaise {
+            dest: *dest,
+            op: Box::new(exact_round_trip(ssa, raised).unwrap_or_else(|| (**raised).clone())),
+            lanes: *lanes,
+            raises: FloatExceptions::NONE,
+            layout: *layout,
+        });
     }
     let SsaOp::IntConv {
         dest,
@@ -909,6 +1005,173 @@ pub fn narrow_extended_comparison<T: Target>(
     })
 }
 
+/// Peels from an equality with a constant the steps its other operand takes
+/// that the constant can take back.
+///
+/// In the wrapping arithmetic of the width compared, **`x + c == k` is
+/// `x == k - c`, `x - c == k` is `x == k + c` and `x ^ c == k` is
+/// `x == k ^ c`**, and so for `!=`. Below a truncation the steps still hold
+/// of the bits it keeps, which are all the equality reads: `(int32_t)(x + 2)
+/// == 2` is `(int32_t)x == 0`. The peel ends at a value of the width
+/// compared, or at the extension of a narrower value, which is that value
+/// compared with the constant at its width where the extension gives the
+/// constant back ([`Extension::narrowed`]); a constant no narrow value
+/// extends to leaves the equality as it is, for the constant passes to
+/// decide. A flattened dispatcher tests its state as `(b ^ 1) + 2 == 2`, the
+/// state the branch chose, and RV64 compares it whole after `sext.w`: the
+/// test is `b == 1`.
+///
+/// The walk goes back past a value only where `sole` says the equality's
+/// chain is all that reads it, so that every step taken back dies with the
+/// rewrite. A step something else reads stays, and an equality reading what
+/// it started from would hold that alive beside it: `g = g - 1; if (g != 0)`,
+/// peeled, is `old = g; g = old - 1; if (old != 1)`, one value more and the
+/// idiom gone.
+///
+/// # Arguments
+///
+/// * `ssa` - The function, for the operands' defining operations.
+/// * `op` - The equality to peel: [`SsaOp::Ceq`], or [`SsaOp::BranchCmp`]
+///   on [`CmpKind::Eq`] or [`CmpKind::Ne`].
+/// * `constants` - The values known to be constants.
+/// * `ptr_size` - Target pointer size, the width of the native integers.
+/// * `sole` - Whether the equality's chain is the only reader of a value:
+///   the compared operand, or a step's operand the walk reached.
+///
+/// # Returns
+///
+/// The equality of the peeled value and the constant taken back, the
+/// constant at the peeled value's width ([`NarrowedOperation::inserted`]), or
+/// `None` when `op` is no such equality or nothing peels.
+#[must_use]
+pub fn peel_equality<T: Target>(
+    ssa: &SsaFunction<T>,
+    op: &SsaOp<T>,
+    constants: &BTreeMap<SsaVarId, ConstValue<T>>,
+    ptr_size: PointerSize,
+    sole: impl Fn(SsaVarId) -> bool,
+) -> Option<NarrowedOperation<T>> {
+    let (SsaOp::Ceq { left, right, .. }
+    | SsaOp::BranchCmp {
+        left,
+        right,
+        cmp: CmpKind::Eq | CmpKind::Ne,
+        ..
+    }) = op
+    else {
+        return None;
+    };
+    let (value, constant) = if constants.contains_key(right) {
+        (*left, *right)
+    } else if constants.contains_key(left) {
+        (*right, *left)
+    } else {
+        return None;
+    };
+    let width = ssa
+        .bit_width(constant)
+        .filter(|width| ssa.bit_width(value) == Some(*width))?;
+    let compared_type = ssa.variable(constant)?.var_type().clone();
+    let (bits, _) = constants.get(&constant)?.integer_pattern(ptr_size)?;
+    let kept = BitWidth::new(width);
+    let mut bits = kept.low_bits(bits);
+    let constant_bits = |value: SsaVarId| {
+        constants
+            .get(&value)
+            .and_then(|constant| constant.integer_pattern(ptr_size))
+            .map(|(bits, _)| bits)
+    };
+    // Whether the value reached is wider than the width compared, below a
+    // truncation, so that only its low bits are read.
+    let mut truncated = false;
+    let mut peeled = false;
+    let mut current = value;
+    // Each step goes back through one non-phi definition, so the walk ends:
+    // an operation's definitions form no cycle that does not pass a phi.
+    let (stop, ty) = loop {
+        // Past a value something else reads, the steps stay: the equality
+        // reads it as it is.
+        if !sole(current) {
+            break (current, None);
+        }
+        // An extension of a value no wider than the width compared, past the
+        // operand itself (which [`narrow_extended_comparison`] reads), is
+        // that value: its low bits are the extension's to that width.
+        if current != value
+            && let Some((source, extension)) =
+                Extension::of(ssa, current).filter(|(_, extension)| extension.from <= width)
+        {
+            let compared = ConstValue::from_bits_of_type(bits, &compared_type)?;
+            let source_type = ssa.variable(source)?.var_type().clone();
+            let narrowed = extension.narrowed(&compared, width, &source_type, ptr_size)?;
+            peeled = true;
+            break (source, Some((narrowed, source_type)));
+        }
+        let Some(definition) = ssa.recorded_definition(current) else {
+            break (current, None);
+        };
+        let step = match definition.instruction().op() {
+            SsaOp::Add { left, right, .. } => match (constant_bits(*left), constant_bits(*right)) {
+                (None, Some(step)) => Some((*left, bits.wrapping_sub(step), true)),
+                (Some(step), None) => Some((*right, bits.wrapping_sub(step), true)),
+                _ => None,
+            },
+            SsaOp::Sub { left, right, .. } => constant_bits(*right)
+                .filter(|_| constant_bits(*left).is_none())
+                .map(|step| (*left, bits.wrapping_add(step), true)),
+            SsaOp::Xor { left, right, .. } => match (constant_bits(*left), constant_bits(*right)) {
+                (None, Some(step)) => Some((*left, bits ^ step, true)),
+                (Some(step), None) => Some((*right, bits ^ step, true)),
+                _ => None,
+            },
+            SsaOp::IntConv {
+                operand,
+                overflow_check: false,
+                ..
+            } if ssa
+                .bit_width(*operand)
+                .zip(ssa.bit_width(current))
+                .is_some_and(|(from, to)| from > to) =>
+            {
+                truncated = true;
+                Some((*operand, bits, false))
+            }
+            _ => None,
+        };
+        let Some((operand, taken_back, step_peeled)) = step else {
+            break (current, None);
+        };
+        bits = kept.low_bits(taken_back);
+        peeled |= step_peeled;
+        current = operand;
+    };
+    if !peeled {
+        return None;
+    }
+    let (constant_value, ty) = match ty {
+        Some(narrowed) => narrowed,
+        // A value wider than the width compared, reached below a
+        // truncation, has no equality at that width to state.
+        None if truncated => return None,
+        None => (
+            ConstValue::from_bits_of_type(bits, &compared_type)?,
+            compared_type,
+        ),
+    };
+    let mut peeled_op = op.clone();
+    match &mut peeled_op {
+        SsaOp::Ceq { left, right, .. } | SsaOp::BranchCmp { left, right, .. } => {
+            (*left, *right) = (stop, constant);
+        }
+        _ => return None,
+    }
+    Some(NarrowedOperation {
+        op: peeled_op,
+        inserted: vec![(constant, NarrowValue::Constant(constant_value))],
+        ty,
+    })
+}
+
 /// One operand of a phi [`narrowable_phis`] narrows, as the narrow phi reads
 /// it.
 #[derive(Debug, Clone)]
@@ -1580,6 +1843,7 @@ mod tests {
     use crate::{
         ir::{
             block::SsaBlock,
+            float::FloatExceptionLayout,
             function::SsaFunction,
             instruction::SsaInstruction,
             ops::SsaOp,
@@ -1674,6 +1938,107 @@ mod tests {
             matches!(collapsed, SsaOp::Copy { src, .. } if src == chain.var(1)),
             "expected a copy of the operand, got {collapsed:?}"
         );
+    }
+
+    /// `x` of `source`, widened to `wide` and converted to `narrow` under the
+    /// rounding mode `mode`, the narrowing's raise of every flag beside it:
+    /// the function, the narrowing and the raise.
+    fn round_trip(
+        source: MockType,
+        wide: MockType,
+        narrow: MockType,
+    ) -> (
+        SsaFunction<MockTarget>,
+        SsaOp<MockTarget>,
+        SsaOp<MockTarget>,
+    ) {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 0);
+        let x = ssa.create_variable(VariableOrigin::EntryLiveIn, 0, DefSite::entry(), source);
+        let mode = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::U8,
+        );
+        let define = |ssa: &mut SsaFunction<MockTarget>, index: usize, ty: MockType| {
+            ssa.create_variable(VariableOrigin::Phi, 0, DefSite::instruction(0, index), ty)
+        };
+        let widened = define(&mut ssa, 0, wide);
+        let narrowed = define(&mut ssa, 1, narrow);
+        let raised = define(&mut ssa, 2, MockType::U8);
+        let widening = SsaOp::FloatConv {
+            dest: widened,
+            operand: x,
+            target: wide,
+            rounding: None,
+            source: None,
+            environment: None,
+        };
+        let narrowing = SsaOp::FloatConv {
+            dest: narrowed,
+            operand: widened,
+            target: narrow,
+            rounding: None,
+            source: None,
+            environment: Some(mode),
+        };
+        let raise = SsaOp::float_raise(
+            raised,
+            narrowing.clone(),
+            None,
+            FloatExceptions::IEEE,
+            FloatExceptionLayout::IEEE,
+        );
+        let mut block = SsaBlock::new(0);
+        for op in [widening, narrowing.clone(), raise.clone()] {
+            block.add_instruction(SsaInstruction::synthetic(op));
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(block);
+        ssa.refresh_def_sites();
+        ssa.recompute_uses();
+        (ssa, narrowing, raise)
+    }
+
+    /// **A narrowing of an exact widening rounds nothing and raises
+    /// nothing.** A `double` widened to 80 bits and converted back is the
+    /// `double`, a signalling NaN quieted: the conversion reads no rounding
+    /// mode, and its raise raises nothing, though it stays a conversion. The
+    /// controls: a conversion to a third format rounds, and so does one of a
+    /// value widened from another format; both keep their mode and flags.
+    #[test]
+    fn a_narrowing_of_an_exact_widening_rounds_and_raises_nothing() {
+        let (ssa, narrowing, raise) = round_trip(MockType::F64, MockType::F80, MockType::F64);
+        assert!(matches!(
+            collapse_conversion_chain(&ssa, &narrowing),
+            Some(SsaOp::FloatConv {
+                rounding: None,
+                environment: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            collapse_conversion_chain(&ssa, &raise),
+            Some(SsaOp::FloatRaise { raises, op, .. })
+                if raises.is_empty()
+                    && matches!(*op, SsaOp::FloatConv { environment: None, .. })
+        ));
+        for (source, narrow) in [
+            (MockType::F64, MockType::BF16),
+            (MockType::BF16, MockType::F64),
+        ] {
+            let (ssa, narrowing, raise) = round_trip(source, MockType::F80, narrow);
+            assert_eq!(
+                collapse_conversion_chain(&ssa, &narrowing),
+                None,
+                "{source:?} to {narrow:?}"
+            );
+            assert_eq!(
+                collapse_conversion_chain(&ssa, &raise),
+                None,
+                "{source:?} to {narrow:?}"
+            );
+        }
     }
 
     /// A float conversion to the format its operand already has converts

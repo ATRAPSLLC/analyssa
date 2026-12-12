@@ -20,11 +20,14 @@
 //! Concrete inputs use the shared machine with the SSA's declared layouts.
 //! Admitted scalar integer inputs retain their full delayed operation semantics.
 //!
-//! # Relationship to SsaEvaluator
+//! # Relationship to ConcreteStepper
 //!
-//! Both evaluators share concrete machine semantics and the `SymbolicExpr`
-//! representation. `SsaEvaluator` additionally tracks constraints, control flow
-//! and analysis state.
+//! Both evaluators share the concrete [`Machine`] semantics.
+//! [`crate::analysis::stepper::ConcreteStepper`] evaluates concrete single-path
+//! values and control flow, whereas `SymbolicEvaluator` retains symbolic
+//! expression trees for constraint solving.
+
+use std::num::NonZeroU64;
 
 use rustc_hash::FxHashMap;
 
@@ -36,7 +39,7 @@ use crate::{
             Destination, Machine, OperandLayout,
             scalar::{OperationLayout, ScalarOperation, nonreturn_terminal},
         },
-        symbolic::{concrete, expr::SymbolicExpr},
+        symbolic::{SymbolicInstance, concrete, expr::SymbolicExpr},
     },
     ir::{
         evaluation::Evaluation, float::FloatRules, function::SsaFunction, ops::SsaOp,
@@ -60,10 +63,14 @@ pub struct SymbolicEvaluator<'a, T: Target> {
     expressions: FxHashMap<SsaVarId, SymbolicExpr<T>>,
     /// Target layout and explicitly supplied arithmetic policy.
     machine: Machine,
+    /// Predecessor block index used when resolving PHI nodes.
+    predecessor: Option<usize>,
     /// The most nodes an expression may hold ([`Budget::SymbolicNodes`]).
     most_nodes: usize,
     /// The budget an expression ran out of, where one did.
     exhausted: Option<Exhaustion>,
+    /// Monotonic generation counter for opaque symbolic instances.
+    next_instance: u64,
 }
 
 impl<'a, T: Target> SymbolicEvaluator<'a, T> {
@@ -98,9 +105,24 @@ impl<'a, T: Target> SymbolicEvaluator<'a, T> {
             halted: false,
             expressions: FxHashMap::default(),
             machine,
+            predecessor: None,
             most_nodes: WorkBudget::DEFAULT.limit(Budget::SymbolicNodes),
             exhausted: None,
+            next_instance: 0,
         }
+    }
+
+    /// Allocates a fresh opaque [`SymbolicInstance`] for `source`, or `None` if
+    /// the generation counter is exhausted.
+    fn fresh_instance(&mut self, source: SsaVarId) -> Option<SymbolicInstance> {
+        let generation = NonZeroU64::new(self.next_instance.checked_add(1)?)?;
+        self.next_instance = generation.get();
+        Some(SymbolicInstance::new(source, generation))
+    }
+
+    /// Sets the predecessor block index used when evaluating PHI nodes.
+    pub fn set_predecessor(&mut self, pred: Option<usize>) {
+        self.predecessor = pred;
     }
 
     /// Returns this evaluator bounded by `budget`: an expression is built of
@@ -188,15 +210,82 @@ impl<'a, T: Target> SymbolicEvaluator<'a, T> {
         &self.expressions
     }
 
-    /// Evaluates all instructions in a block symbolically.
+    /// Evaluates all PHI nodes at the entry of `block_idx` simultaneously.
     ///
-    /// Processes each instruction in the block, building symbolic expressions
-    /// for any variables they define.
+    /// When a predecessor is set via [`Self::set_predecessor`], each PHI selects
+    /// the expression bound to the matching incoming operand. Without a
+    /// predecessor, a PHI resolves only if every incoming operand maps to the
+    /// same expression.
+    pub fn evaluate_phis(&mut self, block_idx: usize) {
+        if self.halted {
+            return;
+        }
+        let Some(block) = self.ssa.block(block_idx) else {
+            return;
+        };
+        if block.phi_nodes().is_empty() {
+            return;
+        }
+
+        let updates: Vec<(SsaVarId, Option<SymbolicExpr<T>>)> = block
+            .phi_nodes()
+            .iter()
+            .map(|phi| {
+                let resolved = if let Some(pred) = self.predecessor {
+                    phi.operands()
+                        .iter()
+                        .find(|op| op.predecessor() == pred)
+                        .map(|op| {
+                            self.expressions
+                                .get(&op.value())
+                                .cloned()
+                                .unwrap_or_else(|| SymbolicExpr::variable(op.value()))
+                        })
+                } else {
+                    let mut first: Option<SymbolicExpr<T>> = None;
+                    let mut uniform = !phi.operands().is_empty();
+                    for op in phi.operands() {
+                        let Some(expr) = self.expressions.get(&op.value()) else {
+                            uniform = false;
+                            break;
+                        };
+                        match &first {
+                            None => first = Some(expr.clone()),
+                            Some(prev) if prev == expr => {}
+                            Some(_) => {
+                                uniform = false;
+                                break;
+                            }
+                        }
+                    }
+                    uniform.then_some(first).flatten()
+                };
+                (phi.result(), resolved)
+            })
+            .collect();
+
+        for (dest, expr) in updates {
+            match expr {
+                Some(e) => {
+                    self.expressions.insert(dest, e);
+                }
+                None => {
+                    self.expressions.remove(&dest);
+                }
+            }
+        }
+    }
+
+    /// Evaluates all PHI nodes and instructions in a block symbolically.
+    ///
+    /// Processes each PHI node and instruction in the block, building symbolic
+    /// expressions for any variables they define.
     ///
     /// # Arguments
     ///
     /// * `block_idx` - The index of the block to evaluate.
     pub fn evaluate_block(&mut self, block_idx: usize) {
+        self.evaluate_phis(block_idx);
         let Some(block) = self.ssa.block(block_idx) else {
             return;
         };
@@ -206,7 +295,8 @@ impl<'a, T: Target> SymbolicEvaluator<'a, T> {
         }
     }
 
-    /// Evaluates a sequence of blocks in order.
+    /// Evaluates a sequence of blocks in order, tracking predecessor blocks for
+    /// PHI resolution along the path.
     ///
     /// # Arguments
     ///
@@ -214,6 +304,7 @@ impl<'a, T: Target> SymbolicEvaluator<'a, T> {
     pub fn evaluate_blocks(&mut self, block_indices: &[usize]) {
         for &block_idx in block_indices {
             self.evaluate_block(block_idx);
+            self.predecessor = Some(block_idx);
         }
     }
 
@@ -359,7 +450,12 @@ impl<'a, T: Target> SymbolicEvaluator<'a, T> {
             });
         }
         if too_large {
-            self.expressions.insert(dest, SymbolicExpr::variable(dest));
+            if let Some(instance) = self.fresh_instance(dest) {
+                self.expressions
+                    .insert(dest, SymbolicExpr::Instance(instance));
+            } else {
+                self.expressions.remove(&dest);
+            }
             return;
         }
         if matches!(source, SsaOp::Copy { .. })
@@ -442,9 +538,11 @@ mod tests {
         PointerSize,
         analysis::symbolic::{SymbolicExpr, evaluator::SymbolicEvaluator},
         ir::{
+            block::SsaBlock,
             division::DivisionRules,
             evaluation::{ArithmeticTrap, Evaluation},
             function::SsaFunction,
+            instruction::SsaInstruction,
             ops::SsaOp,
             value::ConstValue,
             variable::{DefSite, VariableOrigin},
@@ -718,5 +816,47 @@ mod tests {
                 .evaluate_outcome_with(PointerSize::Bit64, |_| Evaluation::Unknown),
             Evaluation::Trap(ArithmeticTrap::Overflow),
         );
+    }
+
+    #[test]
+    fn oversized_expression_becomes_opaque_instance() {
+        let mut ssa = SsaFunction::<MockTarget>::new(1, 0);
+        let input = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let mut block = SsaBlock::new(0);
+        let mut cur = input;
+        for idx in 0..13 {
+            let next = ssa.create_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::instruction(0, idx),
+                MockType::I32,
+            );
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::Mul {
+                dest: next,
+                left: cur,
+                right: cur,
+                flags: None,
+            }));
+            cur = next;
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(cur))));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+
+        let mut evaluator = SymbolicEvaluator::with_machine(&ssa, MACHINE);
+        evaluator.set_symbolic(input, "x");
+        evaluator.evaluate_block(0);
+        assert!(evaluator.exhausted().is_some());
+        let expr = evaluator.get_expression(cur).unwrap();
+        let mut found = None;
+        expr.for_each_instance(|instance| {
+            found.get_or_insert(instance);
+        });
+        assert!(found.is_some(), "expected opaque instance in {expr:?}");
     }
 }

@@ -66,13 +66,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
     ops::Range,
+    sync::{Arc, OnceLock},
 };
 
 use rustc_hash::FxHashSet;
 
 use crate::{
     BitSet,
-    analysis::cfg::SsaCfg,
+    analysis::cfg::{BlockEdges, SsaCfg},
     graph::{
         GraphBase, NodeId,
         algorithms::{DominatorTree, compute_dominators},
@@ -80,7 +81,9 @@ use crate::{
     ir::{
         SsaFunction,
         exception::{ClausePart, HandlerKind},
+        function::PartSet,
         ops::SsaOp,
+        store::Analysis,
         variable::DefSite,
     },
     target::Target,
@@ -147,14 +150,75 @@ pub struct FunctionRoots {
     /// The first flow root at each block, by its index in `flow_roots`.
     root_at: BTreeMap<usize, usize>,
     /// Per block, the flow roots a throw from inside it can reach.
-    covering: Vec<Vec<usize>>,
+    covering: Rows,
 
     /// The inverse of [`Self::covering`]: for each flow root, the blocks a
     /// throw in which may dispatch to it, in block order.
-    covered_by: Vec<Vec<usize>>,
+    covered_by: Rows,
+}
+
+/// A list per index, held only as far as the last index with a non-empty
+/// one: the indices past it, and a function with no handlers at all, cost
+/// nothing. Most functions have no handlers, and kept with the function
+/// ([`FunctionRoots::kept`]), a row per block of each would be held for as
+/// long as the function is.
+#[derive(Debug, Clone, Default)]
+struct Rows {
+    /// The lists, up to the last non-empty one.
+    rows: Vec<Vec<usize>>,
+}
+
+impl Rows {
+    /// Appends `value` to the list at `index`.
+    fn push(&mut self, index: usize, value: usize) {
+        if self.rows.len() <= index {
+            self.rows.resize_with(index.saturating_add(1), Vec::new);
+        }
+        if let Some(row) = self.rows.get_mut(index) {
+            row.push(value);
+        }
+    }
+
+    /// The list at `index`: empty where nothing was appended.
+    fn get(&self, index: usize) -> &[usize] {
+        self.rows.get(index).map_or(&[], Vec::as_slice)
+    }
+
+    /// The lists, with each one's index.
+    fn iter(&self) -> impl Iterator<Item = (usize, &[usize])> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (index, row.as_slice()))
+    }
+
+    /// Releases what growing the rows reserved past what they hold.
+    fn shrink_to_fit(&mut self) {
+        self.rows.iter_mut().for_each(Vec::shrink_to_fit);
+        self.rows.shrink_to_fit();
+    }
+}
+
+/// A function's [`FunctionRoots`] as the function keeps them
+/// ([`AnalysisStore`](crate::ir::store::AnalysisStore)): found once per
+/// state of the function, however many passes and questions ask.
+struct RootsOf;
+
+impl Analysis for RootsOf {
+    type Kept = Option<Arc<FunctionRoots>>;
+    type Key = ();
+    const READS: PartSet = PartSet::CONTROL_FLOW;
 }
 
 impl FunctionRoots {
+    /// The entry points of `ssa` ([`Self::of`]), found once for the function
+    /// as it stands and kept with it.
+    #[must_use]
+    pub fn kept<T: Target>(ssa: &SsaFunction<T>) -> Arc<Self> {
+        ssa.analyses()
+            .answer::<RootsOf, _>(ssa.state(), (), || Arc::new(Self::of(ssa)), |_| true)
+    }
+
     /// Collects every entry point of `ssa`.
     ///
     /// A clause naming a block the function does not have contributes nothing,
@@ -229,7 +293,7 @@ impl FunctionRoots {
         for (index, root) in flow_roots.iter().enumerate() {
             root_at.entry(root.block).or_insert(index);
         }
-        let mut covering = vec![Vec::new(); block_count];
+        let mut covering = Rows::default();
         // The `(block, root)` pairs already in `covering`, so a row keeps the
         // order its roots were found in without searching itself for each.
         let mut placed: FxHashSet<(usize, usize)> = FxHashSet::default();
@@ -242,10 +306,8 @@ impl FunctionRoots {
                 });
             for root in handler.entry_blocks().filter(|root| *root < block_count) {
                 for block in blocks.clone() {
-                    if let Some(slot) = covering.get_mut(block)
-                        && placed.insert((block, root))
-                    {
-                        slot.push(root);
+                    if placed.insert((block, root)) {
+                        covering.push(block, root);
                     }
                 }
             }
@@ -266,21 +328,19 @@ impl FunctionRoots {
                 continue;
             };
             for block in filter {
-                if let Some(slot) = covering.get_mut(block)
-                    && placed.insert((block, root))
-                {
-                    slot.push(root);
+                if placed.insert((block, root)) {
+                    covering.push(block, root);
                 }
             }
         }
-        let mut covered_by = vec![Vec::new(); block_count];
-        for (block, roots) in covering.iter().enumerate() {
+        covering.shrink_to_fit();
+        let mut covered_by = Rows::default();
+        for (block, roots) in covering.iter() {
             for root in roots {
-                if let Some(slot) = covered_by.get_mut(*root) {
-                    slot.push(block);
-                }
+                covered_by.push(*root, block);
             }
         }
+        covered_by.shrink_to_fit();
         let mut preservation_roots = Vec::new();
         for (index, block) in ssa.iter_blocks() {
             if !flow_root_blocks.contains(index)
@@ -471,61 +531,7 @@ impl FunctionRoots {
     /// and for a block the function does not have.
     #[must_use]
     pub fn exceptional_successors(&self, block: usize) -> &[usize] {
-        self.covering.get(block).map_or(&[], Vec::as_slice)
-    }
-
-    /// Whether an exception raised inside `block` can reach `target` without
-    /// passing through `block` again.
-    ///
-    /// A throw leaves a block from any of its instructions, so it can leave
-    /// before a definition in the block has run. Where it then reaches, that
-    /// definition does not hold, even when `block` dominates the place: a
-    /// `finally` the protected code also enters by `leave` is dominated by the
-    /// region's first block, and a value that block computes is still missing
-    /// when the first instruction of the region throws.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The function both blocks are in.
-    /// * `block` - The block the exception is raised in.
-    /// * `target` - The block it may reach.
-    ///
-    /// # Returns
-    ///
-    /// `true` if a path from one of `block`'s exceptional successors reaches
-    /// `target` without entering `block`.
-    #[must_use]
-    pub fn raise_reaches<T: Target>(
-        &self,
-        ssa: &SsaFunction<T>,
-        block: usize,
-        target: usize,
-    ) -> bool {
-        let starts = self.exceptional_successors(block);
-        if starts.is_empty() {
-            return false;
-        }
-        let cfg = SsaCfg::from_ssa(ssa);
-        let mut seen = BitSet::new(ssa.block_count().max(1));
-        let mut work: Vec<usize> = Vec::new();
-        for &start in starts {
-            if start != block && seen.insert(start) {
-                work.push(start);
-            }
-        }
-        while let Some(current) = work.pop() {
-            if current == target {
-                return true;
-            }
-            let normal = cfg.block_successors(current).iter().copied();
-            let raised = self.exceptional_successors(current).iter().copied();
-            for next in normal.chain(raised) {
-                if next != block && seen.insert(next) {
-                    work.push(next);
-                }
-            }
-        }
-        false
+        self.covering.get(block)
     }
 
     /// The blocks a throw in which may dispatch to `root`.
@@ -545,7 +551,7 @@ impl FunctionRoots {
     /// flow root, or whose region no block belongs to.
     #[must_use]
     pub fn exceptional_predecessors(&self, root: usize) -> &[usize] {
-        self.covered_by.get(root).map_or(&[], Vec::as_slice)
+        self.covered_by.get(root)
     }
 
     /// Whether the function has any exceptional entry at all.
@@ -769,8 +775,9 @@ impl FinallyClause {
 ///   join would be a violation, which is ordinary IR the crate itself emits.
 #[derive(Debug, Clone)]
 pub struct EhDominance {
-    /// Dominance over the exception-aware graph.
-    tree: DominatorTree,
+    /// Dominance over the exception-aware graph, as the function keeps it
+    /// ([`SsaCfg::dominators`]).
+    tree: Arc<DominatorTree>,
     /// Dominance over the terminator relation alone, for the normal-path half
     /// of [`Self::definition_is_well_formed`].
     ///
@@ -782,6 +789,16 @@ pub struct EhDominance {
     exception_reachable: BitSet,
     /// Tails of the synthesized edges.
     edge_sources: BitSet,
+    /// The edges the dominance was computed over, which the blocks a throw
+    /// reaches are read from: held apart from the function, so a batch of
+    /// edits that leaves the control flow as it is asks while the function
+    /// changes under it.
+    edges: Arc<BlockEdges>,
+    /// The blocks a throw raised in each block reaches without passing
+    /// through it again ([`BlockEdges::raised_from`]), found the first time a
+    /// definition in the block is asked about: empty for a function no
+    /// handler protects, where a throw reaches nothing.
+    raised: Vec<OnceLock<BitSet>>,
 }
 
 impl EhDominance {
@@ -806,11 +823,9 @@ impl EhDominance {
     #[must_use]
     pub fn of<T: Target>(eh: &SsaCfg<'_, T>) -> Self {
         let entry = NodeId::new(0);
-        let tree = compute_dominators(eh, entry);
-        let normal_tree = eh
-            .roots()
-            .has_flow_roots()
-            .then(|| compute_dominators(&eh.terminator_view(), entry));
+        let tree = eh.dominators();
+        let protects = eh.roots().has_flow_roots();
+        let normal_tree = protects.then(|| compute_dominators(&eh.terminator_view(), entry));
 
         let block_count = eh.node_count();
         let mut exception_reachable = BitSet::new(block_count);
@@ -824,17 +839,24 @@ impl EhDominance {
             }
         }
 
+        let edge_sources = eh.edge_sources();
         Self {
             tree,
             normal_tree,
             exception_reachable,
-            edge_sources: eh.edge_sources(),
+            raised: if edge_sources.is_empty() {
+                Vec::new()
+            } else {
+                iter::repeat_with(OnceLock::new).take(block_count).collect()
+            },
+            edge_sources,
+            edges: eh.edges(),
         }
     }
 
     /// The exception-aware dominator tree.
     #[must_use]
-    pub const fn tree(&self) -> &DominatorTree {
+    pub fn tree(&self) -> &DominatorTree {
         &self.tree
     }
 
@@ -862,15 +884,16 @@ impl EhDominance {
     /// Stricter than [`Self::dominates_block`] by exactly one rule: a
     /// definition positioned at an *instruction* does not reach a block an
     /// exception raised in its own block can reach without passing through
-    /// that block again ([`FunctionRoots::raise_reaches`]), since the throw
-    /// need not have reached the instruction. A definition at the *top* of a
-    /// block (a phi) is unaffected, and so is every function with no exception
-    /// table.
+    /// that block again ([`Self::raise_reaches`]), since the throw need not
+    /// have reached the instruction. A definition at the *top* of a block (a
+    /// phi) is unaffected, and so is every function with no exception table.
+    ///
+    /// The dominance answers for the control flow it was computed over, which
+    /// a batch of edits that rewrites only values leaves as it is: one
+    /// dominance answers every rewrite of the batch.
     ///
     /// # Arguments
     ///
-    /// * `ssa` - The function this dominance was built for.
-    /// * `roots` - The function's exception roots.
     /// * `def` - The definition site being tested, including whether it sits at
     ///   a phi or at a specific instruction.
     /// * `use_block` - The block at whose top the value must hold.
@@ -879,19 +902,37 @@ impl EhDominance {
     ///
     /// `true` if the definition is guaranteed to hold at the top of `use_block`.
     #[must_use]
-    pub fn definition_reaches<T: Target>(
-        &self,
-        ssa: &SsaFunction<T>,
-        roots: &FunctionRoots,
-        def: DefSite,
-        use_block: usize,
-    ) -> bool {
+    pub fn definition_reaches(&self, def: DefSite, use_block: usize) -> bool {
         if !self.dominates_block(NodeId::new(def.block()), NodeId::new(use_block)) {
             return false;
         }
         !(def.index().is_some()
             && def.block() != use_block
-            && roots.raise_reaches(ssa, def.block(), use_block))
+            && self.raise_reaches(def.block(), use_block))
+    }
+
+    /// Whether an exception raised inside `block` can reach `target` without
+    /// passing through `block` again ([`BlockEdges::raised_from`]).
+    ///
+    /// What a throw in `block` reaches is found once, the first time it is
+    /// asked, and answers every later question about the block.
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - The block the exception is raised in.
+    /// * `target` - The block it may reach.
+    ///
+    /// # Returns
+    ///
+    /// `true` if a path from one of `block`'s exceptional successors reaches
+    /// `target` without entering `block`.
+    #[must_use]
+    pub fn raise_reaches(&self, block: usize, target: usize) -> bool {
+        self.raised.get(block).is_some_and(|raised| {
+            raised
+                .get_or_init(|| self.edges.raised_from(block))
+                .contains(target)
+        })
     }
 
     /// Whether a definition in `def_block` may legally be used in `use_block` -
@@ -932,6 +973,7 @@ mod tests {
             SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
+            value::ConstValue,
             variable::VariableOrigin,
         },
         testing::{
@@ -986,6 +1028,7 @@ mod tests {
                 handler_range: BlockRange::new(2, 5),
                 filter_range: None,
                 selector: None,
+                guards_itself: false,
             }]);
             ssa.recompute_uses();
             ssa
@@ -1052,6 +1095,89 @@ mod tests {
         assert!(roots.exceptional_successors(2).is_empty());
         assert!(roots.exceptional_successors(3).is_empty());
         assert!(roots.exceptional_successors(99).is_empty());
+    }
+
+    /// **A function's roots hold a row only as far as its last non-empty
+    /// one.** The fixture's clause protects B1 and dispatches to B2: B1 has
+    /// the last row of the blocks a throw leaves, B2 the last of the roots'
+    /// sources, and nothing past them is held. Without its clauses the
+    /// function holds no row at all, and every answer is empty.
+    #[test]
+    fn roots_hold_rows_only_as_far_as_the_last_non_empty_one() {
+        let mut ssa = try_catch_fixture();
+        let roots = FunctionRoots::of(&ssa);
+        assert_eq!(
+            roots.covering.rows.len(),
+            2,
+            "B1 is the last protected block"
+        );
+        assert_eq!(roots.covered_by.rows.len(), 3, "B2 is the last root");
+        assert!(roots.exceptional_successors(0).is_empty());
+        assert_eq!(roots.exceptional_successors(1), &[2]);
+        assert_eq!(roots.exceptional_predecessors(2), &[1]);
+        assert!(roots.exceptional_successors(3).is_empty(), "past the rows");
+
+        ssa.set_exception_handlers(Vec::new());
+        let roots = FunctionRoots::of(&ssa);
+        assert!(roots.covering.rows.is_empty() && roots.covered_by.rows.is_empty());
+        assert!(roots.exceptional_successors(0).is_empty());
+        assert!(roots.exceptional_predecessors(2).is_empty());
+    }
+
+    /// **A function handed on lets go of what it kept, and its copies keep
+    /// theirs.** Released, the function finds its roots again; a copy taken
+    /// before still reads the roots found then.
+    #[test]
+    fn a_released_function_finds_its_roots_again() {
+        let mut ssa = try_catch_fixture();
+        let found = FunctionRoots::kept(&ssa);
+        let copy = ssa.clone();
+        ssa.release_analyses();
+        assert!(
+            !Arc::ptr_eq(&found, &FunctionRoots::kept(&ssa)),
+            "found again"
+        );
+        assert!(
+            Arc::ptr_eq(&found, &FunctionRoots::kept(&copy)),
+            "the copy keeps its own"
+        );
+    }
+
+    /// **The roots kept with a function are found once per state of it.**
+    /// Asked twice of the function as it stands, the same roots come back;
+    /// the function's regions changed, they are found again, as the
+    /// function now has them, and a copy of it shares what it found.
+    #[test]
+    fn kept_roots_are_found_once_per_state() {
+        let mut ssa = try_catch_fixture();
+        let first = FunctionRoots::kept(&ssa);
+        assert!(
+            Arc::ptr_eq(&first, &FunctionRoots::kept(&ssa)),
+            "found once"
+        );
+        let copy = ssa.clone();
+        assert!(
+            Arc::ptr_eq(&first, &FunctionRoots::kept(&copy)),
+            "the copy shares them"
+        );
+        let handlers: Vec<_> = ssa
+            .exception_handlers()
+            .iter()
+            .cloned()
+            .map(|mut handler| {
+                handler.protected_range = BlockRange::new(0, 2);
+                handler
+            })
+            .collect();
+        ssa.set_exception_handlers(handlers);
+        let after = FunctionRoots::kept(&ssa);
+        assert!(!Arc::ptr_eq(&first, &after), "the regions changed");
+        assert_eq!(after.exceptional_successors(1), &[2]);
+        assert_eq!(
+            after.exceptional_successors(1),
+            FunctionRoots::of(&ssa).exceptional_successors(1),
+            "as the function now has them"
+        );
     }
 
     /// Two clauses sharing a handler each protect their own blocks: the
@@ -1264,21 +1390,141 @@ mod tests {
         ssa.set_exception_handlers(handlers);
         let eh = SsaCfg::from_ssa(&ssa);
         let dominance = EhDominance::of(&eh);
-        let roots = FunctionRoots::of(&ssa);
 
         assert!(
             dominance.dominates_block(NodeId::new(1), NodeId::new(3)),
             "B1 dominates the handler: both ways in pass through it"
         );
-        assert!(roots.raise_reaches(&ssa, 1, 3));
+        assert!(dominance.raise_reaches(1, 3));
         assert!(
-            !dominance.definition_reaches(&ssa, &roots, DefSite::instruction(1, 0), 3),
+            !dominance.definition_reaches(DefSite::instruction(1, 0), 3),
             "a throw from B1 reaches the handler before B1's definition ran"
         );
-        assert!(dominance.definition_reaches(&ssa, &roots, DefSite::phi(1), 3));
+        assert!(dominance.definition_reaches(DefSite::phi(1), 3));
         assert!(
-            !roots.raise_reaches(&ssa, 0, 3),
+            !dominance.raise_reaches(0, 3),
             "B0 is protected by nothing and raises nowhere"
+        );
+    }
+
+    /// A function of `regions` protected blocks in a row, each with a
+    /// handler of its own that rejoins the normal path at the next one:
+    /// `B0 -> P0 -> P1 -> ... -> exit`, handler `H_i` entered by a throw in
+    /// `P_i` and jumping to `P_{i+1}`. Each block defines a value at its
+    /// first instruction.
+    fn regions_fixture(regions: usize) -> SsaFunction<MockTarget> {
+        let blocks = 2 * regions + 2;
+        let exit = blocks - 1;
+        let protected = |region: usize| 1 + 2 * region;
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 1);
+        for index in 0..blocks {
+            let mut block = SsaBlock::new(index);
+            let value = ssa.create_variable(
+                VariableOrigin::Local(0),
+                u32::try_from(index).expect("few blocks"),
+                DefSite::instruction(index, 0),
+                MockType::I32,
+            );
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                dest: value,
+                value: ConstValue::I32(1),
+            }));
+            let next = match index {
+                0 => Some(protected(0)),
+                _ if index == exit => None,
+                // A protected block and its handler both go on to the next
+                // region, or to the exit after the last.
+                _ => {
+                    let following = (index - 1) / 2 + 1;
+                    Some(if following < regions {
+                        protected(following)
+                    } else {
+                        exit
+                    })
+                }
+            };
+            block.add_instruction(SsaInstruction::synthetic(
+                next.map_or_else(|| SsaOp::returns(None), |target| SsaOp::Jump { target }),
+            ));
+            ssa.add_block(block);
+        }
+        ssa.set_exception_handlers(
+            (0..regions)
+                .map(|region| SsaExceptionHandler {
+                    flags: 0,
+                    try_offset: 0,
+                    try_length: 0,
+                    handler_offset: 0,
+                    handler_length: 0,
+                    class_token_or_filter: 0,
+                    protected_range: BlockRange::new(protected(region), protected(region) + 1),
+                    handler_range: BlockRange::new(protected(region) + 1, protected(region) + 2),
+                    filter_range: None,
+                    selector: None,
+                    guards_itself: false,
+                })
+                .collect(),
+        );
+        ssa
+    }
+
+    /// **What a throw reaches is found once per block, and agrees with a walk
+    /// of the function.** Over several regions whose handlers rejoin the
+    /// normal path, every block's answer is the blocks a walk from its
+    /// exceptional successors reaches through the function's own edges
+    /// without entering it again, and a definition at an instruction reaches
+    /// exactly the blocks it dominates that its block's throw does not.
+    #[test]
+    fn a_throws_reach_agrees_with_a_walk_of_the_function() {
+        let ssa = regions_fixture(4);
+        let cfg = SsaCfg::from_ssa(&ssa);
+        let dominance = EhDominance::of(&cfg);
+        let blocks = ssa.block_count();
+        let walked = |block: usize| {
+            let roots = cfg.roots();
+            let mut seen: BTreeSet<usize> = BTreeSet::new();
+            let mut work: Vec<usize> = roots
+                .exceptional_successors(block)
+                .iter()
+                .copied()
+                .filter(|start| *start != block)
+                .collect();
+            while let Some(current) = work.pop() {
+                if !seen.insert(current) {
+                    continue;
+                }
+                let normal = cfg.block_successors(current).iter();
+                let raised = roots.exceptional_successors(current).iter();
+                work.extend(normal.chain(raised).copied().filter(|next| *next != block));
+            }
+            seen
+        };
+        let mut raising = 0;
+        for block in 0..blocks {
+            let reached = walked(block);
+            raising += usize::from(!reached.is_empty());
+            for target in 0..blocks {
+                assert_eq!(
+                    dominance.raise_reaches(block, target),
+                    reached.contains(&target),
+                    "a throw in B{block} reaching B{target}"
+                );
+                let dominates = dominance.dominates_block(NodeId::new(block), NodeId::new(target));
+                assert_eq!(
+                    dominance.definition_reaches(DefSite::instruction(block, 0), target),
+                    dominates && (block == target || !reached.contains(&target)),
+                    "B{block}'s definition reaching B{target}"
+                );
+            }
+        }
+        assert_eq!(raising, 4, "each protected block throws");
+        assert!(
+            !dominance.definition_reaches(DefSite::instruction(1, 0), 2),
+            "P0's value is missing in the handler a throw in P0 enters"
+        );
+        assert!(
+            dominance.definition_reaches(DefSite::instruction(0, 0), 2),
+            "the entry's value holds there"
         );
     }
 
@@ -1288,7 +1534,6 @@ mod tests {
         let ssa = try_catch_fixture();
         let eh = SsaCfg::from_ssa(&ssa);
         let dominance = EhDominance::of(&eh);
-        let roots = FunctionRoots::of(&ssa);
 
         // B1 guards the handler, so it is the tail of the synthesized edge.
         assert!(eh.edge_sources().contains(1));
@@ -1300,12 +1545,12 @@ mod tests {
             "block dominance holds -- the edge says so"
         );
         assert!(
-            !dominance.definition_reaches(&ssa, &roots, mid_guard, 2),
+            !dominance.definition_reaches(mid_guard, 2),
             "but a definition part-way through the guard need not have executed"
         );
 
         // The top of the same block is unaffected: control reached the block.
-        assert!(dominance.definition_reaches(&ssa, &roots, DefSite::phi(1), 2));
+        assert!(dominance.definition_reaches(DefSite::phi(1), 2));
     }
 
     /// A clause with no usable guard still gets its root attached, from the

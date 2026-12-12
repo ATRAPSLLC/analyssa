@@ -158,6 +158,14 @@ impl Machine {
             } => Self::compared(read(*left)?.0, CmpKind::Gt, *unsigned, read(*right)?.0),
             SsaOp::And { left, right, .. } => read(*left)?.0.and(read(*right)?.0),
             SsaOp::Or { left, right, .. } => read(*left)?.0.or(read(*right)?.0),
+            // One value read twice is the same bits in both operands, which
+            // the operands' known bits alone do not say: `x ^ x` and `x - x`
+            // are zero, and `x + x` is `x << 1`, its low bit clear - the
+            // `2 * x + 1` an opaque predicate tests the low bit of.
+            SsaOp::Xor { left, right, .. } | SsaOp::Sub { left, right, .. } if left == right => {
+                IntegerBits::constant(read(*left)?.0.width(), 0)
+            }
+            SsaOp::Add { left, right, .. } if left == right => Some(read(*left)?.0.shifted_left(1)),
             SsaOp::Xor { left, right, .. } => read(*left)?.0.xor(read(*right)?.0),
             SsaOp::Not { operand, .. } => Some(read(*operand)?.0.inverted()),
             SsaOp::Add { left, right, .. } => read(*left)?.0.added(read(*right)?.0, false),

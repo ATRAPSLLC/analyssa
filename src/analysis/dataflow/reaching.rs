@@ -56,6 +56,7 @@ use crate::{
 /// use analyssa::{
 ///     analysis::{
 ///         SsaCfg,
+///         context::AnalysisContext,
 ///         dataflow::{DataFlowSolver, ReachingDefinitions},
 ///     },
 ///     ir::SsaVarId,
@@ -68,7 +69,9 @@ use crate::{
 ///
 /// let analysis = ReachingDefinitions::new(&ssa);
 /// let solver = DataFlowSolver::new(analysis);
-/// let results = solver.solve(&ssa, &graph);
+/// let results = solver
+///     .solve(&ssa, &graph, &AnalysisContext::new(testing::MACHINE))
+///     .unwrap();
 ///
 /// // Both arms of the diamond reach the merge block.
 /// let condition = SsaVarId::from_index(0);

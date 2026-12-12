@@ -19,6 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::graph::Adjacency;
+
 /// Where one variable group is accessed, by block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupAccesses {
@@ -45,7 +47,7 @@ impl GroupAccesses {
     /// * `predecessors` - Each block's predecessors; a block past them has
     ///   none.
     #[must_use]
-    pub fn live_in(&self, predecessors: &[Vec<usize>]) -> BTreeSet<usize> {
+    pub fn live_in(&self, predecessors: &Adjacency) -> BTreeSet<usize> {
         let mut live: BTreeSet<usize> = BTreeSet::new();
         let mut pending: Vec<usize> = self.exposed.iter().copied().collect();
         pending.extend(
@@ -58,7 +60,7 @@ impl GroupAccesses {
             if !live.insert(block) {
                 continue;
             }
-            for &predecessor in predecessors.get(block).map_or(&[][..], Vec::as_slice) {
+            for &predecessor in predecessors.row(block) {
                 if !self.written.contains(&predecessor) && !live.contains(&predecessor) {
                     pending.push(predecessor);
                 }
@@ -89,7 +91,7 @@ impl Liveness {
     #[must_use]
     pub fn solve(
         accesses: BTreeMap<u32, GroupAccesses>,
-        predecessors: &[Vec<usize>],
+        predecessors: &Adjacency,
         solved: impl Fn(u32) -> bool,
     ) -> Self {
         let live_in = accesses
@@ -130,7 +132,7 @@ impl Liveness {
     pub fn through_throws(
         &mut self,
         throws: &[(usize, Vec<usize>)],
-        predecessors: &[Vec<usize>],
+        predecessors: &Adjacency,
     ) -> usize {
         let mut solved = 0usize;
         loop {
@@ -166,6 +168,14 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::{GroupAccesses, Liveness};
+    use crate::graph::Adjacency;
+
+    /// The predecessor table whose row `b` is `rows[b]`.
+    fn table(rows: &[&[usize]]) -> Adjacency {
+        Adjacency::from_rows(rows.len(), |block, row| {
+            row.extend_from_slice(rows.get(block).copied().unwrap_or_default());
+        })
+    }
 
     /// The accesses `exposed`, `written` and `live_out` name.
     fn accesses(exposed: &[usize], written: &[usize], live_out: &[usize]) -> GroupAccesses {
@@ -181,7 +191,7 @@ mod tests {
     /// not into 0, whose write it reads.
     #[test]
     fn a_read_at_a_join_is_live_through_both_arms() {
-        let predecessors = vec![vec![], vec![0], vec![0], vec![1, 2]];
+        let predecessors = table(&[&[], &[0], &[0], &[1, 2]]);
         assert_eq!(
             accesses(&[3], &[0], &[]).live_in(&predecessors),
             BTreeSet::from([1, 2, 3])
@@ -195,7 +205,7 @@ mod tests {
     /// local is live at the head and on entry.
     #[test]
     fn a_loop_writing_before_reading_is_not_live_at_its_head() {
-        let predecessors = vec![vec![], vec![0, 2], vec![1], vec![2]];
+        let predecessors = table(&[&[], &[0, 2], &[1], &[2]]);
         assert_eq!(
             accesses(&[], &[2], &[]).live_in(&predecessors),
             BTreeSet::new()
@@ -214,7 +224,7 @@ mod tests {
     #[test]
     fn a_round_through_throws_solves_again_only_the_groups_it_grew() {
         // 0 -> 1 -> 2 -> 3; the handler 3 is also entered by a throw from 1.
-        let predecessors = vec![vec![], vec![0], vec![1], vec![2]];
+        let predecessors = table(&[&[], &[0], &[1], &[2]]);
         let accesses = BTreeMap::from([
             (0, accesses(&[2], &[0], &[])),
             (1, accesses(&[3], &[2], &[])),
@@ -237,7 +247,7 @@ mod tests {
     #[test]
     fn a_throw_makes_a_group_live_into_a_block_that_writes_it_first() {
         // 0 -> 1 -> 2; 2 is the handler, also entered by a throw from 1.
-        let predecessors = vec![vec![], vec![0], vec![1]];
+        let predecessors = table(&[&[], &[0], &[1]]);
         let accesses = BTreeMap::from([(0, accesses(&[2], &[0, 1], &[]))]);
         let mut liveness = Liveness::solve(accesses, &predecessors, |_| true);
         assert_eq!(liveness.live_in().get(&0), Some(&BTreeSet::from([2])));
@@ -251,7 +261,7 @@ mod tests {
     /// write in 0; written in 1 itself, live nowhere.
     #[test]
     fn a_phi_operand_needs_the_group_at_the_end_of_its_edge() {
-        let predecessors = vec![vec![], vec![0], vec![1, 0]];
+        let predecessors = table(&[&[], &[0], &[1, 0]]);
         assert_eq!(
             accesses(&[], &[0], &[1]).live_in(&predecessors),
             BTreeSet::from([1])

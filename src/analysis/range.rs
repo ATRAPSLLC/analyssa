@@ -257,16 +257,15 @@ impl IntervalRange {
     ///
     /// # Returns
     ///
-    /// `Some(true)` if all values are `< value`, `Some(false)` if at least one
-    /// is not, or `None` if the bounds are insufficient to decide.
+    /// `Some(true)` if all values are `< value`, `Some(false)` if no value is
+    /// `< value`, or `None` if the interval straddles `value` or lacks the
+    /// deciding bound.
     #[must_use]
     pub fn always_less_than(&self, value: i64) -> Option<bool> {
-        if let Some(max_val) = self.max {
-            if max_val < value {
-                return Some(true);
-            }
-            // If max >= value, then at least one value (max) is NOT < value
-            return Some(false);
+        if let Some(max_val) = self.max
+            && max_val < value
+        {
+            return Some(true);
         }
         if let Some(min_val) = self.min
             && min_val >= value
@@ -279,9 +278,9 @@ impl IntervalRange {
     /// Determines whether every value in the range is strictly greater than `value`.
     ///
     /// Mirror of [`always_less_than`](Self::always_less_than): a known `min`
-    /// decides it (all values are `> value` exactly when `min > value`, otherwise
-    /// the minimum is a counterexample), and with `min` unbounded a known `max`
-    /// at or below `value` still proves the answer `false`. Otherwise undecidable.
+    /// strictly above `value` proves `true`; a known `max` at or below `value`
+    /// proves `false`. Intervals straddling `value` or lacking the deciding
+    /// bound return `None`.
     ///
     /// # Arguments
     ///
@@ -289,16 +288,15 @@ impl IntervalRange {
     ///
     /// # Returns
     ///
-    /// `Some(true)` if all values are `> value`, `Some(false)` if at least one
-    /// is not, or `None` if the bounds are insufficient to decide.
+    /// `Some(true)` if all values are `> value`, `Some(false)` if no value is
+    /// `> value`, or `None` if the interval straddles `value` or lacks the
+    /// deciding bound.
     #[must_use]
     pub fn always_greater_than(&self, value: i64) -> Option<bool> {
-        if let Some(min_val) = self.min {
-            if min_val > value {
-                return Some(true);
-            }
-            // If min <= value, then at least one value (min) is NOT > value
-            return Some(false);
+        if let Some(min_val) = self.min
+            && min_val > value
+        {
+            return Some(true);
         }
         if let Some(max_val) = self.max
             && max_val <= value
@@ -993,9 +991,8 @@ impl ValueRange {
     /// `Bottom` is vacuously `true` (no counterexample exists) and `Top` is
     /// always undecidable. An interval defers to
     /// [`IntervalRange::always_less_than`]. A `Union` combines its members'
-    /// verdicts: `true` only if every member is definitely `true`, `false` if
-    /// any member is definitely `false`, and `None` otherwise (some member is
-    /// undecidable but none is a definite counterexample).
+    /// verdicts: `true` only if every member is definitely `true`, `false` only
+    /// if every member is definitely `false`, and `None` otherwise.
     ///
     /// # Arguments
     ///
@@ -1003,8 +1000,8 @@ impl ValueRange {
     ///
     /// # Returns
     ///
-    /// `Some(true)` if all values are `< value`, `Some(false)` if at least one
-    /// is not, or `None` if it cannot be decided.
+    /// `Some(true)` if all values are `< value`, `Some(false)` if no value is
+    /// `< value`, or `None` if it cannot be decided.
     #[must_use]
     pub fn always_less_than(&self, value: i64) -> Option<bool> {
         match self {
@@ -1012,14 +1009,15 @@ impl ValueRange {
             Self::Top => None,
             Self::Interval(i) => i.always_less_than(value),
             Self::Union(intervals) => {
-                // All intervals must satisfy
-                let results: Vec<_> = intervals
+                if intervals
                     .iter()
-                    .map(|i| i.always_less_than(value))
-                    .collect();
-                if results.iter().all(|r| *r == Some(true)) {
+                    .all(|i| i.always_less_than(value) == Some(true))
+                {
                     Some(true)
-                } else if results.contains(&Some(false)) {
+                } else if intervals
+                    .iter()
+                    .all(|i| i.always_less_than(value) == Some(false))
+                {
                     Some(false)
                 } else {
                     None
@@ -1033,7 +1031,7 @@ impl ValueRange {
     /// Mirror of [`always_less_than`](Self::always_less_than): `Bottom` is
     /// vacuously `true`, `Top` undecidable, an interval defers to
     /// [`IntervalRange::always_greater_than`], and a `Union` is `true` only when
-    /// every member is, `false` if any member definitely is not, else `None`.
+    /// every member is, `false` only when every member is `false`, else `None`.
     ///
     /// # Arguments
     ///
@@ -1041,8 +1039,8 @@ impl ValueRange {
     ///
     /// # Returns
     ///
-    /// `Some(true)` if all values are `> value`, `Some(false)` if at least one
-    /// is not, or `None` if it cannot be decided.
+    /// `Some(true)` if all values are `> value`, `Some(false)` if no value is
+    /// `> value`, or `None` if it cannot be decided.
     #[must_use]
     pub fn always_greater_than(&self, value: i64) -> Option<bool> {
         match self {
@@ -1050,13 +1048,15 @@ impl ValueRange {
             Self::Top => None,
             Self::Interval(i) => i.always_greater_than(value),
             Self::Union(intervals) => {
-                let results: Vec<_> = intervals
+                if intervals
                     .iter()
-                    .map(|i| i.always_greater_than(value))
-                    .collect();
-                if results.iter().all(|r| *r == Some(true)) {
+                    .all(|i| i.always_greater_than(value) == Some(true))
+                {
                     Some(true)
-                } else if results.contains(&Some(false)) {
+                } else if intervals
+                    .iter()
+                    .all(|i| i.always_greater_than(value) == Some(false))
+                {
                     Some(false)
                 } else {
                     None
@@ -1749,17 +1749,17 @@ mod tests {
     fn test_interval_comparisons() {
         let r = IntervalRange::bounded(5, 10);
 
-        // always_less_than: "are ALL values in range < X?"
+        // always_less_than: Some(true) = always < X, Some(false) = never < X, None = straddles
         assert_eq!(r.always_less_than(11), Some(true)); // All of [5,10] < 11
-        assert_eq!(r.always_less_than(10), Some(false)); // 10 is not < 10
-        assert_eq!(r.always_less_than(5), Some(false)); // 5,6,7,8,9,10 are not all < 5
-        assert_eq!(r.always_less_than(8), Some(false)); // 8,9,10 are not < 8
+        assert_eq!(r.always_less_than(10), None); // 5..9 < 10, 10 is not
+        assert_eq!(r.always_less_than(5), Some(false)); // No value in [5,10] is < 5
+        assert_eq!(r.always_less_than(8), None); // Straddles 8
 
-        // always_greater_than: "are ALL values in range > X?"
+        // always_greater_than: Some(true) = always > X, Some(false) = never > X, None = straddles
         assert_eq!(r.always_greater_than(4), Some(true)); // All of [5,10] > 4
-        assert_eq!(r.always_greater_than(5), Some(false)); // 5 is not > 5
-        assert_eq!(r.always_greater_than(10), Some(false)); // 5,6,7,8,9 are not > 10
-        assert_eq!(r.always_greater_than(7), Some(false)); // 5,6,7 are not > 7
+        assert_eq!(r.always_greater_than(5), None); // 6..10 > 5, 5 is not
+        assert_eq!(r.always_greater_than(10), Some(false)); // No value in [5,10] is > 10
+        assert_eq!(r.always_greater_than(7), None); // Straddles 7
 
         // always_equal_to
         let c = IntervalRange::constant(5);
@@ -2065,15 +2065,15 @@ mod tests {
     fn test_range_comparison_queries() {
         let r = ValueRange::bounded(5, 10);
 
-        // always_less_than: "are ALL values in range < X?"
+        // always_less_than: Some(true) = always < X, Some(false) = never < X, None = straddles
         assert_eq!(r.always_less_than(11), Some(true)); // All of [5,10] < 11
-        assert_eq!(r.always_less_than(5), Some(false)); // 5..10 are not all < 5
-        assert_eq!(r.always_less_than(8), Some(false)); // 8,9,10 are not < 8
+        assert_eq!(r.always_less_than(5), Some(false)); // No value in [5,10] is < 5
+        assert_eq!(r.always_less_than(8), None); // Straddles 8
 
-        // always_greater_than: "are ALL values in range > X?"
+        // always_greater_than: Some(true) = always > X, Some(false) = never > X, None = straddles
         assert_eq!(r.always_greater_than(4), Some(true)); // All of [5,10] > 4
-        assert_eq!(r.always_greater_than(10), Some(false)); // 5..10 are not all > 10
-        assert_eq!(r.always_greater_than(7), Some(false)); // 5,6,7 are not > 7
+        assert_eq!(r.always_greater_than(10), Some(false)); // No value in [5,10] is > 10
+        assert_eq!(r.always_greater_than(7), None); // Straddles 7
     }
 
     /// Non-negativity holds for non-negative constructions and is vacuously true for `Bottom`.

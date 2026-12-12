@@ -28,7 +28,6 @@ use crate::{
         cfg::SsaCfg,
         loops::{LoopForest, detect_loops},
     },
-    graph::{NodeId, algorithms},
     ir::function::SsaFunction,
     target::Target,
 };
@@ -72,7 +71,7 @@ impl<'a, T: Target> LoopAnalyzer<'a, T> {
     /// back edge detection and computes preheaders, exits, loop types, and nesting.
     #[must_use]
     pub fn analyze(&self) -> LoopForest {
-        let dominators = algorithms::compute_dominators(&self.eh, NodeId::new(0));
+        let dominators = self.eh.dominators();
         detect_loops(&self.eh, &dominators)
     }
 }

@@ -585,25 +585,29 @@ impl<T: Target> OperationScan<'_, '_, T> {
             }
         }
 
-        match effects.kind {
-            SsaEffectKind::Atomic => {
-                if effects.memory_semantics != MemoryAccessSemantics::Atomic {
-                    self.invalid_native(
-                        Check::NativeEffects,
-                        block,
-                        instr_idx,
-                        "atomic effect must use atomic memory semantics",
-                    );
-                }
-                if effects.ordering.is_none() {
-                    self.invalid_native(
-                        Check::NativeEffects,
-                        block,
-                        instr_idx,
-                        "atomic effect must declare ordering",
-                    );
-                }
+        if effects.is_atomic() {
+            if !matches!(
+                effects.kind,
+                SsaEffectKind::Read | SsaEffectKind::Write | SsaEffectKind::ReadWrite
+            ) {
+                self.invalid_native(
+                    Check::NativeEffects,
+                    block,
+                    instr_idx,
+                    "atomic semantics must read, write or both",
+                );
             }
+            if effects.ordering.is_none() {
+                self.invalid_native(
+                    Check::NativeEffects,
+                    block,
+                    instr_idx,
+                    "atomic effect must declare ordering",
+                );
+            }
+        }
+
+        match effects.kind {
             SsaEffectKind::Fence => {
                 if effects.memory_semantics != MemoryAccessSemantics::Fence {
                     self.invalid_native(

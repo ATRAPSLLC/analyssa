@@ -112,6 +112,24 @@ pub fn simplify_op<T: Target>(
     constants: &BTreeMap<SsaVarId, ConstValue<T>>,
     operand_type: Option<&T::Type>,
 ) -> SimplifyResult<T> {
+    let dest_type = T::comparison_result_type();
+    simplify_op_typed(op, constants, operand_type, dest_type.as_ref(), false)
+}
+
+/// Check if an SSA operation can be algebraically simplified, using `dest_type`
+/// when materializing comparison results (`Ceq`, `Clt`, `Cgt`) and `flags_dead`
+/// to allow folding flag-setting operations whose flags output is unread.
+#[must_use]
+pub fn simplify_op_typed<T: Target>(
+    op: &SsaOp<T>,
+    constants: &BTreeMap<SsaVarId, ConstValue<T>>,
+    operand_type: Option<&T::Type>,
+    dest_type: Option<&T::Type>,
+    flags_dead: bool,
+) -> SimplifyResult<T> {
+    if !flags_dead && op.sets_read_flags(|_| true) {
+        return SimplifyResult::None;
+    }
     // Self-cancelling identities (`x - x`, `x ^ x`, `x == x`, `x < x`) hold for
     // integers and pointers but not for floats: `x - x` is NaN when `x` is NaN or
     // infinite, and `x == x` is *false* for NaN. `Sub`/`Xor`/`Ceq`/`Clt`/`Cgt`
@@ -141,6 +159,18 @@ pub fn simplify_op<T: Target>(
             64 => Some(ConstValue::I64(value)),
             _ => None,
         }
+    };
+    let comparison_const = |holds: bool| -> Option<ConstValue<T>> {
+        let bits = u64::from(holds);
+        if let Some(ty) = dest_type {
+            if T::is_boolean(ty) || T::is_integer(ty) {
+                return ConstValue::from_bits_of_type(bits, ty);
+            }
+            if !T::is_unknown(ty) {
+                return None;
+            }
+        }
+        Some(ConstValue::I32(i32::from(holds)))
     };
     match op {
         // XOR: x ^ x = 0, x ^ 0 = x
@@ -295,17 +325,21 @@ pub fn simplify_op<T: Target>(
 
         // Comparisons: x == x → true, x < x → false, x > x → false
         SsaOp::Ceq { left, right, .. } => {
-            // A comparison result is a boolean, so its own width is I32 by
-            // convention - but the *operands* decide whether the identity holds.
-            if left == right && self_identity_is_sound {
-                return SimplifyResult::Constant(ConstValue::I32(1));
+            if left == right
+                && self_identity_is_sound
+                && let Some(value) = comparison_const(true)
+            {
+                return SimplifyResult::Constant(value);
             }
             SimplifyResult::None
         }
 
         SsaOp::Clt { left, right, .. } | SsaOp::Cgt { left, right, .. } => {
-            if left == right && self_identity_is_sound {
-                return SimplifyResult::Constant(ConstValue::I32(0));
+            if left == right
+                && self_identity_is_sound
+                && let Some(value) = comparison_const(false)
+            {
+                return SimplifyResult::Constant(value);
             }
             SimplifyResult::None
         }

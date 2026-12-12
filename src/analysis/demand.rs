@@ -4,7 +4,7 @@
 //! binding-time producer. Unknown causes remain explicit so a host can bind
 //! relevant caller inputs without requiring unrelated arguments to be static.
 
-use std::{collections::BTreeSet, fmt, hash::Hash, mem, rc::Rc};
+use std::{collections::BTreeSet, fmt, hash::Hash, mem, rc::Rc, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -20,8 +20,8 @@ use crate::{
     },
     bitset::BitSet,
     graph::{
-        NodeId, RootedGraph,
-        algorithms::{DominatorTree, ReverseGraph, compute_dominators},
+        NodeId,
+        algorithms::{DominatorTree, ReverseGraph},
     },
     ir::{
         function::SsaFunction,
@@ -612,7 +612,7 @@ pub struct Dependencies<'a, T: Target> {
     /// The exception-aware control flow graph.
     cfg: SsaCfg<'a, T>,
     /// Dominance over it.
-    dominators: DominatorTree,
+    dominators: Arc<DominatorTree>,
     /// Lazy definition/use queries tied to the same immutable body.
     analyses: FunctionAnalyses<'a, T>,
     /// Whether unresolved identities and address-only edges are requested.
@@ -655,10 +655,14 @@ impl<'a, T: Target> Dependencies<'a, T> {
         oracle: &'a dyn BindingOracle<T>,
     ) -> Self {
         let cfg = SsaCfg::from_ssa(ssa);
-        let dominators = compute_dominators(&cfg, cfg.entry());
-        let memory = MemorySsa::build_with_cfg(&cfg, context, Some(&dominators), || {
-            analyze_function(ssa, context)
-        });
+        let dominators = cfg.dominators();
+        let analyses = FunctionAnalyses::new(ssa, context);
+        let memory = MemorySsa::build_with_cfg(
+            &cfg,
+            context,
+            || analyze_function(ssa, context),
+            || analyses.ranges(),
+        );
         Self {
             ssa,
             memory,
@@ -666,7 +670,7 @@ impl<'a, T: Target> Dependencies<'a, T> {
             oracle,
             cfg,
             dominators,
-            analyses: FunctionAnalyses::new(ssa, context),
+            analyses,
             tracing: true,
             sources: FxHashMap::default(),
             control: FxHashMap::default(),
@@ -1119,7 +1123,7 @@ impl<'a, T: Target> Dependencies<'a, T> {
                 call.args
                     .iter()
                     .copied()
-                    .chain(call.implicit_inputs.iter().map(|input| input.value)),
+                    .chain(call.handed_inputs().map(|input| input.value)),
             );
             self.remember(&mut source, Cause::Call(block, instruction));
             return source;
@@ -1215,7 +1219,7 @@ impl<'a, T: Target> Dependencies<'a, T> {
                 .enumerate()
                 .filter(|(position, _)| *position != argument)
                 .map(|(_, value)| *value)
-                .chain(call.implicit_inputs.iter().map(|input| input.value)),
+                .chain(call.handed_inputs().map(|input| input.value)),
         );
         source.contents = true;
         self.remember(&mut source, Cause::Call(block, instr));
@@ -1323,18 +1327,33 @@ impl<'a, T: Target> Dependencies<'a, T> {
                     }
                 }
                 Some(MemoryDefSite::Phi { block }) => {
-                    self.remember(
-                        source,
-                        Cause::Memory(id, version, MemoryOrigin::Merge { block }),
-                    );
                     let mut operands = None;
+                    let mut thrown = false;
                     for phi in self.memory.memory_phis(block) {
                         if phi.location == *location && phi.result_version == version {
                             let mut versions = Vec::new();
                             versions.extend(phi.operands.iter().map(|operand| operand.version));
                             operands = Some(versions);
+                            thrown = phi.operands.iter().any(|operand| operand.exceptional);
                             break;
                         }
+                    }
+                    // A merge a throw brings versions into is entered from
+                    // wherever in its block the throw happened: which version
+                    // the contents are depends on that point, as well as on
+                    // each version merged.
+                    if thrown {
+                        self.remember(
+                            source,
+                            Cause::Memory(id, version, MemoryOrigin::Exception { block }),
+                        );
+                        source.dynamic = true;
+                        self.remember(source, Cause::Exception(block));
+                    } else {
+                        self.remember(
+                            source,
+                            Cause::Memory(id, version, MemoryOrigin::Merge { block }),
+                        );
                     }
                     source.absorb(self.control(block));
                     if let Some(operands) = operands {

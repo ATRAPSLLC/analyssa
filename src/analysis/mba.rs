@@ -461,10 +461,7 @@ pub fn fold<T: Target>(
     // carry where `a - b` clears it), so a reader of them would see a
     // different value. The original output is carried across only as a
     // definition nobody reads.
-    if op
-        .flags_dest()
-        .is_some_and(|flags| uses.get(&flags).copied().unwrap_or(0) != 0)
-    {
+    if op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) != 0) {
         return None;
     }
     if let Some(folded) = narrowed_tangle(ssa, op, constants, uses) {

@@ -274,15 +274,12 @@ pub fn fold<T: Target>(
     uses: &BTreeMap<SsaVarId, usize>,
 ) -> Option<ByteSwapFold<T>> {
     let SsaOp::Or {
-        dest,
-        left,
-        right,
-        flags,
+        dest, left, right, ..
     } = op
     else {
         return None;
     };
-    if flags.is_some_and(|flags| uses.get(&flags).copied().unwrap_or(0) != 0) {
+    if op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) != 0) {
         return None;
     }
 

@@ -14,11 +14,11 @@ use crate::{
         integer::IntegerType,
         value::ConstValue,
     },
-    target::{Endianness, Target, TypeLayout, VectorShape},
+    target::{Endianness, Target, TargetTypes, TypeLayout, VectorShape},
 };
 
 /// Projects a borrowed host type into its numeric layout.
-type TypeProjection<'a, T> = dyn Fn(&<T as Target>::Type) -> Option<TypeLayout> + 'a;
+type TypeProjection<'a, T> = dyn Fn(&<T as TargetTypes>::Type) -> Option<TypeLayout> + 'a;
 
 /// The fixed interpretation selected by one target type projection.
 pub enum ReinterpretShape {

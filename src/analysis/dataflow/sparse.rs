@@ -35,7 +35,7 @@ use crate::{
         cfg::SsaCfg,
         context::AnalysisContext,
     },
-    graph::{NodeId, algorithms::reverse_postorder_all},
+    graph::{Adjacency, NodeId, algorithms::reverse_postorder_all},
     ir::{SsaFunction, variable::SsaVarId},
     target::Target,
 };
@@ -104,9 +104,9 @@ pub struct SparseDenseRun {
 #[derive(Debug, Clone)]
 pub struct SparseDenseSchedule {
     /// Successors of each block, exception edges included.
-    successors: Vec<Vec<usize>>,
+    successors: Adjacency,
     /// Predecessors of each block, exception edges included.
-    predecessors: Vec<Vec<usize>>,
+    predecessors: Adjacency,
     /// Position of each block in reverse postorder: the order the worklist
     /// drains in.
     rank: Vec<usize>,
@@ -128,7 +128,9 @@ impl SparseDenseSchedule {
         // rather than by a terminator, and is scheduled and re-entered like any
         // other block.
         let cfg = SsaCfg::from_ssa(ssa);
-        let successors: Vec<Vec<usize>> = cfg.to_successor_lists();
+        let successors = Adjacency::from_rows(block_count, |block, row| {
+            row.extend_from_slice(cfg.block_successors(block));
+        });
         let rpo: Vec<usize> = reverse_postorder_all(&cfg)
             .into_iter()
             .map(NodeId::index)
@@ -139,14 +141,7 @@ impl SparseDenseSchedule {
                 *slot = position;
             }
         }
-        let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); block_count];
-        for (block, succs) in successors.iter().enumerate() {
-            for &succ in succs {
-                if let Some(preds) = predecessors.get_mut(succ) {
-                    preds.push(block);
-                }
-            }
-        }
+        let predecessors = successors.inverse();
         let handler_entry: Vec<bool> = (0..block_count)
             .map(|block| {
                 cfg.predecessor_blocks(block)
@@ -245,9 +240,8 @@ where
         } else {
             problem.merge(
                 predecessors
-                    .get(block)
-                    .into_iter()
-                    .flatten()
+                    .row(block)
+                    .iter()
                     .filter_map(|&pred| leaving.get(pred).and_then(Option::as_ref)),
             )
         };
@@ -266,7 +260,7 @@ where
             }
         }
         if state_changed {
-            for &succ in successors.get(block).into_iter().flatten() {
+            for &succ in successors.row(block) {
                 enqueue(succ, rank, &mut heap, &mut queued);
             }
         }
@@ -548,6 +542,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         let mut probe = Probe::default();
         solve_sparse_dense(

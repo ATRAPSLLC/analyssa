@@ -41,7 +41,7 @@ use crate::{
     analysis::budget::{Allowance, Budget},
     ir::{
         function::SsaFunction,
-        ops::{OperandRole, SsaOp},
+        ops::{OperandRole, SsaOp, SsaUses},
         variable::SsaVarId,
     },
     target::Target,
@@ -78,9 +78,9 @@ struct Compared<'a, T: Target> {
     /// The second value's.
     second: &'a SsaOp<T>,
     /// The first's operands.
-    first_uses: Vec<SsaVarId>,
+    first_uses: SsaUses,
     /// The second's, as many.
-    second_uses: Vec<SsaVarId>,
+    second_uses: SsaUses,
     /// The operand pair compared next.
     next: usize,
     /// How many levels of operands down the two are, the first pair at `1`.

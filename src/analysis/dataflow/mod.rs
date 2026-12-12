@@ -35,6 +35,7 @@
 pub mod framework;
 pub mod lattice;
 pub mod liveness;
+pub mod propagation;
 pub mod reaching;
 pub mod sccp;
 pub mod solver;
@@ -43,6 +44,7 @@ pub mod sparse;
 pub use framework::{AnalysisResults, DataFlowAnalysis, DataFlowCfg, Direction};
 pub use lattice::{JoinSemiLattice, Lattice, MeetSemiLattice};
 pub use liveness::{LiveVariables, LivenessResult};
+pub use propagation::{Cause, Domain, Flow, Revision};
 pub use reaching::ReachingDefinitions;
 pub use sccp::{ConstantPropagation, ScalarValue, SccpResult};
 pub use solver::DataFlowSolver;

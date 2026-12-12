@@ -1,4 +1,4 @@
-//! Folding a double-width sum computed in halves back to the sum.
+//! Folding double-width arithmetic computed in halves back to the operation.
 //!
 //! A target whose registers are half as wide as a value computes the value's
 //! sum or difference a half at a time: the low halves first, then the high
@@ -49,8 +49,49 @@
 //! the terms' sum, so `(hi << w) | lo` is the sum of the operands' compositions
 //! for any split of the other terms among them. The split decides only which
 //! compositions fold further.
+//!
+//! # Bitwise operations
+//!
+//! An `and`, an `or` or an `xor` in halves needs no carry: each bit of the
+//! result reads the same bit of each operand alone, so `(ah & bh) << w | (al &
+//! bl)` is `a & b` for any pairing of the halves ([`Doubleword::bitwise`]).
+//!
+//! # Products
+//!
+//! A product in halves is the low halves' full product with the two cross
+//! products added to its high word; the product of the high halves lies
+//! above the double width ([`Doubleword::product`]).
+//!
+//! # Comparisons
+//!
+//! A comparison in halves has no composition to drive it, so it is read whole
+//! only where each side's halves are already one value's: an equality of
+//! both halves, and the signed order ARM's `cmp` and `sbcs` leave in the
+//! sign and overflow flags ([`Doubleword::compared`],
+//! [`Doubleword::whole_sides`]), beside the borrow form [`comparison`] reads.
+//! The reader names the halves each side is made of, so a host can take the
+//! comparison as evidence that two halves are one value.
+//!
+//! # Shifts
+//!
+//! A shift by a count a target computes in halves out of shifts of a half
+//! that read the bottom bits of their count register, ARM's, and that test
+//! whether the count reaches the half width: each half is the `or` of its
+//! own half shifted by the count and the other half shifted by the count
+//! less the half width or taken from it ([`Doubleword::shifted`]). Every
+//! one of those shifts reads only the count's masked bits, so a left or
+//! logical right shift is the double-width shift by them where they stay
+//! below the double width, and zero where they do not. An arithmetic right
+//! shift decides with the sign of the whole count less the half width,
+//! which past the mask's reach the masked count does not repeat: no one
+//! double-width shift is its value, and it is read only as evidence that
+//! the halves are one value's.
 
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::BTreeMap,
+    num::NonZeroU16,
+};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -66,7 +107,7 @@ use crate::{
     ir::{
         SsaFunction, VarSet,
         integer::BitWidth,
-        ops::{AccessQualifiers, SsaOp},
+        ops::{AccessQualifiers, BinaryOpKind, SsaOp},
         value::ConstValue,
         variable::SsaVarId,
     },
@@ -170,6 +211,19 @@ pub struct Composed {
     pub negative: bool,
 }
 
+/// A bitwise operation applied a half at a time to two double-width values
+/// ([`Doubleword::bitwise`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bitwise {
+    /// The operation: an `and`, an `or` or an `xor`.
+    pub kind: BinaryOpKind,
+    /// Each operand's low and high half, in the order the operation reads
+    /// the operands.
+    pub operands: [[SsaVarId; 2]; 2],
+    /// The shift amount the composition places the high half with.
+    pub amount: SsaVarId,
+}
+
 /// Two stores of the halves of one double-width value to the two adjacent
 /// words of one cell ([`Doubleword::store_pair`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,23 +294,29 @@ pub struct Doubleword<'a, T: Target> {
     machine: Machine,
     /// The terms and sums each question may read, and what was refused.
     allowance: &'a Allowance,
+    /// The cells the function accesses, read once for every question of the
+    /// scan asking.
+    accesses: &'a WholeAccesses,
 }
 
 impl<'a, T: Target> Doubleword<'a, T> {
     /// Reads the double-width arithmetic of `ssa` on `machine`, with
-    /// `constants` known, within `allowance`.
+    /// `constants` known, within `allowance`, the cells `ssa` accesses read
+    /// into `accesses` once for every reader that shares it.
     #[must_use]
     pub const fn new(
         ssa: &'a SsaFunction<T>,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
         machine: Machine,
         allowance: &'a Allowance,
+        accesses: &'a WholeAccesses,
     ) -> Self {
         Self {
             ssa,
             constants,
             machine,
             allowance,
+            accesses,
         }
     }
 
@@ -456,7 +516,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
             let op = instructions.get(position)?.op();
             if op.may_throw()
                 && *protected.get_or_insert_with(|| {
-                    !FunctionRoots::of(self.ssa)
+                    !FunctionRoots::kept(self.ssa)
                         .exceptional_successors(block)
                         .is_empty()
                 })
@@ -525,7 +585,14 @@ impl<'a, T: Target> Doubleword<'a, T> {
         // the cell whole as well: that access says what the cell holds.
         let constant = |value: SsaVarId| self.constants.contains_key(&self.ssa.peeled(value));
         let whole = (constant(low) && constant(high))
-            && accessed_whole(self.ssa, ptr_size, lower_addr, space, half.checked_mul(2)?);
+            && accessed_whole(
+                self.ssa,
+                self.accesses,
+                ptr_size,
+                lower_addr,
+                space,
+                half.checked_mul(2)?,
+            );
         (whole || self.reduces([low, high], half)).then_some(StorePair {
             first,
             address: lower_addr,
@@ -670,6 +737,7 @@ impl<'a, T: Target> Doubleword<'a, T> {
                             && half.checked_mul(2).is_some_and(|bits| {
                                 accessed_whole(
                                     self.ssa,
+                                    self.accesses,
                                     self.machine.ptr_size,
                                     loads.first,
                                     loads.space,
@@ -836,6 +904,871 @@ impl<'a, T: Target> Doubleword<'a, T> {
             operands,
             partial_halves,
         })
+    }
+
+    /// The double-width product the composition `op` collects from its
+    /// halves, when it is one. A target computes `a * b` modulo `2^2w` from
+    /// the full product of the low halves and the two cross products:
+    ///
+    /// ```text
+    /// lo, c = al * bl         (the low halves' product, both words)
+    /// hi    = c + al * bh + bl * ah
+    /// ```
+    ///
+    /// since `ah * bh` lies wholly above the double width. A cross product
+    /// is left out where its high half is zero: `a * (uint64_t)b32` adds only
+    /// `bl * ah`.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The candidate composition, as [`Self::fold`] takes it.
+    ///
+    /// # Returns
+    ///
+    /// The operands' halves, or `None` when `op` composes no such product.
+    #[must_use]
+    pub fn product(&self, op: &SsaOp<T>) -> Option<Product> {
+        let ssa = self.ssa;
+        let composed = halves(ssa, op, self.constants)?;
+        composed.whole(ssa).then_some(())?;
+        let SsaOp::WideMul {
+            low,
+            high: carried,
+            left: first_low,
+            right: second_low,
+            unsigned: true,
+        } = ssa.get_definition(composed.low)?
+        else {
+            return None;
+        };
+        (*low == composed.low).then_some(())?;
+        // `bl * ah` names the first operand's high half, `al * bh` the
+        // second's.
+        let mut first_high: Option<SsaVarId> = None;
+        let mut second_high: Option<SsaVarId> = None;
+        let mut carry = false;
+        for term in terms(ssa, composed.high, composed.half, self.allowance)? {
+            if term.negative {
+                return None;
+            }
+            if term.value == *carried && !carry {
+                carry = true;
+                continue;
+            }
+            let SsaOp::Mul { left, right, .. } = ssa.get_definition(term.value)? else {
+                return None;
+            };
+            let (left, right) = (ssa.peeled(*left), ssa.peeled(*right));
+            let other_of = |low: SsaVarId| {
+                if left == low {
+                    Some(right)
+                } else if right == low {
+                    Some(left)
+                } else {
+                    None
+                }
+            };
+            match (other_of(*first_low), other_of(*second_low)) {
+                (Some(high), _) if second_high.is_none() => second_high = Some(high),
+                (_, Some(high)) if first_high.is_none() => first_high = Some(high),
+                _ => return None,
+            }
+        }
+        carry.then_some(())?;
+        // A high half of no stated width is read at the width of the product
+        // that reads it.
+        [first_high, second_high]
+            .iter()
+            .flatten()
+            .all(|high| {
+                ssa.bit_width(*high)
+                    .is_none_or(|bits| bits == composed.half)
+            })
+            .then_some(())?;
+        Some(Product {
+            operands: [(*first_low, first_high), (*second_low, second_high)],
+            amount: composed.amount,
+        })
+    }
+
+    /// The comparison of two double-width values `op` computes in halves,
+    /// whatever the halves are: an equality, `al == bl && ah == bh`, and the
+    /// signed order ARM's `cmp` and `sbcs` leave in the flags, `N == V` of
+    /// the high halves' difference with the low halves' borrow,
+    ///
+    /// ```text
+    /// b = al <u bl
+    /// d = ah - bh - b
+    /// a >=s b   is   (d <s 0) == (((ah ^ d) & (ah ^ bh)) <s 0)
+    /// ```
+    ///
+    /// where the first test is the sign of the difference and the second its
+    /// overflow; and a test for zero, `(lo | hi) == 0`, of either half
+    /// first. Each identity holds of whatever values the halves hold; a
+    /// fold reads the sides whole only where their halves are a value's
+    /// ([`Self::whole_sides`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The candidate: the `and` of the two equalities, the
+    ///   equality of the sign and the overflow, or the equality of the `or`
+    ///   of the halves with zero.
+    ///
+    /// # Returns
+    ///
+    /// The halves of each side and the values the comparison is computed
+    /// through, or `None` when `op` is no such comparison.
+    #[must_use]
+    pub fn compared(&self, op: &SsaOp<T>) -> Option<ComparedHalves> {
+        let ssa = self.ssa;
+        let definition = |var: SsaVarId| ssa.get_definition(var);
+        match op {
+            SsaOp::And {
+                dest, left, right, ..
+            }
+            | SsaOp::BoolAnd {
+                dest, left, right, ..
+            } => {
+                let equality = |var: SsaVarId| match definition(var)? {
+                    SsaOp::Ceq { left, right, .. } => Some([*left, *right]),
+                    _ => None,
+                };
+                let [first_low, second_low] = equality(*left)?;
+                let [first_high, second_high] = equality(*right)?;
+                // The width the halves state, each of them that states one;
+                // a half of none is read at the comparison's.
+                let halves = [first_low, second_low, first_high, second_high];
+                let half = halves.iter().find_map(|value| ssa.bit_width(*value))?;
+                halves
+                    .iter()
+                    .all(|value| ssa.bit_width(*value).is_none_or(|bits| bits == half))
+                    .then_some(())?;
+                Some(ComparedHalves {
+                    relation: HalvesRelation::Equal,
+                    sides: [[first_low, first_high], [second_low, second_high]],
+                    through: vec![*left, *right, *dest],
+                })
+            }
+            SsaOp::Ceq {
+                dest, left, right, ..
+            } => {
+                let zero = |var: SsaVarId| {
+                    self.constants.get(&var).and_then(ConstValue::as_u64_bits) == Some(0)
+                };
+                // `(lo | hi) == 0`: the halves of one value, in either order.
+                if let Some((either, _)) = [(*left, *right), (*right, *left)]
+                    .into_iter()
+                    .find(|(_, other)| zero(ssa.peeled(*other)))
+                    && let Some(SsaOp::Or {
+                        left: one,
+                        right: two,
+                        ..
+                    }) = definition(ssa.peeled(either))
+                {
+                    let half = ssa.bit_width(ssa.peeled(either))?;
+                    [*one, *two]
+                        .iter()
+                        .all(|value| ssa.bit_width(*value).is_none_or(|bits| bits == half))
+                        .then_some(())?;
+                    return Some(ComparedHalves {
+                        relation: HalvesRelation::Zero,
+                        sides: [[*one, *two], [*two, *one]],
+                        through: vec![ssa.peeled(either), *dest],
+                    });
+                }
+                // `x <s 0`: the value whose sign is tested.
+                let negative = |var: SsaVarId| match definition(var)? {
+                    SsaOp::Clt {
+                        left,
+                        right,
+                        unsigned: false,
+                        signaling: false,
+                        ..
+                    } if zero(*right) => Some(*left),
+                    _ => None,
+                };
+                let (sign, overflow) = [(*left, *right), (*right, *left)].into_iter().find_map(
+                    |(sign, overflow)| {
+                        Some(((sign, negative(sign)?), (overflow, negative(overflow)?)))
+                    },
+                )?;
+                let ((sign_test, difference), (overflow_test, overflowed)) = (sign, overflow);
+                // `d = ah - bh - b`, the borrow zero-extended.
+                let SsaOp::Sub {
+                    left: partial,
+                    right: carried,
+                    ..
+                } = definition(difference)?
+                else {
+                    return None;
+                };
+                let SsaOp::Sub {
+                    left: first_high,
+                    right: second_high,
+                    ..
+                } = definition(*partial)?
+                else {
+                    return None;
+                };
+                let SsaOp::IntConv {
+                    operand: borrow,
+                    unsigned: true,
+                    ..
+                } = definition(*carried)?
+                else {
+                    return None;
+                };
+                let (first_low, second_low) = match definition(ssa.peeled(*borrow))? {
+                    SsaOp::Clt {
+                        left,
+                        right,
+                        unsigned: true,
+                        signaling: false,
+                        ..
+                    } => (*left, *right),
+                    SsaOp::Cgt {
+                        left,
+                        right,
+                        unsigned: true,
+                        signaling: false,
+                        ..
+                    } => (*right, *left),
+                    _ => return None,
+                };
+                // `(ah ^ d) & (ah ^ bh)`, each operand in either order.
+                let SsaOp::And {
+                    left: one,
+                    right: other,
+                    ..
+                } = definition(overflowed)?
+                else {
+                    return None;
+                };
+                let xor = |var: SsaVarId| match definition(var)? {
+                    SsaOp::Xor { left, right, .. } => Some([*left, *right]),
+                    _ => None,
+                };
+                let reads = |operands: [SsaVarId; 2], with: SsaVarId| {
+                    operands.contains(first_high) && operands.contains(&with)
+                };
+                let (with_difference, with_second) = (xor(*one)?, xor(*other)?);
+                ((reads(with_difference, difference) && reads(with_second, *second_high))
+                    || (reads(with_second, difference) && reads(with_difference, *second_high)))
+                .then_some(())?;
+                // The width the high halves' difference is computed at; a
+                // half of no stated width is read at it.
+                let half = ssa.bit_width(difference)?;
+                [*first_high, *second_high, first_low, second_low]
+                    .iter()
+                    .all(|value| ssa.bit_width(*value).is_none_or(|bits| bits == half))
+                    .then_some(())?;
+                Some(ComparedHalves {
+                    relation: HalvesRelation::SignedAtLeast,
+                    sides: [[first_low, *first_high], [second_low, *second_high]],
+                    through: vec![
+                        *borrow,
+                        *carried,
+                        *partial,
+                        difference,
+                        *one,
+                        *other,
+                        overflowed,
+                        overflow_test,
+                        sign_test,
+                        *dest,
+                    ],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The values the two sides of `compared` are, where each side's halves
+    /// are the two halves of one value twice their width: for an equality,
+    /// in either pairing of its low halves with its high halves.
+    ///
+    /// # Returns
+    ///
+    /// The first side's value and the second's, or `None` when a side's
+    /// halves are no one value's.
+    #[must_use]
+    pub fn whole_sides(&self, compared: &ComparedHalves) -> Option<[SsaVarId; 2]> {
+        let reader = Reader::new(self.ssa, self.constants, self.allowance, self.machine);
+        let whole = |[low, high]: [SsaVarId; 2]| {
+            let half = self.ssa.bit_width(low)?;
+            let (value, at_high) = reader.copied_field(high)?;
+            let (low_value, at_low) = reader.copied_field(low)?;
+            (value == low_value
+                && at_high == half
+                && at_low == 0
+                && self.ssa.bit_width(value) == Some(half.checked_mul(2)?))
+            .then_some(value)
+        };
+        let [[first_low, first_high], [second_low, second_high]] = compared.sides;
+        let sides =
+            |first: [SsaVarId; 2], second: [SsaVarId; 2]| Some([whole(first)?, whole(second)?]);
+        match compared.relation {
+            HalvesRelation::SignedAtLeast => {
+                sides([first_low, first_high], [second_low, second_high])
+            }
+            // Either half of the `or` may be the low one.
+            HalvesRelation::Zero => sides([first_low, first_high], [first_low, first_high])
+                .or_else(|| sides([second_low, second_high], [second_low, second_high])),
+            // Either equality may hold the low halves, and either of its
+            // halves may go with either of the other's: each assignment
+            // compares the same halves.
+            HalvesRelation::Equal => sides([first_low, first_high], [second_low, second_high])
+                .or_else(|| sides([first_low, second_high], [second_low, first_high]))
+                .or_else(|| sides([first_high, first_low], [second_high, second_low]))
+                .or_else(|| sides([second_high, first_low], [first_high, second_low])),
+        }
+    }
+
+    /// The double-width bitwise operation the composition `op` collects from
+    /// its halves, when it is one: `(ah & bh) << w | (al & bl)` is `a & b`,
+    /// and so for an `or` and an `xor`, since each bit of the result reads
+    /// the same bit of each operand alone.
+    ///
+    /// Any pairing of a low half with a high half gives the same bits, so
+    /// the halves are paired in the order the operations read them, or
+    /// crossed where only the crossed pairs are each one value's halves (a
+    /// value and its sign fill, the two parts of one wider value, the two
+    /// words of one load), which is the pairing whose compositions fold away.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The candidate composition, as [`Self::fold`] takes it.
+    ///
+    /// # Returns
+    ///
+    /// The operation and its operands' halves, or `None` when `op` composes
+    /// no such operation.
+    #[must_use]
+    pub fn bitwise(&self, op: &SsaOp<T>) -> Option<Bitwise> {
+        let composed = halves(self.ssa, op, self.constants)?;
+        composed.whole(self.ssa).then_some(())?;
+        let low = self.ssa.get_definition(composed.low)?.as_binary_op()?;
+        let high = self.ssa.get_definition(composed.high)?.as_binary_op()?;
+        (low.kind == high.kind
+            && matches!(
+                low.kind,
+                BinaryOpKind::And | BinaryOpKind::Or | BinaryOpKind::Xor
+            ))
+        .then_some(())?;
+        let lows = [low.left, low.right];
+        let paired = |highs: [SsaVarId; 2]| {
+            lows.iter()
+                .zip(highs)
+                .all(|(low, high)| self.fits_whole(*low, high))
+        };
+        let straight = [high.left, high.right];
+        let crossed = [high.right, high.left];
+        let highs = if !paired(straight) && paired(crossed) {
+            crossed
+        } else {
+            straight
+        };
+        Some(Bitwise {
+            kind: low.kind,
+            operands: [[lows[0], highs[0]], [lows[1], highs[1]]],
+            amount: composed.amount,
+        })
+    }
+
+    /// The shift `op` selects of a double-width value by a word, as a shift
+    /// in halves folds to ([`Self::shifted`]): `m <u 2w ? x op (m & (2w - 1))
+    /// : 0`, a left or logical right shift of `x`, `2w` bits wide, where `m`
+    /// is the word `c` or its bits below a mask reaching the double width.
+    /// Where `c` is the low half of a double-width value, that value is the
+    /// count: its high half moves no bit `m` reaches.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The candidate: the selection.
+    ///
+    /// # Returns
+    ///
+    /// The word counting the shift and the values the shift computes from it
+    /// alone, or `None` when `op` selects no such shift.
+    #[must_use]
+    pub fn shift_by_word(&self, op: &SsaOp<T>) -> Option<WordCount> {
+        let ssa = self.ssa;
+        let constant = |var: SsaVarId| const_amount(ssa, self.constants, var);
+        let SsaOp::Select {
+            condition,
+            true_val,
+            false_val,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        self.constants
+            .get(&ssa.peeled(*false_val))?
+            .is_zero()
+            .then_some(())?;
+        let shifted = ssa.peeled(*true_val);
+        let (value, amount) = match ssa.get_definition(shifted)? {
+            SsaOp::Shl { value, amount, .. }
+            | SsaOp::Shr {
+                value,
+                amount,
+                unsigned: true,
+                ..
+            } => (*value, ssa.peeled(*amount)),
+            _ => return None,
+        };
+        let double = ssa.bit_width(value)?;
+        let half = double.checked_div(2)?;
+        let guard = ssa.peeled(*condition);
+        let SsaOp::Clt {
+            left: tested,
+            right: bound,
+            unsigned: true,
+            ..
+        } = ssa.get_definition(guard)?
+        else {
+            return None;
+        };
+        (constant(*bound) == Some(double)).then_some(())?;
+        let tested = ssa.peeled(*tested);
+        // The amount: the tested bits below the double width.
+        let SsaOp::And { left, right, .. } = ssa.get_definition(amount)? else {
+            return None;
+        };
+        [(*left, *right), (*right, *left)]
+            .iter()
+            .any(|(operand, mask)| {
+                ssa.peeled(*operand) == tested && constant(*mask) == double.checked_sub(1)
+            })
+            .then_some(())?;
+        let mut counted = vec![guard, amount];
+        // The word, or its bits below a mask reaching the double width.
+        let reach = u64::from(double).checked_sub(1)?;
+        let count = match ssa.get_definition(tested) {
+            Some(SsaOp::And { left, right, .. }) => {
+                let word =
+                    [(*left, *right), (*right, *left)]
+                        .into_iter()
+                        .find_map(|(word, mask)| {
+                            let value = self.constants.get(&ssa.peeled(mask))?.as_u64()?;
+                            (value >= reach && value.checked_add(1)?.is_power_of_two())
+                                .then_some(word)
+                        });
+                match word {
+                    Some(word) => {
+                        counted.push(tested);
+                        ssa.peeled(word)
+                    }
+                    None => tested,
+                }
+            }
+            _ => tested,
+        };
+        // A word of no stated width is read at the half width.
+        ssa.bit_width(count)
+            .is_none_or(|bits| bits == half)
+            .then_some(())?;
+        Some(WordCount { count, counted })
+    }
+
+    /// The double-width shift `op` composes from shifts of its halves, where
+    /// it is one: a left shift whose low half is the low half shifted and
+    /// whose high half is the `or` of the high half shifted by the count, the
+    /// low half by the count less the half width and the low half shifted
+    /// right by the half width less the count; a logical right shift, its
+    /// mirror; or an arithmetic right shift, whose high half is the high half
+    /// shifted and whose low half adds the high half shifted by the count
+    /// less the half width only where that is not negative. Each shift of a
+    /// half tests its count against the half width and reads it through one
+    /// mask, the same for all: `c < w ? half op (c & (w - 1)) : fill`, `c`
+    /// the count register or its masked bits, the fill zero or the half's
+    /// sign.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The candidate composition, as [`Self::fold`] takes it.
+    ///
+    /// # Returns
+    ///
+    /// The shift, the values it computes from the halves and those it
+    /// computes from the count, or `None` when `op` composes no such shift.
+    #[must_use]
+    pub fn shifted(&self, op: &SsaOp<T>) -> Option<Shifted> {
+        let ssa = self.ssa;
+        let composed = halves(ssa, op, self.constants)?;
+        composed.whole(ssa).then_some(())?;
+        let half = composed.half;
+        let mut through: Vec<SsaVarId> = composed.between.to_vec();
+        through.push(op.dest()?);
+        let mut counted = Vec::new();
+        let mut low_leaves = Vec::new();
+        self.or_leaves(composed.low, half, &mut low_leaves, &mut through)?;
+        let mut high_leaves = Vec::new();
+        self.or_leaves(composed.high, half, &mut high_leaves, &mut through)?;
+        let read =
+            |leaves: &[SsaVarId], through: &mut Vec<SsaVarId>, counted: &mut Vec<SsaVarId>| {
+                leaves
+                    .iter()
+                    .map(|leaf| self.guarded_shift(*leaf, half, through, counted))
+                    .collect::<Option<Vec<GuardedShift>>>()
+            };
+        // An arithmetic right shift's low half: the count less the half
+        // width, whose sign decides it.
+        let mut decided = None;
+        let (kind, own, others) = match (low_leaves.as_slice(), high_leaves.as_slice()) {
+            ([single], [_, _, _]) => {
+                let own = read(&[*single], &mut through, &mut counted)?;
+                let others = read(&high_leaves, &mut through, &mut counted)?;
+                (ShiftKind::Left, own, others)
+            }
+            ([_, _, _], [single]) => {
+                let own = read(&[*single], &mut through, &mut counted)?;
+                let others = read(&low_leaves, &mut through, &mut counted)?;
+                (ShiftKind::LogicalRight, own, others)
+            }
+            ([chosen], [single]) => {
+                let own = read(&[*single], &mut through, &mut counted)?;
+                let (leaves, added, less) =
+                    self.sign_decided(*chosen, half, &mut through, &mut counted)?;
+                let others = read(&leaves, &mut through, &mut counted)?;
+                // The one shift the sign test adds is the high half's by the
+                // count less the half width.
+                let added = leaves.iter().position(|leaf| *leaf == added)?;
+                decided = Some((others.get(added)?.kind, less));
+                (ShiftKind::ArithmeticRight, own, others)
+            }
+            _ => return None,
+        };
+        let [own] = own.as_slice() else {
+            return None;
+        };
+        (own.kind == kind).then_some(())?;
+        let count = own.count;
+        let moved = ssa.peeled(own.value);
+        // The other half's terms: its own shift by the count, and the half
+        // the single shift moves carried across, shifted by the count less
+        // the half width one way and by the half width less the count the
+        // other. Each is marked whether it shifts the half the single shift
+        // moves.
+        let mut wanted: Vec<(ShiftKind, CountForm, bool)> = match kind {
+            ShiftKind::Left => vec![
+                (ShiftKind::Left, CountForm::Same, false),
+                (ShiftKind::Left, CountForm::Less, true),
+                (ShiftKind::LogicalRight, CountForm::From, true),
+            ],
+            ShiftKind::LogicalRight => vec![
+                (ShiftKind::LogicalRight, CountForm::Same, false),
+                (ShiftKind::LogicalRight, CountForm::Less, true),
+                (ShiftKind::Left, CountForm::From, true),
+            ],
+            ShiftKind::ArithmeticRight => vec![
+                (ShiftKind::LogicalRight, CountForm::Same, false),
+                (ShiftKind::ArithmeticRight, CountForm::Less, true),
+                (ShiftKind::Left, CountForm::From, true),
+            ],
+        };
+        let mask_value = own.mask.map(|(_, value)| value);
+        let mut other: Option<SsaVarId> = None;
+        for term in &others {
+            (term.mask.map(|(_, value)| value) == mask_value).then_some(())?;
+            let form = self.count_form(term.count, count, half, &mut counted)?;
+            let moves = ssa.peeled(term.value) == moved;
+            let found = wanted
+                .iter()
+                .position(|(want_kind, want_form, want_moves)| {
+                    *want_kind == term.kind && *want_form == form && *want_moves == moves
+                })?;
+            wanted.swap_remove(found);
+            if !moves {
+                other = Some(term.value);
+            }
+        }
+        wanted.is_empty().then_some(())?;
+        if let Some((added, less)) = decided {
+            (added == ShiftKind::ArithmeticRight
+                && self.count_form(less, count, half, &mut counted)? == CountForm::Less)
+                .then_some(())?;
+        }
+        let other = other?;
+        // A left shift moves the low half up into the high; a right shift
+        // the high half down into the low.
+        let value = match kind {
+            ShiftKind::Left => [own.value, other],
+            ShiftKind::LogicalRight | ShiftKind::ArithmeticRight => [other, own.value],
+        };
+        value
+            .iter()
+            .all(|value| ssa.bit_width(*value).is_none_or(|bits| bits == half))
+            .then_some(())?;
+        Some(Shifted {
+            kind,
+            value,
+            count,
+            mask: own.mask.map(|(mask, _)| mask),
+            guard: own.guard,
+            amount: composed.amount,
+            through,
+            counted,
+        })
+    }
+
+    /// `var` read at the half width: through a conversion to the half width
+    /// of a value whose own width is the half's or not stated, as a selection
+    /// of shifted halves is, each conversion recorded in `through`.
+    fn narrowed(&self, var: SsaVarId, half: u32, through: &mut Vec<SsaVarId>) -> SsaVarId {
+        let mut var = self.ssa.peeled(var);
+        while let Some(SsaOp::IntConv { operand, .. }) = self.ssa.get_definition(var)
+            && self.ssa.bit_width(var) == Some(half)
+            && self
+                .ssa
+                .bit_width(*operand)
+                .is_none_or(|width| width == half)
+        {
+            through.push(var);
+            var = self.ssa.peeled(*operand);
+        }
+        var
+    }
+
+    /// The operands of the `or`s `var` is, at the half width: at most three,
+    /// as a double-width shift's half is, each `or` recorded in `through`.
+    fn or_leaves(
+        &self,
+        var: SsaVarId,
+        half: u32,
+        leaves: &mut Vec<SsaVarId>,
+        through: &mut Vec<SsaVarId>,
+    ) -> Option<()> {
+        let mut pending = vec![var];
+        while let Some(next) = pending.pop() {
+            let next = self.narrowed(next, half, through);
+            match self.ssa.get_definition(next) {
+                Some(SsaOp::Or { left, right, .. })
+                    if self.ssa.bit_width(next).is_none_or(|width| width == half) =>
+                {
+                    through.push(next);
+                    pending.push(*right);
+                    pending.push(*left);
+                }
+                _ => leaves.push(next),
+            }
+            (leaves.len().saturating_add(pending.len()) <= 3).then_some(())?;
+        }
+        Some(())
+    }
+
+    /// The shift of a half `leaf` selects, as a target that tests its count
+    /// against the half width computes it ([`GuardedShift`]), the values it
+    /// computes from the half recorded in `through` and those from the count
+    /// in `counted`.
+    fn guarded_shift(
+        &self,
+        leaf: SsaVarId,
+        half: u32,
+        through: &mut Vec<SsaVarId>,
+        counted: &mut Vec<SsaVarId>,
+    ) -> Option<GuardedShift> {
+        let ssa = self.ssa;
+        let constant = |var: SsaVarId| const_amount(ssa, self.constants, var);
+        let SsaOp::Select {
+            dest,
+            condition,
+            true_val,
+            false_val,
+        } = ssa.get_definition(leaf)?
+        else {
+            return None;
+        };
+        through.push(*dest);
+        let guard = ssa.peeled(*condition);
+        let SsaOp::Clt {
+            left: tested,
+            right: bound,
+            unsigned: true,
+            ..
+        } = ssa.get_definition(guard)?
+        else {
+            return None;
+        };
+        (constant(*bound) == Some(half)).then_some(())?;
+        counted.push(guard);
+        let tested = ssa.peeled(*tested);
+        // The count's bits every shift reads: a mask of low bits reaching
+        // at least the double width.
+        let reach = u64::from(half).checked_mul(2)?.checked_sub(1)?;
+        let (count, mask) = match ssa.get_definition(tested) {
+            Some(SsaOp::And { left, right, .. }) => {
+                let (register, mask) = [(*left, *right), (*right, *left)].into_iter().find_map(
+                    |(register, mask)| {
+                        let value = self.constants.get(&ssa.peeled(mask))?.as_u64()?;
+                        (value >= reach && value.checked_add(1)?.is_power_of_two())
+                            .then_some((register, (mask, value)))
+                    },
+                )?;
+                counted.push(tested);
+                (ssa.peeled(register), Some(mask))
+            }
+            _ => (tested, None),
+        };
+        let shifted = ssa.peeled(*true_val);
+        let (kind, value, amount) = match ssa.get_definition(shifted)? {
+            SsaOp::Shl { value, amount, .. } => (ShiftKind::Left, *value, *amount),
+            SsaOp::Shr {
+                value,
+                amount,
+                unsigned: true,
+                ..
+            } => (ShiftKind::LogicalRight, *value, *amount),
+            SsaOp::Shr {
+                value,
+                amount,
+                unsigned: false,
+                ..
+            } => (ShiftKind::ArithmeticRight, *value, *amount),
+            _ => return None,
+        };
+        // A half of no stated width is read at the width of the shift.
+        ssa.bit_width(value)
+            .is_none_or(|bits| bits == half)
+            .then_some(())?;
+        through.push(shifted);
+        // The amount is the tested count, or its bits below the half width.
+        let amount = ssa.peeled(amount);
+        if amount != tested {
+            let SsaOp::And { left, right, .. } = ssa.get_definition(amount)? else {
+                return None;
+            };
+            let low = half.checked_sub(1)?;
+            [(*left, *right), (*right, *left)]
+                .iter()
+                .any(|(operand, mask)| {
+                    ssa.peeled(*operand) == tested && constant(*mask) == Some(low)
+                })
+                .then_some(())?;
+            counted.push(amount);
+        }
+        // What a count at or past the half width leaves: nothing, or the
+        // half's sign.
+        let fill = ssa.peeled(*false_val);
+        match kind {
+            ShiftKind::Left | ShiftKind::LogicalRight => {
+                self.constants.get(&fill)?.is_zero().then_some(())?;
+            }
+            ShiftKind::ArithmeticRight => {
+                let SsaOp::Shr {
+                    value: filled,
+                    amount: by,
+                    unsigned: false,
+                    ..
+                } = ssa.get_definition(fill)?
+                else {
+                    return None;
+                };
+                (ssa.peeled(*filled) == ssa.peeled(value) && constant(*by) == half.checked_sub(1))
+                    .then_some(())?;
+                through.push(fill);
+            }
+        }
+        Some(GuardedShift {
+            value,
+            kind,
+            count,
+            mask,
+            guard,
+        })
+    }
+
+    /// The low half of an arithmetic right shift in halves: the shifts it
+    /// `or`s where the count less the half width is not negative, a subset
+    /// of them where it is. The selection and the sign test are recorded in
+    /// `through` and `counted`.
+    ///
+    /// # Returns
+    ///
+    /// The shifts where the difference is not negative, the one of them it
+    /// adds to the others, and the difference.
+    fn sign_decided(
+        &self,
+        chosen: SsaVarId,
+        half: u32,
+        through: &mut Vec<SsaVarId>,
+        counted: &mut Vec<SsaVarId>,
+    ) -> Option<(Vec<SsaVarId>, SsaVarId, SsaVarId)> {
+        let ssa = self.ssa;
+        let SsaOp::Select {
+            dest,
+            condition,
+            true_val,
+            false_val,
+        } = ssa.get_definition(chosen)?
+        else {
+            return None;
+        };
+        through.push(*dest);
+        let mut condition = ssa.peeled(*condition);
+        // `!(d < 0)` selects the shifts for a difference not negative first.
+        let (not_negative, negative) = match ssa.get_definition(condition)? {
+            SsaOp::BoolNot { value, .. } => {
+                counted.push(condition);
+                condition = ssa.peeled(*value);
+                (*true_val, *false_val)
+            }
+            _ => (*false_val, *true_val),
+        };
+        let SsaOp::Clt {
+            left: difference,
+            right: zero,
+            unsigned: false,
+            ..
+        } = ssa.get_definition(condition)?
+        else {
+            return None;
+        };
+        self.constants
+            .get(&ssa.peeled(*zero))?
+            .is_zero()
+            .then_some(())?;
+        counted.push(condition);
+        let mut all = Vec::new();
+        self.or_leaves(not_negative, half, &mut all, through)?;
+        let mut some = Vec::new();
+        self.or_leaves(negative, half, &mut some, through)?;
+        (all.len() == 3 && some.len() == 2 && some.iter().all(|leaf| all.contains(leaf)))
+            .then_some(())?;
+        let added = *all.iter().find(|leaf| !some.contains(leaf))?;
+        Some((all, added, ssa.peeled(*difference)))
+    }
+
+    /// How `read` is the double-width shift's `count`: the count itself, the
+    /// count less the half width or the half width less the count, the
+    /// difference recorded in `counted`.
+    fn count_form(
+        &self,
+        read: SsaVarId,
+        count: SsaVarId,
+        half: u32,
+        counted: &mut Vec<SsaVarId>,
+    ) -> Option<CountForm> {
+        let ssa = self.ssa;
+        let read = ssa.peeled(read);
+        let count = ssa.peeled(count);
+        if read == count {
+            return Some(CountForm::Same);
+        }
+        let SsaOp::Sub { left, right, .. } = ssa.get_definition(read)? else {
+            return None;
+        };
+        let constant = |var: SsaVarId| const_amount(ssa, self.constants, var);
+        let form = if ssa.peeled(*left) == count && constant(*right) == Some(half) {
+            CountForm::Less
+        } else if constant(*left) == Some(half) && ssa.peeled(*right) == count {
+            CountForm::From
+        } else {
+            return None;
+        };
+        counted.push(read);
+        Some(form)
     }
 
     /// Whether `high` is a high half the composition with `low` reduces
@@ -1226,7 +2159,7 @@ fn unwritten<T: Target>(
         at != first && at != second && instruction.op().may_throw()
     });
     if throws
-        && !FunctionRoots::of(ssa)
+        && !FunctionRoots::kept(ssa)
             .exceptional_successors(block_idx)
             .is_empty()
     {
@@ -1253,34 +2186,92 @@ fn extended<T: Target>(ssa: &SsaFunction<T>, var: SsaVarId, zero: bool) -> Optio
 /// states its word alignment stores the cell two plain `ldr`s read.
 fn accessed_whole<T: Target>(
     ssa: &SsaFunction<T>,
+    accesses: &WholeAccesses,
     ptr_size: PointerSize,
     addr: SsaVarId,
     space: AccessQualifiers,
     bits: u32,
 ) -> bool {
-    let Some(cell) = address(ssa, addr, ptr_size) else {
-        return false;
-    };
-    ssa.iter_instructions().any(|(_, _, instruction)| {
-        let (accessed, value_type, access_space) = match instruction.op() {
-            SsaOp::LoadIndirect {
-                addr,
-                value_type,
-                access: space,
-                ..
-            }
-            | SsaOp::StoreIndirect {
-                addr,
-                value_type,
-                access: space,
-                ..
-            } => (*addr, value_type, *space),
-            _ => return false,
-        };
-        access_space.address_space == space.address_space
-            && T::bit_width(value_type) == Some(bits)
-            && address(ssa, accessed, ptr_size) == Some(cell)
-    })
+    address(ssa, addr, ptr_size)
+        .is_some_and(|cell| accesses.holds(ssa, ptr_size, cell, space.address_space, bits))
+}
+
+/// Every cell a function's loads and stores access, each with its address
+/// space and the bits the access moves: whether one is accessed whole is
+/// asked of each pair of halves the function stores or loads
+/// ([`Doubleword::store_pair`]), so the cells are read once, on the first
+/// question, and answer every question of one scan of the function as it
+/// stands. The scan that holds it drops it with the rest of what it read.
+#[derive(Debug, Default)]
+pub struct WholeAccesses {
+    /// The accesses, once read.
+    accessed: OnceCell<FxHashSet<WholeAccess>>,
+}
+
+/// One load or store as [`WholeAccesses`] holds it: the cell, its address
+/// space and the bits moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WholeAccess {
+    /// The cell's base and byte offset.
+    cell: (AddressBase, i64),
+    /// The address space it is in.
+    space: Option<NonZeroU16>,
+    /// The bits the access moves.
+    bits: u32,
+}
+
+impl WholeAccesses {
+    /// No cells read yet: the first question reads them.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            accessed: OnceCell::new(),
+        }
+    }
+
+    /// Whether some load or store of `ssa`, its addresses read at
+    /// `ptr_size`, moves the `bits` of `cell` in `space`.
+    ///
+    /// Every question of one [`WholeAccesses`] names the same function, as it
+    /// stands, and the same pointer width: the cells are read of the first.
+    #[must_use]
+    pub fn holds<T: Target>(
+        &self,
+        ssa: &SsaFunction<T>,
+        ptr_size: PointerSize,
+        cell: (AddressBase, i64),
+        space: Option<NonZeroU16>,
+        bits: u32,
+    ) -> bool {
+        self.accessed
+            .get_or_init(|| {
+                ssa.iter_instructions()
+                    .filter_map(|(_, _, instruction)| {
+                        let (addr, value_type, space) = match instruction.op() {
+                            SsaOp::LoadIndirect {
+                                addr,
+                                value_type,
+                                access: space,
+                                ..
+                            }
+                            | SsaOp::StoreIndirect {
+                                addr,
+                                value_type,
+                                access: space,
+                                ..
+                            } => (*addr, value_type, *space),
+                            _ => return None,
+                        };
+                        Some(WholeAccess {
+                            cell: address(ssa, addr, ptr_size)?,
+                            space: space.address_space,
+                            bits: T::bit_width(value_type)?,
+                        })
+                    })
+                    .collect()
+            })
+            .contains(&WholeAccess { cell, space, bits })
+    }
 }
 
 /// Every value of `var`'s sum tree at width `half` that sums others - `var`
@@ -1522,6 +2513,143 @@ pub struct WideComparison<T: Target> {
     pub constant: Option<(SsaVarId, ConstValue<T>, T::Type)>,
 }
 
+/// A product of two double-width values a target computes in halves
+/// ([`Doubleword::product`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Product {
+    /// Each operand's low half and its high half, `None` where the operand's
+    /// high half is zero.
+    pub operands: [(SsaVarId, Option<SsaVarId>); 2],
+    /// The shift amount the composition places the high half with.
+    pub amount: SsaVarId,
+}
+
+/// The relation a comparison in halves tests of its two sides
+/// ([`ComparedHalves`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HalvesRelation {
+    /// The sides are equal.
+    Equal,
+    /// The first side is at or above the second, compared signed.
+    SignedAtLeast,
+    /// The one value is zero: both sides name its halves, in the two orders
+    /// an `or` of them may read them in.
+    Zero,
+}
+
+/// The direction a double-width shift ([`Doubleword::shifted`]) moves its
+/// value, and what it shifts in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftKind {
+    /// `value << count`.
+    Left,
+    /// `value >> count`, shifting in zeros.
+    LogicalRight,
+    /// `value >> count`, shifting in the sign.
+    ArithmeticRight,
+}
+
+/// A shift of a double-width value by a count, computed in halves
+/// ([`Doubleword::shifted`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shifted {
+    /// The direction.
+    pub kind: ShiftKind,
+    /// The shifted value's low half and high half.
+    pub value: [SsaVarId; 2],
+    /// The count each shift of a half reads, as it is, less the half width
+    /// or taken from it.
+    pub count: SsaVarId,
+    /// The constant each shift of a half masks its count with, where it
+    /// does: the count's bits the shifts read.
+    pub mask: Option<SsaVarId>,
+    /// A test of a count against the half width, for the type a truth has.
+    pub guard: SsaVarId,
+    /// The shift amount the composition places the high half with.
+    pub amount: SsaVarId,
+    /// The values the shift computes from the value's halves, the
+    /// composition among them.
+    pub through: Vec<SsaVarId>,
+    /// The values the shift computes from the count alone.
+    pub counted: Vec<SsaVarId>,
+}
+
+/// The word a shift of a double-width value counts by
+/// ([`Doubleword::shift_by_word`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WordCount {
+    /// The word: where it is a double-width value's low half, that value.
+    pub count: SsaVarId,
+    /// The values the shift computes from the word alone.
+    pub counted: Vec<SsaVarId>,
+}
+
+/// How a shift of a half reads the double-width shift's count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountForm {
+    /// The count itself.
+    Same,
+    /// The count less the half width.
+    Less,
+    /// The half width less the count.
+    From,
+}
+
+/// One shift of a half by a count register, as a target that tests the
+/// count against the half width writes it: `c < w ? value op (c & (w - 1))
+/// : fill`, `c` the register or its masked bits, the fill zero or the
+/// value's sign.
+struct GuardedShift {
+    /// The half shifted.
+    value: SsaVarId,
+    /// The direction.
+    kind: ShiftKind,
+    /// The count register.
+    count: SsaVarId,
+    /// The mask's value, where the count is masked.
+    mask: Option<(SsaVarId, u64)>,
+    /// The test of the count against the half width.
+    guard: SsaVarId,
+}
+
+/// A comparison of two double-width values a target computes in halves
+/// ([`Doubleword::compared`]): which halves it reads as each side's, and the
+/// values it computes through, each reading the halves only for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComparedHalves {
+    /// What the comparison tests of the first side against the second.
+    pub relation: HalvesRelation,
+    /// Each side's low and high half, the first side first. An equality
+    /// reads the halves of one pair against each other and the other pair
+    /// against each other, which holds the same for either pairing of a low
+    /// half with a high half ([`Self::pairs`]).
+    pub sides: [[SsaVarId; 2]; 2],
+    /// The values the comparison is computed through, its own result last:
+    /// every reader of a half the comparison has.
+    pub through: Vec<SsaVarId>,
+}
+
+impl ComparedHalves {
+    /// Whether the comparison reads `low` and `high` as the low and the high
+    /// half of one of its sides: for an equality, any half of the one pair
+    /// with any half of the other.
+    #[must_use]
+    pub fn pairs(&self, low: SsaVarId, high: SsaVarId) -> bool {
+        let [[first_low, first_high], [second_low, second_high]] = self.sides;
+        match self.relation {
+            HalvesRelation::SignedAtLeast | HalvesRelation::Zero => {
+                [(first_low, first_high), (second_low, second_high)].contains(&(low, high))
+            }
+            HalvesRelation::Equal => {
+                let lows = [first_low, second_low];
+                let highs = [first_high, second_high];
+                (lows.contains(&low) && highs.contains(&high))
+                    || (highs.contains(&low) && lows.contains(&high))
+            }
+        }
+    }
+}
+
 /// One side of a comparison in halves: a value twice a half wide, or a
 /// constant of that width.
 enum Whole {
@@ -1573,6 +2701,7 @@ pub fn comparison<T: Target>(
     op: &SsaOp<T>,
     constants: &BTreeMap<SsaVarId, ConstValue<T>>,
     allowance: &Allowance,
+    machine: Machine,
 ) -> Option<WideComparison<T>> {
     let (dest, high, carried, unsigned) = match op {
         SsaOp::Clt {
@@ -1625,15 +2754,11 @@ pub fn comparison<T: Target>(
         }
         _ => return None,
     };
-    // The borrow out of the low halves, through copies and double negations.
+    // The borrow out of the low halves, through copies.
     let mut borrow = borrow;
     let (first_low, second_low) = loop {
         match ssa.get_definition(borrow)? {
             SsaOp::Copy { src, .. } => borrow = *src,
-            SsaOp::BoolNot { value, .. } => match ssa.get_definition(*value)? {
-                SsaOp::BoolNot { value, .. } => borrow = *value,
-                _ => return None,
-            },
             SsaOp::Clt {
                 left,
                 right,
@@ -1662,7 +2787,7 @@ pub fn comparison<T: Target>(
                 (u128::from(high) << half) | u128::from(low),
             )),
             (None, None) => {
-                let reader = Reader::new(ssa, constants, allowance);
+                let reader = Reader::new(ssa, constants, allowance, machine);
                 let (value, at_high) = reader.copied_field(high?)?;
                 let (low_value, at_low) = reader.copied_field(low)?;
                 (value == low_value
@@ -1725,6 +2850,62 @@ mod tests {
         testing::{MACHINE, MockTarget, MockType},
     };
 
+    /// **The cells a function accesses are read on the first question, each
+    /// at the widths it is accessed.** A word stored through a pointer and a
+    /// doubleword loaded through it: the cell is accessed at 32 and 64 bits
+    /// and at no other width. Every later question is answered from that
+    /// reading: one naming a function with no accesses at all still finds
+    /// the cells of the first, which a reading per question would not.
+    #[test]
+    fn the_cells_a_function_accesses_are_read_on_the_first_question() {
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(2, 0);
+        let mut pointer = None;
+        builder
+            .in_block(0, |block| {
+                let at = block.load_arg(SsaDefSpec::tmp(MockType::Ptr), 0)?;
+                let word = block.load_arg(SsaDefSpec::tmp(MockType::U32), 1)?;
+                block.store_indirect(at, word, MockType::U32)?;
+                let both =
+                    block.load_indirect(SsaDefSpec::tmp(MockType::U64), at, MockType::U64)?;
+                pointer = Some(at);
+                block.ret(Some(both))?;
+                Ok(())
+            })
+            .expect("build block");
+        let ssa = builder.finish().expect("finish");
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        builder
+            .in_block(0, |block| {
+                block.ret(None)?;
+                Ok(())
+            })
+            .expect("build block");
+        let empty = builder.finish().expect("finish");
+        let ptr_size = MACHINE.ptr_size;
+        let cell = address(&ssa, pointer.expect("the pointer"), ptr_size).expect("a cell");
+        let accesses = WholeAccesses::new();
+        assert!(
+            accesses.holds(&ssa, ptr_size, cell, None, 32),
+            "the stored word"
+        );
+        assert!(
+            accesses.holds(&ssa, ptr_size, cell, None, 64),
+            "the loaded doubleword"
+        );
+        assert!(
+            !accesses.holds(&ssa, ptr_size, cell, None, 16),
+            "no halfword"
+        );
+        assert!(
+            accesses.holds(&empty, ptr_size, cell, None, 32),
+            "read once, on the first question"
+        );
+        assert!(
+            !WholeAccesses::new().holds(&empty, ptr_size, cell, None, 32),
+            "the control: read of the empty function, nothing is accessed"
+        );
+    }
+
     /// **A sum in halves is read through only while the budget lasts.** `low =
     /// al + bl` and `high = ah + bh + (low <u al)`: with the sums its pairs of
     /// halves are read as to spend, `high` fits `low` as the high half of
@@ -1756,8 +2937,14 @@ mod tests {
         let fits = |sums: usize| {
             let allowance =
                 Allowance::new(WorkBudget::DEFAULT.with_limit(Budget::DoublewordSums, sums));
-            let fits = Fitting::new(&Doubleword::new(&ssa, &constants, MACHINE, &allowance))
-                .fits(low, high);
+            let fits = Fitting::new(&Doubleword::new(
+                &ssa,
+                &constants,
+                MACHINE,
+                &allowance,
+                &WholeAccesses::default(),
+            ))
+            .fits(low, high);
             (fits, allowance.exhausted())
         };
         assert_eq!(fits(8), (true, vec![]));
@@ -1863,6 +3050,7 @@ mod tests {
                     &BTreeMap::new(),
                     machine,
                     &Allowance::new(WorkBudget::DEFAULT),
+                    &WholeAccesses::default(),
                 )
                 .one_value(&uses, halves, 32, at)
             })
@@ -1919,6 +3107,7 @@ mod tests {
                 &constants,
                 machine,
                 &Allowance::new(WorkBudget::DEFAULT),
+                &WholeAccesses::default(),
             )
             .one_value(&uses, halves, 32, (0, 0))
         };

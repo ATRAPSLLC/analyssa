@@ -13,10 +13,10 @@ use crate::{
         congruence::Congruence,
         decide::IntShape,
         range::{IntervalRange, ValueRange},
+        ranges::GuardedRanges,
     },
     graph::{NodeId, algorithms::DominatorTree},
     ir::{CmpKind, function::SsaFunction, ops::SsaOp, variable::SsaVarId},
-    passes::ranges::GuardedRanges,
     target::Target,
 };
 

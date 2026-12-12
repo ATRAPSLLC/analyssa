@@ -4,8 +4,10 @@
 //! something the program does at that row, which static execution reports and
 //! a reader of the binary is owed. Where no execution of a load can fault, the
 //! load is its result alone: one nothing reads reads nothing, and goes. That
-//! holds for a read of the function's own frame or of the caller's word at its
-//! entry, of the first word of a symbol the loader binds, of a cell the image
+//! holds for a read of the function's own frame, of the caller's word at its
+//! entry or of the stack arguments the callers pass
+//! ([`FunctionFacts::stack_arguments`]), of the first word of a symbol the
+//! loader binds, of a cell the image
 //! maps (at every address its index's bounds let it reach), and of a cell an
 //! access before it already made on every way to it, with nothing between
 //! that may change what is mapped ([`FaultlessReads::load`]). The memory pass
@@ -13,31 +15,32 @@
 //! image's as the values they are; every other read stays an effect for both,
 //! as for dead-code elimination.
 
-use rustc_hash::FxHashSet;
+use std::sync::Arc;
 
 use crate::{
+    FunctionFacts,
     analysis::{
         budget::Unfinished,
-        cfg::SsaCfg,
+        consts::Machine,
         context::AnalysisContext,
+        everyway::{EveryWay, Made},
         frame::FrameAnchors,
         image::ImageData,
         memory::{IndirectLocation, MemoryLocation, MemoryLocator, MemoryOp},
         reach::IndexBounds,
     },
-    graph::{RootedGraph, algorithms::reverse_postorder},
     ir::{SsaFunction, SsaOp, ops::AccessQualifiers},
-    pointer::PointerSize,
     target::Target,
 };
 
 /// Why no execution of a read can fault ([`FaultlessReads::load`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Faultless {
-    /// It reads the function's own frame, or the caller's word at its entry.
+    /// It reads the function's own frame, the caller's word at its entry, or
+    /// the stack arguments the callers pass.
     Frame,
     /// It reads the first word of a symbol the host proves the loader binds
-    /// ([`Target::symbol_bound`]): storage mapped before the function ran.
+    /// ([`TargetSymbols::symbol_bound`](crate::target::TargetSymbols::symbol_bound)): storage mapped before the function ran.
     Bound,
     /// It reads `len` bytes at `address`, which the image maps: an indexed
     /// read at every address its index's bounds at the read let it reach.
@@ -67,19 +70,20 @@ pub enum Faultless {
 pub struct FaultlessReads<'a, T: Target> {
     /// The function.
     ssa: &'a SsaFunction<T>,
-    /// The target pointer width addresses are read at.
-    ptr_size: PointerSize,
+    /// The target the function runs on: the pointer width addresses are
+    /// read at, and the rules the memory it reads is located by.
+    machine: Machine,
     /// The image, where the asker reads it; without one, no read is placed
     /// in it.
     image: Option<&'a dyn ImageData>,
     /// The frame's anchors once asked: `None` inside for a function with no
     /// entry stack pointer.
-    anchors: Option<Option<FrameAnchors>>,
+    anchors: Option<Option<Arc<FrameAnchors>>>,
     /// The bounds of the function's indices.
     bounds: IndexBounds<'a, T>,
-    /// The cells accessed on every way into each block, by block, once asked
-    /// ([`Self::accessed_before`]): `None` for a block no way enters.
-    entered: Option<Vec<Option<FxHashSet<IndirectLocation>>>>,
+    /// The cells accessed on every way into each block, once asked
+    /// ([`Self::accessed_before`]).
+    entered: Option<EveryWay<IndirectLocation>>,
 }
 
 impl<'a, T: Target> FaultlessReads<'a, T> {
@@ -88,24 +92,24 @@ impl<'a, T: Target> FaultlessReads<'a, T> {
     /// # Arguments
     ///
     /// * `ssa` - The function.
-    /// * `ptr_size` - The target pointer width.
     /// * `image` - The image a read may be placed in; `None` places none
     ///   there ([`Faultless::Image`]).
-    /// * `context` - The context an index's value ranges run in: its budget
-    ///   bounds them and its interrupt stops them.
+    /// * `context` - The context the function is read in: its target
+    ///   ([`AnalysisContext::machine`]), and an index's value ranges run in
+    ///   it, its budget bounding them and its interrupt stopping them.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         ssa: &'a SsaFunction<T>,
-        ptr_size: PointerSize,
         image: Option<&'a dyn ImageData>,
         context: AnalysisContext<'a>,
     ) -> Self {
+        let machine = context.machine();
         Self {
             ssa,
-            ptr_size,
+            machine,
             image,
             anchors: None,
-            bounds: IndexBounds::new(ssa, ptr_size, context),
+            bounds: IndexBounds::new(ssa, machine.ptr_size, context),
             entered: None,
         }
     }
@@ -129,7 +133,7 @@ impl<'a, T: Target> FaultlessReads<'a, T> {
     /// * `block` / `instr` - Where it is.
     pub fn load(&mut self, op: &SsaOp<T>, block: usize, instr: usize) -> Option<Faultless> {
         let Some(MemoryOp::Load { location, .. }) =
-            MemoryLocator::new(self.ssa, self.ptr_size).classify(op, block, instr)
+            MemoryLocator::new(self.ssa, self.machine).classify(op, block, instr)
         else {
             return None;
         };
@@ -174,16 +178,23 @@ impl<'a, T: Target> FaultlessReads<'a, T> {
         ) {
             return None;
         }
-        let (ssa, ptr_size) = (self.ssa, self.ptr_size);
+        let (ssa, ptr_size) = (self.ssa, self.machine.ptr_size);
         let word_bits = i64::try_from(ptr_size.bytes())
             .unwrap_or(8)
             .saturating_mul(8);
         let anchors = self.anchors.get_or_insert_with(|| {
             ssa.entry_stack_pointer()
-                .map(|pointer| FrameAnchors::of(ssa, pointer, ptr_size))
+                .map(|pointer| FrameAnchors::kept(ssa, pointer, ptr_size))
         });
+        // A cell of the frame, the return address's word, or the stack
+        // arguments the callers pass ([`FunctionFacts::stack_arguments`]).
+        let arguments = ssa.facts().stack_arguments().and_then(|area| area.bits());
         if anchors.as_ref().is_some_and(|anchors| {
-            anchors.cell(location).is_some() || anchors.in_entry_word(location, word_bits)
+            anchors.cell(location).is_some()
+                || anchors.always_within(location, 0..word_bits)
+                || arguments
+                    .clone()
+                    .is_some_and(|bits| anchors.always_within(location, bits))
         }) {
             return Some(Faultless::Frame);
         }
@@ -208,120 +219,43 @@ impl<'a, T: Target> FaultlessReads<'a, T> {
 
     /// Whether an access before row `instr` of `block` made `cell` on every
     /// way there, with nothing between that may change what is mapped
-    /// ([`Step::Remap`]). Only a cell of known width is one an access is
-    /// known to have made whole.
+    /// ([`Self::step`]). Only a cell of known width is one an access is known
+    /// to have made whole.
     fn accessed_before(&mut self, cell: &IndirectLocation, block: usize, instr: usize) -> bool {
         if !cell.must_alias(cell) {
             return false;
         }
-        let locator = MemoryLocator::new(self.ssa, self.ptr_size);
-        let Some(rows) = self.ssa.block(block).map(|body| body.instructions()) else {
-            return false;
-        };
-        for (row, instruction) in rows.iter().enumerate().take(instr).rev() {
-            match Step::of(&locator, instruction.op(), block, row) {
-                Step::Remap => return false,
-                Step::Access(made) if made.must_alias(cell) => return true,
-                Step::Access(_) | Step::Other => {}
-            }
-        }
+        let locator = MemoryLocator::new(self.ssa, self.machine);
+        let step = |op: &SsaOp<T>, block: usize, row: usize| Self::step(&locator, op, block, row);
         let ssa = self.ssa;
         self.entered
-            .get_or_insert_with(|| Self::entered(ssa, &locator))
-            .get(block)
-            .and_then(Option::as_ref)
-            .is_some_and(|made| made.contains(cell))
+            .get_or_insert_with(|| EveryWay::of(ssa, step))
+            .before(ssa, step, block, instr, cell)
     }
 
-    /// The cells accessed on every way into each block of `ssa`, nothing
-    /// that may change what is mapped run since: none at the entry or at a
-    /// handler's start, which a throw from anywhere in a block reaches, and
-    /// at any other block what each way in leaves. `None` for a block no way
-    /// enters.
-    fn entered(
-        ssa: &SsaFunction<T>,
-        locator: &MemoryLocator<'_, T>,
-    ) -> Vec<Option<FxHashSet<IndirectLocation>>> {
-        let cfg = SsaCfg::from_ssa(ssa);
-        let count = ssa.block_count();
-        let entry = cfg.entry().index();
-        let order = reverse_postorder(&cfg, cfg.entry());
-        let mut entered: Vec<Option<FxHashSet<IndirectLocation>>> = vec![None; count];
-        let mut left: Vec<Option<FxHashSet<IndirectLocation>>> = vec![None; count];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for node in &order {
-                let block = node.index();
-                let into = if block == entry || !cfg.exceptional_predecessors(block).is_empty() {
-                    Some(FxHashSet::default())
-                } else {
-                    cfg.predecessor_blocks(block)
-                        .filter_map(|from| left.get(from).cloned().flatten())
-                        .reduce(|mut met, other| {
-                            met.retain(|cell| other.contains(cell));
-                            met
-                        })
-                };
-                let Some(into) = into else {
-                    continue;
-                };
-                let mut made = into.clone();
-                if let Some(body) = ssa.block(block) {
-                    for (row, instruction) in body.instructions().iter().enumerate() {
-                        match Step::of(locator, instruction.op(), block, row) {
-                            Step::Remap => made.clear(),
-                            Step::Access(cell) if cell.must_alias(&cell) => {
-                                made.insert(cell);
-                            }
-                            Step::Access(_) | Step::Other => {}
-                        }
-                    }
-                }
-                let (Some(entering), Some(leaving)) = (entered.get_mut(block), left.get_mut(block))
-                else {
-                    continue;
-                };
-                if entering.as_ref() != Some(&into) || leaving.as_ref() != Some(&made) {
-                    *entering = Some(into);
-                    *leaving = Some(made);
-                    changed = true;
-                }
-            }
-        }
-        entered
-    }
-}
-
-/// What one operation does to the cells known accessed
-/// ([`FaultlessReads::load`]).
-enum Step {
-    /// It may change what memory is mapped: a call, or an operation whose
-    /// memory effects are not modelled (a system call, a fence that makes a
-    /// page table's change take effect), each a barrier to memory SSA
-    /// ([`MemoryOp::Barrier`], [`MemoryOp::Call`]).
-    Remap,
-    /// It reads or writes this cell through an address, and did not fault.
-    Access(IndirectLocation),
-    /// Neither.
-    Other,
-}
-
-impl Step {
-    /// What `op`, row `row` of `block`, does, as `locator` classifies it.
-    fn of<T: Target>(
+    /// What `op`, row `row` of `block`, does to the cells known accessed, as
+    /// `locator` classifies it: a call, a type initializer, or an operation
+    /// whose memory effects are not modelled (a system call, a fence that
+    /// makes a page table's change take effect), each a barrier to memory SSA
+    /// ([`MemoryOp::Barrier`], [`MemoryOp::Initializing`]) or a described call
+    /// ([`MemoryOp::Accesses`]), may change what memory is mapped; a read or
+    /// write through an address of a cell of known width made it, as it did
+    /// not fault. A block or object operation, of several placed locations as
+    /// a described call is, changes no mapping.
+    fn step(
         locator: &MemoryLocator<'_, T>,
         op: &SsaOp<T>,
         block: usize,
         row: usize,
-    ) -> Self {
+    ) -> Made<IndirectLocation> {
         match locator.classify(op, block, row) {
-            Some(MemoryOp::Barrier { .. } | MemoryOp::Call { .. }) => Self::Remap,
+            Some(MemoryOp::Barrier { .. } | MemoryOp::Initializing { .. }) => Made::Cleared,
+            Some(MemoryOp::Accesses { .. }) if op.as_call().is_some() => Made::Cleared,
             Some(access) => match access.location() {
-                Some(MemoryLocation::Indirect(cell)) => Self::Access(*cell),
-                _ => Self::Other,
+                Some(MemoryLocation::Indirect(cell)) if cell.must_alias(cell) => Made::Key(*cell),
+                _ => Made::Nothing,
             },
-            None => Self::Other,
+            None => Made::Nothing,
         }
     }
 }
@@ -333,39 +267,25 @@ mod tests {
             budget::{Budget, Exhaustion, Unfinished, WorkBudget},
             context::AnalysisContext,
             faultless::{Faultless, FaultlessReads},
-            image::{ImageData, ImageRegion, Mutability},
+            image::Mutability,
         },
         ir::{
             block::SsaBlock,
             function::SsaFunction,
             instruction::SsaInstruction,
-            ops::{AccessQualifiers, CallData, Callee, CmpKind, SsaOp},
+            ops::{
+                AccessMode, AccessQualifiers, CallAccess, CallData, CallEffects, CallLocation,
+                CallMemory, CallTermination, Callee, Capture, CmpKind, SsaOp,
+            },
             value::ConstValue,
             variable::{DefSite, SsaVarId, VariableOrigin, VariableRole},
         },
-        target::Endianness,
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{BytesImage, MACHINE, MockTarget, MockType},
     };
 
     /// A read-only table of four words at `0x2000`, the image's one region.
-    struct Table;
-
-    impl ImageData for Table {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-
-        fn region(&self, address: u64) -> Option<ImageRegion> {
-            (0x2000..0x2010).contains(&address).then_some(ImageRegion {
-                start: 0x2000,
-                end: 0x2010,
-                mutability: Mutability::ReadOnly,
-            })
-        }
-
-        fn bytes(&self, _address: u64, _len: usize) -> Option<&[u8]> {
-            None
-        }
+    fn table_image() -> BytesImage {
+        BytesImage::new().with_unread_span(0x2000, 0x10, Mutability::ReadOnly)
     }
 
     /// **An indexed read is placed in the image where its guard bounds it,
@@ -443,11 +363,11 @@ mod tests {
             ssa.add_block(block);
         }
         ssa.recompute_uses();
+        let image = table_image();
         let placed = |budget: WorkBudget| {
             let mut reads = FaultlessReads::new(
                 &ssa,
-                MACHINE.ptr_size,
-                Some(&Table),
+                Some(&image),
                 AnalysisContext::new(MACHINE).with_budget(budget),
             );
             (reads.load(&load, 1, 1), reads.unfinished())
@@ -514,7 +434,6 @@ mod tests {
         let budget = WorkBudget::DEFAULT;
         let mut reads = FaultlessReads::new(
             &ssa,
-            MACHINE.ptr_size,
             None,
             AnalysisContext::new(MACHINE).with_budget(budget),
         );
@@ -530,28 +449,62 @@ mod tests {
     /// **A cell read again is read without fault until something may change
     /// what is mapped.** `a = *p; b = *p` through an argument: the second read
     /// is of a cell the first made, and cannot fault; with a call between,
-    /// which may unmap it, it may; and a read of four bytes there says nothing
-    /// of eight.
+    /// described or not, which may unmap it, it may; a block copy between
+    /// (`rep movsd` from one argument to another) maps nothing, and leaves it
+    /// faultless; and a read of four bytes there says nothing of eight.
     #[test]
     fn a_read_of_a_cell_read_before_is_faultless_until_a_call() {
+        let call = || CallData::new(None, Callee::Direct(7), Vec::new());
+        let described = CallEffects {
+            memory: CallMemory::Only(vec![CallAccess {
+                location: CallLocation::Escaped,
+                access: AccessMode::Read,
+            }]),
+            world: false,
+            calls_back: false,
+            captures: Capture::Nothing,
+            result_into: None,
+            termination: CallTermination::Returns,
+            returns_twice: false,
+            may_throw: false,
+            reaches: Vec::new(),
+        };
+        let copy = |dest_addr: SsaVarId, src_addr: SsaVarId| SsaOp::CopyBlk {
+            dest_addr,
+            src_addr,
+            size: SsaVarId::from_index(11),
+            element_bytes: 4,
+            backward: None,
+            src_access: AccessQualifiers::FLAT,
+            dest_access: AccessQualifiers::FLAT,
+        };
         for (between, value_type, faultless) in [
-            (false, MockType::I32, true),
-            (true, MockType::I32, false),
-            (false, MockType::I64, false),
+            ("nothing", MockType::I32, true),
+            ("a call", MockType::I32, false),
+            ("a described call", MockType::I32, false),
+            ("a block copy", MockType::I32, true),
+            ("nothing", MockType::I64, false),
         ] {
-            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 0);
-            let pointer = ssa.create_variable(
-                VariableOrigin::Argument(0),
-                0,
-                DefSite::entry(),
-                MockType::Ptr,
-            );
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(3, 0);
+            let [pointer, dest, src] = [0u16, 1, 2].map(|index| {
+                ssa.create_variable(
+                    VariableOrigin::Argument(index),
+                    0,
+                    DefSite::entry(),
+                    MockType::Ptr,
+                )
+            });
             let mut block = SsaBlock::new(0);
             block.add_instruction(SsaInstruction::synthetic(read(pointer, false)));
-            if between {
-                block.add_instruction(SsaInstruction::synthetic(
-                    CallData::new(None, Callee::Direct(7), Vec::new()).into(),
-                ));
+            let op = match between {
+                "a call" => Some(call().into()),
+                "a described call" => Some(call().with_effects(described.clone()).into()),
+                "a block copy" => Some(copy(dest, src)),
+                _ => None,
+            };
+            let at = 1 + usize::from(op.is_some());
+            if let Some(op) = op {
+                block.add_instruction(SsaInstruction::synthetic(op));
             }
             let again = SsaOp::LoadIndirect {
                 dest: SsaVarId::from_index(10),
@@ -562,11 +515,9 @@ mod tests {
             block.add_instruction(SsaInstruction::synthetic(again.clone()));
             block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
             ssa.add_block(block);
-            let at = if between { 2 } else { 1 };
             let budget = WorkBudget::DEFAULT;
             let mut reads = FaultlessReads::new(
                 &ssa,
-                MACHINE.ptr_size,
                 None,
                 AnalysisContext::new(MACHINE).with_budget(budget),
             );
