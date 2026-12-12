@@ -22,7 +22,7 @@ use crate::{
         DuplicateMergingPass, GlobalValueNumberingPass, InductionRebasePass, JumpThreadingPass,
         LicmPass, LoopCanonicalizationPass, LoopRejoiningPass, MemoryOptimizationPass,
         MootTestPass, OpaquePredicatePass, ReassociationPass, StrengthReductionPass,
-        ValueRangePropagationPass,
+        UnflatteningPass, ValueRangePropagationPass,
     },
     scheduling::{
         env::FunctionPass,
@@ -118,6 +118,7 @@ where
             "unobfuscate",
             vec![
                 Box::new(OpaquePredicatePass::<T>::new()),
+                Box::new(UnflatteningPass::new()),
                 Box::new(JumpThreadingPass::new()),
             ],
         ),
@@ -155,6 +156,7 @@ where
         Box::new(MemoryOptimizationPass),
         Box::new(DeadCodeEliminationPass),
         Box::new(OpaquePredicatePass::<T>::new()),
+        Box::new(UnflatteningPass::new()),
         Box::new(JumpThreadingPass::new()),
     ]
 }
@@ -226,6 +228,7 @@ mod tests {
                 PassEnv::<MockTarget>::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
             let others: Vec<Box<dyn FunctionPass<MockTarget>>> = vec![
                 Box::new(OpaquePredicatePass::<MockTarget>::new()),
+                Box::new(UnflatteningPass::new()),
                 Box::new(ValueRangePropagationPass::new()),
                 Box::new(JumpThreadingPass::new()),
                 Box::new(SwitchBoundsPass::new()),

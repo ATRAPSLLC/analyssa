@@ -32,7 +32,6 @@
 //!   [`requires_full_scan`](SsaPass::requires_full_scan).
 
 mod analyses;
-mod capability;
 mod env;
 mod pass;
 mod pipeline;
@@ -41,7 +40,6 @@ mod scheduler;
 mod transaction;
 
 pub use analyses::{AnalysisCache, CacheStats};
-pub use capability::DeobfuscationCapability;
 pub use env::{
     AsGlobalPass, AsSsaPass, Declared, FunctionPass, ModulePass, PassEnv, run_pass_with_repair,
 };
@@ -52,3 +50,5 @@ pub use pipeline::{
 };
 pub use scheduler::{FailurePolicy, PassScheduler, PipelineConfig};
 pub use transaction::{GROUP_VERIFY_LEVEL, GroupOutcome, Guarded, PassTransaction, Verify};
+
+pub use crate::capability::DeobfuscationCapability;

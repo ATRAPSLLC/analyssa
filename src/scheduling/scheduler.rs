@@ -31,10 +31,13 @@
 
 use std::{
     marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use log::{Level, debug, log_enabled};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -45,15 +48,15 @@ use crate::{
     events::{Event, EventCounts, EventKind},
     graph::IndexedGraph,
     interrupt::Interrupted,
-    ir::function::SsaFunction,
+    ir::{function::SsaFunction, store::Held},
     parallel::MapCarried,
     passes::{
         AlgebraicSimplificationPass, ArmMergingPass, BlockMergingPass,
         ControlFlowSimplificationPass, CopyPropagationPass, DeadCodeEliminationPass,
         DeadMethodEliminationPass, DuplicateMergingPass, GlobalValueNumberingPass,
-        JumpThreadingPass, LicmPass, LoopCanonicalizationPass, LoopRejoiningPass,
-        MemoryOptimizationPass, MootTestPass, OpaquePredicatePass, ReassociationPass,
-        StrengthReductionPass, ValueRangePropagationPass,
+        InductionRebasePass, JumpThreadingPass, LicmPass, LoopCanonicalizationPass,
+        LoopRejoiningPass, MemoryOptimizationPass, MootTestPass, OpaquePredicatePass,
+        ReassociationPass, StrengthReductionPass, UnflatteningPass, ValueRangePropagationPass,
     },
     scheduling::{
         AsGlobalPass, AsSsaPass, Declared, DeobfuscationCapability,
@@ -101,6 +104,14 @@ struct RunChecks {
 pub struct PipelineConfig {
     /// Include interprocedural dead-method elimination in scheduler presets.
     pub include_dead_method_elimination: bool,
+    /// Include control-flow unflattening ([`UnflatteningPass`]) in scheduler
+    /// presets.
+    ///
+    /// Off by default because [`UnflatteningPass`] reads peer SSA
+    /// (`reads_peer_ssa() == true`), which causes parallel dispatch to clone
+    /// dirty methods for peer visibility; hosts targeting obfuscated inputs
+    /// opt in explicitly.
+    pub include_unflattening: bool,
     /// Verify each method after every pass and fail fast on invalid SSA.
     pub verify_hard: bool,
     /// What a pass failing on one method does to the run.
@@ -111,6 +122,7 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             include_dead_method_elimination: true,
+            include_unflattening: false,
             verify_hard: false,
             on_method_failure: FailurePolicy::Abort,
         }
@@ -226,6 +238,14 @@ where
             scheduler.add(Box::new(AsGlobalPass(DeadMethodEliminationPass)));
         }
 
+        if config.include_unflattening {
+            scheduler.add(Box::new(
+                Declared::new(AsSsaPass(UnflatteningPass::new()))
+                    .providing([DeobfuscationCapability::RestoredControlFlow])
+                    .requiring([DeobfuscationCapability::ResolvedStaticFields]),
+            ));
+        }
+
         scheduler.add(Box::new(AsSsaPass(ControlFlowSimplificationPass)));
         scheduler.add(Box::new(AsSsaPass(JumpThreadingPass::new())));
         scheduler.add(Box::new(AsSsaPass(LoopCanonicalizationPass::new())));
@@ -237,6 +257,7 @@ where
         scheduler.add(Box::new(AsSsaPass(AlgebraicSimplificationPass::new())));
         scheduler.add(Box::new(AsSsaPass(ReassociationPass::new())));
         scheduler.add(Box::new(AsSsaPass(StrengthReductionPass::new())));
+        scheduler.add(Box::new(AsSsaPass(InductionRebasePass::new())));
         scheduler.add(Box::new(AsSsaPass(ValueRangePropagationPass::new())));
         // The one analyssa pass whose effect the shared vocabulary names, said
         // here rather than left to each host to remember. A host whose
@@ -512,6 +533,8 @@ where
                 host,
                 iteration_modified: &iteration_modified,
                 checks,
+                held: DashMap::new(),
+                cached_order: Mutex::new(None),
             };
             let mut iteration_changed = false;
 
@@ -609,8 +632,9 @@ where
         host: &H,
         verify: Verify,
     ) -> Result<bool> {
+        let _run = ssa.analyses().run();
         let outcome = PassTransaction::new().run_guarded(ssa, verify, |ssa| {
-            Self::run_and_repair(pass, ssa, method, host)
+            Self::run_and_repair(pass, ssa, method, host, None)
         });
         Self::settled(pass, method, outcome).map_err(Error::new)
     }
@@ -668,8 +692,12 @@ where
         ssa: &mut SsaFunction<T>,
         method: &T::MethodRef,
         host: &H,
+        held: Option<&Held>,
     ) -> Result<bool> {
-        let reported = pass.run_on_method(ssa, method, host)?;
+        let reported = match held {
+            Some(held) => pass.run_on_method_with_held(ssa, method, host, held)?,
+            None => pass.run_on_method(ssa, method, host)?,
+        };
         pass.modification_scope()
             .settle(ssa, pass.repairs_ssa(), reported)
     }
@@ -712,6 +740,14 @@ struct PipelineRun<'a, T: Target, H> {
     iteration_modified: &'a DashSet<T::MethodRef>,
     /// What is checked after each pass, and what a failure costs.
     checks: RunChecks,
+    /// Per-method [`Held`] analysis handles kept across consecutive passes
+    /// within this pipeline iteration so shared analyses (`PointsToOf`,
+    /// `DefUseOf`, `RangesOf`, `MemorySsaOf`) are reused rather than evicted
+    /// between passes.
+    held: DashMap<T::MethodRef, Arc<Held>>,
+    /// Cached flattened callee-first method ordering, invalidated only when a
+    /// global pass changes the program.
+    cached_order: Mutex<Option<Vec<T::MethodRef>>>,
 }
 
 impl<T, H> PipelineRun<'_, T, H>
@@ -853,6 +889,7 @@ where
         for pass in passes.iter() {
             if pass.is_global() && pass.run_global(self.host)? {
                 any_changed.store(true, Ordering::Relaxed);
+                self.invalidate_method_order();
             }
         }
 
@@ -916,6 +953,7 @@ where
             let pass = &pass_entry.0;
             if pass.is_global() && pass.run_global(self.host)? {
                 any_changed.store(true, Ordering::Relaxed);
+                self.invalidate_method_order();
             }
         }
 
@@ -1008,7 +1046,7 @@ where
         // committed in method order.
         let outcomes: Vec<_> = methods
             .par_iter()
-            .map_init_carried(PassTransaction::new, |transaction, method| {
+            .map_carried(|method| {
                 if !pass.should_run(method, self.host) {
                     return None;
                 }
@@ -1019,9 +1057,26 @@ where
                     self.host.take_ssa(method)
                 };
                 let mut ssa = taken?;
+                // Keep `DURING_RUNS` analyses (`EdgesOf`, `DominatorsOf`) live
+                // for the duration of the pass and persist shared `Held`
+                // handles across consecutive passes on this method.
+                let _analysis_run = ssa.analyses().run();
+                let method_held = Arc::clone(
+                    self.held
+                        .entry(method.clone())
+                        .or_insert_with(|| Arc::new(Held::new()))
+                        .value(),
+                );
 
+                let mut transaction = PassTransaction::new();
                 let outcome = transaction.run_guarded(&mut ssa, verify, |ssa| {
-                    PassScheduler::<T, H>::run_and_repair(pass, ssa, method, self.host)
+                    PassScheduler::<T, H>::run_and_repair(
+                        pass,
+                        ssa,
+                        method,
+                        self.host,
+                        Some(method_held.as_ref()),
+                    )
                 });
                 Some((method, ssa, outcome))
             })
@@ -1029,12 +1084,16 @@ where
 
         let mut failures = Vec::new();
         for (method, ssa, outcome) in outcomes.into_iter().flatten() {
-            // Restored or rewritten, the function goes back: the SSA was
-            // taken out of the store (or, for a peer reader, the store copy
-            // is overwritten with an identical restore).
-            self.host.insert_ssa(method.clone(), ssa);
+            let settled = PassScheduler::<T, H>::settled(pass, method, outcome);
+            // When `take_ssa` removed the function from the store it always
+            // goes back; when `clone_ssa` left the original in place (peer
+            // readers), only write back when the pass actually changed it.
+            let write_back = !clone_for_visibility || matches!(settled, Ok(true));
+            if write_back {
+                self.host.insert_ssa(method.clone(), ssa);
+            }
 
-            match PassScheduler::<T, H>::settled(pass, method, outcome) {
+            match settled {
                 Ok(false) => {}
                 Ok(true) => {
                     any_changed.store(true, Ordering::Relaxed);
@@ -1046,6 +1105,7 @@ where
                 Err(failure) => {
                     // Rolled back, but the pass may have computed facts about
                     // the function while it was mid-edit.
+                    self.held.remove(method);
                     self.host.invalidate_analyses(method);
                     failures.push((method, failure));
                 }
@@ -1096,6 +1156,14 @@ where
         Ok(())
     }
 
+    /// Drops the cached call-graph method ordering so the next round recomputes
+    /// it from the host.
+    fn invalidate_method_order(&self) {
+        if let Ok(mut cached) = self.cached_order.lock() {
+            *cached = None;
+        }
+    }
+
     /// Determine the two method processing orders in one pass.
     ///
     /// Returns `(all_methods, dirty_methods)`. Both derive from the same
@@ -1109,9 +1177,6 @@ where
     /// the host still holds SSA for, and the dirty list is derived by
     /// intersecting against a `HashSet` so the filter stays O(methods).
     ///
-    /// # Arguments
-    ///
-    ///
     /// # Returns
     ///
     /// `(all_methods, dirty_methods)`: every method with SSA, and the subset of
@@ -1119,25 +1184,38 @@ where
     ///
     /// [`World::methods_reverse_topological`]: crate::world::World::methods_reverse_topological
     fn method_orders(&self) -> (Vec<T::MethodRef>, Vec<T::MethodRef>) {
-        // Components arrive callee-first and grouped by mutual recursion.
-        // Flattening discards the grouping, which is correct here: this order
-        // only decides *membership and sequence* for a per-method pass, and
-        // `run_single_pass` dispatches those in parallel anyway. An analysis
-        // that genuinely needs callee-before-caller must be a global pass and
-        // drive `interproc::solve`, which consumes the components ungrouped.
-        let topo: Vec<T::MethodRef> = self
-            .host
-            .methods_reverse_topological()
-            .into_iter()
-            .flatten()
-            .collect();
-        let order: Vec<_> = if topo.is_empty() {
-            self.host.iter_methods()
-        } else {
-            topo
+        // Compute the callee-first order once per pipeline iteration (rebuilt
+        // only when a global pass modifies the call graph) instead of
+        // reconstructing the whole-program `CallGraph` + Tarjan SCC on every
+        // inner fixpoint round.
+        let base_order: Vec<T::MethodRef> = {
+            let cached = self
+                .cached_order
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(order) = cached {
+                order
+            } else {
+                let topo: Vec<T::MethodRef> = self
+                    .host
+                    .methods_reverse_topological()
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let order: Vec<_> = if topo.is_empty() {
+                    self.host.iter_methods()
+                } else {
+                    topo
+                };
+                if let Ok(mut guard) = self.cached_order.lock() {
+                    *guard = Some(order.clone());
+                }
+                order
+            }
         };
 
-        let all: Vec<T::MethodRef> = order
+        let all: Vec<T::MethodRef> = base_order
             .into_iter()
             .filter(|m| self.host.contains(m))
             .collect();

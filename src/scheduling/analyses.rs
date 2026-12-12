@@ -6,7 +6,7 @@
 //! visit that created them, which is what this holds.
 //!
 //! Together the two halves are the `(method, analysis)` key: the map selects
-//! the function, [`Analysis`](crate::analysis::cache::Analysis) selects which of
+//! the function, [`AnalysisKind`](crate::analysis::cache::AnalysisKind) selects which of
 //! its analyses is meant.
 //!
 //! # Invalidation
@@ -25,7 +25,10 @@ use std::{
     collections::VecDeque,
     hash::Hash,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use rustc_hash::FxHashMap;
@@ -76,8 +79,10 @@ pub struct CacheStats {
 pub struct AnalysisCache<K, V> {
     /// The entries held.
     entries: Mutex<Entries<K, V>>,
-    /// Hit/miss accounting.
-    stats: Mutex<CacheStats>,
+    /// Lock-free hit counter.
+    hits: AtomicUsize,
+    /// Lock-free miss counter.
+    misses: AtomicUsize,
 }
 
 /// The slot one key's entry is built into: shared by every thread asking for
@@ -87,11 +92,13 @@ type Slot<V> = Arc<OnceLock<Arc<V>>>;
 /// The entries of an [`AnalysisCache`], and the order they were inserted in.
 #[derive(Debug)]
 struct Entries<K, V> {
-    /// Method identity to the slot its analysis set is built into, once.
-    map: FxHashMap<K, Slot<V>>,
-    /// The keys in `map`, earliest insertion first. Kept only when the cache is
-    /// bounded.
-    order: VecDeque<K>,
+    /// Method identity to `(generation, slot)`.
+    map: FxHashMap<K, (u64, Slot<V>)>,
+    /// `(key, generation)` in earliest-insertion order. Stale entries from
+    /// O(1) removals are skipped lazily during eviction.
+    order: VecDeque<(K, u64)>,
+    /// Monotonic generation counter for distinguishing re-insertions.
+    next_gen: u64,
     /// The most entries held at once, or `None` for no limit.
     capacity: Option<NonZeroUsize>,
 }
@@ -102,9 +109,11 @@ impl<K, V> Default for AnalysisCache<K, V> {
             entries: Mutex::new(Entries {
                 map: FxHashMap::default(),
                 order: VecDeque::new(),
+                next_gen: 0,
                 capacity: None,
             }),
-            stats: Mutex::new(CacheStats::default()),
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
         }
     }
 }
@@ -217,26 +226,18 @@ impl<K: Eq + Hash + Clone, V> AnalysisCache<K, V> {
     /// The [`CacheStats`] recorded up to this call.
     #[must_use]
     pub fn stats(&self) -> CacheStats {
-        self.stats.lock().map(|stats| *stats).unwrap_or_default()
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+        }
     }
 
-    /// Records one lookup outcome.
-    ///
-    /// Bumps the hit or miss counter with a saturating add so the tallies never
-    /// wrap on a long-running driver, and silently drops the update if the
-    /// stats lock is poisoned - accounting is diagnostic and must not perturb
-    /// the caller.
-    ///
-    /// # Arguments
-    ///
-    /// * `hit` - `true` for a served entry, `false` for a freshly built one.
+    /// Records one lookup outcome using lock-free atomic counters.
     fn record(&self, hit: bool) {
-        if let Ok(mut stats) = self.stats.lock() {
-            if hit {
-                stats.hits = stats.hits.saturating_add(1);
-            } else {
-                stats.misses = stats.misses.saturating_add(1);
-            }
+        if hit {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -248,28 +249,41 @@ impl<K: Eq + Hash + Clone, V> Entries<K, V> {
     /// dropped slot whose entry is still being built is built all the same,
     /// for the threads that hold it.
     fn slot(&mut self, key: &K) -> Slot<V> {
-        if let Some(existing) = self.map.get(key) {
+        if let Some((_, existing)) = self.map.get(key) {
             return Arc::clone(existing);
         }
         let slot = Slot::default();
-        self.map.insert(key.clone(), Arc::clone(&slot));
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.map
+            .insert(key.clone(), (generation, Arc::clone(&slot)));
         if let Some(capacity) = self.capacity {
-            self.order.push_back(key.clone());
+            self.order.push_back((key.clone(), generation));
             while self.map.len() > capacity.get() {
-                let Some(oldest) = self.order.pop_front() else {
+                let Some((oldest, oldest_gen)) = self.order.pop_front() else {
                     break;
                 };
-                self.map.remove(&oldest);
+                if self
+                    .map
+                    .get(&oldest)
+                    .is_some_and(|(cur_gen, _)| *cur_gen == oldest_gen)
+                {
+                    self.map.remove(&oldest);
+                }
+            }
+            // Periodically compact dead queue entries when invalidate churn
+            // leaves many stale tombstones.
+            if self.order.len() > capacity.get().saturating_mul(4) {
+                self.order
+                    .retain(|(k, g)| self.map.get(k).is_some_and(|(cur_gen, _)| *cur_gen == *g));
             }
         }
         slot
     }
 
-    /// Drops `key`'s entry, if there is one.
+    /// Drops `key`'s entry in O(1); stale queue records are skipped on eviction.
     fn remove(&mut self, key: &K) {
-        if self.map.remove(key).is_some() && self.capacity.is_some() {
-            self.order.retain(|held| held != key);
-        }
+        self.map.remove(key);
     }
 }
 

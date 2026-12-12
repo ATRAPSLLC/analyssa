@@ -14,7 +14,7 @@ use crate::{
     error::{Error, Result},
     events::EventListener,
     host::{DirtySet, SsaStore},
-    ir::function::SsaFunction,
+    ir::{function::SsaFunction, store::Held},
     scheduling::env::PassEnv,
     target::Target,
     world::World,
@@ -285,6 +285,24 @@ pub trait SsaPass<T: Target, H: SsaPassHost<T>>: Send + Sync {
         method: &T::MethodRef,
         host: &H,
     ) -> Result<bool>;
+
+    /// Run the pass on one method while reusing `held` to keep shared analyses
+    /// (`PointsToOf`, `DefUseOf`, `RangesOf`, `MemorySsaOf`) alive across
+    /// consecutive passes. Defaults to [`Self::run_on_method`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the pass fails.
+    fn run_on_method_with_held(
+        &self,
+        ssa: &mut SsaFunction<T>,
+        method: &T::MethodRef,
+        host: &H,
+        held: &Held,
+    ) -> Result<bool> {
+        let _ = held;
+        self.run_on_method(ssa, method, host)
+    }
 
     /// Run the pass on the entire program (interprocedural passes).
     ///

@@ -405,9 +405,11 @@ impl<T: Target> FunctionPipeline<T> {
     ///
     /// What the run did, including everything it discarded.
     pub fn run(&mut self, ir: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> PipelineReport {
-        // Whatever the environment holds was computed before this run, of a
-        // function the caller may have edited since.
-        env.invalidate();
+        // The passes read the function's edges and dominators again and
+        // again; they are kept until the run ends ([`Analysis::DURING_RUNS`]).
+        //
+        // [`Analysis::DURING_RUNS`]: crate::ir::store::Analysis::DURING_RUNS
+        let _run = ir.analyses().run();
         let mut progress = Progress {
             report: PipelineReport {
                 converged: true,
@@ -555,10 +557,6 @@ impl<T: Target> GroupRun<'_, '_, T> {
                     // pay for isolation, and only here, where something has
                     // already gone wrong.
                     GroupOutcome::RolledBack => {
-                        // The function is back as it was before the group,
-                        // and a pass inside it may have computed facts about
-                        // what the group left.
-                        self.env.invalidate();
                         // The passes before the group saw the function it is
                         // back to.
                         self.progress.quiet = quiet_before;
@@ -608,9 +606,6 @@ impl<T: Target> GroupRun<'_, '_, T> {
             run_pass_with_repair(pass, ir, self.env).map_err(|_| ())
         }));
         let failed = failure.is_some();
-        if matches!(outcome, GroupOutcome::RolledBack) {
-            self.env.invalidate();
-        }
         if self.progress.stopped(self.env) {
             return false;
         }
@@ -641,10 +636,9 @@ mod tests {
     use super::*;
     use crate::{
         Error, Result,
-        analysis::{budget::WorkBudget, context::AnalysisContext},
+        analysis::{budget::WorkBudget, context::AnalysisContext, ranges::ValueRanges},
         events::NullListener,
         ir::{instruction::SsaInstruction, ops::SsaOp},
-        passes::ranges::ValueRanges,
         scheduling::{ModificationScope, PassEnv},
         testing::{MACHINE, MockTarget, TripsAt, const_i32_return},
     };
@@ -894,19 +888,30 @@ mod tests {
         );
     }
 
-    /// Ranges an environment held before the run describe a function the
-    /// caller may have changed since; the run starts without them.
+    /// **A run reads the ranges of the function as it stands.** Ranges read
+    /// before the run describe the function then: changed since, however
+    /// the caller changed it, the run computes them again; unchanged, the
+    /// run reads the ones the function keeps.
     #[test]
-    fn a_run_does_not_trust_ranges_from_before_it() {
-        let reads = Reads::default();
-        let spec = PipelineSpec::new(vec![PassGroup::new("reads", vec![reader(&reads, false)])]);
-        let mut ssa = const_i32_return(1);
-        let env = rounds(1);
-        let held = env.ranges().get(&ssa).expect("a constant return converges");
-
-        let _ = FunctionPipeline::new(spec).run(&mut ssa, &env);
-        let reads = recorded(&reads);
-        assert!(!Arc::ptr_eq(&held, &reads[0]));
+    fn a_run_reads_the_ranges_of_the_function_as_it_stands() {
+        let run = |change: bool| {
+            let reads = Reads::default();
+            let spec =
+                PipelineSpec::new(vec![PassGroup::new("reads", vec![reader(&reads, false)])]);
+            let mut ssa = const_i32_return(1);
+            let env = rounds(1);
+            let held = env.ranges().get(&ssa).expect("a constant return converges");
+            if change && let Some(block) = ssa.block_mut(0) {
+                block
+                    .instructions_mut()
+                    .insert(0, SsaInstruction::synthetic(SsaOp::Nop));
+            }
+            let _ = FunctionPipeline::new(spec).run(&mut ssa, &env);
+            let reads = recorded(&reads);
+            reads.first().is_some_and(|read| Arc::ptr_eq(&held, read))
+        };
+        assert!(!run(true), "a changed function's ranges are computed again");
+        assert!(run(false), "an unchanged function's are the ones it keeps");
     }
 
     /// **A group's result is verified at the level its spec states.** A pass

@@ -41,6 +41,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 pub use self::summary::{SolveOutcome, SummaryFlow, SummaryStore, SummaryTransfer, solve};
 use crate::{
+    classes::Classes,
     graph::{IndexedGraph, NodeId, algorithms::strongly_connected_components},
     target::Target,
     world::World,
@@ -195,7 +196,7 @@ where
         }
 
         // Union the components an edge joins, whichever way it points.
-        let mut parent: Vec<usize> = (0..sccs.len()).collect();
+        let mut components = Classes::new(sccs.len());
         let inner = self.graph.inner();
         for node in inner.node_ids() {
             let Some(from) = self.graph.get_key(node).and_then(|key| scc_of.get(key)) else {
@@ -210,7 +211,7 @@ where
                 else {
                     continue;
                 };
-                union_components(&mut parent, from, *to);
+                components.union(from, *to);
             }
         }
 
@@ -218,7 +219,7 @@ where
         let mut order: Vec<usize> = Vec::new();
         let mut grouped: FxHashMap<usize, Vec<K>> = FxHashMap::default();
         for (index, component) in sccs.into_iter().enumerate() {
-            let root = component_root(&mut parent, index);
+            let root = components.find(index);
             grouped
                 .entry(root)
                 .or_insert_with(|| {
@@ -259,34 +260,4 @@ where
                 .first()
                 .is_some_and(|method| self.is_self_recursive(method))
     }
-}
-
-/// Merges the components holding `left` and `right` into one.
-fn union_components(parent: &mut [usize], left: usize, right: usize) {
-    let left = component_root(parent, left);
-    let right = component_root(parent, right);
-    if left != right
-        && let Some(slot) = parent.get_mut(right)
-    {
-        *slot = left;
-    }
-}
-
-/// Returns the representative of `node`'s component, halving the path to it.
-///
-/// Every step rewrites a link to point at its grandparent, so repeated lookups
-/// over one component flatten it without a second pass.
-fn component_root(parent: &mut [usize], node: usize) -> usize {
-    let mut node = node;
-    while let Some(up) = parent.get(node).copied() {
-        if up == node {
-            break;
-        }
-        let grandparent = parent.get(up).copied().unwrap_or(up);
-        if let Some(slot) = parent.get_mut(node) {
-            *slot = grandparent;
-        }
-        node = grandparent;
-    }
-    node
 }

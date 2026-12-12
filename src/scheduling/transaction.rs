@@ -60,16 +60,13 @@ use crate::{
 /// in that corpus is rejected by a `Standard`-only check - the release output
 /// is byte-identical with it turned on.
 ///
-/// Deliberately **not** [`VerifyLevel::Full`]. `Full` adds a dominance check
-/// that does not hold for lifted native code: on real binaries it rejects the
-/// output of five unrelated passes (dead-code, GVN, LICM, copy propagation,
-/// block merging) hundreds of times. A defect that uniform across unrelated
-/// passes is structural rather than per-pass - the likely cause is that
-/// dominators are computed from the CFG entry while reachability also admits
-/// exception-handler entries, so a block reached only via a handler edge is
-/// dominated by nothing. Turning it on before that is understood would strip
-/// optimization from every build.
-pub const GROUP_VERIFY_LEVEL: VerifyLevel = VerifyLevel::Standard;
+/// Verification level applied at group commit boundaries.
+///
+/// Uses [`VerifyLevel::Full`] (including exception-aware SSA dominance and
+/// instruction-identity assignment checks) so any pass corrupting dominance
+/// or leaving instructions unstamped is caught and rolled back at the group
+/// boundary.
+pub const GROUP_VERIFY_LEVEL: VerifyLevel = VerifyLevel::Full;
 
 /// How a transactional group ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
