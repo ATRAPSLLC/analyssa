@@ -47,7 +47,7 @@ use boxcar::{Iter as BoxcarIter, Vec as BoxcarVec};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    analysis::budget::{Budget, Exhaustion, WorkBudget},
+    budget::{Budget, Exhaustion, WorkBudget},
     target::Target,
 };
 
@@ -124,12 +124,15 @@ pub enum EventKind {
     /// A loop counter every use of which added one constant was rebased by
     /// it, so its uses read it as themselves.
     InductionRebased,
+    /// An output nothing read was removed from an instruction that stays:
+    /// the flags beside a value the function still reads.
+    OutputRemoved,
 }
 
 impl EventKind {
     /// Every kind, in declaration order: [`Self::index`] is a kind's
     /// position here.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::StringDecrypted,
         Self::ConstantDecrypted,
         Self::ConstantFolded,
@@ -159,6 +162,7 @@ impl EventKind {
         Self::PassFailed,
         Self::EditDeclined,
         Self::InductionRebased,
+        Self::OutputRemoved,
     ];
 
     /// Returns the kind's position in [`Self::ALL`].
@@ -198,6 +202,7 @@ impl EventKind {
             Self::PassFailed => 26,
             Self::EditDeclined => 27,
             Self::InductionRebased => 28,
+            Self::OutputRemoved => 29,
         }
     }
 
@@ -213,6 +218,7 @@ impl EventKind {
             Self::PassFailed => "pass failed",
             Self::EditDeclined => "edit declined",
             Self::InductionRebased => "induction rebased",
+            Self::OutputRemoved => "output removed",
             Self::StringDecrypted => "string decrypted",
             Self::ConstantDecrypted => "constant decrypted",
             Self::ConstantFolded => "constant folded",
@@ -1077,9 +1083,9 @@ mod tests {
     use std::{sync::Arc, thread};
 
     use super::*;
-    use crate::testing::MockTarget;
+    use crate::{target::TargetTypes, testing::MockTarget};
 
-    type Method = <MockTarget as Target>::MethodRef;
+    type Method = <MockTarget as TargetTypes>::MethodRef;
 
     fn method(id: u32) -> Method {
         id

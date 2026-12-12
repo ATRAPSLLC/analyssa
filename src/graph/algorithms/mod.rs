@@ -28,6 +28,8 @@
 //! - [`compute_dominators`] - Compute the dominator tree using Lengauer-Tarjan
 //! - [`compute_dominance_frontiers`] - Compute dominance frontiers for SSA
 //! - [`DominatorTree`] - Result of dominator computation
+//! - [`DominatedRegions`] - Values given to dominated regions, found for a
+//!   node by search
 //!
 //! ## Post-Dominance and Control Dependence
 //!
@@ -113,8 +115,8 @@ mod traversal;
 pub use cycles::{find_cycle, has_cycle};
 #[allow(unused_imports)]
 pub use dominators::{
-    DominanceFrontiers, DominatorIterator, DominatorTree, compute_dominance_frontiers,
-    compute_dominators,
+    DominanceFrontiers, DominatedRegions, DominatorIterator, DominatorTree,
+    compute_dominance_frontiers, compute_dominators,
 };
 pub use liveness::BlockLiveness;
 pub use postdom::{

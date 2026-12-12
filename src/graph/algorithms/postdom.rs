@@ -50,13 +50,15 @@
 //! the exit. Reach for [`PostDominatorTree::as_dominator_tree`] on the rare
 //! occasion the exit itself is the question.
 
+use std::sync::OnceLock;
+
 use crate::graph::{
-    NodeId,
+    Adjacency, NodeId,
     algorithms::{
         dominators::{DominatorTree, compute_dominance_frontiers, compute_dominators},
         scc::strongly_connected_components,
     },
-    traits::{GraphBase, Successors},
+    traits::{GraphBase, Predecessors, Successors},
 };
 
 /// A control-flow graph reversed and rooted at a virtual exit.
@@ -65,12 +67,16 @@ use crate::graph::{
 /// standing for "control left the function".
 #[derive(Debug, Clone)]
 pub struct ReverseGraph {
-    /// Reverse adjacency: `edges[n]` are the nodes `n` reaches *backwards*.
-    edges: Vec<Vec<NodeId>>,
+    /// Reverse adjacency: the row of `n` holds the nodes `n` reaches
+    /// *backwards*.
+    edges: Adjacency<NodeId>,
     /// The synthetic root, `graph.node_count()`.
     virtual_exit: NodeId,
     /// One node per terminal SCC, ascending; see [`ReverseGraph::exit_seeds`].
     exit_seeds: Vec<NodeId>,
+    /// The exact inverse of [`Self::edges`], worked out where a question
+    /// asks for it ([`compute_dominance_frontiers`] of the post-dominators).
+    predecessors: OnceLock<Adjacency>,
 }
 
 impl ReverseGraph {
@@ -83,17 +89,6 @@ impl ReverseGraph {
     pub fn new<G: Successors>(graph: &G) -> Self {
         let count = graph.node_count();
         let virtual_exit = NodeId::new(count);
-        let mut edges = vec![Vec::new(); count.saturating_add(1)];
-        for index in 0..count {
-            let node = NodeId::new(index);
-            for successor in graph.successors(node) {
-                if successor.index() < count
-                    && let Some(row) = edges.get_mut(successor.index())
-                {
-                    row.push(node);
-                }
-            }
-        }
         let components = strongly_connected_components(graph);
         let mut scc_of = vec![usize::MAX; count];
         for (index, component) in components.iter().enumerate() {
@@ -128,20 +123,31 @@ impl ReverseGraph {
                 *slot = true;
             }
         }
-        let mut seeds = Vec::new();
-        for (index, seed) in seeded.iter().enumerate() {
-            if *seed {
-                let node = NodeId::new(index);
-                seeds.push(node);
-                if let Some(row) = edges.get_mut(count) {
-                    row.push(node);
+        let seeds: Vec<NodeId> = seeded
+            .iter()
+            .enumerate()
+            .filter(|(_, seed)| **seed)
+            .map(|(index, _)| NodeId::new(index))
+            .collect();
+        // Each edge reversed, sources ascending, then the virtual exit's edge
+        // to each seed, in one buffer.
+        let edges = Adjacency::from_walk(count.saturating_add(1), virtual_exit, |visit| {
+            for index in 0..count {
+                for successor in graph.successors(NodeId::new(index)) {
+                    if successor.index() < count {
+                        visit(successor.index(), NodeId::new(index));
+                    }
                 }
             }
-        }
+            for seed in &seeds {
+                visit(count, *seed);
+            }
+        });
         Self {
             edges,
             virtual_exit,
             exit_seeds: seeds,
+            predecessors: OnceLock::new(),
         }
     }
 
@@ -205,7 +211,8 @@ impl ReverseGraph {
         // any real-node-width operand -- the same hazard one level down. The
         // copy is exact because the source rows provably hold no bit for the
         // virtual exit: a node enters a frontier row only when it has two or
-        // more predecessors, and the exit has none in the reversed graph.
+        // more predecessors, or is the tree's entry and has one, and the exit
+        // is the entry and has none in the reversed graph.
         let rows = (0..real)
             .map(|node| {
                 frontiers
@@ -223,22 +230,28 @@ impl ReverseGraph {
 
 impl GraphBase for ReverseGraph {
     fn node_count(&self) -> usize {
-        self.edges.len()
+        self.edges.node_count()
     }
 
     fn node_ids(&self) -> impl Iterator<Item = NodeId> {
-        (0..self.edges.len()).map(NodeId::new)
+        (0..self.edges.node_count()).map(NodeId::new)
     }
 }
 
 impl Successors for ReverseGraph {
     fn successors(&self, node: NodeId) -> impl Iterator<Item = NodeId> {
-        self.edges
-            .get(node.index())
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.edges.row(node.index()).iter().copied()
+    }
+}
+
+impl Predecessors for ReverseGraph {
+    fn predecessors(&self, node: NodeId) -> impl Iterator<Item = NodeId> {
+        self.predecessors
+            .get_or_init(|| Adjacency::predecessors_of(self))
+            .row(node.index())
             .iter()
             .copied()
+            .map(NodeId::new)
     }
 }
 

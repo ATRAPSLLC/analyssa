@@ -68,8 +68,8 @@ where
     graph: DirectedGraph<'static, (), E>,
     /// Map from domain key to `NodeId`
     key_to_node: FxHashMap<K, NodeId>,
-    /// Map from `NodeId` to domain key
-    node_to_key: FxHashMap<NodeId, K>,
+    /// Map from `NodeId` (dense index `0..N`) to domain key
+    node_to_key: Vec<K>,
     /// Existing `(source, target)` edges, for O(1) duplicate detection in
     /// [`add_edge`](Self::add_edge) instead of scanning the source's successors.
     edge_set: FxHashSet<(NodeId, NodeId)>,
@@ -94,7 +94,7 @@ where
         Self {
             graph: DirectedGraph::new(),
             key_to_node: FxHashMap::default(),
-            node_to_key: FxHashMap::default(),
+            node_to_key: Vec::new(),
             edge_set: FxHashSet::default(),
         }
     }
@@ -105,7 +105,7 @@ where
         Self {
             graph: DirectedGraph::with_capacity(node_capacity, edge_capacity),
             key_to_node: FxHashMap::with_capacity_and_hasher(node_capacity, Default::default()),
-            node_to_key: FxHashMap::with_capacity_and_hasher(node_capacity, Default::default()),
+            node_to_key: Vec::with_capacity(node_capacity),
             edge_set: FxHashSet::with_capacity_and_hasher(edge_capacity, Default::default()),
         }
     }
@@ -129,7 +129,8 @@ where
 
         let node_id = self.graph.add_node(());
         self.key_to_node.insert(key.clone(), node_id);
-        self.node_to_key.insert(node_id, key);
+        debug_assert_eq!(node_id.index(), self.node_to_key.len());
+        self.node_to_key.push(key);
         node_id
     }
 
@@ -177,7 +178,7 @@ where
     /// Returns the key for a given `NodeId`, if it exists.
     #[must_use]
     pub fn get_key(&self, node_id: NodeId) -> Option<&K> {
-        self.node_to_key.get(&node_id)
+        self.node_to_key.get(node_id.index())
     }
 
     /// Returns the number of nodes in the graph.
@@ -209,7 +210,7 @@ where
 
     /// Returns an iterator over all keys in the graph.
     pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.key_to_node.keys()
+        self.node_to_key.iter()
     }
 
     /// Maps a vector of `NodeId`s back to domain keys.
@@ -219,7 +220,7 @@ where
     pub fn map_nodes_to_keys(&self, nodes: &[NodeId]) -> Vec<K> {
         nodes
             .iter()
-            .filter_map(|node_id| self.node_to_key.get(node_id).cloned())
+            .filter_map(|node_id| self.node_to_key.get(node_id.index()).cloned())
             .collect()
     }
 

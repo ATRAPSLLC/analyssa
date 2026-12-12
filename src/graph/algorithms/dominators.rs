@@ -47,9 +47,9 @@
 //! compression. The `compress` method uses an iterative approach to avoid stack
 //! overflow on large graphs, instead of the traditional recursive path compression.
 
-use std::mem;
+use std::{cmp::Reverse, collections::BinaryHeap, mem};
 
-use crate::graph::{NodeId, Successors};
+use crate::graph::{Adjacency, NodeId, Predecessors, Successors};
 
 /// Result of dominator tree computation.
 ///
@@ -86,15 +86,11 @@ pub struct DominatorTree {
     /// Immediate dominator for each node (indexed by node ID): `None` for the
     /// entry and for a node the entry does not reach, which have none.
     idom: Vec<Option<NodeId>>,
-    /// Pre-computed children for each node (indexed by node ID)
-    /// `children[i]` is the list of nodes whose immediate dominator is node `i`.
-    children: Vec<Vec<NodeId>>,
+    /// Pre-computed children for each node: the row of node `i` lists the
+    /// nodes whose immediate dominator is `i`, ascending.
+    children: Adjacency<NodeId>,
     /// Number of nodes in the graph
     node_count: usize,
-    /// Predecessor lists for the graph this tree was computed from, retained so
-    /// [`compute_dominance_frontiers`] can reuse them instead of recomputing the
-    /// predecessor relation in a second O(V+E) pass.
-    predecessors: Vec<Vec<NodeId>>,
     /// DFS entry time of each node in the dominator tree, or [`Self::UNVISITED`]
     /// for nodes unreachable from the entry. Together with `tout` this turns
     /// [`DominatorTree::dominates`] into two integer comparisons; see
@@ -259,7 +255,7 @@ impl DominatorTree {
     ///
     /// O(1) - children are pre-computed during dominator tree construction.
     pub fn children(&self, node: NodeId) -> &[NodeId] {
-        self.children.get(node.index()).map_or(&[], Vec::as_slice)
+        self.children.row(node.index())
     }
 
     /// Returns the number of nodes in the dominator tree.
@@ -290,6 +286,108 @@ impl Iterator for DominatorIterator<'_> {
 
         self.current = self.tree.immediate_dominator(current);
         Some(current)
+    }
+}
+
+/// Regions of a dominator tree, each the nodes one node dominates, each with
+/// a value: which region's value a node takes, the first given among those
+/// holding it.
+///
+/// Built once from the regions, a node's answer is a search, however many
+/// regions there are and however deeply they nest: the regions are the
+/// dominator tree's subtrees, which are ranges of its entry times
+/// ([`DominatorTree::dominates`]), cut once into the pieces between their
+/// ends, each piece holding the first region's value that covers it.
+#[derive(Debug, Clone)]
+pub struct DominatedRegions<'t, V> {
+    /// Where each piece starts, as an entry time, in order.
+    starts: Vec<usize>,
+    /// The value each piece holds: the index into [`Self::values`] of the
+    /// first region covering it, `None` where no region does.
+    pieces: Vec<Option<usize>>,
+    /// The regions' values, in the order the regions were given.
+    values: Vec<V>,
+    /// The tree, whose entry times place a node.
+    tree: &'t DominatorTree,
+}
+
+impl<'t, V> DominatedRegions<'t, V> {
+    /// Collects `regions`, each a node and the value the nodes it dominates
+    /// take, the first given winning where two hold a node.
+    ///
+    /// A region whose node the tree does not reach holds nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `tree` - The dominator tree the regions are subtrees of.
+    /// * `regions` - Each region's dominating node and its value, in the
+    ///   order that decides a node two regions hold.
+    #[must_use]
+    pub fn new(tree: &'t DominatorTree, regions: impl IntoIterator<Item = (NodeId, V)>) -> Self {
+        let mut values = Vec::new();
+        // Each region as the entry times it covers, inclusive, and its rank.
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for (node, value) in regions {
+            let rank = values.len();
+            values.push(value);
+            if let (Some(&start), Some(&end)) =
+                (tree.tin.get(node.index()), tree.tout.get(node.index()))
+                && start != DominatorTree::UNVISITED
+            {
+                spans.push((start, end, rank));
+            }
+        }
+        // The pieces: cut at every region's start and just past its end.
+        let mut starts: Vec<usize> = spans
+            .iter()
+            .flat_map(|&(start, end, _)| [start, end.saturating_add(1)])
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        // Swept in order: a region enters at its start, and leaves once a
+        // piece starts past its end; the first-ranked region still in holds
+        // the piece.
+        spans.sort_unstable();
+        let mut entering = spans.iter().peekable();
+        let mut held: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
+        let pieces = starts
+            .iter()
+            .map(|&piece| {
+                while let Some(&&(start, end, rank)) = entering.peek() {
+                    if start > piece {
+                        break;
+                    }
+                    held.push(Reverse((rank, end)));
+                    entering.next();
+                }
+                while held.peek().is_some_and(|Reverse((_, end))| *end < piece) {
+                    held.pop();
+                }
+                held.peek().map(|Reverse((rank, _))| *rank)
+            })
+            .collect();
+        Self {
+            starts,
+            pieces,
+            values,
+            tree,
+        }
+    }
+
+    /// Returns the value of the first region holding `node`, `None` where no
+    /// region holds it.
+    #[must_use]
+    pub fn at(&self, node: NodeId) -> Option<&V> {
+        let &time = self.tree.tin.get(node.index())?;
+        if time == DominatorTree::UNVISITED {
+            return None;
+        }
+        let piece = self
+            .starts
+            .partition_point(|&start| start <= time)
+            .checked_sub(1)?;
+        let rank = (*self.pieces.get(piece)?)?;
+        self.values.get(rank)
     }
 }
 
@@ -367,29 +465,23 @@ where
         return DominatorTree {
             entry,
             idom: Vec::new(),
-            children: Vec::new(),
+            children: Adjacency::default(),
             node_count: 0,
-            predecessors: Vec::new(),
             tin: Vec::new(),
             tout: Vec::new(),
         };
     }
-    let predecessors = precompute_predecessors(graph);
+    let predecessors = Adjacency::predecessors_of(graph);
     let mut lt = LengauerTarjan::new(node_count, entry);
     lt.compute(graph, &predecessors);
-    let mut children = vec![Vec::new(); node_count];
-    for i in 0..node_count {
-        let node = NodeId::new(i);
-        if node == entry {
-            continue;
+    // Each node under its immediate dominator, ascending, in one buffer.
+    let children = Adjacency::from_walk(node_count, entry, |visit| {
+        for (index, parent) in lt.idom.iter().enumerate() {
+            if index != entry.index() {
+                visit(parent.index(), NodeId::new(index));
+            }
         }
-        let Some(parent) = lt.idom.get(i).copied() else {
-            continue;
-        };
-        if let Some(slot) = children.get_mut(parent.index()) {
-            slot.push(node);
-        }
-    }
+    });
     let (tin, tout) = compute_dfs_intervals(entry, &children, node_count);
     // The algorithm's sentinel for a node it never reached stays inside it:
     // the tree states "no immediate dominator" for such a node, as for the
@@ -410,7 +502,6 @@ where
         idom,
         children,
         node_count,
-        predecessors,
         tin,
         tout,
     }
@@ -444,7 +535,7 @@ where
 /// id, with [`DominatorTree::UNVISITED`] left in place for unreachable nodes.
 fn compute_dfs_intervals(
     entry: NodeId,
-    children: &[Vec<NodeId>],
+    children: &Adjacency<NodeId>,
     node_count: usize,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut tin = vec![DominatorTree::UNVISITED; node_count];
@@ -463,9 +554,7 @@ fn compute_dfs_intervals(
     let mut stack = Vec::new();
     stack.push((entry, 0usize));
     while let Some(&(node, next_child)) = stack.last() {
-        let kids = children
-            .get(node.index())
-            .map_or([].as_slice(), Vec::as_slice);
+        let kids = children.row(node.index());
         if let Some(&child) = kids.get(next_child) {
             if let Some(top) = stack.last_mut() {
                 top.1 = next_child.saturating_add(1);
@@ -489,34 +578,6 @@ fn compute_dfs_intervals(
     (tin, tout)
 }
 
-/// Pre-computes the predecessor list for all nodes in a single O(V+E) pass.
-///
-/// Inverts the successor relation directly: one scan over every node's
-/// successor list appends the source to each target's predecessor row. This
-/// deliberately preserves duplicate and self edges, since Lengauer-Tarjan and
-/// the dominance-frontier walk both count predecessor multiplicity.
-///
-/// # Arguments
-///
-/// * `graph` - The graph whose successor relation is inverted.
-///
-/// # Returns
-///
-/// A vector where `result[i]` holds every predecessor of node `i`.
-fn precompute_predecessors<G: Successors>(graph: &G) -> Vec<Vec<NodeId>> {
-    let n = graph.node_count();
-    let mut preds = vec![Vec::new(); n];
-    for i in 0..n {
-        let v = NodeId::new(i);
-        for succ in graph.successors(v) {
-            if let Some(slot) = preds.get_mut(succ.index()) {
-                slot.push(v);
-            }
-        }
-    }
-    preds
-}
-
 /// Internal state for the Lengauer-Tarjan algorithm.
 struct LengauerTarjan {
     /// Entry node
@@ -535,8 +596,15 @@ struct LengauerTarjan {
     ancestor: Vec<NodeId>,
     /// Best node on path to ancestor (for path compression)
     best: Vec<NodeId>,
-    /// Bucket for each node (nodes whose semidominator is this node)
-    bucket: Vec<Vec<NodeId>>,
+    /// The first node of each node's bucket (the nodes whose semidominator
+    /// it is), the sentinel for an empty one.
+    bucket: Vec<NodeId>,
+    /// The node after each node in the bucket it is in, the sentinel for the
+    /// last: a node is in one bucket at a time, so one link each holds every
+    /// bucket.
+    bucket_next: Vec<NodeId>,
+    /// The forest path [`Self::compress`] walks, kept between calls.
+    path: Vec<NodeId>,
     /// Current DFS counter
     dfs_counter: usize,
 }
@@ -595,7 +663,9 @@ impl LengauerTarjan {
             idom: vec![sentinel; n],
             ancestor: vec![sentinel; n],
             best: (0..n).map(NodeId::new).collect::<Vec<_>>(),
-            bucket: vec![Vec::new(); n],
+            bucket: vec![sentinel; n],
+            bucket_next: vec![sentinel; n],
+            path: Vec::new(),
             dfs_counter: 0,
         }
     }
@@ -622,8 +692,8 @@ impl LengauerTarjan {
     ///
     /// * `graph` - The graph whose dominators are being computed.
     /// * `predecessors` - Pre-computed predecessor lists indexed by node id, as
-    ///   produced by [`crate::graph::algorithms::dominators::precompute_predecessors`].
-    fn compute<G: Successors>(&mut self, graph: &G, predecessors: &[Vec<NodeId>]) {
+    ///   produced by [`Adjacency::predecessors_of`].
+    fn compute<G: Successors>(&mut self, graph: &G, predecessors: &Adjacency) {
         // Phase 1: DFS numbering
         self.dfs(graph, self.entry);
 
@@ -635,9 +705,8 @@ impl LengauerTarjan {
             // Phase 2: Compute semidominators
             // semi(w) = min { v : v -> w is a CFG edge and dfnum(v) < dfnum(w) } ∪
             //           { semi(u) : u -> w via tree edges where dfnum(u) > dfnum(w) }
-            let preds_w: &[NodeId] = predecessors.get(w.index()).map_or(&[], Vec::as_slice);
-            for v in preds_w {
-                let v = *v;
+            for &v in predecessors.row(w.index()) {
+                let v = NodeId::new(v);
                 if self.get_dfnum(v) == 0 {
                     // v is unreachable from entry, skip
                     continue;
@@ -652,20 +721,21 @@ impl LengauerTarjan {
 
             // Add w to bucket of its semidominator
             let semi_w = Self::get_node(&self.semi, w.index());
-            if let Some(bucket) = self.bucket.get_mut(semi_w.index()) {
-                bucket.push(w);
-            }
+            let first = Self::get_node(&self.bucket, semi_w.index());
+            Self::set_node(&mut self.bucket_next, w.index(), first);
+            Self::set_node(&mut self.bucket, semi_w.index(), w);
 
             // Link w into the forest
             self.link(parent_w, w);
 
             // Phase 3: Implicitly compute immediate dominators
             // Process bucket of parent(w)
-            let bucket = self
-                .bucket
-                .get_mut(parent_w.index())
-                .map_or_else(Vec::new, mem::take);
-            for v in bucket {
+            // Emptied as it is taken: each node in it is decided on its own.
+            let mut next = Self::get_node(&self.bucket, parent_w.index());
+            Self::set_node(&mut self.bucket, parent_w.index(), Self::sentinel());
+            while next != Self::sentinel() {
+                let v = next;
+                next = Self::get_node(&self.bucket_next, v.index());
                 let u = self.eval(v);
                 let semi_u = Self::get_node(&self.semi, u.index());
                 let semi_v = Self::get_node(&self.semi, v.index());
@@ -709,14 +779,9 @@ impl LengauerTarjan {
     /// * `graph` - The graph to traverse.
     /// * `start` - Node to root the search at (the entry).
     fn dfs<G: Successors>(&mut self, graph: &G, start: NodeId) {
-        let mut stack = Vec::new();
-        stack.push((start, false));
-        while let Some((node, processed)) = stack.pop() {
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
             let idx = node.index();
-
-            if processed {
-                continue;
-            }
 
             if self.dfnum.get(idx).copied().unwrap_or(0) != 0 {
                 continue;
@@ -733,7 +798,7 @@ impl LengauerTarjan {
             for succ in graph.successors(node) {
                 if self.get_dfnum(succ) == 0 {
                     Self::set_node(&mut self.parent, succ.index(), node);
-                    stack.push((succ, false));
+                    stack.push(succ);
                 }
             }
         }
@@ -780,7 +845,8 @@ impl LengauerTarjan {
 
         // Phase 1: collect the path from v upward until we reach a node
         // whose ancestor is the forest root (ancestor == sentinel).
-        let mut path = Vec::new();
+        let mut path = mem::take(&mut self.path);
+        path.clear();
         let mut u = v;
         loop {
             let anc_u = Self::get_node(&self.ancestor, u.index());
@@ -809,6 +875,7 @@ impl LengauerTarjan {
             let new_anc = Self::get_node(&self.ancestor, ancestor_node.index());
             Self::set_node(&mut self.ancestor, node.index(), new_anc);
         }
+        self.path = path;
     }
 }
 
@@ -866,6 +933,11 @@ impl DominanceFrontiers {
 ///
 /// Dominance frontiers are essential for placing φ-functions in SSA construction.
 ///
+/// The tree's entry is entered from outside the graph as well as by its
+/// predecessors: an edge back to it makes it a join of the two, in the
+/// frontier of every node from that edge's source up to and including the
+/// entry, which dominates the source and does not strictly dominate itself.
+///
 /// # Arguments
 ///
 /// * `graph` - The control flow graph.
@@ -910,29 +982,19 @@ impl DominanceFrontiers {
 /// ```
 pub fn compute_dominance_frontiers<G>(graph: &G, dom_tree: &DominatorTree) -> DominanceFrontiers
 where
-    G: Successors,
+    G: Predecessors,
 {
     let n = graph.node_count();
     let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n];
 
-    // Reuse the predecessor lists cached on the dominator tree when they match
-    // this graph (the normal case - the tree was computed from it), avoiding a
-    // second O(V+E) predecessor pass. Fall back to recomputing otherwise.
-    let fallback;
-    let all_preds: &[Vec<NodeId>] = if dom_tree.predecessors.len() == n {
-        &dom_tree.predecessors
-    } else {
-        fallback = precompute_predecessors(graph);
-        &fallback
-    };
-
-    // For each node, check if it's a join point (has multiple predecessors)
-    // For each join point, walk up the dominator tree from each predecessor
-    for (node_idx, preds) in all_preds.iter().enumerate() {
+    // For each join point - a node with several predecessors, or the entry
+    // with any, entered from outside too - walk up the dominator tree from
+    // each predecessor.
+    for node_idx in 0..n {
         let node = NodeId::new(node_idx);
-
-        if preds.len() < 2 {
-            continue; // Not a join point
+        let joining = if node == dom_tree.entry() { 1 } else { 2 };
+        if graph.predecessors(node).take(joining).count() < joining {
+            continue;
         }
 
         // A block the entry does not reach is in no frontier, and contributes
@@ -944,7 +1006,10 @@ where
         // For each predecessor, walk up its dominators until we reach idom(node)
         let idom_node = dom_tree.immediate_dominator(node);
 
-        for &pred in preds.iter().filter(|pred| dom_tree.is_reachable(**pred)) {
+        for pred in graph
+            .predecessors(node)
+            .filter(|pred| dom_tree.is_reachable(*pred))
+        {
             let mut runner = Some(pred);
             while let Some(at) = runner.filter(|at| Some(*at) != idom_node) {
                 if let Some(row) = rows.get_mut(at.index()) {
@@ -964,15 +1029,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, collections::BTreeSet};
 
     use crate::{
         analysis::cfg::SsaCfg,
         graph::{
-            DirectedGraph, GraphBase, NodeId, Successors,
+            Adjacency, DirectedGraph, GraphBase, NodeId, Successors,
             algorithms::dominators::{
-                DominatorTree, LengauerTarjan, compute_dominance_frontiers, compute_dominators,
-                precompute_predecessors,
+                DominatedRegions, DominatorTree, LengauerTarjan, compute_dominance_frontiers,
+                compute_dominators,
             },
         },
         ir::{SsaFunction, SsaVarId, block::SsaBlock, instruction::SsaInstruction, ops::SsaOp},
@@ -1042,9 +1107,6 @@ mod tests {
         *state >> 33
     }
 
-    /// The O(1) interval test must agree with the O(depth) chain walk on every
-    /// node pair - including self-pairs, unreachable nodes, and indices past the
-    /// end of the graph.
     /// An unreachable node has no immediate dominator, and the tree stores an
     /// internal sentinel there. Walking the chain must stop rather than hand the
     /// caller a `NodeId` that indexes nothing - `dominates` already tests for
@@ -1130,6 +1192,116 @@ mod tests {
         assert!(frontiers.contains(left.index(), join.index()));
     }
 
+    /// **The immediate dominators are what the dominator sets say.** Two
+    /// thousand graphs of up to twelve nodes drawn from a fixed sequence, the
+    /// dominator sets of each computed by the textbook fixpoint (a node's set
+    /// is itself and the meet of its predecessors' sets), independently of
+    /// Lengauer-Tarjan: every reachable node but the entry has as immediate
+    /// dominator the strict dominator with the most dominators of its own,
+    /// every other node none, and each node's children are the nodes so
+    /// dominated, ascending.
+    #[test]
+    fn immediate_dominators_are_what_the_dominator_sets_say() {
+        let mut state = 0x5eed_u64;
+        for _ in 0..2000 {
+            let count = usize::try_from(next_rand(&mut state) % 12).unwrap_or(0) + 1;
+            let mut edges = Vec::new();
+            for from in 0..count {
+                for _ in 0..next_rand(&mut state) % 3 {
+                    let to = usize::try_from(next_rand(&mut state)).unwrap_or(0) % count;
+                    edges.push((from, to));
+                }
+            }
+            let graph = graph_from(count, &edges);
+            let tree = compute_dominators(&graph, NodeId::new(0));
+
+            // Reachability, then the fixpoint over the reachable nodes.
+            let mut reached = vec![false; count];
+            let mut stack = vec![0usize];
+            while let Some(node) = stack.pop() {
+                if !reached[node] {
+                    reached[node] = true;
+                    stack.extend(
+                        edges
+                            .iter()
+                            .filter(|(from, _)| *from == node)
+                            .map(|(_, to)| *to),
+                    );
+                }
+            }
+            let all: BTreeSet<usize> = (0..count).filter(|node| reached[*node]).collect();
+            let mut sets: Vec<BTreeSet<usize>> = (0..count)
+                .map(|node| {
+                    if node == 0 {
+                        BTreeSet::from([0])
+                    } else {
+                        all.clone()
+                    }
+                })
+                .collect();
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for node in (1..count).filter(|node| reached[*node]) {
+                    let mut meet: Option<BTreeSet<usize>> = None;
+                    for (from, _) in edges
+                        .iter()
+                        .filter(|(from, to)| *to == node && reached[*from])
+                    {
+                        meet = Some(match meet {
+                            None => sets[*from].clone(),
+                            Some(so_far) => so_far.intersection(&sets[*from]).copied().collect(),
+                        });
+                    }
+                    let mut set = meet.unwrap_or_default();
+                    set.insert(node);
+                    if set != sets[node] {
+                        sets[node] = set;
+                        changed = true;
+                    }
+                }
+            }
+
+            for node in 0..count {
+                let expected = (node != 0 && reached[node])
+                    .then(|| {
+                        sets[node]
+                            .iter()
+                            .copied()
+                            .filter(|dominator| *dominator != node)
+                            .max_by_key(|dominator| sets[*dominator].len())
+                    })
+                    .flatten()
+                    .map(NodeId::new);
+                assert_eq!(
+                    tree.immediate_dominator(NodeId::new(node)),
+                    expected,
+                    "{node} in {edges:?}"
+                );
+                let children: Vec<NodeId> = (0..count)
+                    .filter(|child| *child != 0 && reached[*child])
+                    .filter(|child| {
+                        sets[*child]
+                            .iter()
+                            .copied()
+                            .filter(|dominator| dominator != child)
+                            .max_by_key(|dominator| sets[*dominator].len())
+                            == Some(node)
+                    })
+                    .map(NodeId::new)
+                    .collect();
+                assert_eq!(
+                    tree.children(NodeId::new(node)),
+                    children.as_slice(),
+                    "children of {node} in {edges:?}"
+                );
+            }
+        }
+    }
+
+    /// The O(1) interval test must agree with the O(depth) chain walk on every
+    /// node pair: self-pairs, unreachable nodes, and indices past the end of
+    /// the graph included.
     #[test]
     fn dfs_interval_dominance_matches_chain_walk() {
         let mut cases: Vec<DominanceCase> = vec![
@@ -1193,6 +1365,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **A node takes the value of the first region given whose block
+    /// dominates it.** Over the named shapes and forty generated graphs, each
+    /// given regions of nodes drawn at random (repeated, unreachable and out
+    /// of range among them), every node's answer, two past the end included,
+    /// is the first region in the order given whose node reaches and
+    /// dominates it.
+    #[test]
+    fn a_node_takes_the_first_dominating_regions_value() {
+        let mut cases: Vec<(usize, Vec<(usize, usize)>)> = vec![
+            (4, vec![(0, 1), (0, 2), (1, 3), (2, 3)]),
+            (5, vec![(0, 1), (1, 2), (2, 3), (3, 2), (3, 4), (4, 1)]),
+            (5, vec![(0, 1), (1, 2), (3, 4)]),
+        ];
+        let mut state = 0x0DD5_EED5_1234_ABCDu64;
+        for _ in 0..40 {
+            let node_count = 2 + (next_rand(&mut state) as usize % 12);
+            let edge_count = 1 + (next_rand(&mut state) as usize % 24);
+            let edges = (0..edge_count)
+                .map(|_| {
+                    (
+                        next_rand(&mut state) as usize % node_count,
+                        next_rand(&mut state) as usize % node_count,
+                    )
+                })
+                .collect();
+            cases.push((node_count, edges));
+        }
+        let mut answered = 0usize;
+        for (node_count, edges) in cases {
+            let graph = graph_from(node_count, &edges);
+            let tree = compute_dominators(&graph, NodeId::new(0));
+            let probe = node_count.saturating_add(2);
+            let region_count = 1 + (next_rand(&mut state) as usize % 6);
+            let regions: Vec<NodeId> = (0..region_count)
+                .map(|_| NodeId::new(next_rand(&mut state) as usize % probe))
+                .collect();
+            let found = DominatedRegions::new(
+                &tree,
+                regions
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(rank, node)| (node, rank)),
+            );
+            for node in (0..probe).map(NodeId::new) {
+                let expected = regions.iter().position(|&region| {
+                    tree.is_reachable(region)
+                        && tree.is_reachable(node)
+                        && tree.dominates(region, node)
+                });
+                assert_eq!(
+                    found.at(node).copied(),
+                    expected,
+                    "node {} in {edges:?} given {regions:?}",
+                    node.index()
+                );
+                answered = answered.saturating_add(usize::from(expected.is_some()));
+            }
+        }
+        assert!(answered > 0, "some node lies in a region");
     }
 
     /// Dominance must remain a partial order: reflexive, antisymmetric, and
@@ -1533,6 +1767,23 @@ mod tests {
         assert!(frontiers.contains(body.index(), header.index()));
     }
 
+    /// **An edge back to the entry makes the entry a join.** The entry is
+    /// entered from outside the graph as well: in `0 -> 1 -> 2 -> 0` with `1
+    /// -> 3`, a value defined in `2` meets the entry's own at `0`, so `0` is
+    /// in the frontier of `2`, of `1` above it and of `0` itself, which
+    /// dominates the edge's source and does not strictly dominate itself. One
+    /// predecessor counted as no join, the back edge's values reached no phi.
+    #[test]
+    fn an_edge_back_to_the_entry_makes_the_entry_a_join() {
+        let graph = graph_from(4, &[(0, 1), (1, 2), (2, 0), (1, 3)]);
+        let tree = compute_dominators(&graph, NodeId::new(0));
+        let rows = compute_dominance_frontiers(&graph, &tree);
+        let actual: Vec<Vec<usize>> = (0..rows.node_count())
+            .map(|node| rows.of(node).to_vec())
+            .collect();
+        assert_eq!(actual, vec![vec![0], vec![0], vec![0], vec![]]);
+    }
+
     /// Nested joins land in the dominance frontiers of the blocks that reach them along one arm.
     #[test]
     fn test_dominance_frontier_nested_if() {
@@ -1656,9 +1907,9 @@ mod tests {
         assert_eq!(dom_tree.immediate_dominator(g), Some(e));
     }
 
-    /// This module's predecessor derivation agrees with `SsaCfg`'s stored one.
+    /// The generic predecessor derivation agrees with `SsaCfg`'s stored one.
     ///
-    /// `precompute_predecessors` is deliberately a second derivation: it is
+    /// [`Adjacency::predecessors_of`] is deliberately a second derivation: it is
     /// generic over any [`Successors`] graph, including ones that store no
     /// predecessors of their own. It cannot disagree with a stored relation
     /// built by inverting the same [`Successors`] impl in the same node order -
@@ -1666,7 +1917,7 @@ mod tests {
     /// phi *placement* reads the frontier built from this one while phi
     /// *validation* reads `SsaCfg`'s, and a divergence would desynchronise them.
     #[test]
-    fn precompute_predecessors_agrees_with_the_stored_cfg_relation() {
+    fn the_generic_predecessors_agree_with_the_stored_cfg_relation() {
         // A doubled arm and a self-loop: the two shapes where a relation that
         // deduplicated, or dropped self-edges, would part company with this one.
         let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
@@ -1689,15 +1940,11 @@ mod tests {
         ssa.add_block(block(2, SsaOp::returns(None)));
 
         let cfg = SsaCfg::from_ssa(&ssa);
-        let ours = precompute_predecessors(&cfg);
+        let ours = Adjacency::predecessors_of(&cfg);
 
         for block_idx in 0..cfg.block_count() {
-            let mine: Vec<usize> = ours
-                .get(block_idx)
-                .map(|row| row.iter().map(|node| node.index()).collect())
-                .unwrap_or_default();
             assert_eq!(
-                mine,
+                ours.row(block_idx).to_vec(),
                 cfg.block_predecessors(block_idx).to_vec(),
                 "the two derivations disagree at B{block_idx}"
             );
@@ -1756,6 +2003,25 @@ mod tests {
         assert_eq!(graph.inspected.get(), 8190);
     }
 
+    /// **Frontiers read the predecessors of the graph they are asked of.** A
+    /// tree computed from a graph where block 3 has one way in, asked of a
+    /// graph of as many nodes where 2 also reaches 3, puts 3 in the frontier
+    /// of 2 and of 0: the join is the asked graph's, whatever graph the tree
+    /// came from.
+    #[test]
+    fn frontiers_read_the_predecessors_of_the_graph_asked() {
+        let single = graph_from(4, &[(0, 1), (1, 3), (0, 2)]);
+        let joined = graph_from(4, &[(0, 1), (1, 3), (0, 2), (2, 3)]);
+        let tree = compute_dominators(&single, NodeId::new(0));
+        let frontiers = compute_dominance_frontiers(&joined, &tree);
+        assert!(frontiers.contains(2, 3));
+        assert!(frontiers.contains(0, 3));
+        assert!(
+            !frontiers.contains(1, 3),
+            "3's immediate dominator in the tree"
+        );
+    }
+
     /// Literal loop and join frontiers preserve duplicate-edge semantics and lazy rows.
     #[test]
     fn canonical_frontiers_match_literal_loop_and_join_oracles() {
@@ -1792,21 +2058,6 @@ mod tests {
         assert_eq!(actual, expected);
         assert!(rows.of(0).is_empty());
         assert!(rows.of(7).is_empty());
-    }
-
-    /// Frontier construction reconstructs absent predecessor rows with one edge scan.
-    #[test]
-    fn canonical_frontiers_fallback_reconstructs_predecessors() {
-        let graph = CountedChain {
-            nodes: 4096,
-            inspected: Cell::new(0),
-        };
-        let mut tree = compute_dominators(&graph, NodeId::new(0));
-        tree.predecessors.clear();
-        graph.inspected.set(0);
-        let rows = compute_dominance_frontiers(&graph, &tree);
-        assert!((0..rows.node_count()).all(|node| rows.of(node).is_empty()));
-        assert_eq!(graph.inspected.get(), 4095);
     }
 
     /// **Two nodes meet at the nearest node dominating both.** In a diamond

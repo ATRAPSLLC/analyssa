@@ -19,6 +19,8 @@
 //! assert_eq!(runs.iter().collect::<Vec<_>>(), [0..12]);
 //! runs.remove(2..10);
 //! assert_eq!(runs.iter().collect::<Vec<_>>(), [0..2, 10..12]);
+//! let cut: Runs<u32> = [11..20].into_iter().collect();
+//! assert_eq!(runs.difference(&cut).iter().collect::<Vec<_>>(), [0..2, 10..11]);
 //! assert!(runs.contains(11) && !runs.contains(5));
 //! ```
 
@@ -63,6 +65,10 @@ impl<T: Ord + Copy> Runs<T> {
         if let Some((&before, &reach)) = self.ends.range(..=start).next_back()
             && reach >= start
         {
+            // A run already covered changes nothing.
+            if reach >= end {
+                return;
+            }
             start = before;
             end = end.max(reach);
             self.ends.remove(&before);
@@ -143,6 +149,42 @@ impl<T: Ord + Copy> Runs<T> {
         both
     }
 
+    /// The coordinates this covers and `other` does not, in one pass over the
+    /// runs of each.
+    #[must_use]
+    pub fn difference(&self, other: &Self) -> Self {
+        let mut left = Self::default();
+        let mut cuts = other.iter().peekable();
+        for run in self.iter() {
+            let mut start = run.start;
+            while let Some(cut) = cuts.peek() {
+                if cut.end <= start {
+                    cuts.next();
+                    continue;
+                }
+                if cut.start >= run.end {
+                    break;
+                }
+                // The pieces of one run lie between cuts, and the runs lie
+                // apart: each piece is a run of its own.
+                if cut.start > start {
+                    left.ends.insert(start, cut.start);
+                }
+                if cut.end >= run.end {
+                    // The cut may reach the next run too: it stays.
+                    start = run.end;
+                    break;
+                }
+                start = cut.end;
+                cuts.next();
+            }
+            if start < run.end {
+                left.ends.insert(start, run.end);
+            }
+        }
+        left
+    }
+
     /// The runs that cover `at` or lie past it, in order.
     pub fn onward(&self, at: T) -> impl Iterator<Item = Range<T>> + '_ {
         let first = self
@@ -190,6 +232,8 @@ impl<T: Ord + Copy> FromIterator<Range<T>> for Runs<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::*;
 
     /// Every coordinate below `limit` `runs` covers, one by one.
@@ -250,6 +294,42 @@ mod tests {
         assert_eq!(both, right.intersection(&left));
         assert!(left.overlaps(9..12) && left.overlaps(15..21) && left.overlaps(40..41));
         assert!(!left.overlaps(10..20) && !left.overlaps(30..40) && !left.overlaps(5..5));
+    }
+
+    /// **A difference keeps exactly the coordinates the other set does not
+    /// cover**: a cut inside a run splits it, one cut reaching over two runs
+    /// trims both, and with the intersection it makes the whole set again.
+    /// Each case is checked coordinate by coordinate against the two sets.
+    #[test]
+    fn a_difference_keeps_what_the_other_does_not_cover() {
+        let left: Runs<u8> = [0..10, 20..30, 40..50, 60..61].into_iter().collect();
+        let rights: [Runs<u8>; 6] = [
+            iter::once(4..6).collect(),
+            iter::once(8..45).collect(),
+            [0..10, 20..30].into_iter().collect(),
+            [25..26, 28..42, 49..64].into_iter().collect(),
+            Runs::new(),
+            iter::once(50..60).collect(),
+        ];
+        for right in rights {
+            let cuts: Vec<_> = right.iter().collect();
+            let rest = left.difference(&right);
+            let model: Vec<u8> = covered(&left, 64)
+                .into_iter()
+                .filter(|&at| !right.contains(at))
+                .collect();
+            assert_eq!(covered(&rest, 64), model, "less {cuts:?}");
+            let rebuilt: Runs<u8> = rest
+                .iter()
+                .chain(left.intersection(&right).iter())
+                .collect();
+            assert_eq!(rebuilt, left, "less {cuts:?}, with what it took");
+        }
+        let split = left.difference(&iter::once(4..6).collect());
+        assert_eq!(
+            split.iter().collect::<Vec<_>>(),
+            [0..4, 6..10, 20..30, 40..50, 60..61]
+        );
     }
 
     /// **The runs onward from a coordinate are the one covering it and every

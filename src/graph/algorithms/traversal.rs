@@ -99,10 +99,7 @@ impl<'g, G: Successors> DfsIterator<'g, G> {
             };
         }
 
-        let mut visited = vec![false; node_count];
-        if let Some(slot) = visited.get_mut(start.index()) {
-            *slot = true;
-        }
+        let visited = vec![false; node_count];
 
         DfsIterator {
             graph,
@@ -117,29 +114,37 @@ impl<G: Successors> Iterator for DfsIterator<'_, G> {
     type Item = NodeId;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let node = self.stack.pop()?;
         if self.visited.is_empty() {
             return None;
         }
 
-        // Push unvisited successors onto the stack in reverse order so they are
-        // visited in the original order. Reuse `scratch` (moved out to avoid
-        // borrowing `self` while pushing onto `self.stack`) to skip a per-step
-        // allocation.
-        let mut scratch = mem::take(&mut self.scratch);
-        scratch.clear();
-        scratch.extend(self.graph.successors(node));
-        for &succ in scratch.iter().rev() {
-            if let Some(slot) = self.visited.get_mut(succ.index())
-                && !*slot
-            {
-                *slot = true;
-                self.stack.push(succ);
+        while let Some(node) = self.stack.pop() {
+            let Some(slot) = self.visited.get_mut(node.index()) else {
+                continue;
+            };
+            if *slot {
+                continue;
             }
-        }
-        self.scratch = scratch;
+            *slot = true;
 
-        Some(node)
+            // Push unvisited successors onto the stack in reverse order so they
+            // are visited in the original order. Marking on pop (rather than on
+            // push) ensures true DFS pre-order even when a node is reachable
+            // both directly and through an earlier sibling's subtree.
+            let mut scratch = mem::take(&mut self.scratch);
+            scratch.clear();
+            scratch.extend(self.graph.successors(node));
+            for &succ in scratch.iter().rev() {
+                if !self.visited.get(succ.index()).copied().unwrap_or(true) {
+                    self.stack.push(succ);
+                }
+            }
+            self.scratch = scratch;
+
+            return Some(node);
+        }
+
+        None
     }
 }
 
@@ -928,5 +933,14 @@ mod tests {
         let expected: Vec<_> = (0..4096).map(NodeId::new).collect();
         assert_eq!(reverse_postorder(&graph, NodeId::new(0)), expected);
         assert_eq!(reverse_postorder_all(&graph), expected);
+    }
+
+    #[test]
+    fn dfs_diamond_dag_yields_true_preorder() {
+        // 0 -> [1, 2], 1 -> [2, 4], 2 -> [3]: true DFS pre-order explores 2 and
+        // its descendant 3 via 1 before backtracking to 4.
+        let graph = graph_of(5, &[(0, 1), (0, 2), (1, 2), (1, 4), (2, 3)]);
+        let order: Vec<usize> = dfs(&graph, NodeId::new(0)).map(NodeId::index).collect();
+        assert_eq!(order, vec![0, 1, 2, 3, 4]);
     }
 }

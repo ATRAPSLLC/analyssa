@@ -119,17 +119,22 @@
 
 pub mod analysis;
 pub mod bitset;
+pub mod budget;
+pub mod capability;
 pub mod classes;
 mod encoder;
 mod error;
 pub mod events;
 pub mod facts;
 pub mod graph;
+pub mod heap;
 pub mod host;
+pub mod image;
 pub mod interproc;
 pub mod interrupt;
 pub mod ir;
 pub mod metadata;
+pub mod model;
 pub mod parallel;
 pub mod passes;
 mod pointer;
@@ -148,7 +153,8 @@ pub use events::{
     DerivedStats, Event, EventBuilder, EventKind, EventListener, EventLog, NullListener,
 };
 pub use facts::{
-    Derivation, FunctionFacts, InstructionFacts, Join, Rewrite, Substitution, VariableFacts,
+    Derivation, FrameObject, FrameSave, FunctionFacts, InstructionFacts, Join, Rewrite,
+    StackArguments, Substitution, VariableFacts,
 };
 pub use host::{DirtySet, SsaStore};
 pub use interproc::{CallGraph, SummaryStore, SummaryTransfer};
@@ -158,7 +164,7 @@ pub use scheduling::{
     DeobfuscationCapability, ModificationScope, PassScheduler, PipelineConfig, SsaPass,
     SsaPassHost, Verify,
 };
-pub use target::{Endianness, Target};
+pub use target::{Endianness, Target, TargetManaged, TargetSymbols, TargetTypes, TargetVectors};
 #[cfg(any(test, feature = "testing"))]
 pub use testing::{MockTarget, MockType};
 pub use world::World;

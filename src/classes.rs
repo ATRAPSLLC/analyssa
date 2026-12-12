@@ -95,4 +95,43 @@ mod tests {
         assert!(!classes.union(1, 9), "out of range");
         assert_eq!(classes.find(9), 9);
     }
+
+    /// **Any run of unions leaves the classes a naive labelling gives, each
+    /// represented by the first class's root.** Over generated runs of unions
+    /// on generated sizes, an oracle that relabels every member of the
+    /// absorbed class to the surviving one's label agrees after each union on
+    /// whether it merged, on every element's class and on the label each
+    /// class carries.
+    #[test]
+    fn classes_agree_with_relabelling_every_member() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200 {
+            let len = 1 + (next() % 40) as usize;
+            let mut classes = Classes::new(len);
+            let mut label: Vec<usize> = (0..len).collect();
+            for _ in 0..(next() % 80) {
+                let (a, b) = (
+                    (next() % len as u64) as usize,
+                    (next() % len as u64) as usize,
+                );
+                let (kept, absorbed) = (label[a], label[b]);
+                let merges = kept != absorbed;
+                for slot in &mut label {
+                    if *slot == absorbed {
+                        *slot = kept;
+                    }
+                }
+                assert_eq!(classes.union(a, b), merges, "union({a}, {b})");
+                for (element, &expected) in label.iter().enumerate() {
+                    assert_eq!(classes.find(element), expected, "element {element}");
+                }
+            }
+        }
+    }
 }

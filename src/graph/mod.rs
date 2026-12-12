@@ -115,7 +115,7 @@ mod traits;
 pub mod algorithms;
 
 // Re-export core types at module level
-pub use adjacency::Adjacency;
+pub use adjacency::{Adjacency, Row};
 pub use directed::DirectedGraph;
 #[allow(unused_imports)]
 pub use edge::EdgeId;

@@ -26,8 +26,6 @@
 //!   the portion of the recursion stack from the target node to the current node,
 //!   returning it as a closed path (first node == last node).
 
-use std::vec;
-
 use crate::graph::{NodeId, Successors};
 
 /// Checks if a directed graph contains any cycles reachable from the start node.
@@ -88,6 +86,14 @@ pub fn has_cycle<G: Successors>(graph: &G, start: NodeId) -> bool {
     has_cycle_dfs(graph, start, &mut visited, &mut in_stack)
 }
 
+/// One suspended DFS frame borrowing its graph's successor iterator.
+struct CycleFrame<I> {
+    /// The gray node currently being explored.
+    node: NodeId,
+    /// Its remaining outgoing successors.
+    successors: I,
+}
+
 /// Iterative helper for cycle detection.
 ///
 /// Uses an explicit work stack (one frame per gray node, carrying that node's
@@ -110,17 +116,14 @@ fn has_cycle_dfs<G: Successors>(
         *slot = true;
     }
 
-    // Each frame is a gray node and an iterator over its not-yet-visited
-    // successors. The successor type is opaque, so it is materialized into a
-    // `Vec` per frame.
-    let mut stack: Vec<(NodeId, vec::IntoIter<NodeId>)> = vec![(
-        start,
-        graph.successors(start).collect::<Vec<_>>().into_iter(),
-    )];
+    let mut stack = vec![CycleFrame {
+        node: start,
+        successors: graph.successors(start),
+    }];
 
     while !stack.is_empty() {
         let next = match stack.last_mut() {
-            Some(frame) => frame.1.next(),
+            Some(frame) => frame.successors.next(),
             None => break,
         };
         match next {
@@ -139,15 +142,15 @@ fn has_cycle_dfs<G: Successors>(
                 if let Some(slot) = in_stack.get_mut(s_idx) {
                     *slot = true;
                 }
-                stack.push((
-                    successor,
-                    graph.successors(successor).collect::<Vec<_>>().into_iter(),
-                ));
+                stack.push(CycleFrame {
+                    node: successor,
+                    successors: graph.successors(successor),
+                });
             }
             None => {
                 // Successors exhausted: leave the node (back to black).
-                if let Some((node, _)) = stack.pop()
-                    && let Some(slot) = in_stack.get_mut(node.index())
+                if let Some(frame) = stack.pop()
+                    && let Some(slot) = in_stack.get_mut(frame.node.index())
                 {
                     *slot = false;
                 }
@@ -235,14 +238,14 @@ fn find_cycle_dfs<G: Successors>(
     }
     path.push(start);
 
-    let mut stack: Vec<(NodeId, vec::IntoIter<NodeId>)> = vec![(
-        start,
-        graph.successors(start).collect::<Vec<_>>().into_iter(),
-    )];
+    let mut stack = vec![CycleFrame {
+        node: start,
+        successors: graph.successors(start),
+    }];
 
     while !stack.is_empty() {
         let next = match stack.last_mut() {
-            Some(frame) => frame.1.next(),
+            Some(frame) => frame.successors.next(),
             None => break,
         };
         match next {
@@ -265,14 +268,14 @@ fn find_cycle_dfs<G: Successors>(
                     *slot = true;
                 }
                 path.push(successor);
-                stack.push((
-                    successor,
-                    graph.successors(successor).collect::<Vec<_>>().into_iter(),
-                ));
+                stack.push(CycleFrame {
+                    node: successor,
+                    successors: graph.successors(successor),
+                });
             }
             None => {
-                if let Some((node, _)) = stack.pop() {
-                    if let Some(slot) = in_stack.get_mut(node.index()) {
+                if let Some(frame) = stack.pop() {
+                    if let Some(slot) = in_stack.get_mut(frame.node.index()) {
                         *slot = false;
                     }
                     path.pop();

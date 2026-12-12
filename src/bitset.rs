@@ -134,9 +134,8 @@ impl BitSet {
             return;
         }
         self.len = required;
-        let words = required.div_ceil(64);
-        if !self.words.is_empty() || required > 0 {
-            self.words.resize(words, 0);
+        if !self.words.is_empty() {
+            self.words.resize(required.div_ceil(64), 0);
         }
     }
 
@@ -279,18 +278,24 @@ impl BitSet {
         }
     }
 
-    /// Computes the union with another bit set (in place). A longer `other`
-    /// grows this set to its length first, so every member of `other` is one
-    /// of the union.
+    /// Computes the union with another bit set (in place). When `other` has a
+    /// set bit at or past this set's length, this set grows to `other.len()`
+    /// first so every member of `other` is included.
     ///
-    /// Returns `true` if `self` changed.
+    /// Returns `true` if `self` changed. When `false` is returned, neither
+    /// `self.len()` nor its backing allocation is modified.
     pub fn union_with(&mut self, other: &Self) -> bool {
-        if other.words.is_empty() {
-            // `other` is lazy and still all-clear: the union is a no-op, and
-            // materializing `self` for it would defeat the point.
+        let Some(last_nonzero) = other.words.iter().rposition(|&w| w != 0) else {
+            // `other` is empty (lazy or eager): the union is a no-op, and
+            // growing or materializing `self` for it would defeat laziness and
+            // alter `self.len()`.
             return false;
-        }
-        if other.len > self.len {
+        };
+        let highest_word = other.words.get(last_nonzero).copied().unwrap_or(0);
+        let highest_bit = last_nonzero
+            .saturating_mul(64)
+            .saturating_add(63usize.saturating_sub(highest_word.leading_zeros() as usize));
+        if highest_bit >= self.len {
             self.ensure_capacity(other.len.saturating_sub(1));
         }
         self.materialize();
@@ -470,10 +475,28 @@ mod tests {
         let mut long = of(200, &[1, 150]);
         assert!(long.union_with(&of(10, &[2])));
         assert_eq!(members(&long), vec![1, 2, 150]);
+        let before = long.clone();
         assert!(
-            !long.union_with(&BitSet::new(500)),
+            !long.union_with(&BitSet::lazy(500)),
             "a lazy empty set adds nothing"
         );
+        assert_eq!(long, before);
+        assert!(
+            !long.union_with(&BitSet::new(500)),
+            "an eager empty set adds nothing and preserves length"
+        );
+        assert_eq!(long, before);
+        assert!(
+            !long.union_with(&of(500, &[1, 150])),
+            "a longer set whose bits are already present adds nothing and preserves length"
+        );
+        assert_eq!(long, before);
+
+        let mut lazy = BitSet::lazy(16);
+        lazy.ensure_capacity(200);
+        assert_eq!(lazy.len(), 201);
+        assert!(lazy.words.is_empty(), "ensure_capacity preserves laziness");
+        assert_eq!(lazy, BitSet::new(201));
 
         let mut long = of(200, &[1, 9, 150]);
         assert!(long.intersect_with(&of(10, &[9])));

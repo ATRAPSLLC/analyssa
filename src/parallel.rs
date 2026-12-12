@@ -13,10 +13,23 @@
 //!
 //! Without a host's carrier, carrying is nothing: the items run as a plain
 //! `map` would.
+//!
+//! Dropping is work too. A whole-image store holds thousands of bodies, each
+//! of many small allocations, and dropped on one thread it takes seconds: an
+//! interrupted run that discards one returns that much after it stopped.
+//! [`DiscardCarried`] drops a collection's items across the pool, each under
+//! the asking thread's context, so the account that was charged each
+//! allocation is the one its free is charged to; a store held through steps
+//! that may stop early is held through [`DiscardCarried::kept_through`].
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::{BTreeMap, HashMap},
+    hash::BuildHasher,
+    mem,
+    sync::{Arc, OnceLock},
+};
 
-use rayon::iter::IndexedParallelIterator;
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 /// A host's context, captured on the thread that asked for work, entered on
 /// the thread that runs it.
@@ -120,11 +133,63 @@ pub trait MapCarried: IndexedParallelIterator {
 
 impl<I: IndexedParallelIterator> MapCarried for I {}
 
+/// A collection whose items are dropped across the pool, each under the
+/// asking thread's context ([`Carry`]).
+pub trait DiscardCarried: Sized {
+    /// Drops every item, one item per task.
+    fn discard_carried(self);
+
+    /// Runs `step` on the collection and hands the collection back with what
+    /// the step made; where the step fails, the collection is discarded
+    /// across the pool first ([`Self::discard_carried`]).
+    ///
+    /// What holds a whole-image store through steps that may stop early runs
+    /// them here, so that every early return drops the store as quickly as
+    /// the pool can.
+    ///
+    /// # Errors
+    ///
+    /// The step's error.
+    fn kept_through<R, E>(
+        mut self,
+        step: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<(Self, R), E> {
+        match step(&mut self) {
+            Ok(made) => Ok((self, made)),
+            Err(error) => {
+                self.discard_carried();
+                Err(error)
+            }
+        }
+    }
+}
+
+impl<T: Send> DiscardCarried for Vec<T> {
+    fn discard_carried(self) {
+        self.into_par_iter()
+            .map_carried(mem::drop)
+            .for_each(|()| {});
+    }
+}
+
+impl<K: Send, V: Send> DiscardCarried for BTreeMap<K, V> {
+    fn discard_carried(self) {
+        self.into_values().collect::<Vec<V>>().discard_carried();
+    }
+}
+
+impl<K: Send, V: Send, S: BuildHasher> DiscardCarried for HashMap<K, V, S> {
+    fn discard_carried(self) {
+        self.into_values().collect::<Vec<V>>().discard_carried();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         cell::Cell,
         panic::{self, AssertUnwindSafe},
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     use rayon::{ThreadPoolBuilder, iter::IntoParallelIterator, prelude::ParallelIterator};
@@ -208,6 +273,52 @@ mod tests {
             plain.iter().all(|&marked| marked == 0),
             "the control: a plain map carries nothing"
         );
+    }
+
+    /// An item that counts its drops.
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// **A store kept through a step comes back whole, and one whose step
+    /// fails is dropped before the failure returns**, every item of it,
+    /// whichever collection holds them; a step that changed the store before
+    /// it failed has its changes dropped with it.
+    #[test]
+    fn a_store_is_dropped_where_its_step_fails() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let items = || -> Vec<Counted> { (0..64).map(|_| Counted(Arc::clone(&drops))).collect() };
+        let (kept, made) = items()
+            .kept_through(|store| Ok::<usize, ()>(store.len()))
+            .unwrap_or_else(|()| unreachable_store());
+        assert_eq!((kept.len(), made), (64, 64));
+        assert_eq!(drops.load(Ordering::Relaxed), 0, "nothing kept is dropped");
+        drop(kept);
+        drops.store(0, Ordering::Relaxed);
+        let failed = items().kept_through(|store| {
+            store.push(Counted(Arc::clone(&drops)));
+            Err::<(), &str>("stopped")
+        });
+        assert_eq!(failed.err(), Some("stopped"));
+        assert_eq!(drops.load(Ordering::Relaxed), 65);
+        drops.store(0, Ordering::Relaxed);
+        let by_key: BTreeMap<usize, Counted> = items().into_iter().enumerate().collect();
+        assert!(by_key.kept_through(|_| Err::<(), ()>(())).is_err());
+        assert_eq!(drops.load(Ordering::Relaxed), 64);
+        drops.store(0, Ordering::Relaxed);
+        let hashed: HashMap<usize, Counted> = items().into_iter().enumerate().collect();
+        assert!(hashed.kept_through(|_| Err::<(), ()>(())).is_err());
+        assert_eq!(drops.load(Ordering::Relaxed), 64);
+    }
+
+    /// Reports a store the step kept as lost, as the test's failure.
+    #[allow(clippy::panic, reason = "a store the step kept is the case under test")]
+    fn unreachable_store() -> (Vec<Counted>, usize) {
+        panic!("a step that succeeds keeps the store")
     }
 
     /// Reports a pool that could not be built, as the test's failure.

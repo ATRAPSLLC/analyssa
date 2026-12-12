@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 
-use crate::graph::{GraphBase, NodeId, Predecessors, Successors};
+use crate::graph::{GraphBase, NodeId, Successors};
 
 /// Computes a topological ordering of nodes reachable from any entry node.
 ///
@@ -93,26 +93,29 @@ use crate::graph::{GraphBase, NodeId, Predecessors, Successors};
 /// ```
 pub fn topological_sort<G>(graph: &G) -> Option<Vec<NodeId>>
 where
-    G: GraphBase + Successors + Predecessors,
+    G: GraphBase + Successors,
 {
     let node_count = graph.node_count();
     if node_count == 0 {
         return Some(Vec::new());
     }
 
-    // Compute in-degrees
+    // Compute in-degrees directly from outgoing edges (no `Predecessors`
+    // requirement). Out-of-range targets are ignored rather than reported as
+    // cycles.
     let mut in_degree: Vec<usize> = vec![0; node_count];
     for node in graph.node_ids() {
-        for _ in graph.predecessors(node) {
-            let slot = in_degree.get_mut(node.index())?;
-            *slot = slot.saturating_add(1);
+        for successor in graph.successors(node) {
+            if let Some(slot) = in_degree.get_mut(successor.index()) {
+                *slot = slot.saturating_add(1);
+            }
         }
     }
 
     // Initialize queue with nodes having in-degree 0
     let mut queue: VecDeque<NodeId> = VecDeque::new();
     for node in graph.node_ids() {
-        if *in_degree.get(node.index())? == 0 {
+        if in_degree.get(node.index()).copied() == Some(0) {
             queue.push_back(node);
         }
     }
@@ -123,10 +126,11 @@ where
         result.push(node);
 
         for successor in graph.successors(node) {
-            let slot = in_degree.get_mut(successor.index())?;
-            *slot = slot.saturating_sub(1);
-            if *slot == 0 {
-                queue.push_back(successor);
+            if let Some(slot) = in_degree.get_mut(successor.index()) {
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(successor);
+                }
             }
         }
     }
