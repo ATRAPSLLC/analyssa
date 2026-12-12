@@ -306,7 +306,9 @@ readonly DEF_SITE_ALLOWED="\
 src/ir/function/queries.rs|recorded_definition|the guarded lookup itself: it confirms op.defs() contains the variable before returning
 src/ir/function/editor.rs|replace_uses_checked|dereferences a use site, not a definition site, and re-checks uses_var before trusting it
 src/ir/function/editor.rs|can_replace_instruction_use_with_dominators|reads the def site's block and index for ordering and dominance only; the instruction it fetches is the use
-src/ir/function/rebuild.rs|verify|prints the def site in an undefined-use message without dereferencing it; the instruction it fetches is the reader at the reported use site"
+src/ir/function/rebuild.rs|verify|prints the def site in an undefined-use message without dereferencing it; the instruction it fetches is the reader at the reported use site
+src/passes/residual.rs|propagate_constant_uses|fetches the instruction only through recorded_definition's guarded result; the def site it reads otherwise is a phi's, for its block alone
+src/passes/residual.rs|use_propagations|fetches the instruction only through recorded_definition's guarded result; the def site it reads otherwise is a phi's, for its block alone"
 
 # Every entry names a live function and carries a real reason, so the list
 # cannot outlive the code it excused and quietly widen.
