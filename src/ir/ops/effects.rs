@@ -56,8 +56,6 @@ pub enum SsaEffectKind {
     ReadWrite,
     /// Acts as a memory ordering barrier.
     Fence,
-    /// Performs an atomic memory operation.
-    Atomic,
     /// Calls unknown host code.
     Call,
     /// Produces a value the execution context supplies at this point.
@@ -199,18 +197,17 @@ impl SsaEffects {
     /// The coarse `kind` drives the finer fields, so a caller sets one value
     /// rather than a group that must agree: it selects the memory-access
     /// semantics and location class (pure and fence touch no memory; reads,
-    /// writes, atomics, calls and opaque ops touch an as-yet-`Unknown`
-    /// location) and the control constraint (calls and opaque ops constrain
-    /// control, the rest do not), while `may_throw` coarsens into an `Unknown`
-    /// trap class. The builder methods ([`Self::with_memory`],
-    /// [`Self::atomic_ordering`], [`Self::with_trap`] and friends) then refine
-    /// any of these in place.
+    /// writes, calls and opaque ops touch an as-yet-`Unknown` location) and
+    /// the control constraint (calls and opaque ops constrain control, the
+    /// rest do not), while `may_throw` coarsens into an `Unknown` trap class.
+    /// The builder methods ([`Self::with_memory`], [`Self::atomic_ordering`],
+    /// [`Self::with_trap`] and friends) then refine any of these in place: an
+    /// atomic access is a read, write or both given atomic semantics.
     #[must_use]
     pub const fn new(kind: SsaEffectKind, may_throw: bool) -> Self {
         let memory_semantics = match kind {
             SsaEffectKind::Pure | SsaEffectKind::RuntimeDefined => MemoryAccessSemantics::None,
             SsaEffectKind::Fence => MemoryAccessSemantics::Fence,
-            SsaEffectKind::Atomic => MemoryAccessSemantics::Atomic,
             SsaEffectKind::Opaque | SsaEffectKind::Call => MemoryAccessSemantics::Opaque,
             SsaEffectKind::Read | SsaEffectKind::Write | SsaEffectKind::ReadWrite => {
                 MemoryAccessSemantics::Normal
@@ -223,7 +220,6 @@ impl SsaEffects {
             SsaEffectKind::Read
             | SsaEffectKind::Write
             | SsaEffectKind::ReadWrite
-            | SsaEffectKind::Atomic
             | SsaEffectKind::Call
             | SsaEffectKind::Opaque => MemoryEffectLocation::Unknown,
         };
@@ -240,8 +236,7 @@ impl SsaEffects {
             | SsaEffectKind::Read
             | SsaEffectKind::Write
             | SsaEffectKind::ReadWrite
-            | SsaEffectKind::Fence
-            | SsaEffectKind::Atomic => ControlEffect::None,
+            | SsaEffectKind::Fence => ControlEffect::None,
         };
         Self {
             kind,
@@ -313,6 +308,26 @@ impl SsaEffects {
         self
     }
 
+    /// Returns `true` if the operation is an atomic memory access: a read,
+    /// write or read-modify-write of its own location ([`Self::kind`]) made
+    /// atomically, in the order [`Self::ordering`] states.
+    #[must_use]
+    pub const fn is_atomic(self) -> bool {
+        matches!(self.memory_semantics, MemoryAccessSemantics::Atomic)
+    }
+
+    /// Returns `true` if the access is an event in the order of the
+    /// function's effects, which another access may not be moved across: a
+    /// volatile or an atomic one.
+    #[must_use]
+    pub const fn is_ordered(self) -> bool {
+        self.volatile
+            || matches!(
+                self.memory_semantics,
+                MemoryAccessSemantics::Volatile | MemoryAccessSemantics::Atomic
+            )
+    }
+
     /// Returns `true` if the operation has no side effects and cannot trap.
     #[must_use]
     pub const fn is_pure(self) -> bool {
@@ -322,35 +337,39 @@ impl SsaEffects {
     /// Returns `true` if the operation may read data memory.
     ///
     /// An explicit no-memory location refines the coarse effect class without
-    /// removing architectural state or control effects.
+    /// removing architectural state or control effects. An atomic access may
+    /// read whichever way it accesses its own location: it orders memory, and
+    /// what another thread stored may be seen across it.
     #[must_use]
     pub const fn reads_memory(self) -> bool {
         !matches!(self.memory, MemoryEffectLocation::None)
-            && matches!(
-                self.kind,
-                SsaEffectKind::Read
-                    | SsaEffectKind::ReadWrite
-                    | SsaEffectKind::Atomic
-                    | SsaEffectKind::Call
-                    | SsaEffectKind::Opaque
-            )
+            && (self.is_atomic()
+                || matches!(
+                    self.kind,
+                    SsaEffectKind::Read
+                        | SsaEffectKind::ReadWrite
+                        | SsaEffectKind::Call
+                        | SsaEffectKind::Opaque
+                ))
     }
 
     /// Returns `true` if the operation may write data memory.
     ///
     /// An explicit no-memory location refines the coarse effect class without
-    /// removing architectural state or control effects.
+    /// removing architectural state or control effects. An atomic access may
+    /// change what memory holds whichever way it accesses its own location:
+    /// it orders memory, and what another thread stored may be seen past it.
     #[must_use]
     pub const fn writes_memory(self) -> bool {
         !matches!(self.memory, MemoryEffectLocation::None)
-            && matches!(
-                self.kind,
-                SsaEffectKind::Write
-                    | SsaEffectKind::ReadWrite
-                    | SsaEffectKind::Atomic
-                    | SsaEffectKind::Call
-                    | SsaEffectKind::Opaque
-            )
+            && (self.is_atomic()
+                || matches!(
+                    self.kind,
+                    SsaEffectKind::Write
+                        | SsaEffectKind::ReadWrite
+                        | SsaEffectKind::Call
+                        | SsaEffectKind::Opaque
+                ))
     }
 
     /// Returns `true` if the operation can be removed when all definitions are unused.
@@ -396,11 +415,53 @@ impl<T: Target> SsaOp<T> {
         ) && self.may_throw()
     }
 
+    /// The static field this operation reads, writes or takes the address of;
+    /// `None` for any other operation.
+    #[must_use]
+    pub const fn static_field(&self) -> Option<&T::FieldRef> {
+        match self {
+            Self::LoadStaticField { field, .. }
+            | Self::StoreStaticField { field, .. }
+            | Self::LoadStaticFieldAddr { field, .. } => Some(field),
+            _ => None,
+        }
+    }
+
+    /// Whether this operation may run a type initializer: a static access the
+    /// host says may run its field's type's
+    /// ([`Target::static_access_runs_initializer`]).
+    ///
+    /// An initializer is code: it may throw, and may write whatever a call
+    /// may. Only its type's first static access runs it, which an op alone
+    /// cannot tell; [`Initializers`](crate::analysis::Initializers) says which
+    /// accesses of a function follow another of the same field on every way
+    /// to them.
+    #[must_use]
+    pub fn runs_initializer(&self) -> bool {
+        self.static_field()
+            .is_some_and(|field| T::static_access_runs_initializer(field))
+    }
+
     /// Returns `true` if this operation may throw an exception.
+    ///
+    /// Every operation that reads through a reference that may be null (a
+    /// field, its address, an element, its address, an array's length, a
+    /// virtual method's pointer, an array fill, a monitor) may throw, as may
+    /// one that allocates on the heap (an object, constructed or not, an
+    /// array, a box). A static field's read, write or address throws where the
+    /// host says reaching it may run its type's initializer
+    /// ([`Target::static_access_runs_initializer`]), which a managed runtime's
+    /// can and a script's global cannot. A stack allocation does not: on
+    /// native code it moves the stack pointer, which faults nothing, and a
+    /// managed stack overflow is no exception a handler sees. Failures to resolve a name (a class constant,
+    /// a token, a function pointer) are linking errors, not modelled.
     #[must_use]
     pub fn may_throw(&self) -> bool {
         if let Some(effects) = self.stated_call_effects() {
             return effects.may_throw;
+        }
+        if self.static_field().is_some() {
+            return self.runs_initializer();
         }
         matches!(
             self,
@@ -420,11 +481,13 @@ impl<T: Target> SsaOp<T> {
                 }
                 | Self::LoadField { .. }
                 | Self::StoreField { .. }
-                | Self::LoadStaticField { .. }
-                | Self::StoreStaticField { .. }
+                | Self::LoadFieldAddr { .. }
                 | Self::LoadElement { .. }
                 | Self::StoreElement { .. }
                 | Self::LoadElementAddr { .. }
+                | Self::ArrayLength { .. }
+                | Self::LoadVirtFunctionPtr { .. }
+                | Self::Box { .. }
                 | Self::LoadIndirect { .. }
                 | Self::ArgStep { .. }
                 | Self::StoreIndirect { .. }
@@ -441,6 +504,10 @@ impl<T: Target> SsaOp<T> {
                 | Self::LoadBlk { .. }
                 | Self::NewObj { .. }
                 | Self::NewArr { .. }
+                | Self::AllocObj { .. }
+                | Self::ArrayFill { .. }
+                | Self::MonitorEnter { .. }
+                | Self::MonitorExit { .. }
                 | Self::CastClass { .. }
                 | Self::TypedRefValue { .. }
                 | Self::Unbox { .. }
@@ -509,8 +576,22 @@ impl<T: Target> SsaOp<T> {
     /// What this operation does before its accesses' qualifiers are read.
     fn unqualified_effects(&self) -> SsaEffects {
         match self {
+            // A static field is storage the runtime holds, which no access to
+            // faults. An access that may run its type's initializer runs code,
+            // which may throw and may read and write any memory a call may
+            // ([`Self::runs_initializer`]); one that may not only reads or
+            // writes its field, and an address of one is a value.
+            Self::LoadStaticField { .. }
+            | Self::StoreStaticField { .. }
+            | Self::LoadStaticFieldAddr { .. }
+                if self.runs_initializer() =>
+            {
+                SsaEffects::new(SsaEffectKind::ReadWrite, true)
+            }
+            Self::LoadStaticField { .. } => SsaEffects::new(SsaEffectKind::Read, false),
+            Self::StoreStaticField { .. } => SsaEffects::new(SsaEffectKind::Write, false),
+
             Self::LoadField { .. }
-            | Self::LoadStaticField { .. }
             | Self::LoadElement { .. }
             | Self::LoadIndirect { .. }
             | Self::ArgStep { .. }
@@ -528,8 +609,8 @@ impl<T: Target> SsaOp<T> {
             }
 
             Self::StoreField { .. }
-            | Self::StoreStaticField { .. }
             | Self::StoreElement { .. }
+            | Self::ArrayFill { .. }
             | Self::StoreIndirect { .. }
             | Self::StoreObj { .. }
             | Self::InitObj { .. }
@@ -555,23 +636,36 @@ impl<T: Target> SsaOp<T> {
                     .with_trap(TrapClass::MemoryFault)
             }
 
-            Self::AtomicLoad { ordering, .. }
-            | Self::AtomicStore { ordering, .. }
-            | Self::AtomicPairLoad { ordering, .. }
-            | Self::AtomicExchange { ordering, .. }
-            | Self::AtomicLockRmw { ordering, .. } => {
-                SsaEffects::new(SsaEffectKind::Atomic, self.may_throw())
+            // An atomic access reads, writes or does both, as a plain one
+            // would; its atomicity and ordering are its semantics.
+            Self::AtomicLoad { ordering, .. } | Self::AtomicPairLoad { ordering, .. } => {
+                SsaEffects::new(SsaEffectKind::Read, self.may_throw())
+                    .atomic_ordering(*ordering)
+                    .with_trap(TrapClass::MemoryFault)
+            }
+            Self::AtomicStore { ordering, .. } => {
+                SsaEffects::new(SsaEffectKind::Write, self.may_throw())
+                    .atomic_ordering(*ordering)
+                    .with_trap(TrapClass::MemoryFault)
+            }
+            Self::AtomicExchange { ordering, .. } | Self::AtomicLockRmw { ordering, .. } => {
+                SsaEffects::new(SsaEffectKind::ReadWrite, self.may_throw())
                     .atomic_ordering(*ordering)
                     .with_trap(TrapClass::MemoryFault)
             }
 
-            Self::AtomicCmpXchg {
-                success_ordering, ..
-            }
-            | Self::AtomicStoreConditional {
+            // A store-conditional writes where its reservation holds, and
+            // reads nothing of memory to decide it.
+            Self::AtomicStoreConditional {
                 success_ordering, ..
             }
             | Self::AtomicPairStoreConditional {
+                success_ordering, ..
+            } => SsaEffects::new(SsaEffectKind::Write, self.may_throw())
+                .atomic_ordering(*success_ordering)
+                .with_trap(TrapClass::MemoryFault),
+
+            Self::AtomicCmpXchg {
                 success_ordering, ..
             }
             | Self::AtomicPairCmpXchg {
@@ -588,7 +682,7 @@ impl<T: Target> SsaOp<T> {
             | Self::AtomicCondRmw {
                 ordering: success_ordering,
                 ..
-            } => SsaEffects::new(SsaEffectKind::Atomic, self.may_throw())
+            } => SsaEffects::new(SsaEffectKind::ReadWrite, self.may_throw())
                 .atomic_ordering(*success_ordering)
                 .with_trap(TrapClass::MemoryFault),
 
@@ -638,12 +732,23 @@ impl<T: Target> SsaOp<T> {
 
             Self::NewObj { .. }
             | Self::NewArr { .. }
+            | Self::AllocObj { .. }
             | Self::CastClass { .. }
             | Self::TypedRefValue { .. }
             | Self::Unbox { .. }
             | Self::UnboxAny { .. }
             | Self::Box { .. }
             | Self::LocalAlloc { .. } => SsaEffects::new(SsaEffectKind::Opaque, self.may_throw()),
+
+            // Taking or releasing a monitor reads and updates the object's
+            // lock state atomically, which the IR names no location for: an
+            // ordered access of unknown memory, so no access moves across it.
+            Self::MonitorEnter { .. } => SsaEffects::new(SsaEffectKind::ReadWrite, true)
+                .atomic_ordering(AtomicOrdering::Acquire)
+                .with_trap(TrapClass::NullAccess),
+            Self::MonitorExit { .. } => SsaEffects::new(SsaEffectKind::ReadWrite, true)
+                .atomic_ordering(AtomicOrdering::Release)
+                .with_trap(TrapClass::NullAccess),
 
             Self::Throw { .. } | Self::Rethrow => SsaEffects::new(SsaEffectKind::Opaque, true)
                 .with_trap(TrapClass::UserThrow)
@@ -713,7 +818,6 @@ impl<T: Target> SsaOp<T> {
             | Self::ReadFlags { .. }
             | Self::MergeFlags { .. }
             | Self::InsertFlag { .. }
-            | Self::Phi { .. }
             | Self::Nop
             | Self::Pop { .. }
             | Self::LoadArgAddr { .. }
@@ -777,7 +881,16 @@ impl<T: Target> SsaOp<T> {
     /// address variable: indirect loads/stores, atomic accesses, vector
     /// loads/stores, and single-destination block/object initialization. The
     /// access direction is semantic (a store-conditional writes; an exchange
-    /// or read-modify-write both reads and writes). `None` for operations
+    /// or read-modify-write both reads and writes).
+    ///
+    /// The value type is what the access moves, where the payload names it:
+    /// an indirect or atomic load or store's value, a whole vector load or
+    /// store's vector. A masked, first-faulting, broadcasting or packing
+    /// vector access touches some lanes of its vector, one element of it, or
+    /// elements narrower than its lanes, and an atomic read-modify-write
+    /// states a width and no type, so none of these names one: a consumer
+    /// reading the width of the vector as the bytes written would take a
+    /// partial write for a whole one. `None` for operations
     /// with two address operands (`CopyBlk`, `MoveBlk`, `CopyObj`) and for structured
     /// addressing payloads (field, element, gather/scatter, segment), which
     /// hosts read directly from the payload.
@@ -821,8 +934,23 @@ impl<T: Target> SsaOp<T> {
                 writes: true,
                 value_type: None,
             }),
+            Self::VectorLoad {
+                addr, vector_type, ..
+            } => Some(MemoryEffect {
+                addr: *addr,
+                reads: true,
+                writes: false,
+                value_type: Some(vector_type),
+            }),
+            Self::VectorStore {
+                addr, vector_type, ..
+            } => Some(MemoryEffect {
+                addr: *addr,
+                reads: false,
+                writes: true,
+                value_type: Some(vector_type),
+            }),
             Self::AtomicPairLoad { addr, .. }
-            | Self::VectorLoad { addr, .. }
             | Self::VectorMaskedLoad { addr, .. }
             | Self::VectorBroadcastLoad { addr, .. }
             | Self::VectorFaultingLoad { addr, .. }
@@ -833,7 +961,6 @@ impl<T: Target> SsaOp<T> {
                 value_type: None,
             }),
             Self::AtomicPairStoreConditional { addr, .. }
-            | Self::VectorStore { addr, .. }
             | Self::VectorMaskedStore { addr, .. }
             | Self::VectorPackStore { addr, .. } => Some(MemoryEffect {
                 addr: *addr,
@@ -998,10 +1125,6 @@ impl<T: Target> Emit<T> for SsaEffectKind {
             }
             Self::Fence => {
                 Emit::emit(&4u16, writer)?;
-                Ok(())
-            }
-            Self::Atomic => {
-                Emit::emit(&5u16, writer)?;
                 Ok(())
             }
             Self::Call => {

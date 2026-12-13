@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, fmt};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::ir::variable::SsaVarId;
+use crate::ir::{stamps::Reclaim, variable::SsaVarId};
 
 /// The rename group of each variable, [`Self::NONE`] where it has none.
 ///
@@ -48,6 +48,12 @@ impl fmt::Debug for RenameGroups {
             list.entry(&format_args!("{var}: {group}"));
         }
         list.finish()
+    }
+}
+
+impl Reclaim for RenameGroups {
+    fn reclaim(&mut self) {
+        self.shrink_to_fit();
     }
 }
 

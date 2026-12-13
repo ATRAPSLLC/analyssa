@@ -19,30 +19,29 @@
 //! use-before-def prevention into shared infrastructure.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
+    mem,
     ops::{Deref, DerefMut},
+    sync::Arc,
 };
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     analysis::{
         cfg::SsaCfg,
-        exceptions::FunctionRoots,
+        exceptions::{EhDominance, FunctionRoots},
         verifier::{SsaVerifier, VerifierError, VerifyLevel},
     },
-    bitset::BitSet,
     error::{Error, Result},
     facts::{Substitution, VariableFacts},
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominators},
-    },
     ir::{
         block::ReplaceResult,
-        function::SsaFunction,
+        function::{SsaFunction, VariableRemap},
         identity::Identity,
         instruction::SsaInstruction,
         phi::{PhiEdge, PhiOperand},
-        variable::{DefSite, SsaVarId, UseSite},
+        variable::{DefSite, SsaVarId, SsaVariable, UseSite},
     },
     target::Target,
 };
@@ -51,10 +50,13 @@ mod blocks;
 mod instructions;
 mod merges;
 mod phis;
+mod restating;
 mod routes;
 mod terminators;
 mod uses;
 mod variables;
+
+pub use restating::Restating;
 
 /// Required cleanup after a sequence of SSA edits.
 ///
@@ -93,22 +95,12 @@ pub enum SsaEditScope {
     /// The control-flow graph changed, and the caller has not said that the
     /// values the change disturbed are restored.
     ///
-    /// Finishing this scope fails, and the session's rollback policy decides
-    /// what becomes of its edits: an edge carries values only the editing
+    /// Finishing this scope fails, and the session is undone: an edge carries
+    /// values only the editing
     /// caller knows, so the caller restores them and declares it
     /// ([`SsaEditor::declare_repaired`]), which makes the scope
     /// [`Self::CfgRepaired`].
     CfgModifying,
-}
-
-/// Rollback behavior for [`SsaFunction::edit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SsaRollbackPolicy {
-    /// Never clone the original function and never roll back automatically.
-    Never,
-    /// Clone the original function and restore it if the edit, repair, rebuild,
-    /// or optional verifier step fails.
-    OnFailure,
 }
 
 /// Options controlling a checked SSA edit session.
@@ -127,18 +119,15 @@ pub struct SsaEditOptions {
     /// with [`Self::with_verify_level`] where the O(n²) dominance pass is too
     /// expensive.
     pub verify_level: VerifyLevel,
-    /// Whether to restore the original function when the edit fails.
-    pub rollback: SsaRollbackPolicy,
 }
 
 impl SsaEditOptions {
-    /// Creates edit options with no verification and no rollback.
+    /// Creates edit options with no verification.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             verify: false,
             verify_level: VerifyLevel::Full,
-            rollback: SsaRollbackPolicy::Never,
         }
     }
 
@@ -157,13 +146,6 @@ impl SsaEditOptions {
         self.verify = verify;
         self
     }
-
-    /// Sets rollback behavior for the edit session.
-    #[must_use]
-    pub const fn with_rollback(mut self, rollback: SsaRollbackPolicy) -> Self {
-        self.rollback = rollback;
-        self
-    }
 }
 
 impl Default for SsaEditOptions {
@@ -179,6 +161,14 @@ pub struct SsaEditReport {
     pub changed: bool,
     /// The strongest cleanup scope required by the operations that ran.
     pub scope: SsaEditScope,
+    /// Where the session moved the ids held when it began.
+    ///
+    /// The repair a session ends with may compact the variables, and an id a
+    /// caller took before the session, to retype or annotate its value after,
+    /// then names whichever variable took it. Read through this, it names the
+    /// caller's value, or none if the session removed it. The function's own
+    /// record ([`SsaFunction::variable_remap`]) folds the same renumbering in.
+    pub variables: VariableRemap,
 }
 
 /// Reason a checked replacement was skipped.
@@ -255,11 +245,13 @@ impl CheckedReplaceResult {
     }
 }
 
-/// The function an edit session changes, and the rollback copy of it.
+/// The function an edit session changes, and the copy a failed session is
+/// restored from.
 ///
 /// Reads go straight through. The first access that can change the function
-/// takes the copy a rollback would restore, when the session asked for one, so
-/// a session that changes nothing never pays for it. Every mutation of the
+/// takes the copy, so a session that changes nothing never pays for it, and
+/// one that does pays for the headers of its blocks and variables: what they
+/// hold is shared with the copy until written. Every mutation of the
 /// function goes through [`DerefMut`], and recording a change without mutating
 /// (see [`SsaEditor::mark_cfg_changed`]) takes the copy too, so the copy exists
 /// before the first change of either kind and holds the function exactly as the
@@ -267,16 +259,14 @@ impl CheckedReplaceResult {
 struct EditTarget<'a, T: Target> {
     /// Function being edited.
     ssa: &'a mut SsaFunction<T>,
-    /// Whether the session wants a copy to restore on failure.
-    keeps_original: bool,
     /// The function as the session found it, once something asked to change it.
     original: Option<SsaFunction<T>>,
 }
 
 impl<T: Target> EditTarget<'_, T> {
-    /// Takes the rollback copy if the session wants one and has none yet.
+    /// Takes the copy the session is restored from, if it has none yet.
     fn keep_original(&mut self) {
-        if self.keeps_original && self.original.is_none() {
+        if self.original.is_none() {
             self.original = Some(self.ssa.clone());
         }
     }
@@ -319,6 +309,40 @@ pub struct SsaEditor<'a, T: Target> {
     /// Whether the caller restored every value its CFG edits disturbed; see
     /// [`Self::declare_repaired`].
     repaired: bool,
+    /// Who enters each block, while only folds that drop edges changed the
+    /// graph since it was read ([`Entries`]); `None` until a fold needs it,
+    /// and after any other change.
+    entries: Option<Entries>,
+}
+
+/// Who enters each block of the function a session edits: how many
+/// terminator edges, and the throws [`FunctionRoots`] states. Read once and
+/// kept while the session only drops edges, which
+/// [`SsaEditor::fold_terminator_pruning_phis`] counts off itself, so a fold
+/// asks whether a block is still entered without reading the function.
+struct Entries {
+    /// The terminator edges into each block, one per edge a terminator names.
+    terminator: Vec<usize>,
+    /// The function's exception roots, as it keeps them.
+    roots: Arc<FunctionRoots>,
+}
+
+impl Entries {
+    /// Who enters each block of `ssa`.
+    fn of<T: Target>(ssa: &SsaFunction<T>) -> Self {
+        let mut terminator = vec![0usize; ssa.blocks().len()];
+        for block in ssa.blocks() {
+            for successor in block.successors() {
+                if let Some(count) = terminator.get_mut(successor) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        Self {
+            terminator,
+            roots: FunctionRoots::kept(ssa),
+        }
+    }
 }
 
 impl<T: Target> SsaFunction<T> {
@@ -331,7 +355,7 @@ impl<T: Target> SsaFunction<T> {
     ///
     /// # Arguments
     ///
-    /// * `options` - Verification toggle, verify level, and rollback policy for
+    /// * `options` - Verification toggle and verify level for
     ///   the session.
     /// * `edit` - Closure that performs the mutations through the editor.
     ///
@@ -343,12 +367,33 @@ impl<T: Target> SsaFunction<T> {
     /// # Errors
     ///
     /// Returns an error if the edit closure fails, SSA rebuild fails, or
-    /// verification is enabled and detects malformed SSA. If
-    /// [`SsaRollbackPolicy::OnFailure`] is selected, the original function is
-    /// restored before returning the error. Otherwise any edit made before the
-    /// failure stays applied, and the function is marked dirty (see
-    /// [`SsaFunction::take_edit_dirty`]).
+    /// verification is enabled and detects malformed SSA. The function is
+    /// then as the session found it: a session is applied whole or not at
+    /// all.
     pub fn edit<F>(&mut self, options: SsaEditOptions, edit: F) -> Result<SsaEditReport>
+    where
+        F: FnOnce(&mut SsaEditor<T>) -> Result<()>,
+    {
+        // The session's renumbering is recorded on its own, from the ids held
+        // when it began, and then folded into the record the function kept
+        // before it: the caller reads the one, a host the other. A session that
+        // fails is undone whole, its record with it.
+        let outer = mem::take(&mut self.variable_remap);
+        let session = self.edit_session(options, edit);
+        let variables = mem::replace(&mut self.variable_remap, outer);
+        if !variables.is_identity() {
+            self.variable_remap
+                .compose(variables.len(), |id| variables.get(id));
+        }
+        session.map(|report| SsaEditReport {
+            variables,
+            ..report
+        })
+    }
+
+    /// Runs one edit session for [`Self::edit`], against a variable record
+    /// started when it began.
+    fn edit_session<F>(&mut self, options: SsaEditOptions, edit: F) -> Result<SsaEditReport>
     where
         F: FnOnce(&mut SsaEditor<T>) -> Result<()>,
     {
@@ -356,7 +401,6 @@ impl<T: Target> SsaFunction<T> {
             let mut editor = SsaEditor {
                 ssa: EditTarget {
                     ssa: self,
-                    keeps_original: matches!(options.rollback, SsaRollbackPolicy::OnFailure),
                     original: None,
                 },
                 changed: false,
@@ -366,6 +410,7 @@ impl<T: Target> SsaFunction<T> {
                 // replacement pays one `recompute_uses` to establish the index.
                 uses_indexed: false,
                 repaired: false,
+                entries: None,
             };
             let result = edit(&mut editor);
             let changed = editor.changed;
@@ -375,38 +420,29 @@ impl<T: Target> SsaFunction<T> {
                 editor.scope
             };
             let original = editor.ssa.original.take();
-            let result = result
-                .map(|_| SsaEditReport { changed, scope })
-                .map_err(|error| (error, changed));
+            let result = result.map(|()| SsaEditReport {
+                changed,
+                scope,
+                variables: VariableRemap::default(),
+            });
             (result, original)
         };
 
         let report = match edit_result {
             Ok(report) => report,
-            Err((error, changed)) => {
-                // A closure that mutated and then failed leaves its edits in
-                // place unless the rollback below restores the snapshot. The
-                // caller's "did anything change" cannot be trusted on an error
-                // path any more than on a success path, so the flag records it
-                // here; a restored snapshot carries its own pre-edit flag.
-                if changed {
-                    self.mark_edit_dirty();
-                }
-                restore_on_failure(self, original, &error, changed);
+            Err(error) => {
+                restore_on_failure(self, original);
                 return Err(error);
             }
         };
 
         if report.changed {
-            // Set before boundary repair can fail. Under
-            // `SsaRollbackPolicy::Never` a failed repair leaves these edits
-            // applied, and the caller's own "changed" return has repeatedly
-            // been written to say otherwise - so the pass group reads this
-            // instead of trusting it. A rollback below replaces the whole
-            // function with its pre-edit clone, which clears the flag.
+            // What the pass group reads of whether the function changed,
+            // whatever the pass reports; a restore below brings back the
+            // function's own flag.
             self.mark_edit_dirty();
             if let Err(error) = finish_edit_scope(self, report.scope) {
-                restore_on_failure(self, original, &error, true);
+                restore_on_failure(self, original);
                 return Err(error);
             }
         }
@@ -415,7 +451,7 @@ impl<T: Target> SsaFunction<T> {
             let errors = SsaVerifier::new(self).verify(options.verify_level);
             if !errors.is_empty() {
                 let error = Error::new(format_verifier_errors(&errors));
-                restore_on_failure(self, original, &error, report.changed);
+                restore_on_failure(self, original);
                 return Err(error);
             }
         }
@@ -472,14 +508,10 @@ impl<T: Target> SsaFunction<T> {
                 })
             })
             .unwrap_or(false);
-        let dominators = if needs_dominance && self.block_count() > 0 {
-            let eh = SsaCfg::from_ssa(self);
-            Some(compute_dominators(&eh, NodeId::new(0)))
-        } else {
-            None
-        };
+        let dominance = (needs_dominance && self.block_count() > 0)
+            .then(|| EhDominance::of(&SsaCfg::from_ssa(self)));
 
-        let result = self.replace_uses_checked_with(old_var, new_var, dominators.as_ref());
+        let result = self.replace_uses_checked_with(old_var, new_var, dominance.as_ref());
         self.inherit_rename_group(old_var, new_var, result.took(), Substitution::Host);
         result
     }
@@ -511,24 +543,37 @@ impl<T: Target> SsaFunction<T> {
         let needs_dominance = self
             .variable(new_var)
             .is_some_and(|new| new.def_site().block() != block_idx);
-        let dominators = if needs_dominance && self.block_count() > 0 {
-            let eh = SsaCfg::from_ssa(self);
-            Some(compute_dominators(&eh, NodeId::new(0)))
-        } else {
-            None
-        };
+        let dominance = (needs_dominance && self.block_count() > 0)
+            .then(|| EhDominance::of(&SsaCfg::from_ssa(self)));
         can_replace_instruction_use_with_dominators(
             self,
             old_var,
             new_var,
             block_idx,
             instr_idx,
-            dominators.as_ref(),
+            dominance.as_ref(),
         )
     }
 }
 
 impl<'a, T: Target> SsaEditor<'a, T> {
+    /// Records that `new_var` now stands for `old_var`, folding the host's
+    /// facts for the replaced value into the survivor
+    /// ([`SsaFunction::note_substitution`]).
+    ///
+    /// Inside the session, while both ids name the values the caller planned
+    /// over: the repair the session ends with may remove `old_var`, and move
+    /// either.
+    ///
+    /// # Arguments
+    ///
+    /// * `old_var` - The value being replaced.
+    /// * `new_var` - The value that now stands for it.
+    /// * `cause` - What replaced it.
+    pub fn note_substitution(&mut self, old_var: SsaVarId, new_var: SsaVarId, cause: Substitution) {
+        self.ssa.note_substitution(old_var, new_var, cause);
+    }
+
     /// Declares that every value this session's CFG edits disturbed has been
     /// restored.
     ///
@@ -576,9 +621,11 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             },
             None => None,
         };
-        if let Some(kept) = self.ssa.variable_mut(whole) {
-            kept.facts_mut().hold_whole(&start, rest.as_ref());
-        }
+        self.ssa.update_variable_facts(whole, |facts| {
+            let before = facts.clone();
+            facts.hold_whole(&start, rest.as_ref());
+            *facts != before
+        });
     }
 
     /// Returns whether this edit session has changed the function.
@@ -746,9 +793,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             })
             .unwrap_or_default();
         for (dest, index) in moved {
-            if let Some(var) = self.ssa.variable_mut(dest) {
-                var.set_def_site(DefSite::instruction(block_idx, index));
-            }
+            self.ssa.update_variable(dest, |var| {
+                var.set_def_site(DefSite::instruction(block_idx, index))
+            });
         }
     }
 
@@ -773,29 +820,40 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         // Conservative: only the replacement path below knows how to keep the
         // use lists exact, and it re-sets this immediately afterwards.
         self.uses_indexed = false;
+        // Likewise: only a fold that drops edges keeps who enters each block,
+        // and it puts it back once it has counted its own edges off.
+        self.entries = None;
     }
 }
 
-/// A use site as an ordered key; `UseSite` itself has no ordering.
-fn use_site_key(site: UseSite) -> (usize, usize, bool) {
+/// A use site as an ordered key: its block, its index and whether it is a
+/// phi operand. `UseSite` itself has no ordering.
+type SiteKey = (usize, usize, bool);
+
+/// A use site as an ordered key ([`SiteKey`]).
+fn use_site_key(site: UseSite) -> SiteKey {
     (site.block(), site.index(), site.is_phi_operand())
 }
 
-/// Restores the original function when a rollback snapshot exists, and
-/// otherwise records the failure on it when the session had changed it (see
-/// [`SsaFunction::take_edit_failure`]).
-fn restore_on_failure<T: Target>(
-    ssa: &mut SsaFunction<T>,
-    original: Option<SsaFunction<T>>,
-    error: &Error,
-    mutated: bool,
-) {
-    match original {
-        Some(original) => *ssa = original,
-        // No snapshot to restore: whatever the session changed stays, and the
-        // function says so for whoever runs the pass.
-        None if mutated => ssa.mark_edit_failed(error),
-        None => {}
+/// The occurrences an indexed replacement rewrote at one site to one value:
+/// how many entries leave the old value's use list, and how many of them join
+/// the new value's. An exceptional operand merged into one already naming the
+/// new value leaves the first and joins nothing.
+struct MovedUses {
+    /// The site rewritten.
+    site: UseSite,
+    /// The entries that leave the old value's list.
+    removed: usize,
+    /// The entries that join the new value's list.
+    added: usize,
+}
+
+/// Restores the function a failed session found: the copy exists whenever
+/// the session changed anything, and a session that changed nothing has
+/// nothing to restore.
+fn restore_on_failure<T: Target>(ssa: &mut SsaFunction<T>, original: Option<SsaFunction<T>>) {
+    if let Some(original) = original {
+        *ssa = original;
     }
 }
 
@@ -836,10 +894,10 @@ fn finish_edit_scope<T: Target>(ssa: &mut SsaFunction<T>, scope: SsaEditScope) -
             // reachable code reads, so nothing it reads is defined there, and
             // the verification a repairing caller runs says so if not.
             let cfg = SsaCfg::from_ssa(ssa);
-            let live = FunctionRoots::of(ssa).live_blocks(&cfg);
+            let live = cfg.roots().live_blocks(&cfg);
             drop(cfg);
             for block_idx in 1..ssa.block_count() {
-                if !live.contains_checked(block_idx)
+                if !live.contains(block_idx)
                     && let Some(block) = ssa.block_mut(block_idx)
                 {
                     block.clear();
@@ -874,14 +932,14 @@ fn types_compatible<T: Target>(old_type: &T::Type, new_type: &T::Type) -> bool {
     old_type == new_type || T::is_unknown(old_type) || T::is_unknown(new_type)
 }
 
-/// Checks one instruction replacement using optional precomputed dominators.
+/// Checks one instruction replacement using optional precomputed dominance.
 fn can_replace_instruction_use_with_dominators<T: Target>(
     ssa: &SsaFunction<T>,
     old_var: SsaVarId,
     new_var: SsaVarId,
     block_idx: usize,
     instr_idx: usize,
-    dominators: Option<&DominatorTree>,
+    dominance: Option<&EhDominance>,
 ) -> Result<(), ReplacementSkipReason> {
     if old_var == new_var {
         return Err(ReplacementSkipReason::SameVariable);
@@ -921,7 +979,7 @@ fn can_replace_instruction_use_with_dominators<T: Target>(
         return Ok(());
     }
 
-    if definition_dominates_block(ssa, def_site, block_idx, dominators) {
+    if definition_dominates_block(ssa, def_site, block_idx, dominance) {
         Ok(())
     } else {
         Err(ReplacementSkipReason::DominanceViolation)
@@ -943,7 +1001,7 @@ fn can_replace_phi_operand_use_with_dominators<T: Target>(
     block_idx: usize,
     phi_idx: usize,
     predecessor: usize,
-    dominators: Option<&DominatorTree>,
+    dominance: Option<&EhDominance>,
 ) -> Result<(), ReplacementSkipReason> {
     if old_var == new_var {
         return Err(ReplacementSkipReason::SameVariable);
@@ -970,7 +1028,7 @@ fn can_replace_phi_operand_use_with_dominators<T: Target>(
     {
         return Err(ReplacementSkipReason::UseNotFound);
     }
-    if definition_dominates_block(ssa, new.def_site(), predecessor, dominators) {
+    if definition_dominates_block(ssa, new.def_site(), predecessor, dominance) {
         Ok(())
     } else {
         Err(ReplacementSkipReason::DominanceViolation)
@@ -982,7 +1040,7 @@ fn definition_dominates_block<T: Target>(
     ssa: &SsaFunction<T>,
     def_site: DefSite,
     use_block: usize,
-    dominators: Option<&DominatorTree>,
+    dominance: Option<&EhDominance>,
 ) -> bool {
     if def_site.block() == use_block {
         return true;
@@ -991,18 +1049,11 @@ fn definition_dominates_block<T: Target>(
         return false;
     }
 
-    if !dominators
-        .is_some_and(|tree| tree.dominates(NodeId::new(def_site.block()), NodeId::new(use_block)))
-    {
-        return false;
-    }
     // A definition at an instruction is missing wherever an exception raised
     // in its block before it can go: the handler and what follows it, even
     // where the block dominates them because the region also enters them
-    // normally.
-    !(def_site.index().is_some()
-        && !ssa.exception_handlers().is_empty()
-        && FunctionRoots::of(ssa).raise_reaches(ssa, def_site.block(), use_block))
+    // normally ([`EhDominance::definition_reaches`]).
+    dominance.is_some_and(|dominance| dominance.definition_reaches(def_site, use_block))
 }
 
 /// Rewiring a value's uses to another, the way an edit session does it.
@@ -1064,8 +1115,9 @@ pub trait Rewiring<T: Target> {
     ///
     /// * `old_var` - The variable whose instruction uses are rewritten.
     /// * `new_var` - The variable substituted at each accepted use site.
-    /// * `dominators` - Optional precomputed dominator tree reused across a
-    ///   batch; when `None`, a cross-block use that would need one is skipped.
+    /// * `dominance` - The function's dominance ([`EhDominance`]), computed
+    ///   once for a batch whose edits leave the control flow as it is; when
+    ///   `None`, a cross-block use that would need it is skipped.
     ///
     /// # Returns
     ///
@@ -1075,7 +1127,7 @@ pub trait Rewiring<T: Target> {
         &mut self,
         old_var: SsaVarId,
         new_var: SsaVarId,
-        dominators: Option<&DominatorTree>,
+        dominance: Option<&EhDominance>,
     ) -> CheckedReplaceResult;
 
     #[must_use]
@@ -1094,15 +1146,20 @@ pub trait Rewiring<T: Target> {
     /// keeping the lists exact, which this method does by moving each rewritten
     /// site from `old_var` to `new_var`.
     ///
+    /// Each use is read in a block, an instruction's in its own and a phi
+    /// operand's in the one its edge leaves, and that block decides the value
+    /// it reads instead (`replacement`), or that it keeps `old_var`: one walk
+    /// of `old_var`'s list serves every replacement, and the list is rebuilt
+    /// once.
+    ///
     /// # Arguments
     ///
-    /// * `old_var` - The variable whose recorded instruction uses are rewritten.
-    /// * `new_var` - The variable substituted at each accepted use site.
-    /// * `dominators` - Optional precomputed dominator tree reused across a
-    ///   batch; when `None`, a cross-block use that would need one is skipped.
-    /// * `within` - The blocks whose uses may be rewritten, an instruction's
-    ///   where it lies in one and a phi operand's where its edge leaves one;
-    ///   `None` for every block.
+    /// * `old_var` - The variable whose recorded uses are rewritten.
+    /// * `dominance` - The function's dominance ([`EhDominance`]), computed
+    ///   once for a batch whose edits leave the control flow as it is; when
+    ///   `None`, a cross-block use that would need it is skipped.
+    /// * `replacement` - The variable a use read in a block reads instead,
+    ///   `None` where it keeps `old_var`.
     ///
     /// # Returns
     ///
@@ -1111,9 +1168,8 @@ pub trait Rewiring<T: Target> {
     fn replace_uses_checked_indexed(
         &mut self,
         old_var: SsaVarId,
-        new_var: SsaVarId,
-        dominators: Option<&DominatorTree>,
-        within: Option<&BitSet>,
+        dominance: Option<&EhDominance>,
+        replacement: &dyn Fn(usize) -> Option<SsaVarId>,
     ) -> CheckedReplaceResult;
 }
 
@@ -1121,50 +1177,41 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
     fn replace_uses_checked_indexed(
         &mut self,
         old_var: SsaVarId,
-        new_var: SsaVarId,
-        dominators: Option<&DominatorTree>,
-        within: Option<&BitSet>,
+        dominance: Option<&EhDominance>,
+        replacement: &dyn Fn(usize) -> Option<SsaVarId>,
     ) -> CheckedReplaceResult {
-        let inside = |block: usize| within.is_none_or(|blocks| blocks.contains(block));
-        // What each reader takes in where it then computes in `old_var`'s
-        // place ([`Self::substituted_facts`]).
-        let carried = self.substituted_facts(old_var, new_var);
-        let candidates: Vec<UseSite> = self
-            .variable(old_var)
-            .map(|var| var.uses().to_vec())
-            .unwrap_or_default();
-
-        let mut allowed = Vec::new();
-        let mut allowed_edges: Vec<(UseSite, usize, PhiEdge)> = Vec::new();
+        let mut allowed: Vec<(UseSite, SsaVarId)> = Vec::new();
+        let mut allowed_edges: Vec<(UseSite, usize, PhiEdge, SsaVarId)> = Vec::new();
         let mut skipped = Vec::new();
         // The list holds one entry per operand occurrence, so a site reading
         // `old_var` twice appears twice; each is judged once.
-        let mut sites_seen: BTreeSet<(usize, usize, bool)> = BTreeSet::new();
-        for site in candidates {
+        let mut sites_seen: FxHashSet<SiteKey> = FxHashSet::default();
+        let uses = self.variable(old_var).map_or(&[][..], SsaVariable::uses);
+        for &site in uses {
             if !sites_seen.insert(use_site_key(site)) {
                 continue;
             }
             if site.is_phi_operand() {
                 // Every operand of the phi naming `old_var` is judged on its
-                // own edge.
-                let edges: Vec<(usize, PhiEdge)> = self
+                // own edge. A predecessor listed twice is judged per operand,
+                // as the scanning form judges it; the first
+                // `replace_operand_value` rewrites both, and the second finds
+                // nothing left to move.
+                let Some(phi) = self
                     .block(site.block())
                     .and_then(|block| block.phi_nodes().get(site.index()))
-                    .map(|phi| {
-                        phi.operands()
-                            .iter()
-                            .filter(|operand| operand.value() == old_var)
-                            .map(|operand| (operand.predecessor(), operand.edge()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // A predecessor listed twice is judged per operand, as the
-                // scanning form judges it; the first `replace_operand_value`
-                // rewrites both, and the second finds nothing left to move.
-                for (predecessor, edge) in edges
-                    .into_iter()
-                    .filter(|(predecessor, _)| inside(*predecessor))
+                else {
+                    continue;
+                };
+                for operand in phi
+                    .operands()
+                    .iter()
+                    .filter(|operand| operand.value() == old_var)
                 {
+                    let predecessor = operand.predecessor();
+                    let Some(new_var) = replacement(predecessor) else {
+                        continue;
+                    };
                     match can_replace_phi_operand_use_with_dominators(
                         self,
                         old_var,
@@ -1172,9 +1219,9 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
                         site.block(),
                         site.index(),
                         predecessor,
-                        dominators,
+                        dominance,
                     ) {
-                        Ok(()) => allowed_edges.push((site, predecessor, edge)),
+                        Ok(()) => allowed_edges.push((site, predecessor, operand.edge(), new_var)),
                         Err(reason) => skipped.push(SkippedReplacement { site, reason }),
                     }
                 }
@@ -1187,43 +1234,57 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
                 .block(site.block())
                 .and_then(|block| block.instruction(site.index()))
                 .is_some_and(|instr| instr.op().uses_var(old_var));
-            if !still_uses || !inside(site.block()) {
+            if !still_uses {
                 continue;
             }
+            let Some(new_var) = replacement(site.block()) else {
+                continue;
+            };
             match can_replace_instruction_use_with_dominators(
                 self,
                 old_var,
                 new_var,
                 site.block(),
                 site.index(),
-                dominators,
+                dominance,
             ) {
-                Ok(()) => allowed.push(site),
+                Ok(()) => allowed.push((site, new_var)),
                 Err(reason) => skipped.push(SkippedReplacement { site, reason }),
             }
         }
 
-        // Each rewritten occurrence, by site: how many entries leave
-        // `old_var`'s list, and how many of them join `new_var`'s. An
-        // exceptional operand merged into one already naming `new_var` leaves
-        // the first and joins nothing.
-        let mut moved: BTreeMap<(usize, usize, bool), (UseSite, usize, usize)> = BTreeMap::new();
+        // What each reader takes in where it then computes in `old_var`'s
+        // place ([`Self::substituted_facts`]), found once for each value
+        // that replaces it.
+        let mut carried: FxHashMap<SsaVarId, Vec<T::InstructionFacts>> = FxHashMap::default();
+        // Each rewritten occurrence, by site and the value it now reads.
+        let mut moved: BTreeMap<(SiteKey, SsaVarId), MovedUses> = BTreeMap::new();
         let mut replaced = 0usize;
-        for site in allowed {
+        for (site, new_var) in allowed {
+            let facts = carried
+                .entry(new_var)
+                .or_insert_with(|| self.substituted_facts(old_var, new_var))
+                .as_slice();
             if let Some(instr) = self
                 .block_mut(site.block())
                 .and_then(|block| block.instruction_mut(site.index()))
             {
-                let n = instr.replace_uses(old_var, new_var, &carried);
+                let n = instr.replace_uses(old_var, new_var, facts);
                 if n > 0 {
                     replaced = replaced.saturating_add(n);
-                    let slot = moved.entry(use_site_key(site)).or_insert((site, 0, 0));
-                    slot.1 = slot.1.saturating_add(n);
-                    slot.2 = slot.2.saturating_add(n);
+                    let slot = moved
+                        .entry((use_site_key(site), new_var))
+                        .or_insert(MovedUses {
+                            site,
+                            removed: 0,
+                            added: 0,
+                        });
+                    slot.removed = slot.removed.saturating_add(n);
+                    slot.added = slot.added.saturating_add(n);
                 }
             }
         }
-        for (site, predecessor, edge) in allowed_edges {
+        for (site, predecessor, edge, new_var) in allowed_edges {
             if let Some(phi) = self
                 .block_mut(site.block())
                 .and_then(|block| block.phi_mut(site.index()))
@@ -1231,37 +1292,46 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
                 let replacement = phi.replace_operand_value(predecessor, edge, old_var, new_var);
                 if replacement.total() > 0 {
                     replaced = replaced.saturating_add(replacement.total());
-                    let slot = moved.entry(use_site_key(site)).or_insert((site, 0, 0));
-                    slot.1 = slot.1.saturating_add(replacement.total());
-                    slot.2 = slot.2.saturating_add(replacement.rewritten);
+                    let slot = moved
+                        .entry((use_site_key(site), new_var))
+                        .or_insert(MovedUses {
+                            site,
+                            removed: 0,
+                            added: 0,
+                        });
+                    slot.removed = slot.removed.saturating_add(replacement.total());
+                    slot.added = slot.added.saturating_add(replacement.rewritten);
                 }
             }
         }
 
-        // Keep both use lists exact so the next indexed replacement stays valid.
-        // Sites are compared whole: a phi index and an instruction index can be
-        // the same number. Entries are moved by count, so an operand the
+        // Keep the use lists exact so the next indexed replacement stays
+        // valid: `old_var`'s filtered once, each new value's added to. Sites
+        // are compared whole: a phi index and an instruction index can be the
+        // same number. Entries are moved by count, so an operand the
         // replacement could not reach keeps its entry.
         if !moved.is_empty() {
-            if let Some(old) = self.variable_mut(old_var) {
-                let mut to_remove: BTreeMap<(usize, usize, bool), usize> = moved
-                    .iter()
-                    .map(|(key, &(_, removed, _))| (*key, removed))
-                    .collect();
+            let mut to_remove: FxHashMap<SiteKey, usize> = FxHashMap::default();
+            for (&(key, _), uses) in &moved {
+                let count = to_remove.entry(key).or_insert(0);
+                *count = count.saturating_add(uses.removed);
+            }
+            self.update_variable(old_var, |old| {
                 old.retain_uses(|site| match to_remove.get_mut(&use_site_key(*site)) {
                     Some(remaining) if *remaining > 0 => {
                         *remaining = remaining.saturating_sub(1);
                         false
                     }
                     _ => true,
-                });
-            }
-            if let Some(new) = self.variable_mut(new_var) {
-                for (site, _, added) in moved.into_values() {
-                    for _ in 0..added {
-                        new.add_use(site);
+                })
+            });
+            for ((_, new_var), uses) in moved {
+                self.update_variable(new_var, |new| {
+                    for _ in 0..uses.added {
+                        new.add_use(uses.site);
                     }
-                }
+                    uses.added > 0
+                });
             }
         }
 
@@ -1296,7 +1366,7 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
         &mut self,
         old_var: SsaVarId,
         new_var: SsaVarId,
-        dominators: Option<&DominatorTree>,
+        dominance: Option<&EhDominance>,
     ) -> CheckedReplaceResult {
         // What each reader takes in where it then computes in `old_var`'s
         // place ([`SsaFunction::substituted_facts`]).
@@ -1311,7 +1381,7 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
                 }
 
                 match can_replace_instruction_use_with_dominators(
-                    self, old_var, new_var, block_idx, instr_idx, dominators,
+                    self, old_var, new_var, block_idx, instr_idx, dominance,
                 ) {
                     Ok(()) => allowed.push((block_idx, instr_idx)),
                     Err(reason) => skipped.push(SkippedReplacement {
@@ -1336,7 +1406,7 @@ impl<T: Target> Rewiring<T> for SsaFunction<T> {
                         block_idx,
                         phi_idx,
                         operand.predecessor(),
-                        dominators,
+                        dominance,
                     ) {
                         Ok(()) => allowed_edges.push((
                             block_idx,
@@ -1385,27 +1455,285 @@ mod tests {
     use super::*;
     use crate::{
         BitSet,
-        analysis::{SsaEvaluator, SsaVerifier, VerifyLevel},
+        analysis::{ConcreteStepper, SsaVerifier, VerifyLevel},
         ir::{
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             function::{SsaDefSpec, SsaFunctionBuilder},
             instruction::SsaInstruction,
             ops::SsaOp,
-            phi::PhiNode,
+            phi::{PhiNode, PhiOperand},
             value::ConstValue,
             variable::{DefSite, SsaVariable, VariableOrigin},
         },
         testing::{
-            MACHINE, MockTarget, MockType, assert_mock_valid_full, diamond_chain_fixture,
-            diamond_phi_fixture, loop_counter_fixture, memory_effect_fixture, mock_i32,
-            scalar_rewrite_fixture, straight_line_fixture,
+            FactfulTarget, MACHINE, MockOrigin, MockTarget, MockType, assert_mock_valid_full,
+            diamond_chain_fixture, diamond_phi_fixture, loop_counter_fixture,
+            memory_effect_fixture, mock_i32, scalar_rewrite_fixture, straight_line_fixture,
         },
     };
+
+    /// **Rows added to do an instruction's work stand at that instruction.**
+    /// Two rows placed ahead of the add at position 1, and one after it, each
+    /// carry the add's original, and the add stands past the ones ahead of
+    /// it, where [`Restating::at`] says. Placed as rows of no instruction, a
+    /// host put those ahead of it at the constant before.
+    #[test]
+    fn rows_restating_an_instruction_carry_its_original() {
+        let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, 0);
+        let value = |ssa: &mut SsaFunction<FactfulTarget>, at| {
+            ssa.create_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::instruction(0, at),
+                MockType::I32,
+            )
+        };
+        let (one, sum) = (value(&mut ssa, 0), value(&mut ssa, 1));
+        let mut b0 = SsaBlock::new(0);
+        for op in [
+            SsaOp::Const {
+                dest: one,
+                value: ConstValue::I32(1),
+            },
+            SsaOp::Add {
+                dest: sum,
+                left: one,
+                right: one,
+                flags: None,
+            },
+            SsaOp::returns(Some(sum)),
+        ] {
+            b0.add_instruction(SsaInstruction::synthetic(op));
+        }
+        ssa.add_block(b0);
+        FactfulTarget::lift(&mut ssa);
+        ssa.recompute_uses();
+        let add = FactfulTarget::address(0, 1);
+
+        let mut placed = Vec::new();
+        ssa.edit(SsaEditOptions::new(), |editor| {
+            let mut ahead = Restating::of(editor.function(), (0, 1), 1);
+            let two = ahead.define(editor, &MockType::I32, |dest| SsaOp::Const {
+                dest,
+                value: ConstValue::I32(2),
+            })?;
+            let doubled = ahead.define(editor, &MockType::I32, |dest| SsaOp::Add {
+                dest,
+                left: two,
+                right: two,
+                flags: None,
+            })?;
+            placed.push(ahead.at());
+            let mut after = Restating::of(editor.function(), (0, ahead.at()), ahead.at() + 1);
+            after.define(editor, &MockType::I32, |dest| SsaOp::Copy {
+                dest,
+                src: doubled,
+            })?;
+            placed.push(after.at());
+            Ok(())
+        })
+        .expect("the rows go in");
+
+        let originals: Vec<u64> = ssa
+            .block(0)
+            .map(|block| {
+                block
+                    .instructions()
+                    .iter()
+                    .map(|row| *row.original())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            originals,
+            [
+                FactfulTarget::address(0, 0),
+                add,
+                add,
+                add,
+                add,
+                FactfulTarget::address(0, 2)
+            ],
+            "every row added stands at the add"
+        );
+        assert_eq!(placed, [3, 5], "the add moved past the rows ahead of it");
+        assert!(matches!(
+            ssa.block(0).and_then(|block| block.instruction(3)).map(SsaInstruction::op),
+            Some(SsaOp::Add { dest, .. }) if *dest == sum
+        ));
+    }
+
+    /// **A phi a session places joins its operands before it absorbs what it
+    /// replaces.** `w` joins two values of one storage and is held elsewhere;
+    /// the phi `q` placed to replace it joins the same two, and takes `w`'s
+    /// readers. The replacement notes the substitution inside the session,
+    /// before the repair's join: `q` is still what its operands agree on, as a
+    /// note made after the repair leaves it. Absorbed first, a fresh phi with
+    /// no storage of its own took `w`'s and kept it through the join.
+    #[test]
+    fn a_placed_phi_joins_its_operands_before_it_absorbs() {
+        let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, 0);
+        let value = |ssa: &mut SsaFunction<FactfulTarget>, site| {
+            ssa.create_variable(VariableOrigin::Phi, 0, site, MockType::I32)
+        };
+        let condition = value(&mut ssa, DefSite::instruction(0, 0));
+        let left = value(&mut ssa, DefSite::instruction(1, 0));
+        let right = value(&mut ssa, DefSite::instruction(2, 0));
+        let w = value(&mut ssa, DefSite::phi(3));
+        let constant = |dest, value| {
+            SsaInstruction::synthetic(SsaOp::Const {
+                dest,
+                value: ConstValue::I32(value),
+            })
+        };
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(constant(condition, 1));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+            condition,
+            true_target: 1,
+            false_target: 2,
+        }));
+        ssa.add_block(b0);
+        for (index, dest) in [(1, left), (2, right)] {
+            let mut arm = SsaBlock::new(index);
+            arm.add_instruction(constant(dest, 2));
+            arm.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 3 }));
+            ssa.add_block(arm);
+        }
+        let mut b3 = SsaBlock::new(3);
+        let mut joined = PhiNode::new(w, VariableOrigin::Phi);
+        joined.add_operand(PhiOperand::new(left, 1));
+        joined.add_operand(PhiOperand::new(right, 2));
+        b3.add_phi(joined);
+        b3.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(w))));
+        ssa.add_block(b3);
+        for (id, origin) in [(left, 3), (right, 3), (w, 9)] {
+            if let Some(variable) = ssa.variable_mut(id) {
+                variable.set_facts(MockOrigin(Some(origin)));
+            }
+        }
+        ssa.recompute_uses();
+
+        let mut placed = None;
+        let report = ssa.edit(SsaEditOptions::new(), |editor| {
+            let q = editor.create_fresh_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::phi(3),
+                MockType::I32,
+            );
+            let mut phi = PhiNode::new(q, VariableOrigin::Phi);
+            phi.add_operand(PhiOperand::new(left, 1));
+            phi.add_operand(PhiOperand::new(right, 2));
+            editor.add_phi(3, phi)?;
+            // The return reads `q` from here on, and `w` goes.
+            if !editor.replace_uses_checked(w, q).is_complete() {
+                return Err(Error::new("the return takes q"));
+            }
+            placed = Some(q);
+            Ok(())
+        });
+        let report = report.expect("the session applies");
+
+        // Where the repair moved it: `w`, read by nothing, went.
+        let facts = placed
+            .and_then(|q| report.variables.get(q))
+            .and_then(|q| ssa.variable(q))
+            .map(|variable| *variable.facts());
+        assert_eq!(facts, Some(MockOrigin(Some(3))));
+    }
 
     /// Returns a test variable ID by dense index.
     fn var(index: usize) -> SsaVarId {
         SsaVarId::from_index(index)
+    }
+
+    /// **A block is coalesced into its jump only where that jump is its one
+    /// way in.** `B0` jumps to `B1`, which computes and returns: they merge.
+    /// Each case breaking a condition the merge's soundness rests on is an
+    /// error, and leaves the function as it was: `B1` absorbing itself, `B1`
+    /// entered from `B2` too, `B1` starting a handler the runtime enters, and
+    /// a phi of `B1` taking a value from a block other than `B0`.
+    #[test]
+    fn a_block_is_coalesced_only_into_its_one_way_in() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            Plain,
+            Itself,
+            EnteredFromAnother,
+            StartsAHandler,
+            PhiFromElsewhere,
+        }
+        let build = |case: Case| {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 2);
+            let held = ssa.create_variable(
+                VariableOrigin::EntryLiveIn,
+                0,
+                DefSite::entry(),
+                MockType::I32,
+            );
+            let merged =
+                ssa.create_variable(VariableOrigin::Local(0), 1, DefSite::phi(1), MockType::I32);
+            let mut b0 = SsaBlock::new(0);
+            b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+            ssa.add_block(b0);
+            let mut b1 = SsaBlock::new(1);
+            let mut phi = PhiNode::new(merged, VariableOrigin::Local(0));
+            let from = if case == Case::PhiFromElsewhere { 2 } else { 0 };
+            phi.add_operand(PhiOperand::new(held, from));
+            b1.add_phi(phi);
+            if case == Case::Itself {
+                b1.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+            } else {
+                b1.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(merged))));
+            }
+            ssa.add_block(b1);
+            let mut b2 = SsaBlock::new(2);
+            if case == Case::EnteredFromAnother {
+                b2.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+            } else {
+                b2.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+            }
+            ssa.add_block(b2);
+            if case == Case::StartsAHandler {
+                ssa.set_exception_handlers(vec![SsaExceptionHandler {
+                    flags: 0,
+                    try_offset: 0,
+                    try_length: 0,
+                    handler_offset: 0,
+                    handler_length: 0,
+                    class_token_or_filter: 0,
+                    protected_range: BlockRange::new(2, 3),
+                    handler_range: BlockRange::new(1, 2),
+                    filter_range: None,
+                    selector: None,
+                    guards_itself: false,
+                }]);
+            }
+            ssa.recompute_uses();
+            ssa
+        };
+        for case in [
+            Case::Plain,
+            Case::Itself,
+            Case::EnteredFromAnother,
+            Case::StartsAHandler,
+            Case::PhiFromElsewhere,
+        ] {
+            let mut ssa = build(case);
+            let (from, into) = if case == Case::Itself { (1, 1) } else { (0, 1) };
+            let mut outcome = None;
+            let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+                outcome = Some(editor.coalesce_unconditional_successor(from, into));
+                Ok(())
+            });
+            let outcome = outcome.unwrap_or_else(|| process::abort());
+            match case {
+                Case::Plain => assert!(matches!(outcome, Ok(true)), "{case:?}: {outcome:?}"),
+                _ => assert!(outcome.is_err(), "{case:?}: {outcome:?}"),
+            }
+        }
     }
 
     /// `B0` defines `early` and enters the protected `B1`, which defines `late`
@@ -1464,6 +1792,7 @@ mod tests {
             handler_range: BlockRange::new(3, 4),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
         (ssa, early, late)
@@ -1497,8 +1826,8 @@ mod tests {
             for indexed in [false, true] {
                 let (mut ssa, early, late) = handler_reading(both);
                 let result = if indexed {
-                    let dominators = compute_dominators(&SsaCfg::from_ssa(&ssa), NodeId::new(0));
-                    ssa.replace_uses_checked_indexed(late, early, Some(&dominators), None)
+                    let dominance = EhDominance::of(&SsaCfg::from_ssa(&ssa));
+                    ssa.replace_uses_checked_indexed(late, Some(&dominance), &|_| Some(early))
                 } else {
                     ssa.replace_uses_checked(late, early)
                 };
@@ -1763,17 +2092,12 @@ mod tests {
     fn a_session_removes_what_its_fold_left_unread() {
         let (mut ssa, _) = two_way();
         let report = ssa
-            .edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(SsaRollbackPolicy::OnFailure),
-                |editor| {
-                    editor.fold_terminator_pruning_phis(0, SsaOp::Jump { target: 1 })?;
-                    let removed = editor.remove_unread_instructions([(0, 0)]);
-                    assert_eq!(removed.len(), 1, "the condition is no longer read");
-                    Ok(())
-                },
-            )
+            .edit(SsaEditOptions::new().with_verify(true), |editor| {
+                editor.fold_terminator_pruning_phis(0, SsaOp::Jump { target: 1 })?;
+                let removed = editor.remove_unread_instructions([(0, 0)]);
+                assert_eq!(removed.len(), 1, "the condition is no longer read");
+                Ok(())
+            })
             .unwrap_or_else(|_| process::abort());
         assert_eq!(report.scope, SsaEditScope::InstructionsOnly);
         let ops: Vec<&SsaOp<MockTarget>> = ssa
@@ -1850,10 +2174,9 @@ mod tests {
 
         let (mut ssa, _) = two_way();
         let before = format!("{ssa:?}");
-        let refused = ssa.edit(
-            SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| editor.replace_terminator_op(0, SsaOp::Jump { target: 1 }),
-        );
+        let refused = ssa.edit(SsaEditOptions::new(), |editor| {
+            editor.replace_terminator_op(0, SsaOp::Jump { target: 1 })
+        });
         assert!(refused.is_err(), "an unrepaired graph change is refused");
         assert_eq!(format!("{ssa:?}"), before, "and rolled back");
     }
@@ -2205,10 +2528,11 @@ mod tests {
     fn indexed_replacement_rewrites_phi_operands_like_scanning() {
         let mut scanned = phi_operand_function();
         let mut indexed = phi_operand_function();
-        let tree = compute_dominators(&SsaCfg::from_ssa(&indexed), NodeId::new(0));
+        let dominance = EhDominance::of(&SsaCfg::from_ssa(&indexed));
 
         let by_scan = scanned.replace_uses_checked(var(2), var(0));
-        let by_index = indexed.replace_uses_checked_indexed(var(2), var(0), Some(&tree), None);
+        let by_index =
+            indexed.replace_uses_checked_indexed(var(2), Some(&dominance), &|_| Some(var(0)));
 
         assert_eq!(by_scan, by_index);
         assert_eq!(operand_from_b1(&indexed), Some(var(0)));
@@ -2266,26 +2590,16 @@ mod tests {
         );
     }
 
-    /// With `OnFailure` rollback, a verification failure restores the original
-    /// function unchanged.
+    /// A verification failure restores the original function unchanged.
     #[test]
     fn editor_rolls_back_when_verification_fails() {
         let mut ssa = same_block_late_def_function();
         let original = ssa.clone();
 
-        let result = ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                editor.replace_instruction_op(
-                    0,
-                    4,
-                    SsaOp::returns(Some(SsaVarId::from_index(999))),
-                )?;
-                Ok(())
-            },
-        );
+        let result = ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+            editor.replace_instruction_op(0, 4, SsaOp::returns(Some(SsaVarId::from_index(999))))?;
+            Ok(())
+        });
 
         assert!(result.is_err());
         assert_eq!(ssa.variable_count(), original.variable_count());
@@ -2333,7 +2647,7 @@ mod tests {
                     let mut indexed = base.clone();
                     indexed.recompute_uses();
                     let index_result =
-                        indexed.replace_uses_checked_indexed(old_var, new_var, None, None);
+                        indexed.replace_uses_checked_indexed(old_var, None, &|_| Some(new_var));
 
                     assert_eq!(
                         scan_result.replaced, index_result.replaced,
@@ -2463,7 +2777,7 @@ mod tests {
 
     /// Runs the function from its entry and returns the value it returns.
     fn returned(ssa: &SsaFunction<MockTarget>) -> Option<ConstValue<MockTarget>> {
-        let mut evaluator = SsaEvaluator::new(ssa, MACHINE);
+        let mut evaluator = ConcreteStepper::new(ssa, MACHINE);
         let trace = evaluator.execute_from_entry(1_000);
         let last = trace.last_block()?;
         match ssa.block(last)?.control_terminator()? {
@@ -2555,26 +2869,20 @@ mod tests {
             .map(|_| ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::I32));
 
         let mut replaced = None;
-        ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                for (value, dest) in (100..).zip(padding) {
-                    editor.insert_instruction(
-                        0,
-                        0,
-                        SsaInstruction::synthetic(SsaOp::Const {
-                            dest,
-                            value: ConstValue::I32(value),
-                        }),
-                    )?;
-                }
-                replaced =
-                    Some(editor.replace_uses_checked_with(old, new, None, Substitution::Host));
-                Ok(())
-            },
-        )
+        ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+            for (value, dest) in (100..).zip(padding) {
+                editor.insert_instruction(
+                    0,
+                    0,
+                    SsaInstruction::synthetic(SsaOp::Const {
+                        dest,
+                        value: ConstValue::I32(value),
+                    }),
+                )?;
+            }
+            replaced = Some(editor.replace_uses_checked_with(old, new, None, Substitution::Host));
+            Ok(())
+        })
         .expect("the edit is valid");
 
         let result = replaced.expect("the edit ran");
@@ -2656,13 +2964,12 @@ mod tests {
         phi.add_operand(PhiOperand::new(var(0), 2));
         ssa.block_mut(3).expect("the exit").add_phi(phi);
         ssa.recompute_uses();
-        let eh = SsaCfg::from_ssa(&ssa);
-        let dominators = compute_dominators(&eh, NodeId::new(0));
+        let dominance = EhDominance::of(&SsaCfg::from_ssa(&ssa));
         ssa.edit(SsaEditOptions::new(), |editor| {
             let result = editor.replace_uses_checked_with(
                 var(0),
                 reaching,
-                Some(&dominators),
+                Some(&dominance),
                 Substitution::Host,
             );
             assert_eq!(result.replaced, 1, "only the edge from B1 sees `reaching`");
@@ -2691,50 +2998,40 @@ mod tests {
         .expect("the edit is valid");
     }
 
-    /// A closure that edits and then fails leaves the function marked dirty
-    /// when its edits stay applied, and clean when they are rolled back.
-    ///
-    /// The scheduler reads the flag rather than the pass's own "changed"
-    /// return, so an edit that survives a failed session has to be visible
-    /// there, and one that was undone must not be.
+    /// **A session that edits and then fails is undone.** The insertion
+    /// goes with the session, and the function is in the state it was: the
+    /// scheduler reads the state rather than the pass's own "changed" return,
+    /// and an undone edit changed nothing.
     #[test]
-    fn a_failed_edit_session_marks_the_function_dirty_only_when_its_edits_stay() {
-        for (policy, expect_dirty) in [
-            (SsaRollbackPolicy::Never, true),
-            (SsaRollbackPolicy::OnFailure, false),
-        ] {
-            let (mut ssa, _) = late_replacement_function();
-            let padding =
-                ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::I32);
-            let _ = ssa.take_edit_dirty();
-            let outcome = ssa.edit(SsaEditOptions::new().with_rollback(policy), |editor| {
-                editor.insert_instruction(
-                    0,
-                    0,
-                    SsaInstruction::synthetic(SsaOp::Const {
-                        dest: padding,
-                        value: ConstValue::I32(0),
-                    }),
-                )?;
-                Err(Error::new("the pass gives up after editing"))
-            });
+    fn a_failed_edit_session_is_undone_and_leaves_the_function_clean() {
+        let (mut ssa, _) = late_replacement_function();
+        let padding = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::I32);
+        let state = ssa.state();
+        let outcome = ssa.edit(SsaEditOptions::new(), |editor| {
+            editor.insert_instruction(
+                0,
+                0,
+                SsaInstruction::synthetic(SsaOp::Const {
+                    dest: padding,
+                    value: ConstValue::I32(0),
+                }),
+            )?;
+            Err(Error::new("the pass gives up after editing"))
+        });
 
-            assert!(outcome.is_err());
-            assert_eq!(
-                ssa.block(0).map(|block| block.instructions().len()),
-                Some(if expect_dirty { 6 } else { 5 }),
-                "{policy:?}: the insertion stays only without rollback"
-            );
-            assert_eq!(ssa.take_edit_dirty(), expect_dirty, "{policy:?}");
-        }
+        assert!(outcome.is_err());
+        assert_eq!(
+            ssa.block(0).map(|block| block.instructions().len()),
+            Some(5)
+        );
+        assert_eq!(ssa.state(), state);
     }
 
     /// A session that changes nothing has nothing to restore, so a failure at
-    /// its boundary leaves the function exactly as it was and records no failed
-    /// edit.
+    /// its boundary leaves the function exactly as it was.
     #[test]
     fn a_failed_session_that_changed_nothing_leaves_the_function_alone() {
-        for policy in [SsaRollbackPolicy::Never, SsaRollbackPolicy::OnFailure] {
+        {
             let (mut ssa, _) = late_replacement_function();
             // A defect the session did not cause, which its verification finds.
             let ghost = ssa.create_variable(
@@ -2760,34 +3057,23 @@ mod tests {
             }
             ssa.refresh_def_sites();
             ssa.recompute_uses();
-            let _ = ssa.take_edit_dirty();
             let before = format!("{ssa:?}");
+            let state = ssa.state();
 
-            let outcome = ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(policy),
-                |_| Ok(()),
-            );
+            let outcome = ssa.edit(SsaEditOptions::new().with_verify(true), |_| Ok(()));
 
-            assert!(outcome.is_err(), "{policy:?}: the defect is found");
-            assert_eq!(format!("{ssa:?}"), before, "{policy:?}");
-            assert!(!ssa.take_edit_dirty(), "{policy:?}");
-            assert!(ssa.take_edit_failure().is_none(), "{policy:?}");
+            assert!(outcome.is_err(), "the defect is found");
+            assert_eq!(format!("{ssa:?}"), before);
+            assert_eq!(ssa.state(), state);
         }
     }
 
     /// A session whose only change is the declaration that the control-flow
     /// graph changed still has the function it found restored when its
-    /// boundary fails: the declaration takes the rollback copy, as a mutation
-    /// does. Without rollback the failure stays on the function, which the
-    /// restored case must not carry.
+    /// boundary fails: the declaration takes the copy, as a mutation does.
     #[test]
     fn a_declared_cfg_change_alone_is_rolled_back() {
-        for (policy, restored) in [
-            (SsaRollbackPolicy::OnFailure, true),
-            (SsaRollbackPolicy::Never, false),
-        ] {
+        {
             let mut ssa = diamond_phi_fixture();
             // A defect the session did not cause: block 1 reads a variable
             // nothing defines.
@@ -2814,24 +3100,17 @@ mod tests {
             }
             ssa.refresh_def_sites();
             ssa.recompute_uses();
-            let _ = ssa.take_edit_dirty();
-            let _ = ssa.take_edit_failure();
             let before = format!("{ssa:?}");
+            let state = ssa.state();
 
-            let outcome = ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(policy),
-                |editor| {
-                    editor.mark_cfg_changed();
-                    Ok(())
-                },
-            );
+            let outcome = ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+                editor.mark_cfg_changed();
+                Ok(())
+            });
 
-            assert!(outcome.is_err(), "{policy:?}: the defect is found");
-            assert_eq!(format!("{ssa:?}") == before, restored, "{policy:?}");
-            assert_eq!(ssa.take_edit_dirty(), !restored, "{policy:?}");
-            assert_eq!(ssa.take_edit_failure().is_some(), !restored, "{policy:?}");
+            assert!(outcome.is_err(), "the defect is found");
+            assert_eq!(format!("{ssa:?}"), before);
+            assert_eq!(ssa.state(), state);
         }
     }
 
@@ -2845,61 +3124,50 @@ mod tests {
         let before_padding = format!("{ssa:?}");
         assert_ne!(before, before_padding);
 
-        let outcome = ssa.edit(
-            SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                // Reads first: nothing has changed yet.
-                assert!(editor.function().block(0).is_some());
-                for _ in 0..3 {
-                    editor.insert_instruction(
-                        0,
-                        0,
-                        SsaInstruction::synthetic(SsaOp::Const {
-                            dest: padding,
-                            value: ConstValue::I32(0),
-                        }),
-                    )?;
-                }
-                Err(Error::new("the pass gives up after several edits"))
-            },
-        );
+        let outcome = ssa.edit(SsaEditOptions::new(), |editor| {
+            // Reads first: nothing has changed yet.
+            assert!(editor.function().block(0).is_some());
+            for _ in 0..3 {
+                editor.insert_instruction(
+                    0,
+                    0,
+                    SsaInstruction::synthetic(SsaOp::Const {
+                        dest: padding,
+                        value: ConstValue::I32(0),
+                    }),
+                )?;
+            }
+            Err(Error::new("the pass gives up after several edits"))
+        });
 
         assert!(outcome.is_err());
         assert_eq!(format!("{ssa:?}"), before_padding);
     }
 
-    /// An edit that changes the function and then fails verification is undone
-    /// under rollback, and stays, flagged, without it.
+    /// An edit that changes the function and then fails verification is
+    /// undone.
     #[test]
-    fn an_edit_that_fails_verification_is_undone_only_under_rollback() {
-        for (policy, undone) in [
-            (SsaRollbackPolicy::OnFailure, true),
-            (SsaRollbackPolicy::Never, false),
-        ] {
+    fn an_edit_that_fails_verification_is_undone() {
+        {
             let (mut ssa, _) = late_replacement_function();
             let before = format!("{ssa:?}");
             let dangling = SsaVarId::from_index(ssa.variables().len().saturating_add(5));
 
-            let outcome = ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(policy),
-                |editor| {
-                    editor
-                        .insert_instruction(
-                            0,
-                            0,
-                            SsaInstruction::synthetic(SsaOp::Copy {
-                                dest: SsaVarId::from_index(0),
-                                src: dangling,
-                            }),
-                        )
-                        .map(|_| ())
-                },
-            );
+            let outcome = ssa.edit(SsaEditOptions::new().with_verify(true), |editor| {
+                editor
+                    .insert_instruction(
+                        0,
+                        0,
+                        SsaInstruction::synthetic(SsaOp::Copy {
+                            dest: SsaVarId::from_index(0),
+                            src: dangling,
+                        }),
+                    )
+                    .map(|_| ())
+            });
 
-            assert!(outcome.is_err(), "{policy:?}: the dangling read is found");
-            assert_eq!(format!("{ssa:?}") == before, undone, "{policy:?}");
+            assert!(outcome.is_err(), "the dangling read is found");
+            assert_eq!(format!("{ssa:?}"), before);
         }
     }
 
@@ -2949,11 +3217,14 @@ mod tests {
         .expect("the split commits");
         assert_eq!(split, Some(3));
         assert_eq!(
-            ssa.block(0).map(SsaBlock::successors),
-            Some(vec![1, 3]),
+            ssa.block(0).map(SsaBlock::successors).as_deref(),
+            Some(&[1, 3][..]),
             "B0 branches to the split block"
         );
-        assert_eq!(ssa.block(3).map(SsaBlock::successors), Some(vec![2]));
+        assert_eq!(
+            ssa.block(3).map(SsaBlock::successors).as_deref(),
+            Some(&[2][..])
+        );
         let operands: Vec<(usize, SsaVarId)> = ssa
             .block(2)
             .and_then(|block| block.phi_nodes().first())
@@ -2997,6 +3268,7 @@ mod tests {
             handler_range: BlockRange::new(3, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         let mut split = Some(0);
         ssa.edit(SsaEditOptions::new(), |editor| {

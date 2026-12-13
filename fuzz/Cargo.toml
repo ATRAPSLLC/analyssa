@@ -9,10 +9,14 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-arbitrary = { version = "1.4.2", features = ["derive"] }
+arbitrary = { version = "1.5.0", features = ["derive"] }
+serde_json = "1"
 
 [dependencies.analyssa]
 path = ".."
+# The targets build their inputs and rewrites with the test fixtures, and
+# decode functions with serde.
+features = ["testing", "serde"]
 
 # Fuzz targets are built as their own binaries; the workspace exclusion keeps
 # `cargo test` at the repo root from trying to build them.
@@ -28,6 +32,55 @@ bench = false
 [[bin]]
 name = "pipeline"
 path = "fuzz_targets/pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "differential"
+path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scheduler"
+path = "fuzz_targets/scheduler.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "structure"
+path = "fuzz_targets/structure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "execute"
+path = "fuzz_targets/execute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "serde"
+path = "fuzz_targets/serde.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "specialize"
+path = "fuzz_targets/specialize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pointsto"
+path = "fuzz_targets/pointsto.rs"
 test = false
 doc = false
 bench = false

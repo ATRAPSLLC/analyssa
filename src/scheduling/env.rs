@@ -14,28 +14,86 @@
 //! the scheduler runs both kinds and a host with its own whole-program passes
 //! keeps them.
 
-use std::fmt;
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    sync::Arc,
+};
 
 use crate::{
     Error, Result,
     analysis::{
         bindingtime::BindingOracle,
-        budget::{Exhaustion, WorkBudget},
-        cache::FunctionAnalyses,
+        cache::{DefUseOf, FunctionAnalyses, MemorySsaOf, PointsToOf},
         context::AnalysisContext,
-        image::ImageData,
+        defuse::DefUseIndex,
+        memory::MemorySsa,
+        pointsto::PointsTo,
+        ranges::RangeFacts,
     },
-    events::{Event, EventBuilder, EventKind, EventListener},
+    budget::{Exhaustion, WorkBudget},
+    capability::DeobfuscationCapability,
+    events::{Event, EventBuilder, EventCounts, EventKind, EventListener},
+    image::ImageData,
     interrupt::Interrupt,
-    ir::function::SsaFunction,
-    passes::ranges::RangeFacts,
-    scheduling::{
-        capability::DeobfuscationCapability,
-        pass::{ModificationScope, SsaPass, SsaPassHost},
+    ir::{
+        function::{SsaEditOptions, SsaEditor, SsaFunction},
+        store::Held,
     },
+    scheduling::pass::{ModificationScope, SsaPass, SsaPassHost},
     target::Target,
     world::World,
 };
+
+/// Where a pass's events go: to the host's listener, except while one of the
+/// pass's edit sessions runs ([`PassEnv::edit`]), when they wait until the
+/// session is kept. A session that is refused is undone, and so are the
+/// events it recorded: none names a rewrite that did not happen.
+struct Pending<'h, T: Target> {
+    /// The host's listener.
+    listener: &'h dyn EventListener<T>,
+    /// The events recorded while a session runs.
+    held: RefCell<Vec<Event<T>>>,
+    /// How many sessions are running, one inside another.
+    open: Cell<usize>,
+}
+
+impl<T: Target> EventListener<T> for Pending<'_, T> {
+    fn push(&self, event: Event<T>) {
+        if self.open.get() == 0 {
+            self.listener.push(event);
+        } else {
+            self.held.borrow_mut().push(event);
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.listener.is_enabled()
+    }
+
+    fn counts(&self) -> EventCounts {
+        self.listener.counts()
+    }
+}
+
+/// Either a pass environment's own [`Held`] or a scheduler-owned [`Held`]
+/// persisted across consecutive passes on one method.
+enum HeldSlot<'h> {
+    /// Owned by this `PassEnv`.
+    Owned(Held),
+    /// Borrowed from a longer-lived driver (e.g., `PassScheduler`).
+    Borrowed(&'h Held),
+}
+
+impl HeldSlot<'_> {
+    /// Returns the underlying [`Held`] container.
+    fn as_held(&self) -> &Held {
+        match self {
+            Self::Owned(held) => held,
+            Self::Borrowed(held) => held,
+        }
+    }
+}
 
 /// Everything a pass needs about the function it is rewriting.
 ///
@@ -44,7 +102,7 @@ use crate::{
 /// pass outside a scheduler.
 pub struct PassEnv<'h, T: Target> {
     /// Where the pass records what it did.
-    events: &'h dyn EventListener<T>,
+    events: Pending<'h, T>,
     /// The host's target facts: its machine, image, work budget.
     context: AnalysisContext<'h>,
     /// What the host knows about calls and initial contents.
@@ -53,9 +111,13 @@ pub struct PassEnv<'h, T: Target> {
     method: &'h T::MethodRef,
     /// The rest of the program, for a pass that reads its callees.
     world: Option<&'h dyn SsaPassHost<T>>,
-    /// The method's range facts, shared by every pass run under this
-    /// environment.
-    ranges: RangeFacts,
+    /// The method's range facts under the environment's context, whose key
+    /// the points-to relation and the memory SSA are shared under too.
+    ranges: RangeFacts<'h>,
+    /// The latest points-to relation, definitions and uses and memory SSA
+    /// the passes asked for, held for the passes after them: the function
+    /// shares them only while some holder does.
+    held: HeldSlot<'h>,
 }
 
 impl<'h, T: Target> PassEnv<'h, T> {
@@ -73,14 +135,19 @@ impl<'h, T: Target> PassEnv<'h, T> {
     /// * `context` - What the passes and their analyses run under: the
     ///   machine, image, budget, called functions' models and interrupt.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         method: &'h T::MethodRef,
         events: &'h dyn EventListener<T>,
         context: AnalysisContext<'h>,
     ) -> Self {
         Self {
-            events,
-            ranges: RangeFacts::new(*context.budget()),
+            events: Pending {
+                listener: events,
+                held: RefCell::new(Vec::new()),
+                open: Cell::new(0),
+            },
+            ranges: RangeFacts::new(context),
+            held: HeldSlot::Owned(Held::default()),
             context,
             binding: &(),
             method,
@@ -99,8 +166,37 @@ impl<'h, T: Target> PassEnv<'h, T> {
     pub fn from_host(method: &'h T::MethodRef, host: &'h dyn SsaPassHost<T>) -> Self {
         let context = host.context();
         Self {
-            events: host.events(),
-            ranges: RangeFacts::new(*context.budget()),
+            events: Pending {
+                listener: host.events(),
+                held: RefCell::new(Vec::new()),
+                open: Cell::new(0),
+            },
+            ranges: RangeFacts::new(context),
+            held: HeldSlot::Owned(Held::default()),
+            context,
+            binding: host.binding_oracle(),
+            method,
+            world: Some(host),
+        }
+    }
+
+    /// Builds an environment from `host` reusing a caller-owned [`Held`] so
+    /// shared analyses survive across consecutive passes on one method.
+    #[must_use]
+    pub fn from_host_with_held(
+        method: &'h T::MethodRef,
+        host: &'h dyn SsaPassHost<T>,
+        held: &'h Held,
+    ) -> Self {
+        let context = host.context();
+        Self {
+            events: Pending {
+                listener: host.events(),
+                held: RefCell::new(Vec::new()),
+                open: Cell::new(0),
+            },
+            ranges: RangeFacts::new(context),
+            held: HeldSlot::Borrowed(held),
             context,
             binding: host.binding_oracle(),
             method,
@@ -111,30 +207,35 @@ impl<'h, T: Target> PassEnv<'h, T> {
     /// Returns this environment with `image` as the image oracle.
     ///
     /// For a caller building an environment directly, whose host has an image
-    /// to offer.
+    /// to offer. The analyses are asked under the new context's key: the
+    /// memory SSA reads where a location lies through the image, and the
+    /// range facts run in the context.
     #[must_use]
-    pub const fn with_image(mut self, image: &'h dyn ImageData) -> Self {
+    pub fn with_image(mut self, image: &'h dyn ImageData) -> Self {
         self.context = self.context.with_image(image);
+        self.ranges = RangeFacts::new(self.context);
         self
     }
 
     /// Returns this environment with `budget` as the work budget.
     ///
-    /// The range facts start over: those held were computed within the old
-    /// budget, and a different budget converges on different facts.
+    /// The analyses are asked under the new context's key: a different
+    /// budget converges on different facts.
     #[must_use]
     pub fn with_budget(mut self, budget: WorkBudget) -> Self {
         self.context = self.context.with_budget(budget);
-        self.ranges = RangeFacts::new(budget);
+        self.ranges = RangeFacts::new(self.context);
         self
     }
 
     /// Returns this environment with `interrupt` as what its pipeline asks,
-    /// before each pass, whether it must stop
-    /// ([`AnalysisContext::with_interrupt`]).
+    /// before each pass, whether it must stop, and what each fixpoint a pass
+    /// runs asks between its rounds ([`AnalysisContext::with_interrupt`]).
+    /// The range facts start over, to ask it.
     #[must_use]
-    pub const fn with_interrupt(mut self, interrupt: &'h dyn Interrupt) -> Self {
+    pub fn with_interrupt(mut self, interrupt: &'h dyn Interrupt) -> Self {
         self.context = self.context.with_interrupt(interrupt);
+        self.ranges = RangeFacts::new(self.context);
         self
     }
 
@@ -159,10 +260,11 @@ impl<'h, T: Target> PassEnv<'h, T> {
         &self.context
     }
 
-    /// Returns where to record what the pass did.
+    /// Returns where to record what the pass did: while an edit session runs
+    /// ([`Self::edit`]), what is recorded waits until the session is kept.
     #[must_use]
-    pub const fn events(&self) -> &'h dyn EventListener<T> {
-        self.events
+    pub fn events(&self) -> &dyn EventListener<T> {
+        &self.events
     }
 
     /// Returns the method being rewritten.
@@ -181,8 +283,94 @@ impl<'h, T: Target> PassEnv<'h, T> {
     /// # Arguments
     ///
     /// * `kind` - What happened.
-    pub fn record(&self, kind: EventKind) -> EventBuilder<'h, T, dyn EventListener<T> + 'h> {
-        EventBuilder::new(self.events, kind).method(self.method.clone())
+    pub fn record(&self, kind: EventKind) -> EventBuilder<'_, T, dyn EventListener<T> + '_> {
+        EventBuilder::new(self.events(), kind).method(self.method.clone())
+    }
+
+    /// Runs `edit` as one edit session on `ssa`: the one way a pass edits.
+    ///
+    /// A session is applied whole or not at all ([`SsaFunction::edit`]), and
+    /// what the pass records while it runs waits until it is kept. Refused,
+    /// the function is as the session found it, the events it recorded are
+    /// dropped with it, and the refusal comes back for the pass to record
+    /// declined ([`Self::declined`]) and go on.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The function the pass edits.
+    /// * `options` - The session's verification.
+    /// * `edit` - The edits, through the editor.
+    ///
+    /// # Returns
+    ///
+    /// What `edit` returned.
+    ///
+    /// # Errors
+    ///
+    /// Why the session was refused: `edit`'s own error, a failed repair, or
+    /// the verifier's.
+    pub fn edit<R>(
+        &self,
+        ssa: &mut SsaFunction<T>,
+        options: SsaEditOptions,
+        edit: impl FnOnce(&mut SsaEditor<'_, T>) -> Result<R>,
+    ) -> Result<R> {
+        let pending = &self.events;
+        let mark = pending.held.borrow().len();
+        pending.open.set(pending.open.get().saturating_add(1));
+        let mut kept = None;
+        let outcome = ssa.edit(options, |editor| {
+            kept = Some(edit(editor)?);
+            Ok(())
+        });
+        let open = pending.open.get().saturating_sub(1);
+        pending.open.set(open);
+        let kept = outcome.and_then(|_| {
+            kept.ok_or_else(|| Error::new("an edit session ended without its result"))
+        });
+        if kept.is_err() {
+            pending.held.borrow_mut().truncate(mark);
+        } else if open == 0 {
+            for event in pending.held.borrow_mut().drain(..) {
+                pending.listener.push(event);
+            }
+        }
+        kept
+    }
+
+    /// Opens an [`EventKind::EditDeclined`] event: an edit the pass made was
+    /// refused and undone, so the function is as it was before it. A refusal
+    /// the pass answers by going on, never a silent one, so that an edit
+    /// refused on every run does not read as a pass that finds nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `what` - The edit refused.
+    /// * `error` - Why it was refused.
+    pub fn declined(
+        &self,
+        what: impl fmt::Display,
+        error: &Error,
+    ) -> EventBuilder<'_, T, dyn EventListener<T> + '_> {
+        self.record(EventKind::EditDeclined)
+            .message(format!("{what}: {error}"))
+    }
+
+    /// What an edit session returned ([`Self::edit`]), or, where it was
+    /// refused, `otherwise` once the refusal is recorded declined
+    /// ([`Self::declined`]): the answer of a pass that goes on past an edit it
+    /// could not make.
+    ///
+    /// # Arguments
+    ///
+    /// * `outcome` - What the session returned.
+    /// * `what` - The edit, as the declined event names it.
+    /// * `otherwise` - What the pass takes a refused session to have done.
+    pub fn settle<R>(&self, outcome: Result<R>, what: impl fmt::Display, otherwise: R) -> R {
+        outcome.unwrap_or_else(|error| {
+            self.declined(what, &error);
+            otherwise
+        })
     }
 
     /// Records that a budget ran out while a pass rewrote the method, and the
@@ -198,6 +386,7 @@ impl<'h, T: Target> PassEnv<'h, T> {
     /// * `exhaustion` - Which budget ran out, and by how much.
     pub fn exhausted(&self, exhaustion: Exhaustion) {
         self.events
+            .listener
             .push(Event::exhausted(Some(self.method), exhaustion));
     }
 
@@ -207,20 +396,59 @@ impl<'h, T: Target> PassEnv<'h, T> {
         self.world
     }
 
-    /// Returns the method's range facts.
-    ///
-    /// Computed on first use and shared by every pass run under this
-    /// environment until one changes the function: [`run_pass_with_repair`]
-    /// invalidates them after a pass that did, and a driver that rolls a
-    /// function back invalidates them then. A caller that changes the function
-    /// any other way while it holds the environment calls
-    /// [`RangeFacts::invalidate`] itself.
+    /// Returns the method's range facts under this environment's context
+    /// ([`RangeFacts`]): the ones the function keeps of its state, computed
+    /// on first use.
     #[must_use]
-    pub fn ranges(&self) -> &RangeFacts {
+    pub const fn ranges(&self) -> &RangeFacts<'h> {
         &self.ranges
     }
 
-    /// Opens the analyses of `ssa`.
+    /// Returns `ssa`'s memory SSA under this environment's context, the one
+    /// the function shares of its state ([`MemorySsaOf`]), held for the
+    /// passes after this one with the points-to relation it reads.
+    #[must_use]
+    pub fn memory_ssa(&self, ssa: &SsaFunction<T>) -> Arc<MemorySsa<T>> {
+        MemorySsaOf::of(
+            ssa,
+            &self.context,
+            Some(self.ranges.key()),
+            Some(self.held.as_held()),
+            || self.points_to(ssa),
+            || self.ranges.get(ssa),
+        )
+    }
+
+    /// Returns `ssa`'s points-to relation under this environment's context,
+    /// the one the function shares of its state ([`PointsToOf`]) and its
+    /// memory SSA reads, held for the passes after this one.
+    #[must_use]
+    pub fn points_to(&self, ssa: &SsaFunction<T>) -> Arc<PointsTo> {
+        PointsToOf::of(
+            ssa,
+            &self.context,
+            Some(self.ranges.key()),
+            Some(self.held.as_held()),
+        )
+    }
+
+    /// Returns `ssa`'s definitions and uses, the ones the function shares of
+    /// its state ([`DefUseOf`]), held for the passes after this one.
+    #[must_use]
+    pub fn def_use(&self, ssa: &SsaFunction<T>) -> Arc<DefUseIndex<T>> {
+        DefUseOf::of(ssa, Some(self.held.as_held()))
+    }
+
+    /// Returns `ssa`'s definitions and uses with each value's defining
+    /// operation, the ones the function shares of its state
+    /// ([`DefUseOf::with_ops`]), held for the passes after this one.
+    #[must_use]
+    pub fn def_use_with_ops(&self, ssa: &SsaFunction<T>) -> Arc<DefUseIndex<T>> {
+        DefUseOf::with_ops(ssa, Some(self.held.as_held()))
+    }
+
+    /// Opens the analyses of `ssa` under this environment's context and its
+    /// key ([`FunctionAnalyses::under`]).
     ///
     /// Constructed against the function the caller is about to read, rather
     /// than held in the environment: an analysis borrows the function it
@@ -230,19 +458,19 @@ impl<'h, T: Target> PassEnv<'h, T> {
     /// rewrite was decided on.
     ///
     /// Each slot is computed on first use and shared for the lifetime of the
-    /// returned handle. Caching *across* passes is the host's
-    /// [`AnalysisCache`](crate::scheduling::AnalysisCache), because only the
-    /// host knows when a method changed.
+    /// returned handle; the points-to relation, the definitions and uses, the
+    /// ranges and the memory SSA are the ones the function keeps of its
+    /// state, for the passes after it while none changes it.
     ///
     /// # Arguments
     ///
     /// * `ssa` - The function to describe.
     #[must_use]
-    pub fn analyses<'ir>(&self, ssa: &'ir SsaFunction<T>) -> FunctionAnalyses<'ir, T>
+    pub fn analyses<'ir>(&'ir self, ssa: &'ir SsaFunction<T>) -> FunctionAnalyses<'ir, T>
     where
         'h: 'ir,
     {
-        FunctionAnalyses::new(ssa, &self.context)
+        FunctionAnalyses::under(ssa, &self.context, self.ranges.key(), self.held.as_held())
     }
 }
 
@@ -286,6 +514,17 @@ pub trait FunctionPass<T: Target>: Send + Sync {
     /// A pass that runs its own reconstruction says so here, and the driver
     /// does not run a second one.
     fn repairs_ssa(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the pass reads peer methods' SSA through
+    /// [`PassEnv::world`] during [`Self::run`].
+    ///
+    /// During parallel execution, the scheduler keeps every method's SSA
+    /// visible in the store when this returns `true`, cloning each method's
+    /// body instead of removing it. Passes that only read the function handed
+    /// to them keep the default `false`.
+    fn reads_peer_ssa(&self) -> bool {
         false
     }
 
@@ -416,6 +655,10 @@ impl<T: Target, H: SsaPassHost<T>, P: FunctionPass<T>> SsaPass<T, H> for AsSsaPa
         FunctionPass::repairs_ssa(&self.0)
     }
 
+    fn reads_peer_ssa(&self) -> bool {
+        FunctionPass::reads_peer_ssa(&self.0)
+    }
+
     fn run_on_method(
         &self,
         ssa: &mut SsaFunction<T>,
@@ -423,6 +666,20 @@ impl<T: Target, H: SsaPassHost<T>, P: FunctionPass<T>> SsaPass<T, H> for AsSsaPa
         host: &H,
     ) -> Result<bool> {
         FunctionPass::run(&self.0, ssa, &PassEnv::from_host(method, host))
+    }
+
+    fn run_on_method_with_held(
+        &self,
+        ssa: &mut SsaFunction<T>,
+        method: &T::MethodRef,
+        host: &H,
+        held: &Held,
+    ) -> Result<bool> {
+        FunctionPass::run(
+            &self.0,
+            ssa,
+            &PassEnv::from_host_with_held(method, host, held),
+        )
     }
 }
 
@@ -454,17 +711,11 @@ pub fn run_pass_with_repair<T: Target, P: FunctionPass<T> + ?Sized>(
     ssa: &mut SsaFunction<T>,
     env: &PassEnv<'_, T>,
 ) -> Result<bool> {
-    let outcome = pass.run(ssa, env).and_then(|reported| {
+    pass.run(ssa, env).and_then(|reported| {
         pass.modification_scope()
             .settle(ssa, pass.repairs_ssa(), reported)
             .map_err(|error| Error::new(format!("pass '{}' {error}", pass.name())))
-    });
-    // A pass that failed may have left edits behind, so only a run that
-    // settled unchanged keeps the facts the next pass reads.
-    if !matches!(outcome, Ok(false)) {
-        env.ranges().invalidate();
-    }
-    outcome
+    })
 }
 
 /// An [`SsaPass`] with its capability declarations attached.
@@ -670,6 +921,92 @@ mod tests {
         ) -> Result<bool> {
             InsertNop.run(ssa, env)
         }
+    }
+
+    /// A pass that leaves the function alone.
+    struct LeaveAlone;
+
+    impl FunctionPass<MockTarget> for LeaveAlone {
+        fn name(&self) -> &'static str {
+            "leave-alone"
+        }
+
+        fn modification_scope(&self) -> ModificationScope {
+            ModificationScope::InstructionsOnly
+        }
+
+        fn run(
+            &self,
+            _ssa: &mut SsaFunction<MockTarget>,
+            _env: &PassEnv<'_, MockTarget>,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// A pass that stops returning the value the function returns: the value
+    /// keeps its definition and loses its one use.
+    struct DropReturnValue;
+
+    impl FunctionPass<MockTarget> for DropReturnValue {
+        fn name(&self) -> &'static str {
+            "drop-return-value"
+        }
+
+        fn modification_scope(&self) -> ModificationScope {
+            ModificationScope::InstructionsOnly
+        }
+
+        fn run(
+            &self,
+            ssa: &mut SsaFunction<MockTarget>,
+            _env: &PassEnv<'_, MockTarget>,
+        ) -> Result<bool> {
+            let Some(last) = ssa
+                .block_mut(0)
+                .and_then(|block| block.instructions_mut().last_mut())
+            else {
+                return Ok(false);
+            };
+            let SsaOp::Return { value, .. } = last.op_mut() else {
+                return Ok(false);
+            };
+            Ok(value.take().is_some())
+        }
+    }
+
+    /// **The analyses kept across passes describe the function as it
+    /// stands.** A pass that leaves the function alone hands the next the
+    /// definitions and memory SSA read before it; after one that changes it,
+    /// they are the changed function's, not the kept ones.
+    #[test]
+    fn kept_analyses_describe_the_function_a_pass_left() {
+        let env = PassEnv::<MockTarget>::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        let mut ssa = const_i32_return(3);
+        let before = env.def_use(&ssa);
+        let memory = env.memory_ssa(&ssa);
+        let unchanged =
+            run_pass_with_repair(&LeaveAlone, &mut ssa, &env).unwrap_or_else(|_| process::abort());
+        assert!(!unchanged);
+        assert!(
+            Arc::ptr_eq(&before, &env.def_use(&ssa)),
+            "kept past a pass that changed nothing"
+        );
+        assert!(Arc::ptr_eq(&memory, &env.memory_ssa(&ssa)));
+        let changed = run_pass_with_repair(&DropReturnValue, &mut ssa, &env)
+            .unwrap_or_else(|_| process::abort());
+        assert!(changed);
+        let after = env.def_use(&ssa);
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "forgotten once a pass changed the function"
+        );
+        assert_eq!(
+            format!("{:?}", *after),
+            format!("{:?}", DefUseIndex::build(&ssa)),
+            "the changed function's"
+        );
+        assert_ne!(format!("{:?}", *before), format!("{:?}", *after));
     }
 
     /// **A pass that changes the graph repairs its own SSA.** One that leaves

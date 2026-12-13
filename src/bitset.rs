@@ -94,12 +94,9 @@ impl BitSet {
     /// the same bounds behaviour. The difference is that an all-clear set costs
     /// one `Vec` header instead of `capacity / 8` zeroed bytes.
     ///
-    /// Use this where many sets are created and most stay empty.
-    /// [`compute_dominance_frontiers`](crate::graph::algorithms::compute_dominance_frontiers)
-    /// is the motivating case: it needs one set per graph node, but real
-    /// dominance frontiers are sparse, so the dense allocation is `O(V²)` bytes
-    /// of memset to hold almost nothing. On a 20k-block function that is ~50 MB
-    /// per call.
+    /// Use this where many sets are created and most stay empty: a set per
+    /// graph node, where most nodes' sets stay empty, would otherwise be
+    /// `O(V²)` bytes of memset to hold almost nothing.
     ///
     /// # Examples
     ///
@@ -137,9 +134,8 @@ impl BitSet {
             return;
         }
         self.len = required;
-        let words = required.div_ceil(64);
-        if !self.words.is_empty() || required > 0 {
-            self.words.resize(words, 0);
+        if !self.words.is_empty() {
+            self.words.resize(required.div_ceil(64), 0);
         }
     }
 
@@ -187,13 +183,16 @@ impl BitSet {
 
     /// Sets the bit at the given index.
     ///
-    /// Returns `true` if the bit was newly set (was previously unset).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index >= self.len()`.
+    /// Returns `true` if the bit was newly set (was previously unset). An
+    /// index at or past [`Self::len`] names no bit of the set: nothing is set
+    /// and the answer is `false`. An index can come from data that names a
+    /// position outside the set (a terminator naming a block never
+    /// recovered), or have been minted after the set was sized; neither is
+    /// the set's to panic on.
     pub fn insert(&mut self, index: usize) -> bool {
-        assert!(index < self.len, "index out of bounds");
+        if index >= self.len {
+            return false;
+        }
         self.materialize();
         let word = index / 64;
         let bit = index % 64;
@@ -206,13 +205,9 @@ impl BitSet {
         !was_set
     }
 
-    /// Clears the bit at the given index.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index >= self.len()`.
+    /// Clears the bit at the given index; an index at or past [`Self::len`]
+    /// names no bit, and nothing changes.
     pub fn remove(&mut self, index: usize) {
-        assert!(index < self.len, "index out of bounds");
         let word = index / 64;
         let bit = index % 64;
         if let Some(slot) = self.words.get_mut(word) {
@@ -220,40 +215,18 @@ impl BitSet {
         }
     }
 
-    /// Returns `true` if the bit at the given index is set.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index >= self.len()`.
+    /// Returns `true` if the bit at the given index is set; an index at or
+    /// past [`Self::len`] names no bit, and is not in the set.
     #[must_use]
     pub fn contains(&self, index: usize) -> bool {
-        assert!(index < self.len, "index out of bounds");
+        if index >= self.len {
+            return false;
+        }
         let word = index / 64;
         let bit = index % 64;
         self.words
             .get(word)
             .is_some_and(|w| (w & (1u64 << bit)) != 0)
-    }
-
-    /// Returns `true` if the bit at `index` is set, treating an out-of-range
-    /// index as unset instead of panicking.
-    ///
-    /// Use this where the index comes from data that may legitimately name a
-    /// position outside the set - e.g. a CFG terminator referencing a block that
-    /// was never recovered, where "not in the set" is the correct answer rather
-    /// than a programming error.
-    #[must_use]
-    pub fn contains_checked(&self, index: usize) -> bool {
-        index < self.len && self.contains(index)
-    }
-
-    /// Sets the bit at `index`, ignoring an out-of-range index instead of
-    /// panicking. Returns `true` if the bit was newly set.
-    ///
-    /// The bounds-tolerant counterpart to [`Self::insert`]; see
-    /// [`Self::contains_checked`] for when that is the right behavior.
-    pub fn insert_checked(&mut self, index: usize) -> bool {
-        index < self.len && self.insert(index)
     }
 
     /// Returns the number of bits set.
@@ -305,35 +278,24 @@ impl BitSet {
         }
     }
 
-    /// Computes the union with another bit set (in place).
+    /// Computes the union with another bit set (in place). When `other` has a
+    /// set bit at or past this set's length, this set grows to `other.len()`
+    /// first so every member of `other` is included.
     ///
-    /// Returns `true` if `self` changed.
+    /// Returns `true` if `self` changed. When `false` is returned, neither
+    /// `self.len()` nor its backing allocation is modified.
     pub fn union_with(&mut self, other: &Self) -> bool {
-        assert_eq!(self.len, other.len, "bit sets must have same length");
-        if other.words.is_empty() {
-            // `other` is lazy and still all-clear: the union is a no-op, and
-            // materializing `self` for it would defeat the point.
+        let Some(last_nonzero) = other.words.iter().rposition(|&w| w != 0) else {
+            // `other` is empty (lazy or eager): the union is a no-op, and
+            // growing or materializing `self` for it would defeat laziness and
+            // alter `self.len()`.
             return false;
-        }
-        self.materialize();
-        let mut changed = false;
-        for (a, b) in self.words.iter_mut().zip(other.words.iter()) {
-            let old = *a;
-            *a |= *b;
-            changed |= old != *a;
-        }
-        changed
-    }
-
-    /// Computes the union with another bit set of any length (in place): this
-    /// set grows to hold every member of `other` first.
-    ///
-    /// Returns `true` if `self` changed.
-    pub fn union_growing(&mut self, other: &Self) -> bool {
-        if other.words.is_empty() {
-            return false;
-        }
-        if other.len > self.len {
+        };
+        let highest_word = other.words.get(last_nonzero).copied().unwrap_or(0);
+        let highest_bit = last_nonzero
+            .saturating_mul(64)
+            .saturating_add(63usize.saturating_sub(highest_word.leading_zeros() as usize));
+        if highest_bit >= self.len {
             self.ensure_capacity(other.len.saturating_sub(1));
         }
         self.materialize();
@@ -346,22 +308,17 @@ impl BitSet {
         changed
     }
 
-    /// Computes the intersection with another bit set (in place).
+    /// Computes the intersection with another bit set (in place). An index
+    /// past `other`'s length is in no intersection with it.
     ///
     /// Returns `true` if `self` changed.
     pub fn intersect_with(&mut self, other: &Self) -> bool {
-        assert_eq!(self.len, other.len, "bit sets must have same length");
-        if other.words.is_empty() {
-            // `other` is lazy and all-clear, so the intersection is empty. The
-            // zip below would iterate zero words and wrongly leave `self` alone.
-            let changed = !self.is_empty();
-            self.clear();
-            return changed;
-        }
         let mut changed = false;
-        for (a, b) in self.words.iter_mut().zip(other.words.iter()) {
+        let mut others = other.words.iter();
+        // A lazy `other` holds no word, and every word of `self` meets none.
+        for a in &mut self.words {
             let old = *a;
-            *a &= *b;
+            *a &= others.next().copied().unwrap_or(0);
             changed |= old != *a;
         }
         changed
@@ -369,10 +326,10 @@ impl BitSet {
 
     /// Computes the difference with another bit set (in place).
     ///
-    /// Removes all bits that are set in `other` from `self`.
+    /// Removes all bits that are set in `other` from `self`; an index past
+    /// either set's length is in only one of them, and stays as it is.
     /// Returns `true` if `self` changed.
     pub fn difference_with(&mut self, other: &Self) -> bool {
-        assert_eq!(self.len, other.len, "bit sets must have same length");
         let mut changed = false;
         for (a, b) in self.words.iter_mut().zip(other.words.iter()) {
             let old = *a;
@@ -473,23 +430,93 @@ mod tests {
         assert!(!bs.contains(1));
     }
 
-    /// The bounds-tolerant accessors report/ignore out-of-range indices instead
-    /// of panicking, and otherwise behave exactly like their strict versions.
+    /// An index at or past the length names no bit: it is in no set, an
+    /// insert of it sets nothing, and a removal of it changes nothing, one
+    /// past the end, in the last word's spare bits and far past alike.
     #[test]
-    fn checked_accessors_tolerate_out_of_range_indices() {
-        let mut bs = BitSet::new(64);
+    fn an_index_past_the_length_names_no_bit() {
+        let mut bs = BitSet::new(60);
+        assert!(bs.insert(0), "newly set bit reports true");
+        assert!(!bs.insert(0), "already-set bit reports false");
+        assert!(bs.contains(0));
+        assert!(!bs.contains(1));
 
-        // In range: identical to `insert`/`contains`.
-        assert!(bs.insert_checked(0), "newly set bit reports true");
-        assert!(!bs.insert_checked(0), "already-set bit reports false");
-        assert!(bs.contains_checked(0));
-        assert!(!bs.contains_checked(1));
+        for index in [60, 63, 64, 1 << 20, usize::MAX] {
+            assert!(!bs.contains(index), "{index} is in no set");
+            assert!(!bs.insert(index), "{index} sets nothing");
+            bs.remove(index);
+        }
+        assert_eq!(bs.count(), 1, "nothing out of range grew the set");
+        assert_eq!(bs.len(), 60);
+        assert!(!bs.is_full());
+        bs.fill();
+        assert_eq!(bs.count(), 60, "the spare bits stay clear");
+    }
 
-        // Out of range: unset rather than a panic, and inserting is a no-op.
-        assert!(!bs.contains_checked(64));
-        assert!(!bs.contains_checked(usize::MAX));
-        assert!(!bs.insert_checked(64), "out-of-range insert sets nothing");
-        assert_eq!(bs.count(), 1, "out-of-range insert must not grow the set");
+    /// Sets of different lengths combine as their members do: a union holds
+    /// every member of both, growing to the longer; an intersection holds
+    /// what both hold, nothing past the shorter; a difference takes away
+    /// what the other holds and keeps what it cannot hold.
+    #[test]
+    fn sets_of_different_lengths_combine_by_their_members() {
+        let of = |len: usize, members: &[usize]| {
+            let mut set = BitSet::new(len);
+            for &member in members {
+                assert!(set.insert(member));
+            }
+            set
+        };
+        let members = |set: &BitSet| set.iter().collect::<Vec<_>>();
+
+        let mut short = of(10, &[1, 9]);
+        assert!(short.union_with(&of(200, &[9, 150])));
+        assert_eq!(members(&short), vec![1, 9, 150]);
+        assert!(short.len() > 150);
+        let mut long = of(200, &[1, 150]);
+        assert!(long.union_with(&of(10, &[2])));
+        assert_eq!(members(&long), vec![1, 2, 150]);
+        let before = long.clone();
+        assert!(
+            !long.union_with(&BitSet::lazy(500)),
+            "a lazy empty set adds nothing"
+        );
+        assert_eq!(long, before);
+        assert!(
+            !long.union_with(&BitSet::new(500)),
+            "an eager empty set adds nothing and preserves length"
+        );
+        assert_eq!(long, before);
+        assert!(
+            !long.union_with(&of(500, &[1, 150])),
+            "a longer set whose bits are already present adds nothing and preserves length"
+        );
+        assert_eq!(long, before);
+
+        let mut lazy = BitSet::lazy(16);
+        lazy.ensure_capacity(200);
+        assert_eq!(lazy.len(), 201);
+        assert!(lazy.words.is_empty(), "ensure_capacity preserves laziness");
+        assert_eq!(lazy, BitSet::new(201));
+
+        let mut long = of(200, &[1, 9, 150]);
+        assert!(long.intersect_with(&of(10, &[9])));
+        assert_eq!(members(&long), vec![9]);
+        let mut short = of(10, &[1, 9]);
+        assert!(short.intersect_with(&of(200, &[1, 150])));
+        assert_eq!(members(&short), vec![1]);
+        let mut held = of(200, &[150]);
+        assert!(
+            held.intersect_with(&BitSet::new(10)),
+            "a lazy empty set meets nothing"
+        );
+        assert!(held.is_empty());
+
+        let mut long = of(200, &[1, 9, 150]);
+        assert!(long.difference_with(&of(10, &[9])));
+        assert_eq!(members(&long), vec![1, 150]);
+        let mut short = of(10, &[1, 9]);
+        assert!(short.difference_with(&of(200, &[1, 150])));
+        assert_eq!(members(&short), vec![9]);
     }
 
     #[test]

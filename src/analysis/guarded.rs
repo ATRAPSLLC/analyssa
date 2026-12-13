@@ -11,11 +11,12 @@
 use crate::{
     analysis::{
         congruence::Congruence,
+        decide::IntShape,
         range::{IntervalRange, ValueRange},
+        ranges::GuardedRanges,
     },
     graph::{NodeId, algorithms::DominatorTree},
     ir::{CmpKind, function::SsaFunction, ops::SsaOp, variable::SsaVarId},
-    passes::{decide::IntShape, ranges::GuardedRanges},
     target::Target,
 };
 

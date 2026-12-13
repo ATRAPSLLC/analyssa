@@ -1,10 +1,11 @@
 //! Cost of structured control-flow recovery as a function grows.
 //!
 //! Recovery builds, per loop, the convergence of the loop's paths, and splits
-//! each loop entered at more than one block on trial, recovering the whole
-//! function again for each split. A cost that is proportional to the graph for
-//! each loop, or for each trial, makes a function of many loops superlinear in
-//! its size; a cost proportional to the loop does not. These sweeps grow the
+//! the loops entered at more than one block on trial, those of different
+//! segments of the function together, recovering the function once for each
+//! batch. A cost that is proportional to the graph for each loop, or for each
+//! trial, makes a function of many loops superlinear in its size; a cost
+//! proportional to the loop does not. These sweeps grow the
 //! number of loops of two shapes, and print the time per block, which stays
 //! flat when recovery is linear in the size it works on. Run with:
 //!
@@ -17,7 +18,7 @@
 //! | Family | Shape | What grows |
 //! |--------|-------|------------|
 //! | `natural` | a chain of loops, each with a diamond in its body | the loops the walk builds a convergence for |
-//! | `entered_twice` | a chain of cycles each entered at two blocks | the loops, and the trials that split them |
+//! | `entered_twice` | a chain of cycles each entered at two blocks, one per segment | the loops, split together in one trial |
 
 use std::{
     env,

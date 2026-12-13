@@ -7,8 +7,11 @@ use analyssa::{
     analysis::{
         SsaVerifier, VerifyLevel,
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, LibraryModel, StaticExecution},
-        image::{ImageData, ImageRegion, Mutability},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, LibraryModel, ProcessEnvironment,
+            StaticExecution,
+        },
+        image::Mutability,
     },
     ir::{
         Callee, SsaOp,
@@ -18,32 +21,18 @@ use analyssa::{
         variable::{DefSite, VariableOrigin, VariableRole},
     },
     passes::residual::residualize_loops,
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// Writable regions with no initial contents attested.
-struct Image {
-    /// Whether the second destination is backed by a writable region.
-    second: bool,
-}
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (address == 0x1000 || self.second && address == 0x2000).then_some(ImageRegion {
-            start: address,
-            end: address.saturating_add(1),
-            mutability: Mutability::Writable,
-        })
-    }
-    fn bytes(&self, _address: u64, _len: usize) -> Option<&[u8]> {
-        None
-    }
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
+fn destinations(second: bool) -> BytesImage {
+    let image = BytesImage::new()
+        .with_unread_span(0x1000, 1, Mutability::Writable)
+        .with_number_offset(0);
+    if second {
+        image.with_unread_span(0x2000, 1, Mutability::Writable)
+    } else {
+        image
     }
 }
 
@@ -130,7 +119,7 @@ fn loop_replay_preserves_writes_before_a_possible_store_fault() -> Result<(), Bo
     for modeled in [false, true] {
         for second in [false, true] {
             let mut function = stores(false, modeled)?;
-            let image = Image { second };
+            let image = destinations(second);
             let context = AnalysisContext::new(MACHINE).with_image(&image);
             let facts = StaticExecution::new(&function, &context)
                 .with_host(&Host(None))
@@ -158,7 +147,13 @@ fn loop_replay_preserves_writes_before_a_possible_store_fault() -> Result<(), Bo
 /// Supplies catalog fills and an explicitly attested activation extent.
 struct Host(Option<Range<i64>>);
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
+    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
+        (*method == 7).then_some(&LibraryModel::Fill as &dyn CallModel<MockTarget>)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {
     fn stack_extent(
         &self,
         _body: &SsaFunction<MockTarget>,
@@ -166,10 +161,9 @@ impl ExecutionHost<MockTarget> for Host {
     ) -> Option<Range<i64>> {
         self.0.clone()
     }
-    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
-        (*method == 7).then_some(&LibraryModel::Fill as &dyn CallModel<MockTarget>)
-    }
 }
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Stack replay needs the complete declared range at the target width, for direct and modeled writes.
 #[test]

@@ -2,14 +2,20 @@
 //!
 //! These helpers intentionally use [`crate::MockTarget`] so examples and tests
 //! can exercise analyssa APIs without depending on a concrete instruction-set host.
+//!
+//! The module is built for tests only (the `testing` feature): a fixture that
+//! cannot be built fails its test at the caller's line, with what went wrong.
+
+#![allow(clippy::panic)] // a fixture that cannot be built fails its test
 
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    fmt, process,
+    fmt,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
-use log::error;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +23,11 @@ use crate::{
     PointerSize,
     analysis::{Machine, SsaVerifier, VerifyLevel, image::ImageRead},
     error::Result,
-    facts::{Derivation, FunctionFacts, InstructionFacts, Join, Substitution, VariableFacts},
+    facts::{
+        Derivation, FrameObject, FunctionFacts, InstructionFacts, Join, StackArguments,
+        Substitution, VariableFacts,
+    },
+    interrupt::Interrupt,
     ir::{
         FlagCondition, FlagsMask,
         block::SsaBlock,
@@ -27,45 +37,95 @@ use crate::{
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder, VectorFaultingLoadSpec},
         instruction::SsaInstruction,
         ops::{
-            AccessQualifiers, AtomicAccessWidth, AtomicOrdering, FenceKind, NativeKindedData,
-            SsaOp, SystemOpKind, VectorBinaryKind, VectorCompareKind, VectorElement,
-            VectorElementKind, VectorFaultMode, VectorMaskMode, VectorSegmentLayout,
+            AccessQualifiers, AtomicAccessWidth, AtomicOrdering, CallInputKey, FenceKind,
+            NativeKindedData, SsaOp, SystemOpKind, VectorBinaryKind, VectorCompareKind,
+            VectorElement, VectorElementKind, VectorFaultMode, VectorMaskMode, VectorSegmentLayout,
         },
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin},
     },
     target::{
-        BooleanStorage, ScalableVectorMaskShape, ScalableVectorShape, Target, TypeLayout,
-        VectorLaneKind, VectorLengthMultiplier, VectorMaskPolicy, VectorMaskShape, VectorShape,
-        VectorTailPolicy,
+        BooleanStorage, ScalableVectorMaskShape, ScalableVectorShape, Target, TargetManaged,
+        TargetSymbols, TargetTypes, TargetVectors, TypeLayout, VectorLaneKind,
+        VectorLengthMultiplier, VectorMaskPolicy, VectorMaskShape, VectorShape, VectorTailPolicy,
     },
     world::World,
 };
+
+mod differential;
+mod image;
+mod programs;
+mod rewrites;
+mod runs;
+mod samples;
+
+pub use differential::{
+    Baseline, CallSeen, Datum, Differential, Inputs, Memory, Mismatch, Observation, Outcome,
+    Verdict,
+};
+pub use image::BytesImage;
+pub use programs::Program;
+pub use rewrites::Rewrite;
+pub use runs::assert_runs_as_the_graph;
+pub use samples::{sample_ops, whole_compute};
+
+/// An interrupt that trips on its `at`th ask, counting from one, and stays
+/// tripped; it counts every ask ([`Self::asks`]), so a test can say how soon
+/// a loop asked and that it asked no more once told to stop.
+#[derive(Debug)]
+pub struct TripsAt {
+    /// The ask it trips on: `1` is tripped from the start, `usize::MAX` in
+    /// effect never.
+    at: usize,
+    /// Asks so far.
+    asks: AtomicUsize,
+}
+
+impl TripsAt {
+    /// An interrupt that trips on its `at`th ask.
+    #[must_use]
+    pub const fn new(at: usize) -> Self {
+        Self {
+            at,
+            asks: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many times it has been asked.
+    #[must_use]
+    pub fn asks(&self) -> usize {
+        self.asks.load(Ordering::Relaxed)
+    }
+}
+
+impl Interrupt for TripsAt {
+    fn interrupted(&self) -> bool {
+        self.asks.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= self.at
+    }
+}
 
 /// A 64-bit machine stating no byte order and no float rule: what an analysis
 /// whose test reads neither computes on.
 pub const MACHINE: Machine = Machine::new(PointerSize::Bit64, None, FloatRules::NONE)
     .with_division_rules(DivisionRules::CHECKED);
 
-/// Unwraps a fixture-construction [`Result`], aborting the process on error.
+/// Unwraps a fixture-construction [`Result`]; an error fails the test at the
+/// caller's line, with the error.
+#[track_caller]
 fn fixture_result<T>(result: Result<T>) -> T {
     match result {
         Ok(value) => value,
-        Err(error) => {
-            error!("mock fixture construction failed: {error}");
-            process::abort();
-        }
+        Err(error) => panic!("mock fixture construction failed: {error}"),
     }
 }
 
-/// Unwraps a fixture [`Option`], aborting the process with `message` on `None`.
+/// Unwraps a fixture [`Option`]; `None` fails the test at the caller's line,
+/// with `message`.
+#[track_caller]
 fn fixture_option<T>(value: Option<T>, message: &str) -> T {
     match value {
         Some(value) => value,
-        None => {
-            error!("{message}");
-            process::abort();
-        }
+        None => panic!("{message}"),
     }
 }
 
@@ -82,9 +142,13 @@ pub struct MockTarget;
 /// question to it - so a test can pair the two and attribute any difference to
 /// the facts. The one exception is a symbol from [`FactfulTarget::IMPORTED`]
 /// on, which names an import: it has no address in the image, and is bound
-/// only where the function's facts say so ([`MockSummary::bound_symbols`]). [`MockOrigin`] is shaped like a real host's storage-origin lane:
-/// it survives a rename, agrees or gives up on a merge, and is adopted by a
-/// survivor that has none of its own.
+/// only where the function's facts say so ([`MockSummary::bound_symbols`]).
+///
+/// [`MockOrigin`] is shaped like a real host's storage-origin lane: it
+/// survives a rename, agrees or gives up on a merge, and is adopted by a
+/// survivor that has none of its own. An instruction's original is the address
+/// it was lifted from, `0` for one no instruction was, so a test can tell
+/// which instruction a row a pass added stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct FactfulTarget;
@@ -135,8 +199,14 @@ pub struct MockSummary {
     pub image_reads: Vec<(u64, u64)>,
     /// The addresses of the recorded reads whose value control transfers to.
     pub entered_reads: Vec<u64>,
-    /// The imports the host proves the loader binds ([`Target::symbol_bound`]).
+    /// The imports the host proves the loader binds ([`TargetSymbols::symbol_bound`]).
     pub bound_symbols: Vec<u32>,
+    /// The records and arrays of the frame the host knows
+    /// ([`FunctionFacts::frame_objects`]).
+    pub frame_objects: Vec<FrameObject>,
+    /// The stack the callers pass the arguments in
+    /// ([`FunctionFacts::stack_arguments`]).
+    pub stack_arguments: Option<StackArguments>,
 }
 
 impl VariableFacts for MockOrigin {
@@ -210,116 +280,91 @@ impl InstructionFacts for MockSource {
     }
 }
 
-impl FunctionFacts for MockSummary {}
+impl FunctionFacts for MockSummary {
+    fn frame_objects(&self) -> &[FrameObject] {
+        &self.frame_objects
+    }
+
+    fn stack_arguments(&self) -> Option<StackArguments> {
+        self.stack_arguments
+    }
+}
 
 impl FactfulTarget {
     /// The first symbol that names an import, with no address in the image.
     pub const IMPORTED: u32 = 0x8000_0000;
+
+    /// The address a test lifts the instruction at position `index` of block
+    /// `block` from ([`Self::lift`]): `(block + 1) * 0x100 + index * 4`, so
+    /// no two share one and none is `0`, which stands for no instruction.
+    #[must_use]
+    pub fn address(block: usize, index: usize) -> u64 {
+        let block = u64::try_from(block).unwrap_or(u64::MAX);
+        let index = u64::try_from(index).unwrap_or(u64::MAX);
+        block
+            .saturating_add(1)
+            .saturating_mul(0x100)
+            .saturating_add(index.saturating_mul(4))
+    }
+
+    /// Gives each instruction of `ssa` its own address ([`Self::address`]),
+    /// as a host lifting it would.
+    pub fn lift(ssa: &mut SsaFunction<Self>) {
+        for (block, rows) in ssa.blocks_mut().iter_mut().enumerate() {
+            for (index, row) in rows.instructions_mut().iter_mut().enumerate() {
+                row.set_original(Self::address(block, index));
+            }
+        }
+    }
+
+    /// The instructions of `ssa` that stand for none ([`Self::lift`]), by
+    /// block and position, with their operations: where a pass added a row
+    /// without stating whose work it does.
+    #[must_use]
+    pub fn unsourced(ssa: &SsaFunction<Self>) -> Vec<(usize, usize, SsaOp<Self>)> {
+        ssa.blocks()
+            .iter()
+            .enumerate()
+            .flat_map(|(block, rows)| {
+                rows.instructions()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| *row.original() == 0)
+                    .map(move |(index, row)| (block, index, row.op().clone()))
+            })
+            .collect()
+    }
 }
 
-impl Target for FactfulTarget {
-    fn type_layout(ty: &Self::Type, ptr_size: PointerSize) -> Option<TypeLayout> {
-        MockTarget::type_layout(ty, ptr_size)
-    }
-
+impl TargetTypes for FactfulTarget {
     type TypeRef = u32;
+
     type MethodRef = u32;
+
     type FieldRef = u32;
+
     type SigRef = u32;
+
     type SymbolRef = u32;
+
     type ExceptionKind = u32;
+
     type Type = MockType;
+
     type VariableFacts = MockOrigin;
+
     type InstructionFacts = MockSource;
+
     type FunctionFacts = MockSummary;
-    type OriginalInstruction = ();
+
+    type OriginalInstruction = u64;
+
     type LocalSignature = ();
+
     type Capability = ();
+}
 
-    fn symbol_address(symbol: &Self::SymbolRef) -> Option<i64> {
-        if *symbol >= Self::IMPORTED {
-            return None;
-        }
-        MockTarget::symbol_address(symbol)
-    }
-
-    fn symbol_bound(facts: &Self::FunctionFacts, symbol: &Self::SymbolRef) -> bool {
-        facts.bound_symbols.contains(symbol)
-    }
-
-    fn symbol_at(address: u64) -> Option<Self::SymbolRef> {
-        MockTarget::symbol_at(address)
-    }
-
-    fn pointer_type(bytes: u32) -> Option<Self::Type> {
-        MockTarget::pointer_type(bytes)
-    }
-
-    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) {
-        facts.image_reads.push((read.address, read.len));
-        if read.entered {
-            facts.entered_reads.push(read.address);
-        }
-    }
-
-    fn ptr_bytes(&self) -> u32 {
-        MockTarget.ptr_bytes()
-    }
-
-    fn synthetic_instruction() -> Self::OriginalInstruction {}
-
-    fn unknown_type() -> Self::Type {
-        MockTarget::unknown_type()
-    }
-
-    fn is_boolean(t: &Self::Type) -> bool {
-        MockTarget::is_boolean(t)
-    }
-
-    fn boolean_storage(t: &Self::Type) -> Option<BooleanStorage> {
-        MockTarget::boolean_storage(t)
-    }
-
-    fn is_integer(t: &Self::Type) -> bool {
-        MockTarget::is_integer(t)
-    }
-
-    fn is_floating(t: &Self::Type) -> bool {
-        MockTarget::is_floating(t)
-    }
-
-    fn is_signed(t: &Self::Type) -> bool {
-        MockTarget::is_signed(t)
-    }
-
-    fn is_pointer(t: &Self::Type) -> bool {
-        MockTarget::is_pointer(t)
-    }
-
-    fn is_reference(t: &Self::Type) -> bool {
-        MockTarget::is_reference(t)
-    }
-
-    fn is_unknown(t: &Self::Type) -> bool {
-        MockTarget::is_unknown(t)
-    }
-
-    fn bit_width(t: &Self::Type) -> Option<u32> {
-        MockTarget::bit_width(t)
-    }
-
-    fn integer_type(bits: u32, signed: bool) -> Option<Self::Type> {
-        MockTarget::integer_type(bits, signed)
-    }
-
-    fn float_type(format: FloatFormat) -> Option<Self::Type> {
-        MockTarget::float_type(format)
-    }
-
-    fn float_format(t: &Self::Type) -> Option<FloatFormat> {
-        MockTarget::float_format(t)
-    }
-
+impl TargetVectors for FactfulTarget {
     fn vector_shape(t: &Self::Type) -> Option<VectorShape> {
         MockTarget::vector_shape(t)
     }
@@ -359,13 +404,118 @@ impl Target for FactfulTarget {
     fn scalable_vector_mask_type(shape: ScalableVectorMaskShape) -> Option<Self::Type> {
         MockTarget::scalable_vector_mask_type(shape)
     }
+}
 
-    fn instruction_mnemonic(instr: &Self::OriginalInstruction) -> &'static str {
-        MockTarget::instruction_mnemonic(instr)
+impl TargetManaged for FactfulTarget {
+    fn field_member_index(field: &Self::FieldRef) -> Option<u32> {
+        MockTarget::field_member_index(field)
+    }
+}
+
+impl TargetSymbols for FactfulTarget {
+    fn symbol_address(symbol: &Self::SymbolRef) -> Option<i64> {
+        if *symbol >= Self::IMPORTED {
+            return None;
+        }
+        MockTarget::symbol_address(symbol)
+    }
+
+    fn symbol_bound(facts: &Self::FunctionFacts, symbol: &Self::SymbolRef) -> bool {
+        facts.bound_symbols.contains(symbol)
+    }
+
+    fn symbol_at(address: u64) -> Option<Self::SymbolRef> {
+        MockTarget::symbol_at(address)
+    }
+
+    fn pointer_type(bytes: u32) -> Option<Self::Type> {
+        MockTarget::pointer_type(bytes)
+    }
+}
+
+impl Target for FactfulTarget {
+    fn type_layout(ty: &Self::Type, ptr_size: PointerSize) -> Option<TypeLayout> {
+        MockTarget::type_layout(ty, ptr_size)
+    }
+
+    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) -> bool {
+        facts.image_reads.push((read.address, read.len));
+        if read.entered {
+            facts.entered_reads.push(read.address);
+        }
+        true
+    }
+
+    fn ptr_bytes(&self) -> u32 {
+        MockTarget.ptr_bytes()
+    }
+
+    fn synthetic_instruction() -> Self::OriginalInstruction {
+        0
+    }
+
+    fn unknown_type() -> Self::Type {
+        MockTarget::unknown_type()
+    }
+
+    fn is_boolean(t: &Self::Type) -> bool {
+        MockTarget::is_boolean(t)
+    }
+
+    fn boolean_storage(t: &Self::Type) -> Option<BooleanStorage> {
+        MockTarget::boolean_storage(t)
+    }
+
+    fn is_integer(t: &Self::Type) -> bool {
+        MockTarget::is_integer(t)
+    }
+
+    fn is_floating(t: &Self::Type) -> bool {
+        MockTarget::is_floating(t)
+    }
+
+    fn is_signed(t: &Self::Type) -> bool {
+        MockTarget::is_signed(t)
+    }
+
+    fn is_pointer(t: &Self::Type) -> bool {
+        MockTarget::is_pointer(t)
+    }
+
+    fn is_reference(t: &Self::Type) -> bool {
+        MockTarget::is_reference(t)
+    }
+
+    fn is_unknown(t: &Self::Type) -> bool {
+        MockTarget::is_unknown(t)
+    }
+
+    fn admits_copy(from: &Self::Type, to: &Self::Type) -> bool {
+        MockTarget::admits_copy(from, to)
+    }
+
+    fn bit_width(t: &Self::Type) -> Option<u32> {
+        MockTarget::bit_width(t)
+    }
+
+    fn integer_type(bits: u32, signed: bool) -> Option<Self::Type> {
+        MockTarget::integer_type(bits, signed)
+    }
+
+    fn float_type(format: FloatFormat) -> Option<Self::Type> {
+        MockTarget::float_type(format)
+    }
+
+    fn float_format(t: &Self::Type) -> Option<FloatFormat> {
+        MockTarget::float_format(t)
+    }
+
+    fn instruction_mnemonic(_instr: &Self::OriginalInstruction) -> &'static str {
+        MockTarget::instruction_mnemonic(&())
     }
 
     fn instruction_rva(instr: &Self::OriginalInstruction) -> u64 {
-        MockTarget::instruction_rva(instr)
+        *instr
     }
 
     fn handler_kind(flags: &Self::ExceptionKind) -> HandlerKind {
@@ -376,8 +526,8 @@ impl Target for FactfulTarget {
         MockTarget::handler_resumes_protected(flags)
     }
 
-    fn field_member_index(field: &Self::FieldRef) -> Option<u32> {
-        MockTarget::field_member_index(field)
+    fn static_access_runs_initializer(field: &Self::FieldRef) -> bool {
+        MockTarget::static_access_runs_initializer(field)
     }
 }
 
@@ -418,6 +568,9 @@ pub enum MockType {
     Ref,
     /// Native-pointer test type.
     Ptr,
+    /// 32-bit pointer test type, narrower than the native pointer: what an
+    /// address-size override addresses through.
+    Ptr32,
     /// 128-bit vector of four 32-bit integer lanes.
     V4I32,
     /// 128-bit vector of two 64-bit floating-point lanes.
@@ -477,6 +630,7 @@ impl fmt::Display for MockType {
             Self::F80 => write!(f, "f80"),
             Self::Ref => write!(f, "ref"),
             Self::Ptr => write!(f, "ptr"),
+            Self::Ptr32 => write!(f, "ptr32"),
             Self::V4I32 => write!(f, "v4i32"),
             Self::V16I4 => write!(f, "v16i4"),
             Self::V4I16 => write!(f, "v4i16"),
@@ -496,163 +650,35 @@ impl fmt::Display for MockType {
     }
 }
 
-impl Target for MockTarget {
-    fn type_layout(ty: &Self::Type, ptr_size: PointerSize) -> Option<TypeLayout> {
-        Some(TypeLayout::of::<Self>(ty, ptr_size))
-    }
-
+impl TargetTypes for MockTarget {
     type TypeRef = u32;
+
     type MethodRef = u32;
+
     type FieldRef = u32;
+
     type SigRef = u32;
+
     type SymbolRef = u32;
+
     type ExceptionKind = u32;
+
     type Type = MockType;
+
     type VariableFacts = ();
+
     type InstructionFacts = ();
-    type FunctionFacts = ();
+
+    type FunctionFacts = MockSummary;
+
     type OriginalInstruction = ();
+
     type LocalSignature = ();
+
     type Capability = ();
+}
 
-    fn symbol_address(symbol: &Self::SymbolRef) -> Option<i64> {
-        Some(i64::from(*symbol))
-    }
-
-    fn symbol_at(address: u64) -> Option<Self::SymbolRef> {
-        u32::try_from(address).ok()
-    }
-
-    fn method_at(address: u64) -> Option<Self::MethodRef> {
-        u32::try_from(address).ok()
-    }
-
-    fn pointer_type(bytes: u32) -> Option<Self::Type> {
-        (bytes == 8).then_some(MockType::Ptr)
-    }
-
-    fn ptr_bytes(&self) -> u32 {
-        8
-    }
-
-    fn synthetic_instruction() -> Self::OriginalInstruction {}
-
-    fn unknown_type() -> Self::Type {
-        MockType::Unknown
-    }
-
-    fn is_boolean(t: &Self::Type) -> bool {
-        matches!(t, MockType::Bool)
-    }
-
-    fn boolean_storage(t: &Self::Type) -> Option<BooleanStorage> {
-        Self::is_boolean(t).then_some(BooleanStorage::BYTE)
-    }
-
-    fn is_integer(t: &Self::Type) -> bool {
-        matches!(
-            t,
-            MockType::Bool
-                | MockType::I1
-                | MockType::I8
-                | MockType::I16
-                | MockType::I32
-                | MockType::I64
-                | MockType::U8
-                | MockType::U16
-                | MockType::U32
-                | MockType::U64
-                | MockType::U128
-        )
-    }
-
-    fn is_floating(t: &Self::Type) -> bool {
-        matches!(t, MockType::F64 | MockType::BF16 | MockType::F80)
-    }
-
-    fn float_format(t: &Self::Type) -> Option<FloatFormat> {
-        match t {
-            MockType::F64 => Some(FloatFormat::Double),
-            MockType::BF16 => Some(FloatFormat::BFloat16),
-            MockType::F80 => Some(FloatFormat::X87Extended),
-            _ => None,
-        }
-    }
-
-    fn is_signed(t: &Self::Type) -> bool {
-        matches!(
-            t,
-            MockType::I1
-                | MockType::I8
-                | MockType::I16
-                | MockType::I32
-                | MockType::I64
-                | MockType::F64
-        )
-    }
-
-    fn is_pointer(t: &Self::Type) -> bool {
-        matches!(t, MockType::Ptr)
-    }
-
-    fn is_reference(t: &Self::Type) -> bool {
-        matches!(t, MockType::Ref)
-    }
-
-    fn is_unknown(t: &Self::Type) -> bool {
-        matches!(t, MockType::Unknown)
-    }
-
-    fn bit_width(t: &Self::Type) -> Option<u32> {
-        match t {
-            MockType::I1 | MockType::Bool => Some(1),
-            MockType::I8 | MockType::U8 => Some(8),
-            MockType::I16 | MockType::U16 => Some(16),
-            MockType::I32 | MockType::U32 | MockType::V4I8 => Some(32),
-            MockType::I64
-            | MockType::U64
-            | MockType::F64
-            | MockType::V16I4
-            | MockType::V4I16
-            | MockType::V1I64 => Some(64),
-            MockType::BF16 => Some(16),
-            MockType::F80 => Some(80),
-            MockType::V4I32
-            | MockType::V2F64
-            | MockType::U128
-            | MockType::V2I64
-            | MockType::V1I128 => Some(128),
-            MockType::V2I256 => Some(512),
-            MockType::V128I8 => Some(1024),
-            MockType::Mask4 | MockType::NxMask4 => Some(4),
-            _ => None,
-        }
-    }
-
-    fn float_type(format: FloatFormat) -> Option<Self::Type> {
-        match format {
-            FloatFormat::Double => Some(MockType::F64),
-            FloatFormat::BFloat16 => Some(MockType::BF16),
-            FloatFormat::X87Extended => Some(MockType::F80),
-            _ => None,
-        }
-    }
-
-    fn integer_type(bits: u32, signed: bool) -> Option<Self::Type> {
-        Some(match (bits, signed) {
-            (8, false) => MockType::U8,
-            (8, true) => MockType::I8,
-            (16, false) => MockType::U16,
-            (16, true) => MockType::I16,
-            (32, false) => MockType::U32,
-            (32, true) => MockType::I32,
-            (64, false) => MockType::U64,
-            (64, true) => MockType::I64,
-            (128, false) => MockType::U128,
-            _ => return None,
-        })
-    }
-
+impl TargetVectors for MockTarget {
     fn vector_shape(t: &Self::Type) -> Option<VectorShape> {
         match t {
             MockType::V4I32 => VectorShape::new(4, VectorLaneKind::Integer, 32, 128),
@@ -817,6 +843,174 @@ impl Target for MockTarget {
             None
         }
     }
+}
+
+impl TargetManaged for MockTarget {
+    fn field_member_index(field: &Self::FieldRef) -> Option<u32> {
+        // The mock field reference *is* its member index, with
+        // [`MOCK_FIELD_UNRESOLVED`] reserved to model a host that could not
+        // recover one - the case that must fall back to a field-insensitive
+        // whole-object alias.
+        (*field != MOCK_FIELD_UNRESOLVED).then_some(*field)
+    }
+}
+
+impl TargetSymbols for MockTarget {
+    fn call_stack_input() -> Option<CallInputKey> {
+        Some(MOCK_CALL_STACK_INPUT)
+    }
+
+    fn symbol_address(symbol: &Self::SymbolRef) -> Option<i64> {
+        Some(i64::from(*symbol))
+    }
+
+    fn symbol_at(address: u64) -> Option<Self::SymbolRef> {
+        u32::try_from(address).ok()
+    }
+
+    fn method_at(address: u64) -> Option<Self::MethodRef> {
+        u32::try_from(address).ok()
+    }
+
+    fn pointer_type(bytes: u32) -> Option<Self::Type> {
+        match bytes {
+            8 => Some(MockType::Ptr),
+            4 => Some(MockType::Ptr32),
+            _ => None,
+        }
+    }
+}
+
+impl Target for MockTarget {
+    fn type_layout(ty: &Self::Type, ptr_size: PointerSize) -> Option<TypeLayout> {
+        Some(TypeLayout::of::<Self>(ty, ptr_size))
+    }
+
+    fn ptr_bytes(&self) -> u32 {
+        8
+    }
+
+    fn synthetic_instruction() -> Self::OriginalInstruction {}
+
+    fn unknown_type() -> Self::Type {
+        MockType::Unknown
+    }
+
+    fn is_boolean(t: &Self::Type) -> bool {
+        matches!(t, MockType::Bool)
+    }
+
+    fn boolean_storage(t: &Self::Type) -> Option<BooleanStorage> {
+        Self::is_boolean(t).then_some(BooleanStorage::BYTE)
+    }
+
+    fn is_integer(t: &Self::Type) -> bool {
+        matches!(
+            t,
+            MockType::Bool
+                | MockType::I1
+                | MockType::I8
+                | MockType::I16
+                | MockType::I32
+                | MockType::I64
+                | MockType::U8
+                | MockType::U16
+                | MockType::U32
+                | MockType::U64
+                | MockType::U128
+        )
+    }
+
+    fn is_floating(t: &Self::Type) -> bool {
+        matches!(t, MockType::F64 | MockType::BF16 | MockType::F80)
+    }
+
+    fn float_format(t: &Self::Type) -> Option<FloatFormat> {
+        match t {
+            MockType::F64 => Some(FloatFormat::Double),
+            MockType::BF16 => Some(FloatFormat::BFloat16),
+            MockType::F80 => Some(FloatFormat::X87Extended),
+            _ => None,
+        }
+    }
+
+    fn is_signed(t: &Self::Type) -> bool {
+        matches!(
+            t,
+            MockType::I1
+                | MockType::I8
+                | MockType::I16
+                | MockType::I32
+                | MockType::I64
+                | MockType::F64
+        )
+    }
+
+    fn is_pointer(t: &Self::Type) -> bool {
+        matches!(t, MockType::Ptr | MockType::Ptr32)
+    }
+
+    fn is_reference(t: &Self::Type) -> bool {
+        matches!(t, MockType::Ref)
+    }
+
+    fn is_unknown(t: &Self::Type) -> bool {
+        matches!(t, MockType::Unknown)
+    }
+
+    fn admits_copy(from: &Self::Type, to: &Self::Type) -> bool {
+        Self::copy_keeps_bits(from, to)
+    }
+
+    fn bit_width(t: &Self::Type) -> Option<u32> {
+        match t {
+            MockType::I1 | MockType::Bool => Some(1),
+            MockType::I8 | MockType::U8 => Some(8),
+            MockType::I16 | MockType::U16 => Some(16),
+            MockType::I32 | MockType::U32 | MockType::V4I8 | MockType::Ptr32 => Some(32),
+            MockType::I64
+            | MockType::U64
+            | MockType::F64
+            | MockType::V16I4
+            | MockType::V4I16
+            | MockType::V1I64 => Some(64),
+            MockType::BF16 => Some(16),
+            MockType::F80 => Some(80),
+            MockType::V4I32
+            | MockType::V2F64
+            | MockType::U128
+            | MockType::V2I64
+            | MockType::V1I128 => Some(128),
+            MockType::V2I256 => Some(512),
+            MockType::V128I8 => Some(1024),
+            MockType::Mask4 | MockType::NxMask4 => Some(4),
+            _ => None,
+        }
+    }
+
+    fn float_type(format: FloatFormat) -> Option<Self::Type> {
+        match format {
+            FloatFormat::Double => Some(MockType::F64),
+            FloatFormat::BFloat16 => Some(MockType::BF16),
+            FloatFormat::X87Extended => Some(MockType::F80),
+            _ => None,
+        }
+    }
+
+    fn integer_type(bits: u32, signed: bool) -> Option<Self::Type> {
+        Some(match (bits, signed) {
+            (8, false) => MockType::U8,
+            (8, true) => MockType::I8,
+            (16, false) => MockType::U16,
+            (16, true) => MockType::I16,
+            (32, false) => MockType::U32,
+            (32, true) => MockType::I32,
+            (64, false) => MockType::U64,
+            (64, true) => MockType::I64,
+            (128, false) => MockType::U128,
+            _ => return None,
+        })
+    }
 
     fn instruction_mnemonic(_instr: &Self::OriginalInstruction) -> &'static str {
         "<mock>"
@@ -844,21 +1038,33 @@ impl Target for MockTarget {
         *flags == 4
     }
 
-    fn field_member_index(field: &Self::FieldRef) -> Option<u32> {
-        // The mock field reference *is* its member index, with
-        // [`MOCK_FIELD_UNRESOLVED`] reserved to model a host that could not
-        // recover one - the case that must fall back to a field-insensitive
-        // whole-object alias.
-        (*field != MOCK_FIELD_UNRESOLVED).then_some(*field)
+    fn static_access_runs_initializer(field: &Self::FieldRef) -> bool {
+        // The mock's static fields are cells no initializer guards, as a
+        // script's globals are, except the managed fields of
+        // [`MOCK_FIELDS_INITIALIZED`].
+        MOCK_FIELDS_INITIALIZED.contains(field)
     }
 }
 
-/// Mock [`Target::FieldRef`] value denoting a field whose member index the host
+/// Mock [`TargetTypes::FieldRef`] value denoting a field whose member index the host
 /// could not recover.
 ///
-/// [`MockTarget::field_member_index`] maps every other value to itself, so tests
+/// [`TargetManaged::field_member_index`] maps every other value to itself, so tests
 /// use this sentinel to exercise the field-insensitive fallback path.
 pub const MOCK_FIELD_UNRESOLVED: u32 = u32::MAX;
+
+/// The implicit input [`MockTarget`] carries the stack pointer a call is made
+/// with in ([`TargetSymbols::call_stack_input`]): a stack position, never a value the
+/// callee is handed.
+pub const MOCK_CALL_STACK_INPUT: CallInputKey = CallInputKey::new(31);
+
+/// Mock [`TargetTypes::FieldRef`] values denoting a managed runtime's static
+/// fields, each of a type whose initializer its first access may run.
+///
+/// [`MockTarget::static_access_runs_initializer`] answers `false` for every
+/// other field, as for a script's global (an NSIS `$0`, a PascalScript
+/// variable), so a test of a type initializer names its fields from here.
+pub const MOCK_FIELDS_INITIALIZED: Range<u32> = 0x4000_0000..0x8000_0000;
 
 /// Minimal [`World`] implementation backed by deterministic collections.
 ///
@@ -1153,6 +1359,7 @@ pub fn try_catch_fixture() -> SsaFunction<MockTarget> {
         handler_range: BlockRange::new(2, 3),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa
 }
@@ -1289,6 +1496,37 @@ pub fn diamond_chain_fixture(diamonds: usize) -> SsaFunction<MockTarget> {
     fixture_result(builder.finish())
 }
 
+/// Creates a function storing through its argument and then jumping through
+/// `blocks` blocks to its return: a memory SSA renaming of two steps a
+/// block, so a few hundred blocks ask the interrupt
+/// ([`Probe::STEPS`](crate::interrupt::Probe::STEPS)).
+#[must_use]
+pub fn stored_then_jumps_fixture(blocks: usize) -> SsaFunction<MockTarget> {
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let pointer = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    fixture_result(builder.in_block(0, |block| {
+        let value = block.const_i32(mock_i32(), 42)?;
+        block.store_indirect(pointer, value, MockType::I32)?;
+        block.jump(1)
+    }));
+    for at in 1..blocks {
+        fixture_result(builder.in_block(at, |block| {
+            let next = at.saturating_add(1);
+            if next < blocks {
+                block.jump(next)
+            } else {
+                block.ret(None)
+            }
+        }));
+    }
+    fixture_result(builder.finish())
+}
+
 /// Creates a memory fixture with field, indirect, atomic, and fence effects.
 #[must_use]
 pub fn memory_effect_fixture() -> SsaFunction<MockTarget> {
@@ -1407,20 +1645,20 @@ pub fn vector_simd_fixture() -> SsaFunction<MockTarget> {
     fixture_result(builder.finish())
 }
 
-/// Verifies mock SSA at [`VerifyLevel::Full`] and panics with labeled errors.
-pub fn assert_mock_valid_full(ssa: &SsaFunction<MockTarget>, label: &str) {
+/// Verifies SSA at [`VerifyLevel::Full`] and panics with labeled errors.
+pub fn assert_mock_valid_full<T: Target>(ssa: &SsaFunction<T>, label: &str) {
     let errors = SsaVerifier::new(ssa).verify(VerifyLevel::Full);
     assert!(errors.is_empty(), "{label} verifier errors: {errors:?}");
 }
 
-/// Verifies mock SSA at [`VerifyLevel::Standard`] and panics with labeled errors.
-pub fn assert_mock_valid_standard(ssa: &SsaFunction<MockTarget>, label: &str) {
+/// Verifies SSA at [`VerifyLevel::Standard`] and panics with labeled errors.
+pub fn assert_mock_valid_standard<T: Target>(ssa: &SsaFunction<T>, label: &str) {
     let errors = SsaVerifier::new(ssa).verify(VerifyLevel::Standard);
     assert!(errors.is_empty(), "{label} verifier errors: {errors:?}");
 }
 
-/// Verifies mock SSA at [`VerifyLevel::Quick`] and panics with labeled errors.
-pub fn assert_mock_valid_quick(ssa: &SsaFunction<MockTarget>, label: &str) {
+/// Verifies SSA at [`VerifyLevel::Quick`] and panics with labeled errors.
+pub fn assert_mock_valid_quick<T: Target>(ssa: &SsaFunction<T>, label: &str) {
     let errors = SsaVerifier::new(ssa).verify(VerifyLevel::Quick);
     assert!(errors.is_empty(), "{label} verifier errors: {errors:?}");
 }
@@ -1814,7 +2052,7 @@ impl MockConversionChain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Endianness, ir::ConstValue};
+    use crate::{Endianness, ir::ConstValue, target::TargetManaged};
 
     /// The size-parameterized benchmark fixtures must be verifier-valid at every
     /// size, including the degenerate zero case - a benchmark built on invalid

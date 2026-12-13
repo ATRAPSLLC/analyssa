@@ -5,12 +5,16 @@ use std::error::Error;
 use analyssa::{
     analysis::{
         context::AnalysisContext,
-        execution::{Completion, ExecutionHost, StaticExecution, Value},
+        execution::{
+            CallResolver, CodeRelifter, Completion, ProcessEnvironment, StaticExecution, Value,
+        },
     },
     ir::{
         CallData, CallInput, CallInputKey, Callee, SsaOp,
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
+        ops::CmpKind,
         value::ConstValue,
+        variable::{DefSite, VariableOrigin},
     },
     testing::{MACHINE, MockTarget, MockType},
 };
@@ -24,11 +28,15 @@ struct Host {
     callee: SsaFunction<MockTarget>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 2).then_some(&self.callee)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// A callee returning 17 and handing back 42 beside it, under `key`.
 fn callee(key: CallInputKey) -> Result<SsaFunction<MockTarget>, Box<dyn Error>> {
@@ -101,5 +109,73 @@ fn a_call_takes_what_its_callee_hands_back_beside_its_result() -> Result<(), Box
             "{case}: {value:?}"
         );
     }
+    Ok(())
+}
+
+/// **A named root keeps its base's low bits once its activation returns.**
+/// Method 2 rounds an address it cannot compute down to its page, as UPX's
+/// loader does, `p - zext(trunc32(p) & 0xfff)`, and returns it; the root
+/// returns 1 where the low twelve bits of what it returned are clear and 2
+/// otherwise. The callee's activation has returned when the root tests
+/// them, but the address names the root the callee's mask named, whose
+/// base lies on a page: the test is decided, and the root returns 1.
+#[test]
+fn a_named_root_keeps_its_bases_low_bits_once_its_activation_returns() -> Result<(), Box<dyn Error>>
+{
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let pointer = builder.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    builder.in_block(0, |block| {
+        let low = block.conv(
+            SsaDefSpec::tmp(MockType::U32),
+            pointer,
+            MockType::U32,
+            false,
+            true,
+        )?;
+        let page = block.const_value(SsaDefSpec::tmp(MockType::U32), ConstValue::U32(0xfff))?;
+        let offset = block.and(SsaDefSpec::tmp(MockType::U32), low, page)?;
+        let wide = block.conv(
+            SsaDefSpec::tmp(MockType::U64),
+            offset,
+            MockType::U64,
+            false,
+            true,
+        )?;
+        let start = block.sub(SsaDefSpec::tmp(MockType::U64), pointer, wide)?;
+        block.ret(Some(start))
+    })?;
+    let callee = builder.finish()?;
+
+    let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    builder.in_block(0, |block| {
+        let start = block.emit_def(SsaDefSpec::tmp(MockType::U64), |dest| {
+            CallData::new(Some(dest), Callee::Direct(2), vec![]).into()
+        })?;
+        let page = block.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(0xfff))?;
+        let offset = block.and(SsaDefSpec::tmp(MockType::U64), start, page)?;
+        let zero = block.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(0))?;
+        block.branch_cmp(offset, zero, CmpKind::Eq, false, 1, 2)
+    })?;
+    for (way, result) in [(1, 1), (2, 2)] {
+        builder.in_block(way, |block| {
+            let result =
+                block.const_value(SsaDefSpec::tmp(MockType::U64), ConstValue::U64(result))?;
+            block.ret(Some(result))
+        })?;
+    }
+    let root = builder.finish()?;
+    let host = Host { callee };
+    let context = AnalysisContext::new(MACHINE);
+    let facts = StaticExecution::new(&root, &context).with_host(&host).run();
+    assert_eq!(facts.completion(), Completion::Complete);
+    assert_eq!(
+        facts.returned().cloned(),
+        Some(Value::Const(ConstValue::U64(1)))
+    );
     Ok(())
 }

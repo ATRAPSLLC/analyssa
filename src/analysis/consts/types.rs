@@ -14,11 +14,11 @@ use crate::{
         integer::IntegerType,
         value::ConstValue,
     },
-    target::{Endianness, Target, TypeLayout, VectorShape},
+    target::{Endianness, Target, TargetTypes, TypeLayout, VectorShape},
 };
 
 /// Projects a borrowed host type into its numeric layout.
-type TypeProjection<'a, T> = dyn Fn(&<T as Target>::Type) -> Option<TypeLayout> + 'a;
+type TypeProjection<'a, T> = dyn Fn(&<T as TargetTypes>::Type) -> Option<TypeLayout> + 'a;
 
 /// The fixed interpretation selected by one target type projection.
 pub enum ReinterpretShape {
@@ -124,6 +124,14 @@ impl<'a, T: Target> TypeQueries<'a, T> {
             None => T::bit_width(ty)
                 .map_or_else(|| T::is_pointer(ty), |bits| bits == self.ptr_size.bits()),
         }
+    }
+
+    /// The width a pointer type states, or the machine's where it states
+    /// none: a 32-bit pointer in a 64-bit function is [`PointerSize::Bit32`].
+    pub fn pointer_size_of(&self, ty: &T::Type) -> PointerSize {
+        self.bitcast_width(ty, None)
+            .and_then(|bits| PointerSize::try_from_bytes(bits.div_ceil(8)))
+            .unwrap_or(self.ptr_size)
     }
 
     /// Returns the extent preserving an address through a bitcast.
@@ -370,6 +378,33 @@ mod tests {
                     Cv::Vector(VectorConst::from_lanes(32, [3, 4]).unwrap()),
                 ],
                 words([1, 2, 3, 4]),
+            ),
+            (
+                SsaOp::VectorConcat {
+                    dest,
+                    left: var(0),
+                    right: var(1),
+                    target_type: MockType::F80,
+                },
+                80,
+                vec![Cv::U64(0x8000_0000_0000_0000), Cv::U16(0x3fff)],
+                Cv::of_lane(80, (0x3fff << 64) | 0x8000_0000_0000_0000).unwrap(),
+            ),
+            (
+                SsaOp::VectorSlice {
+                    dest,
+                    vector: var(0),
+                    offset: var(1),
+                    length: var(2),
+                    target_type: MockType::U16,
+                },
+                16,
+                vec![
+                    Cv::of_lane(80, (0x3fff << 64) | 0x8000_0000_0000_0000).unwrap(),
+                    Cv::U32(64),
+                    Cv::U32(16),
+                ],
+                Cv::U16(0x3fff),
             ),
             (
                 SsaOp::VectorReinterpret {

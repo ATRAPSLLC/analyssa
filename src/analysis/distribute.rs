@@ -31,8 +31,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    analysis::operands::peel,
     ir::{SsaFunction, integer::BitWidth, ops::SsaOp, value::ConstValue, variable::SsaVarId},
+    pointer::PointerSize,
     target::Target,
 };
 
@@ -134,7 +134,7 @@ pub fn factored<T: Target>(
     }
     let operands = |var: SsaVarId| {
         let (kind, left, right) = BitwiseKind::of(ssa.get_definition(var)?)?;
-        (kind == inner).then_some((peel(ssa, left), peel(ssa, right)))
+        (kind == inner).then_some((ssa.peeled(left), ssa.peeled(right)))
     };
     let ((a1, a2), (b1, b2)) = (operands(first)?, operands(second)?);
     [(a1, a2), (a2, a1)].into_iter().find_map(|(shared, left)| {
@@ -183,13 +183,13 @@ pub fn complement<T: Target>(
     let ty = ssa.variable(op.dest()?)?.var_type();
     let bits = T::bit_width(ty)?;
     let complements = |value: SsaVarId, other: SsaVarId| {
-        complemented(ssa, constants, bits, other) == Some(peel(ssa, value))
+        complemented(ssa, constants, bits, other) == Some(ssa.peeled(value))
     };
     let constant_complements = || {
         let pattern = |var: SsaVarId| {
             constants
-                .get(&peel(ssa, var))?
-                .integer_pattern(crate::pointer::PointerSize::Bit64)
+                .get(&ssa.peeled(var))?
+                .integer_pattern(PointerSize::Bit64)
                 .filter(|(_, width)| *width == bits)
                 .map(|(pattern, _)| pattern)
         };
@@ -253,13 +253,13 @@ pub fn absorbed<T: Target>(
     let bits = T::bit_width(ty)?;
     // The operands of the dual join defining `var`, peeled.
     let joined = |var: SsaVarId| {
-        let (inner, first, second) = BitwiseKind::of(ssa.get_definition(peel(ssa, var))?)?;
-        (inner == dual).then(|| (peel(ssa, first), peel(ssa, second)))
+        let (inner, first, second) = BitwiseKind::of(ssa.get_definition(ssa.peeled(var))?)?;
+        (inner == dual).then(|| (ssa.peeled(first), ssa.peeled(second)))
     };
     [(left, right), (right, left)]
         .into_iter()
         .find_map(|(operand, other)| {
-            let operand = peel(ssa, operand);
+            let operand = ssa.peeled(operand);
             if let Some((first, second)) = joined(other) {
                 if first == operand || second == operand {
                     return Some(Absorption::Operand(operand));
@@ -298,14 +298,14 @@ fn complemented<T: Target>(
 ) -> Option<SsaVarId> {
     let ones = |var: SsaVarId| {
         constants
-            .get(&peel(ssa, var))
-            .and_then(|value| value.integer_pattern(crate::pointer::PointerSize::Bit64))
+            .get(&ssa.peeled(var))
+            .and_then(|value| value.integer_pattern(PointerSize::Bit64))
             .is_some_and(|(pattern, width)| width == bits && pattern == BitWidth::new(bits).mask())
     };
-    match ssa.get_definition(peel(ssa, var))? {
-        SsaOp::Not { operand, .. } => Some(peel(ssa, *operand)),
-        SsaOp::Xor { left, right, .. } if ones(*right) => Some(peel(ssa, *left)),
-        SsaOp::Xor { left, right, .. } if ones(*left) => Some(peel(ssa, *right)),
+    match ssa.get_definition(ssa.peeled(var))? {
+        SsaOp::Not { operand, .. } => Some(ssa.peeled(*operand)),
+        SsaOp::Xor { left, right, .. } if ones(*right) => Some(ssa.peeled(*left)),
+        SsaOp::Xor { left, right, .. } if ones(*left) => Some(ssa.peeled(*right)),
         _ => None,
     }
 }

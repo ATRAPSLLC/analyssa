@@ -14,19 +14,30 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use crate::analysis::execution::value::Root;
-
-/// Half-open ranges of offsets, disjoint and sorted, by their start.
-type Ranges = BTreeMap<i64, i64>;
+use crate::{
+    Runs,
+    analysis::execution::{
+        renaming::{Rename, Renaming},
+        value::Root,
+    },
+};
 
 /// The bits of memory never written, per root.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Unwritten {
     /// Per root, the offsets whose every bit is never written.
-    ranges: Option<Arc<BTreeMap<Root, Ranges>>>,
+    ranges: Option<Arc<BTreeMap<Root, Runs<i64>>>>,
     /// Bytes outside those ranges holding some never-written bits a stored
     /// value carried, by position: the never-written bits of each.
     marks: Option<Arc<BTreeMap<(Root, i64), u8>>>,
+}
+
+impl Rename for Unwritten {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { ranges, marks } = self;
+        ranges.rename(renaming);
+        marks.rename(renaming);
+    }
 }
 
 impl Unwritten {
@@ -38,8 +49,7 @@ impl Unwritten {
             .ranges
             .as_ref()
             .and_then(|roots| roots.get(&root))
-            .and_then(|ranges| ranges.range(..=offset).next_back())
-            .is_some_and(|(_, end)| offset < *end);
+            .is_some_and(|ranges| ranges.contains(offset));
         if unwritten {
             return u8::MAX;
         }
@@ -54,6 +64,41 @@ impl Unwritten {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ranges.is_none() && self.marks.is_none()
+    }
+
+    /// Whether any byte of `root` is known never written.
+    #[must_use]
+    pub fn has_root(&self, root: Root) -> bool {
+        self.ranges
+            .as_ref()
+            .is_some_and(|roots| roots.contains_key(&root))
+            || self.marks.as_ref().is_some_and(|marks| {
+                marks
+                    .range((root, i64::MIN)..=(root, i64::MAX))
+                    .next()
+                    .is_some()
+            })
+    }
+
+    /// Whether any byte in `first..=last` of `root` is known never written.
+    #[must_use]
+    pub fn overlaps_inclusive(&self, root: Root, first: i64, last: i64) -> bool {
+        if first > last {
+            return false;
+        }
+        let range_hit = self
+            .ranges
+            .as_ref()
+            .and_then(|roots| roots.get(&root))
+            .is_some_and(|ranges| match last.checked_add(1) {
+                Some(end) => ranges.overlaps(first..end),
+                None => ranges.overlaps(first..i64::MAX) || ranges.contains(i64::MAX),
+            });
+        range_hit
+            || self
+                .marks
+                .as_ref()
+                .is_some_and(|marks| marks.range((root, first)..=(root, last)).next().is_some())
     }
 
     /// The roots holding some never-written bit, each once, in order.
@@ -80,23 +125,10 @@ impl Unwritten {
             return;
         }
         self.write(root, start, end);
-        let roots = Arc::make_mut(self.ranges.get_or_insert_with(Arc::default));
-        let ranges = roots.entry(root).or_default();
-        let (mut start, mut end) = (start, end);
-        // Merge with a range ending at or after `start` that begins before it,
-        // and with every range beginning inside or right after the new one.
-        if let Some((&prior, &prior_end)) = ranges.range(..=start).next_back()
-            && prior_end >= start
-        {
-            start = prior;
-            end = end.max(prior_end);
-            ranges.remove(&prior);
-        }
-        while let Some((&next, &next_end)) = ranges.range(start..=end).next() {
-            end = end.max(next_end);
-            ranges.remove(&next);
-        }
-        ranges.insert(start, end);
+        Arc::make_mut(self.ranges.get_or_insert_with(Arc::default))
+            .entry(root)
+            .or_default()
+            .insert(start..end);
     }
 
     /// States that a write, or an effect that may have written, reached
@@ -106,30 +138,13 @@ impl Unwritten {
             return;
         }
         if let Some(roots) = &mut self.ranges
-            && roots.get(&root).is_some_and(|ranges| {
-                ranges
-                    .range(..end)
-                    .next_back()
-                    .is_some_and(|(_, last)| *last > start)
-            })
+            && roots
+                .get(&root)
+                .is_some_and(|ranges| ranges.overlaps(start..end))
         {
             let roots_mut = Arc::make_mut(roots);
             if let Some(ranges) = roots_mut.get_mut(&root) {
-                let overlapping: Vec<(i64, i64)> = ranges
-                    .range(..end)
-                    .rev()
-                    .take_while(|(_, last)| **last > start)
-                    .map(|(first, last)| (*first, *last))
-                    .collect();
-                for (first, last) in overlapping {
-                    ranges.remove(&first);
-                    if first < start {
-                        ranges.insert(first, start);
-                    }
-                    if last > end {
-                        ranges.insert(end, last);
-                    }
-                }
+                ranges.remove(start..end);
                 if ranges.is_empty() {
                     roots_mut.remove(&root);
                 }
@@ -190,13 +205,10 @@ impl Unwritten {
                 let Some(theirs) = right.get(root) else {
                     continue;
                 };
-                for (start, end) in ranges {
-                    for (their_start, their_end) in theirs.range(..*end) {
-                        let (from, to) = ((*start).max(*their_start), (*end).min(*their_end));
-                        if from < to {
-                            joined.begin(*root, from, to);
-                        }
-                    }
+                let both = ranges.intersection(theirs);
+                if !both.is_empty() {
+                    Arc::make_mut(joined.ranges.get_or_insert_with(Arc::default))
+                        .insert(*root, both);
                 }
             }
         }

@@ -54,35 +54,41 @@ impl<T: Target> Eq for MetadataRef<'_, T> {}
 #[cfg(test)]
 pub mod tests {
     use std::{
-        cell::Cell,
         hash::{Hash, Hasher},
-        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use super::*;
-    use crate::{ir::exception::HandlerKind, testing::MockTarget};
+    use crate::{
+        ir::exception::HandlerKind,
+        target::{TargetManaged, TargetSymbols, TargetTypes, TargetVectors},
+        testing::MockTarget,
+    };
 
     /// Counts unrestricted equality and cloning of host metadata.
     #[derive(Debug)]
-    pub struct EqualityProbe(Rc<Cell<usize>>);
+    pub struct EqualityProbe(Arc<AtomicUsize>);
 
     impl EqualityProbe {
         /// Shares a counter for unrestricted clone, equality and hash calls.
-        pub fn new(counter: Rc<Cell<usize>>) -> Self {
+        pub fn new(counter: Arc<AtomicUsize>) -> Self {
             Self(counter)
         }
     }
 
     impl Clone for EqualityProbe {
         fn clone(&self) -> Self {
-            self.0.set(self.0.get().saturating_add(1));
-            Self(Rc::clone(&self.0))
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Self(Arc::clone(&self.0))
         }
     }
 
     impl PartialEq for EqualityProbe {
         fn eq(&self, _other: &Self) -> bool {
-            self.0.set(self.0.get().saturating_add(1));
+            self.0.fetch_add(1, Ordering::Relaxed);
             true
         }
     }
@@ -91,7 +97,7 @@ pub mod tests {
 
     impl Hash for EqualityProbe {
         fn hash<H: Hasher>(&self, state: &mut H) {
-            self.0.set(self.0.get().saturating_add(1));
+            self.0.fetch_add(1, Ordering::Relaxed);
             state.write_u8(0);
         }
     }
@@ -100,57 +106,93 @@ pub mod tests {
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     pub struct DefaultTarget;
 
-    impl Target for DefaultTarget {
+    impl TargetTypes for DefaultTarget {
         type TypeRef = EqualityProbe;
-        type MethodRef = EqualityProbe;
-        type FieldRef = EqualityProbe;
-        type SigRef = EqualityProbe;
-        type SymbolRef = EqualityProbe;
-        type ExceptionKind = ();
-        type Type = EqualityProbe;
-        type OriginalInstruction = ();
-        type LocalSignature = ();
-        type VariableFacts = ();
-        type InstructionFacts = ();
-        type FunctionFacts = ();
-        type Capability = ();
 
+        type MethodRef = EqualityProbe;
+
+        type FieldRef = EqualityProbe;
+
+        type SigRef = EqualityProbe;
+
+        type SymbolRef = EqualityProbe;
+
+        type ExceptionKind = ();
+
+        type Type = EqualityProbe;
+
+        type OriginalInstruction = ();
+
+        type LocalSignature = ();
+
+        type VariableFacts = ();
+
+        type InstructionFacts = ();
+
+        type FunctionFacts = ();
+
+        type Capability = ();
+    }
+
+    impl TargetVectors for DefaultTarget {}
+
+    impl TargetManaged for DefaultTarget {}
+
+    impl TargetSymbols for DefaultTarget {}
+
+    impl Target for DefaultTarget {
         fn ptr_bytes(&self) -> u32 {
             8
         }
+
         fn synthetic_instruction() {}
+
         fn unknown_type() -> EqualityProbe {
-            EqualityProbe(Rc::new(Cell::new(0)))
+            EqualityProbe(Arc::new(AtomicUsize::new(0)))
         }
+
         fn is_integer(_ty: &EqualityProbe) -> bool {
             false
         }
+
         fn is_floating(_ty: &EqualityProbe) -> bool {
             false
         }
+
         fn is_signed(_ty: &EqualityProbe) -> bool {
             false
         }
+
         fn is_pointer(_ty: &EqualityProbe) -> bool {
             false
         }
+
         fn is_reference(_ty: &EqualityProbe) -> bool {
             false
         }
+
         fn is_unknown(_ty: &EqualityProbe) -> bool {
             true
         }
+
         fn bit_width(_ty: &EqualityProbe) -> Option<u32> {
             None
         }
+
         fn instruction_mnemonic(_instruction: &()) -> &'static str {
             ""
         }
+
         fn instruction_rva(_instruction: &()) -> u64 {
             0
         }
+
         fn handler_kind(_kind: &()) -> HandlerKind {
             HandlerKind::Catch
+        }
+
+        fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+            false
         }
     }
 

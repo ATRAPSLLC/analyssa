@@ -28,20 +28,20 @@ use serde::{Deserialize, Serialize};
 pub use self::layout::{BooleanStorage, StorageLayout, TypeLayout};
 use crate::{
     PointerSize,
-    analysis::{
-        execution::{Address, Root},
-        image::ImageRead,
-    },
+    capability::DeobfuscationCapability,
     encoder::{ContentWriter, Emit},
     facts,
+    image::ImageRead,
     ir::{
         content::ContentSink,
         exception::HandlerKind,
         float::{FloatFormat, FloatRounding},
+        function::SsaFunction,
         integer::IntegerType,
+        ops::CallInputKey,
         value::ConstValue,
     },
-    scheduling::DeobfuscationCapability,
+    model::{Address, LibraryModel, Root},
 };
 
 mod layout;
@@ -327,6 +327,8 @@ pub struct ScalableVectorMaskShape {
     /// Runtime vector-length multiplier for this predicate type.
     pub length_multiplier: VectorLengthMultiplier,
 }
+
+crate::heap_free!(ScalableVectorShape, ScalableVectorMaskShape);
 
 impl ScalableVectorMaskShape {
     /// Creates a scalable vector mask shape when all fields are non-zero.
@@ -946,18 +948,24 @@ impl Endianness {
 /// generic IR types (`ConstValue<T>`, `SsaOp<T>`, `SsaInstruction<T>`,
 /// `SsaFunction<T>`, `MemoryLocation<T>`, …) do not need manual impls. The
 /// implementation cost is negligible for marker-style impls.
-pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
+/// Associated metadata, type, fact, and capability handles for a [`Target`].
+///
+/// Separating the associated-type family from the behavioral methods lets
+/// [`TargetVectors`], [`TargetManaged`], [`TargetSymbols`], and [`Target`]
+/// remain small, cohesive traits while every generic consumer stays bounded by
+/// `<T: Target>`.
+pub trait TargetTypes: Clone + Debug + Eq + Hash + Sized + 'static {
     /// Reference to a user-defined or built-in type in the host's metadata.
-    type TypeRef: Clone + Eq + Hash + Debug;
+    type TypeRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a method in the host's metadata.
-    type MethodRef: Clone + Eq + Hash + Debug;
+    type MethodRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a field in the host's metadata.
-    type FieldRef: Clone + Eq + Hash + Debug;
+    type FieldRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a standalone signature in the host's metadata.
-    type SigRef: Clone + Eq + Hash + Debug;
+    type SigRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Reference to a located or named entity in the host's address space - a
     /// function, a global, an import, a metadata member.
@@ -965,22 +973,22 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// Distinct from [`Self::MethodRef`], which names a *callable* and carries
     /// call-site identity: a symbol constant is a **value**, and most of the
     /// things it names are not callable at all.
-    type SymbolRef: Clone + Eq + Hash + Debug;
+    type SymbolRef: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Host-defined exception-handler kind (e.g. EXCEPTION/FINALLY/FILTER on CIL).
-    type ExceptionKind: Clone + Eq + Debug;
+    type ExceptionKind: Clone + Eq + Debug + Send + Sync;
 
     /// Host's type representation (e.g. `SsaType` for CIL).
-    type Type: Clone + Eq + Hash + Debug;
+    type Type: Clone + Eq + Hash + Debug + Send + Sync;
 
     /// Original-instruction breadcrumb retained on each `SsaInstruction` for
     /// debugging and source mapping. Hosts that don't want this can use `()`.
-    type OriginalInstruction: Clone + Debug;
+    type OriginalInstruction: Clone + Debug + Send + Sync;
 
     /// Local-variable signature data preserved through SSA construction. Used
     /// by codegen to recover types that aren't structurally reconstructible
     /// from the SSA op stream.
-    type LocalSignature: Clone + Debug;
+    type LocalSignature: Clone + Debug + Send + Sync;
 
     /// Host data carried on every SSA value, moved with it through
     /// renumbering, derivation, joins and substitution.
@@ -1005,319 +1013,13 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// enum so generic analyssa passes can declare provides/requires using
     /// the shared deobfuscation vocabulary.
     type Capability: Copy + Eq + Hash + Debug + Send + Sync + 'static;
+}
 
-    /// This host's spelling of a shared capability milestone.
-    ///
-    /// A pass written here describes its effect in the shared vocabulary of
-    /// [`DeobfuscationCapability`], because it cannot name a value of a host's
-    /// enum. This is the bridge, and it is what lets such a pass declare what
-    /// it provides at all: without it the declaration can only be made by the
-    /// host, one registration at a time, and a pass whose documentation says it
-    /// provides something can quietly provide nothing.
-    ///
-    /// `None` is the honest answer for a host that does not model the
-    /// milestone: the declaration is then simply absent rather than mapped onto
-    /// a tag that means something else. The default is `None` for every
-    /// milestone, which suits a host that does not run the scheduler.
-    ///
-    /// # Arguments
-    ///
-    /// * `shared` - The milestone, in the shared vocabulary.
-    ///
-    /// # Returns
-    ///
-    /// The host's tag for it, or `None` when the host has none.
-    ///
-    #[must_use]
-    fn capability(shared: DeobfuscationCapability) -> Option<Self::Capability> {
-        let _ = shared;
-        None
-    }
-
-    /// The numeric address a symbol denotes, when it has one.
-    ///
-    /// **Required for numeric analyses not to regress when an address stops
-    /// being an integer constant.** Once a host emits
-    /// [`ConstValue::Symbol`] for a materialised
-    /// address, `ConstValue::resolved_i64` - and therefore address normalisation, alias
-    /// keys, and the interval lattice - can only still see the address by
-    /// asking here. Hosts whose symbols are not addresses (bytecode metadata
-    /// tokens) correctly return `None`.
-    ///
-    /// Whether a symbol with no address here still has storage is
-    /// [`Self::symbol_bound`]'s question.
-    fn symbol_address(_symbol: &Self::SymbolRef) -> Option<i64> {
-        None
-    }
-
-    /// Whether the host proves `symbol` names storage the loader mapped
-    /// before the function runs, though it has no address in this image: an
-    /// import the loader must bind, without which the program does not run.
-    ///
-    /// Such a symbol's address is no null pointer, and a read of its first
-    /// word cannot fault. A weak import, which the loader leaves null where
-    /// nothing defines it, is not bound. `facts` are the function's own
-    /// ([`SsaFunction::facts`](crate::ir::SsaFunction::facts)), where a host
-    /// carries what its loader states of the imports the function reads.
-    /// `false` by default: a symbol the host says nothing of may be null.
-    ///
-    /// # Arguments
-    ///
-    /// * `facts` - The function's host facts.
-    /// * `symbol` - The symbol asked about.
-    fn symbol_bound(facts: &Self::FunctionFacts, symbol: &Self::SymbolRef) -> bool {
-        let _ = (facts, symbol);
-        false
-    }
-
-    /// Resolves a symbol in its actual storage coordinate space for execution.
-    ///
-    /// The default interprets numeric symbols as image addresses. Targets can
-    /// retain an allocation, stack or absolute root without supplying a false
-    /// image address to numeric analyses.
-    fn execution_address(symbol: &Self::SymbolRef, width: PointerSize) -> Option<Address> {
-        Self::symbol_address(symbol).map(|offset| Address::new(Root::Symbol, offset, width))
-    }
-
-    /// The symbol denoting the numeric address `address`, when the target
-    /// names addresses by symbols: the inverse of [`Self::symbol_address`].
-    ///
-    /// A pass that writes an address back into the function names it the way
-    /// the host's own lift does, rather than as a bare number whose type the
-    /// target cannot size. The default names none, and such a pass then falls
-    /// back to the number.
-    ///
-    /// # Arguments
-    ///
-    /// * `address` - The address.
-    fn symbol_at(_address: u64) -> Option<Self::SymbolRef> {
-        None
-    }
-
-    /// The callable at the numeric address `address`, when the target names
-    /// code by address: what a call through a pointer that holds `address`
-    /// calls.
-    ///
-    /// An indirect call whose function pointer folded to a constant is a direct
-    /// call, and naming its callee the way the host's own lift names one is
-    /// what lets every analysis that follows a call edge follow it. The default
-    /// names none, and such a call stays indirect.
-    ///
-    /// # Arguments
-    ///
-    /// * `address` - The address the pointer holds.
-    fn method_at(_address: u64) -> Option<Self::MethodRef> {
-        None
-    }
-
-    /// Keeps `read` - a load of image data an analysis folded away - with the
-    /// function it was read by.
-    ///
-    /// The default keeps nothing, which is right for a host whose facts
-    /// describe no memory. See [`ImageRead`]
-    /// for why a host that recovers data objects wants it.
-    ///
-    /// # Arguments
-    ///
-    /// * `facts` - The folding function's facts.
-    /// * `read` - What was read, and where.
-    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) {
-        let _ = (facts, read);
-    }
-
-    /// Keeps that the function reads `len` bytes at `address`, in the host's
-    /// symbol space, where the image maps them: storage the loader mapped,
-    /// which a read cannot fault on ([`Self::address_mapped`]).
-    ///
-    /// Recorded while the image is at hand (the memory pass), so a later step
-    /// that has only the function - the lowering's folds - still knows the
-    /// read cannot fault. The default keeps nothing.
-    ///
-    /// # Arguments
-    ///
-    /// * `facts` - The reading function's facts.
-    /// * `address` - Where the read starts, in the host's symbol space.
-    /// * `len` - How many bytes it reads.
-    fn record_mapped_read(facts: &mut Self::FunctionFacts, address: u64, len: u64) {
-        let _ = (facts, address, len);
-    }
-
-    /// Whether `facts` hold that `len` bytes at `address` are storage the
-    /// image maps ([`Self::record_mapped_read`]), so a read of them cannot
-    /// fault. `false` by default.
-    ///
-    /// # Arguments
-    ///
-    /// * `facts` - The function's facts.
-    /// * `address` - Where the read starts, in the host's symbol space.
-    /// * `len` - How many bytes it reads.
-    fn address_mapped(facts: &Self::FunctionFacts, address: u64, len: u64) -> bool {
-        let _ = (facts, address, len);
-        false
-    }
-
-    /// The target's pointer type of `bytes` bytes, when it has one.
-    ///
-    /// An associated function, so it cannot read the instance's own pointer
-    /// width: the caller supplies it, from what it holds - a pointer-sized
-    /// image cell, the [`AnalysisContext`](crate::analysis::AnalysisContext)'s
-    /// pointer size. The default names none, and a pass that would type a
-    /// value as an address then leaves its type as it was.
-    ///
-    /// # Arguments
-    ///
-    /// * `bytes` - The pointer's width in bytes.
-    fn pointer_type(_bytes: u32) -> Option<Self::Type> {
-        None
-    }
-
-    /// Pointer width in bytes (typically 4 or 8). Runtime so bi-arch hosts
-    /// can vary it per-instance.
-    fn ptr_bytes(&self) -> u32;
-
-    /// Byte ordering for multi-byte values in memory.
-    ///
-    /// Returns [`Endianness::Little`] by default, which covers x86, RISC-V,
-    /// and the default mode of most modern ISAs. Hosts that target bi-endian
-    /// architectures (MIPS, ARM) or big-endian-only architectures (SPARC,
-    /// z/Arch) should override this.
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    /// Returns a placeholder original-instruction value for synthetic IR
-    /// nodes (e.g., phi-node carriers, transform-inserted instructions).
-    fn synthetic_instruction() -> Self::OriginalInstruction;
-
-    /// The canonical "unknown / not-yet-inferred" type. Used by builders and
-    /// fixtures that haven't run inference.
-    fn unknown_type() -> Self::Type;
-
-    /// The semantic layout of a borrowed type at the machine's pointer width,
-    /// aliases resolved: what a static execution reads and writes a value of
-    /// the type as. `None` where the host states none; the default states none.
-    /// The layout is stable for the same type and machine.
-    fn type_layout(_ty: &Self::Type, _ptr_size: PointerSize) -> Option<TypeLayout> {
-        None
-    }
-
-    /// Returns whether `t` stores a Boolean value rather than a signed one-bit integer.
-    ///
-    /// Hosts with a distinct Boolean type override this predicate.
-    fn is_boolean(_t: &Self::Type) -> bool {
-        false
-    }
-
-    /// Returns an attested canonical Boolean memory representation.
-    ///
-    /// Logical Boolean classification alone does not declare a storage extent
-    /// or encoding. The default declines memory interpretation. Hosts return a
-    /// descriptor only when unsigned zero and one are their exact stored forms.
-    fn boolean_storage(_t: &Self::Type) -> Option<BooleanStorage> {
-        None
-    }
-
-    /// `true` if `t` is an integer type (any width, signed or unsigned).
-    fn is_integer(t: &Self::Type) -> bool;
-
-    /// `true` if `t` is a floating-point type.
-    fn is_floating(t: &Self::Type) -> bool;
-
-    /// `true` if `t` is a signed integer type.
-    fn is_signed(t: &Self::Type) -> bool;
-
-    /// `true` if `t` is a pointer or managed reference (byref) to another type.
-    fn is_pointer(t: &Self::Type) -> bool;
-
-    /// `true` if `t` is a reference type (object/string/class/array).
-    fn is_reference(t: &Self::Type) -> bool;
-
-    /// `true` if `t` is the unknown / not-yet-inferred type.
-    fn is_unknown(t: &Self::Type) -> bool;
-
-    /// Bit-width for primitive types where it is statically known. `None` for
-    /// pointer-sized integers, references, and aggregates.
-    fn bit_width(t: &Self::Type) -> Option<u32>;
-
-    /// The width the verifier compares a value of type `t` at as an operand of
-    /// a scalar arithmetic, logical, shift, comparison or select operation,
-    /// where it requires the operands of one operation to agree
-    /// ([`crate::analysis::VerifierError::InvalidOperandWidths`]). `None` where
-    /// the width is not fixed - a pointer-sized integer, a float whose
-    /// evaluation width is the runtime's, a truth value - and such an operand is
-    /// not compared.
-    ///
-    /// The default is the type's own width ([`Self::bit_width`]), and a target
-    /// should answer no other: every analysis reads an operand at its type's
-    /// own width, and a conversion reads its operand at that width and extends
-    /// it by the conversion's signedness. A host whose operations widen what
-    /// they read - CIL's evaluation stack holds every integer up to 32 bits as
-    /// an `int32` (ECMA-335 III.1.1) - states each widening as an
-    /// [`SsaOp::IntConv`](crate::ir::ops::SsaOp::IntConv) of the narrow value.
-    /// A wider answer here only makes the verifier accept operands of mixed
-    /// widths, which the analyses then read at their own widths, not as the
-    /// host computes them.
-    fn operand_width(t: &Self::Type) -> Option<u32> {
-        Self::bit_width(t)
-    }
-
-    /// The integer type `bits` wide with signedness `signed`, when the target
-    /// has one to name.
-    ///
-    /// A pass that synthesises an integer operation - static execution writing
-    /// a decoded byte back, say - needs a type for its result and cannot build
-    /// one from nothing. The default knows none, so such a pass does nothing on
-    /// a target that does not answer.
-    ///
-    /// # Arguments
-    ///
-    /// * `bits` - The width, in bits.
-    /// * `signed` - Whether the integer is signed.
-    fn integer_type(_bits: u32, _signed: bool) -> Option<Self::Type> {
-        None
-    }
-
-    /// The floating-point type of `format`, when the target has one to name.
-    ///
-    /// What an integer's bits read as a float are typed as: a conversion from
-    /// a float whose operand turned out to be held as an integer reads it
-    /// through this type. The default knows none, and such a conversion is
-    /// left reading the integer.
-    ///
-    /// # Arguments
-    ///
-    /// * `format` - The float's format.
-    fn float_type(_format: FloatFormat) -> Option<Self::Type> {
-        None
-    }
-
-    /// The format of the floating-point type `t`.
-    ///
-    /// The default is the IEEE format of the type's width ([`FloatFormat::of_width`]),
-    /// which is right for every target whose floats are all IEEE; a target
-    /// with bfloat16 values names their format itself.
-    ///
-    /// # Arguments
-    ///
-    /// * `t` - The type.
-    fn float_format(t: &Self::Type) -> Option<FloatFormat> {
-        if !Self::is_floating(t) {
-            return None;
-        }
-        FloatFormat::of_width(Self::bit_width(t)?)
-    }
-
-    /// The rounding a float operation that states none applies, where the
-    /// target fixes it: the CLI rounds to nearest (ECMA-335 I.12.1.3).
-    ///
-    /// The default, `None`, is a mode the program sets at run time
-    /// (`fesetround`, RISC-V `frm`, x86 `MXCSR.RC`, AArch64 `FPCR.RMode`),
-    /// so a constant fold gives only a result every mode rounds alike
-    /// ([`FloatRounding::decide`]).
-    fn environment_rounding() -> Option<FloatRounding> {
-        None
-    }
-
+/// Fixed and scalable vector/mask type queries for a [`Target`].
+///
+/// All methods default to `None` / `false`, so scalar-only targets need only
+/// `impl TargetVectors for MyTarget {}`.
+pub trait TargetVectors: TargetTypes {
     /// Returns `true` if `t` is a vector type known to this target.
     fn is_vector(t: &Self::Type) -> bool {
         Self::vector_descriptor(t).is_some()
@@ -1402,14 +1104,13 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
             VectorMaskDescriptor::Scalable(shape) => Self::scalable_vector_mask_type(shape),
         }
     }
+}
 
-    /// Mnemonic for the original instruction breadcrumb (e.g. `"add"`, `"ret"`).
-    /// Hosts that don't carry a real instruction return a placeholder.
-    fn instruction_mnemonic(instr: &Self::OriginalInstruction) -> &'static str;
-
-    /// RVA of the original instruction. Hosts without source mapping return 0.
-    fn instruction_rva(instr: &Self::OriginalInstruction) -> u64;
-
+/// Managed-runtime (e.g., CIL / JVM) object-model and result-type hooks for a [`Target`].
+///
+/// All methods default to `None`, so native-only targets need only
+/// `impl TargetManaged for MyTarget {}`.
+pub trait TargetManaged: TargetTypes {
     /// Declaration-order member index of `field` within its parent composite,
     /// when the host has resolved one.
     ///
@@ -1418,67 +1119,6 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// unresolved and must fall back to the sound whole-object approximation.
     /// Defaults to `None`, which is exactly that conservative fallback.
     fn field_member_index(_field: &Self::FieldRef) -> Option<u32> {
-        None
-    }
-
-    /// Classifies a host's opaque exception-handler flags.
-    ///
-    /// Required and total: every clause a host records is one of the four
-    /// [`HandlerKind`]s, and a host that cannot tell them apart still has to say
-    /// which one it is guessing. A defaulted hook would answer for hosts that
-    /// never considered the question, and structured recovery would report that
-    /// answer as fact.
-    ///
-    /// This is the crate's only handler classifier. Nothing else asks what a
-    /// clause does, so nothing else can contradict it.
-    fn handler_kind(flags: &Self::ExceptionKind) -> HandlerKind;
-
-    /// Whether a handler of these flags is entered holding the exception, so
-    /// that the exception object is a value at its entry
-    /// ([`RuntimeValueKind::ExceptionObject`](crate::ir::ops::RuntimeValueKind::ExceptionObject)).
-    ///
-    /// Defaults to the CLR's rule, by the handler's kind: a catch or a filter
-    /// is entered with the exception, and a finally or a fault, which run for
-    /// an exit, is not. A host whose clauses are entered otherwise says so:
-    /// an Itanium or EHABI landing pad for a cleanup is entered by the
-    /// unwinder holding the exception, which it passes on when it resumes.
-    fn handler_receives_exception(flags: &Self::ExceptionKind) -> bool {
-        matches!(
-            Self::handler_kind(flags),
-            HandlerKind::Catch | HandlerKind::Filter
-        )
-    }
-
-    /// Whether a handler of these flags is where the function resumes once a
-    /// handler that runs elsewhere has dealt with the exception, so that its
-    /// entry may lie inside the range it guards.
-    ///
-    /// No for the CLR, whose handlers are blocks of their own outside every
-    /// range they guard. A host whose catch handlers are funclets resumes the
-    /// function at a continuation, and that continuation can be code the same
-    /// state still protects: MSVC x64 states one IP-to-state range over the
-    /// calls before and after the point a `catch` returns to, so an exception
-    /// raised after resuming is caught again by the same clause.
-    fn handler_resumes_protected(flags: &Self::ExceptionKind) -> bool {
-        let _ = flags;
-        false
-    }
-
-    // Result-type queries used by `SsaOp::infer_result_type` to lift type
-    // inference onto generic `Target`. Each is decomposed per opcode group.
-    // All default to `None` so hosts only implement the queries they have a
-    // useful answer for; test targets can keep every default.
-
-    /// Result type for a `Const` op; mapped from the `ConstValue` variant.
-    ///
-    /// Each of these queries answers what the operation alone determines,
-    /// without its function or its operands. A host whose pointer width is
-    /// the function's, not the target's, has no answer for a native-width
-    /// value (`NativeInt`, `NativeUInt`, [`Self::native_int_result_type`],
-    /// [`Self::function_ptr_result_type`]) and answers `None`: the producer
-    /// states the type, and a rewrite keeps it
-    /// ([`SsaInstruction::set_op_preserving_type`](crate::ir::SsaInstruction::set_op_preserving_type)).
-    fn result_type_for_const(_value: &ConstValue<Self>) -> Option<Self::Type> {
         None
     }
 
@@ -1530,6 +1170,477 @@ pub trait Target: Clone + Debug + Eq + Hash + Sized + 'static {
     /// Result type of `LoadElementAddr`: a managed reference (`byref`) to a
     /// class-typed element of `r`.
     fn byref_class_type_from_ref(_r: &Self::TypeRef) -> Option<Self::Type> {
+        None
+    }
+}
+
+/// Symbol, image-mapping, execution-address, and ABI call-stack hooks for a [`Target`].
+///
+/// All methods default to `None` / `false`, so targets without native image
+/// symbols need only `impl TargetSymbols for MyTarget {}`.
+pub trait TargetSymbols: TargetTypes {
+    /// The numeric address a symbol denotes, when it has one.
+    ///
+    /// **Required for numeric analyses not to regress when an address stops
+    /// being an integer constant.** Once a host emits
+    /// [`ConstValue::Symbol`] for a materialised
+    /// address, `ConstValue::resolved_i64` - and therefore address normalisation, alias
+    /// keys, and the interval lattice - can only still see the address by
+    /// asking here. Hosts whose symbols are not addresses (bytecode metadata
+    /// tokens) correctly return `None`.
+    ///
+    /// Whether a symbol with no address here still has storage is
+    /// [`Self::symbol_bound`]'s question.
+    fn symbol_address(_symbol: &Self::SymbolRef) -> Option<i64> {
+        None
+    }
+
+    /// Whether the host proves `symbol` names storage the loader mapped
+    /// before the function runs, though it has no address in this image: an
+    /// import the loader must bind, without which the program does not run.
+    ///
+    /// Such a symbol's address is no null pointer, and a read of its first
+    /// word cannot fault. A weak import, which the loader leaves null where
+    /// nothing defines it, is not bound. `facts` are the function's own
+    /// ([`SsaFunction::facts`](crate::ir::SsaFunction::facts)), where a host
+    /// carries what its loader states of the imports the function reads.
+    /// `false` by default: a symbol the host says nothing of may be null.
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The function's host facts.
+    /// * `symbol` - The symbol asked about.
+    fn symbol_bound(facts: &Self::FunctionFacts, symbol: &Self::SymbolRef) -> bool {
+        let _ = (facts, symbol);
+        false
+    }
+
+    /// Resolves a symbol in its actual storage coordinate space for execution.
+    ///
+    /// The default interprets numeric symbols as image addresses. Targets can
+    /// retain an allocation, stack or absolute root without supplying a false
+    /// image address to numeric analyses.
+    fn execution_address(symbol: &Self::SymbolRef, width: PointerSize) -> Option<Address> {
+        Self::symbol_address(symbol).map(|offset| Address::new(Root::Symbol, offset, width))
+    }
+
+    /// The symbol denoting the numeric address `address`, when the target
+    /// names addresses by symbols: the inverse of [`Self::symbol_address`].
+    ///
+    /// A pass that writes an address back into the function names it the way
+    /// the host's own lift does, rather than as a bare number whose type the
+    /// target cannot size. The default names none, and such a pass then falls
+    /// back to the number.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The address.
+    fn symbol_at(_address: u64) -> Option<Self::SymbolRef> {
+        None
+    }
+
+    /// The callable at the numeric address `address`, when the target names
+    /// code by address: what a call through a pointer that holds `address`
+    /// calls.
+    ///
+    /// An indirect call whose function pointer folded to a constant is a direct
+    /// call, and naming its callee the way the host's own lift names one is
+    /// what lets every analysis that follows a call edge follow it. The default
+    /// names none, and such a call stays indirect.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The address the pointer holds.
+    fn method_at(_address: u64) -> Option<Self::MethodRef> {
+        None
+    }
+
+    /// Keeps that the function reads `len` bytes at `address`, in the host's
+    /// symbol space, where the image maps them: storage the loader mapped,
+    /// which a read cannot fault on ([`Self::address_mapped`]).
+    ///
+    /// Recorded while the image is at hand (the memory pass), so a later step
+    /// that has only the function - the lowering's folds - still knows the
+    /// read cannot fault. The default keeps nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The reading function's facts.
+    /// * `address` - Where the read starts, in the host's symbol space.
+    /// * `len` - How many bytes it reads.
+    ///
+    /// # Returns
+    ///
+    /// Whether the facts keep anything they did not: a read they already
+    /// keep changes nothing.
+    fn record_mapped_read(facts: &mut Self::FunctionFacts, address: u64, len: u64) -> bool {
+        let _ = (facts, address, len);
+        false
+    }
+
+    /// Whether `facts` hold that `len` bytes at `address` are storage the
+    /// image maps ([`Self::record_mapped_read`]), so a read of them cannot
+    /// fault. `false` by default.
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The function's facts.
+    /// * `address` - Where the read starts, in the host's symbol space.
+    /// * `len` - How many bytes it reads.
+    fn address_mapped(facts: &Self::FunctionFacts, address: u64, len: u64) -> bool {
+        let _ = (facts, address, len);
+        false
+    }
+
+    /// The target's pointer type of `bytes` bytes, when it has one.
+    ///
+    /// An associated function, so it cannot read the instance's own pointer
+    /// width: the caller supplies it, from what it holds - a pointer-sized
+    /// image cell, the [`AnalysisContext`](crate::analysis::AnalysisContext)'s
+    /// pointer size. The default names none, and a pass that would type a
+    /// value as an address then leaves its type as it was.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The pointer's width in bytes.
+    fn pointer_type(_bytes: u32) -> Option<Self::Type> {
+        None
+    }
+
+    /// The key of the implicit input a host gives a call to carry the stack
+    /// pointer the call is made with, where it knows no depth of the call
+    /// from its caller's entry: execution enters the callee there. It is a
+    /// position on the caller's stack, not a value the callee is handed, so
+    /// no analysis reads it as one
+    /// ([`CallData::handed`](crate::ir::ops::CallData::handed)). The default,
+    /// `None`, is a host that passes no such input.
+    fn call_stack_input() -> Option<CallInputKey> {
+        None
+    }
+}
+
+/// Core target abstraction for target-agnostic SSA IR, analyses, and passes.
+pub trait Target: TargetTypes + TargetVectors + TargetManaged + TargetSymbols {
+    /// This host's spelling of a shared capability milestone.
+    ///
+    /// A pass written here describes its effect in the shared vocabulary of
+    /// [`DeobfuscationCapability`], because it cannot name a value of a host's
+    /// enum. This is the bridge, and it is what lets such a pass declare what
+    /// it provides at all: without it the declaration can only be made by the
+    /// host, one registration at a time, and a pass whose documentation says it
+    /// provides something can quietly provide nothing.
+    ///
+    /// `None` is the honest answer for a host that does not model the
+    /// milestone: the declaration is then simply absent rather than mapped onto
+    /// a tag that means something else. The default is `None` for every
+    /// milestone, which suits a host that does not run the scheduler.
+    ///
+    /// # Arguments
+    ///
+    /// * `shared` - The milestone, in the shared vocabulary.
+    ///
+    /// # Returns
+    ///
+    /// The host's tag for it, or `None` when the host has none.
+    ///
+    #[must_use]
+    fn capability(shared: DeobfuscationCapability) -> Option<Self::Capability> {
+        let _ = shared;
+        None
+    }
+
+    /// Keeps `read` - a load of image data an analysis folded away - with the
+    /// function it was read by.
+    ///
+    /// The default keeps nothing, which is right for a host whose facts
+    /// describe no memory. See [`ImageRead`]
+    /// for why a host that recovers data objects wants it.
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The folding function's facts.
+    /// * `read` - What was read, and where.
+    ///
+    /// # Returns
+    ///
+    /// Whether the facts keep anything they did not: a write that changes
+    /// nothing is no change of the function ([`SsaFunction::update_facts`]).
+    ///
+    /// [`SsaFunction::update_facts`]: crate::ir::SsaFunction::update_facts
+    fn record_image_read(facts: &mut Self::FunctionFacts, read: ImageRead<Self>) -> bool {
+        let _ = (facts, read);
+        false
+    }
+
+    /// What the function the call at `instruction` of `block` of `ir` calls
+    /// does, as `ir`'s own facts state it: what an analysis under the
+    /// function's own models reads
+    /// ([`AnalysisContext::with_own_models`](crate::analysis::AnalysisContext::with_own_models)).
+    /// The facts travel with the function through every pass, so the model
+    /// answers wherever the call now sits. None by default.
+    ///
+    /// # Arguments
+    ///
+    /// * `ir` - The function the call is in.
+    /// * `block` - The block the call is in.
+    /// * `instruction` - Its index in the block.
+    fn call_model(
+        ir: &SsaFunction<Self>,
+        block: usize,
+        instruction: usize,
+    ) -> Option<LibraryModel> {
+        let _ = (ir, block, instruction);
+        None
+    }
+
+    /// Pointer width in bytes (typically 4 or 8). Runtime so bi-arch hosts
+    /// can vary it per-instance.
+    fn ptr_bytes(&self) -> u32;
+
+    /// Byte ordering for multi-byte values in memory.
+    ///
+    /// Returns [`Endianness::Little`] by default, which covers x86, RISC-V,
+    /// and the default mode of most modern ISAs. Hosts that target bi-endian
+    /// architectures (MIPS, ARM) or big-endian-only architectures (SPARC,
+    /// z/Arch) should override this.
+    fn endianness(&self) -> Endianness {
+        Endianness::Little
+    }
+
+    /// Returns a placeholder original-instruction value for synthetic IR
+    /// nodes (e.g., phi-node carriers, transform-inserted instructions).
+    fn synthetic_instruction() -> Self::OriginalInstruction;
+
+    /// The canonical "unknown / not-yet-inferred" type. Used by builders and
+    /// fixtures that haven't run inference.
+    fn unknown_type() -> Self::Type;
+
+    /// The semantic layout of a borrowed type at the machine's pointer width,
+    /// aliases resolved: what a static execution reads and writes a value of
+    /// the type as. `None` where the host states none; the default states none.
+    /// The layout is stable for the same type and machine.
+    fn type_layout(_ty: &Self::Type, _ptr_size: PointerSize) -> Option<TypeLayout> {
+        None
+    }
+
+    /// Returns whether `t` stores a Boolean value rather than a signed one-bit integer.
+    ///
+    /// Hosts with a distinct Boolean type override this predicate.
+    fn is_boolean(_t: &Self::Type) -> bool {
+        false
+    }
+
+    /// Returns an attested canonical Boolean memory representation.
+    ///
+    /// Logical Boolean classification alone does not declare a storage extent
+    /// or encoding. The default declines memory interpretation. Hosts return a
+    /// descriptor only when unsigned zero and one are their exact stored forms.
+    fn boolean_storage(_t: &Self::Type) -> Option<BooleanStorage> {
+        None
+    }
+
+    /// `true` if `t` is an integer type (any width, signed or unsigned).
+    fn is_integer(t: &Self::Type) -> bool;
+
+    /// `true` if `t` is a floating-point type.
+    fn is_floating(t: &Self::Type) -> bool;
+
+    /// `true` if `t` is a signed integer type.
+    fn is_signed(t: &Self::Type) -> bool;
+
+    /// `true` if `t` is a pointer or managed reference (byref) to another type.
+    fn is_pointer(t: &Self::Type) -> bool;
+
+    /// `true` if `t` is a reference type (object/string/class/array).
+    fn is_reference(t: &Self::Type) -> bool;
+
+    /// `true` if `t` is the unknown / not-yet-inferred type.
+    fn is_unknown(t: &Self::Type) -> bool;
+
+    /// Whether this target's code states a value of type `from` copied into
+    /// one of type `to` as an [`SsaOp::Copy`](crate::ir::ops::SsaOp::Copy):
+    /// the verifier reports a copy it refuses
+    /// ([`crate::analysis::VerifierError::InvalidConversion`]).
+    ///
+    /// Every copy by default. CIL stores an evaluation-stack `int32` into a
+    /// `bool` or `char` local, and an `object` into a local of a class, as a
+    /// copy, which the store converts (ECMA-335 III.1.6). A target whose
+    /// copies keep a value's bits as they are answers
+    /// [`Self::copy_keeps_bits`].
+    fn admits_copy(_from: &Self::Type, _to: &Self::Type) -> bool {
+        true
+    }
+
+    /// Whether a copy of `from` into `to` keeps the value's bits as they are:
+    /// the two are one width and one vector shape, as far as either is known,
+    /// or either type is not inferred yet. A relabel of the same bits - an
+    /// integer's sign, an integer as a pointer of its width - keeps them; a
+    /// copy into another width, or another arrangement of lanes, does not.
+    fn copy_keeps_bits(from: &Self::Type, to: &Self::Type) -> bool {
+        if Self::is_unknown(from) || Self::is_unknown(to) {
+            return true;
+        }
+        let widths_differ = matches!(
+            (Self::bit_width(from), Self::bit_width(to)),
+            (Some(from), Some(to)) if from != to
+        );
+        !widths_differ
+            && Self::vector_shape(from) == Self::vector_shape(to)
+            && Self::scalable_vector_shape(from) == Self::scalable_vector_shape(to)
+    }
+
+    /// Bit-width for primitive types where it is statically known. `None` for
+    /// pointer-sized integers, references, and aggregates.
+    ///
+    /// It is also the width an operation computes a value of type `t` at:
+    /// every analysis reads an operand at its type's own width, and a
+    /// conversion reads its operand at that width and extends it by the
+    /// conversion's signedness. The verifier holds the operands of a scalar
+    /// arithmetic, logical, shift, comparison or select operation to one width
+    /// ([`crate::analysis::VerifierError::InvalidOperandWidths`]); an operand
+    /// whose width is `None` is not compared. A host whose operations widen
+    /// what they read - CIL's evaluation stack holds every integer up to 32
+    /// bits as an `int32` (ECMA-335 III.1.1) - states each widening as an
+    /// [`SsaOp::IntConv`](crate::ir::ops::SsaOp::IntConv) of the narrow value,
+    /// so that every operation reads operands of the width it computes at.
+    fn bit_width(t: &Self::Type) -> Option<u32>;
+
+    /// The integer type `bits` wide with signedness `signed`, when the target
+    /// has one to name.
+    ///
+    /// A pass that synthesises an integer operation - static execution writing
+    /// a decoded byte back, say - needs a type for its result and cannot build
+    /// one from nothing. The default knows none, so such a pass does nothing on
+    /// a target that does not answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - The width, in bits.
+    /// * `signed` - Whether the integer is signed.
+    fn integer_type(_bits: u32, _signed: bool) -> Option<Self::Type> {
+        None
+    }
+
+    /// The floating-point type of `format`, when the target has one to name.
+    ///
+    /// What an integer's bits read as a float are typed as: a conversion from
+    /// a float whose operand turned out to be held as an integer reads it
+    /// through this type. The default knows none, and such a conversion is
+    /// left reading the integer.
+    ///
+    /// # Arguments
+    ///
+    /// * `format` - The float's format.
+    fn float_type(_format: FloatFormat) -> Option<Self::Type> {
+        None
+    }
+
+    /// The format of the floating-point type `t`.
+    ///
+    /// The default is the IEEE format of the type's width ([`FloatFormat::of_width`]),
+    /// which is right for every target whose floats are all IEEE; a target
+    /// with bfloat16 values names their format itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `t` - The type.
+    fn float_format(t: &Self::Type) -> Option<FloatFormat> {
+        if !Self::is_floating(t) {
+            return None;
+        }
+        FloatFormat::of_width(Self::bit_width(t)?)
+    }
+
+    /// The rounding a float operation that states none applies, where the
+    /// target fixes it: the CLI rounds to nearest (ECMA-335 I.12.1.3).
+    ///
+    /// The default, `None`, is a mode the program sets at run time
+    /// (`fesetround`, RISC-V `frm`, x86 `MXCSR.RC`, AArch64 `FPCR.RMode`),
+    /// so a constant fold gives only a result every mode rounds alike
+    /// ([`FloatRounding::decide`]).
+    fn environment_rounding() -> Option<FloatRounding> {
+        None
+    }
+
+    /// Mnemonic for the original instruction breadcrumb (e.g. `"add"`, `"ret"`).
+    /// Hosts that don't carry a real instruction return a placeholder.
+    fn instruction_mnemonic(instr: &Self::OriginalInstruction) -> &'static str;
+
+    /// RVA of the original instruction. Hosts without source mapping return 0.
+    fn instruction_rva(instr: &Self::OriginalInstruction) -> u64;
+
+    /// Whether reaching the static `field` - reading it, writing it, or taking
+    /// its address - may run the initializer of the type that declares it.
+    ///
+    /// A runtime with class initializers runs one on a type's first static
+    /// access, and what it runs can throw: a CIL `ldsfld`, `stsfld` or
+    /// `ldsflda` can raise `TypeInitializationException`, and a JVM `getstatic`
+    /// or `putstatic` an `ExceptionInInitializerError`. A script's global
+    /// (an NSIS `$0`, a PascalScript variable) or a native program's runtime
+    /// cell runs nothing, and an access to one cannot throw.
+    ///
+    /// [`SsaOp::may_throw`](crate::ir::ops::SsaOp::may_throw) reads this for all
+    /// three static operations, and with it their effects, so a managed
+    /// access gets its exceptional edge and a script's keeps its folds.
+    ///
+    /// Required and total, like [`Self::handler_kind`]: only the host knows
+    /// what runtime its fields belong to, and a default would answer for hosts
+    /// that never considered the question.
+    fn static_access_runs_initializer(field: &Self::FieldRef) -> bool;
+
+    /// Classifies a host's opaque exception-handler flags.
+    ///
+    /// Required and total: every clause a host records is one of the four
+    /// [`HandlerKind`]s, and a host that cannot tell them apart still has to say
+    /// which one it is guessing. A defaulted hook would answer for hosts that
+    /// never considered the question, and structured recovery would report that
+    /// answer as fact.
+    ///
+    /// This is the crate's only handler classifier. Nothing else asks what a
+    /// clause does, so nothing else can contradict it.
+    fn handler_kind(flags: &Self::ExceptionKind) -> HandlerKind;
+
+    /// Whether a handler of these flags is entered holding the exception, so
+    /// that the exception object is a value at its entry
+    /// ([`RuntimeValueKind::ExceptionObject`](crate::ir::ops::RuntimeValueKind::ExceptionObject)).
+    ///
+    /// Defaults to the CLR's rule, by the handler's kind: a catch or a filter
+    /// is entered with the exception, and a finally or a fault, which run for
+    /// an exit, is not. A host whose clauses are entered otherwise says so:
+    /// an Itanium or EHABI landing pad for a cleanup is entered by the
+    /// unwinder holding the exception, which it passes on when it resumes.
+    fn handler_receives_exception(flags: &Self::ExceptionKind) -> bool {
+        matches!(
+            Self::handler_kind(flags),
+            HandlerKind::Catch | HandlerKind::Filter
+        )
+    }
+
+    /// Whether a handler of these flags is where the function resumes once a
+    /// handler that runs elsewhere has dealt with the exception: static
+    /// execution enters it as the handler's return, the handler having run on
+    /// the activation's frame.
+    ///
+    /// No for the CLR and for ART, whose handlers are code of the function. A
+    /// host whose catch handlers are funclets resumes the function at a
+    /// continuation (MSVC x64). That a continuation may lie inside the range
+    /// it guards the clause states itself
+    /// ([`SsaExceptionHandler::guards_itself`](crate::ir::exception::SsaExceptionHandler::guards_itself)).
+    fn handler_resumes_protected(flags: &Self::ExceptionKind) -> bool {
+        let _ = flags;
+        false
+    }
+
+    /// Result type for a `Const` op; mapped from the `ConstValue` variant.
+    ///
+    /// Each of these queries answers what the operation alone determines,
+    /// without its function or its operands. A host whose pointer width is
+    /// the function's, not the target's, has no answer for a native-width
+    /// value (`NativeInt`, `NativeUInt`, [`TargetManaged::native_int_result_type`],
+    /// [`TargetManaged::function_ptr_result_type`]) and answers `None`: the producer
+    /// states the type, and a rewrite keeps it
+    /// ([`SsaInstruction::set_op_preserving_type`](crate::ir::SsaInstruction::set_op_preserving_type)).
+    fn result_type_for_const(_value: &ConstValue<Self>) -> Option<Self::Type> {
         None
     }
 

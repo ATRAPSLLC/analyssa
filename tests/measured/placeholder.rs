@@ -9,7 +9,7 @@
 //! The measure is the largest single allocation the work makes on its thread. A
 //! table sized by the placeholder is at least half a gigabyte.
 
-use std::{collections::BTreeMap, process};
+use std::collections::BTreeMap;
 
 use analyssa::{
     analysis::{AnalysisContext, SsaVerifier, VerifyLevel},
@@ -28,14 +28,14 @@ use analyssa::{
     testing::{MACHINE, MockTarget, MockType, diamond_phi_fixture},
 };
 
-use crate::measuring::{assert_bounded, measured};
+use crate::measuring::{Allocations, assert_bounded, measured};
 
 /// The diamond with an extra variable-table row holding the placeholder.
 fn with_placeholder_row() -> SsaFunction<MockTarget> {
     let mut ssa = diamond_phi_fixture();
     let mut row = match ssa.variables().first() {
         Some(row) => row.clone(),
-        None => process::abort(),
+        None => panic!("the fixture has a variable"),
     };
     row.set_id(SsaVarId::PLACEHOLDER);
     ssa.variables_mut().push(row);
@@ -111,7 +111,8 @@ fn naming_the_placeholder() -> Vec<(&'static str, SsaFunction<MockTarget>)> {
 fn verification_allocates_nothing_sized_by_the_placeholder() {
     for (name, ssa) in naming_the_placeholder() {
         for level in [VerifyLevel::Quick, VerifyLevel::Standard, VerifyLevel::Full] {
-            let (errors, largest) = measured(|| SsaVerifier::new(&ssa).verify(level));
+            let (errors, Allocations { largest, .. }) =
+                measured(|| SsaVerifier::new(&ssa).verify(level));
             assert_bounded(&format!("{name} at {level:?}"), largest);
             if name != "placeholder row" {
                 assert!(!errors.is_empty(), "{name} at {level:?} is reported");
@@ -124,7 +125,7 @@ fn verification_allocates_nothing_sized_by_the_placeholder() {
 #[test]
 fn repair_allocates_nothing_sized_by_the_placeholder() {
     for (name, mut ssa) in naming_the_placeholder() {
-        let ((), largest) = measured(|| {
+        let ((), Allocations { largest, .. }) = measured(|| {
             ssa.recompute_uses();
             ssa.repair_ssa();
         });
@@ -138,7 +139,8 @@ fn repair_allocates_nothing_sized_by_the_placeholder() {
 #[test]
 fn a_rebuild_allocates_nothing_sized_by_the_placeholder() {
     for (name, mut ssa) in naming_the_placeholder() {
-        let (_, largest) = measured(|| ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+        let (_, Allocations { largest, .. }) =
+            measured(|| ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
         assert_bounded(name, largest);
     }
 }
@@ -151,7 +153,7 @@ fn a_reindex_allocates_nothing_sized_by_the_placeholder() {
         ("placeholder row", with_placeholder_row()),
         ("placeholder phi", with_placeholder_phi()),
     ] {
-        let (_, largest) = measured(|| ssa.reindex_variables());
+        let (_, Allocations { largest, .. }) = measured(|| ssa.reindex_variables());
         assert_bounded(name, largest);
         for (index, variable) in ssa.variables().iter().enumerate() {
             assert_eq!(variable.id().index(), index, "{name}: ids are dense");
@@ -165,7 +167,8 @@ fn a_reindex_allocates_nothing_sized_by_the_placeholder() {
 fn a_rename_group_for_the_placeholder_is_ignored() {
     let mut ssa = diamond_phi_fixture();
     let before = ssa.max_rename_group();
-    let ((), largest) = measured(|| ssa.set_rename_group(SsaVarId::PLACEHOLDER, 7));
+    let ((), Allocations { largest, .. }) =
+        measured(|| ssa.set_rename_group(SsaVarId::PLACEHOLDER, 7));
     assert_bounded("set_rename_group", largest);
     assert_eq!(ssa.rename_group(SsaVarId::PLACEHOLDER), u32::MAX);
     assert_eq!(ssa.max_rename_group(), before);
@@ -178,10 +181,10 @@ fn a_rename_group_for_the_placeholder_is_ignored() {
 fn propagating_a_copy_of_the_placeholder_replaces_nothing() {
     for (name, mut ssa) in naming_the_placeholder() {
         let Some(source) = ssa.variables().first().map(|row| row.id()) else {
-            process::abort()
+            panic!("{name} has a variable")
         };
         let copies = BTreeMap::from([(SsaVarId::PLACEHOLDER, source)]);
-        let (result, largest) = measured(|| {
+        let (result, Allocations { largest, .. }) = measured(|| {
             ssa.edit(SsaEditOptions::new(), |editor| {
                 let result = editor.propagate_copies(&copies);
                 assert_eq!(result.total_replaced, 0, "{name}");
@@ -199,7 +202,7 @@ fn propagating_a_copy_of_the_placeholder_replaces_nothing() {
 fn the_frame_analysis_ignores_a_read_of_the_placeholder() {
     let mut ssa = crate::frame::frame_write_reading(SsaVarId::PLACEHOLDER);
     assert_eq!(crate::frame::stores(&ssa), 1);
-    let (changed, largest) = measured(|| {
+    let (changed, Allocations { largest, .. }) = measured(|| {
         MemoryOptimizationPass.run(
             &mut ssa,
             &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),

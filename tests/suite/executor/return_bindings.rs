@@ -7,7 +7,8 @@ use analyssa::{
         SsaVerifier, VerifyLevel,
         context::AnalysisContext,
         execution::{
-            CallModel, CallSite, ExecutionHost, ModelCall, ReturnBinding, StaticExecution, Value,
+            CallModel, CallResolver, CallSite, CodeRelifter, ModelCall, ProcessEnvironment,
+            ReturnBinding, StaticExecution, Value,
         },
     },
     ir::{
@@ -77,10 +78,11 @@ impl Host {
         }
     }
 }
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         self.bodies.get(method)
     }
+
     fn body_return_binding(
         &self,
         site: CallSite<'_, MockTarget>,
@@ -93,11 +95,13 @@ impl ExecutionHost<MockTarget> for Host {
             ReturnBinding::Float(FloatFormat::Double)
         }
     }
+
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         self.model_lookups
             .set(self.model_lookups.get().saturating_add(1));
         (*method == 99).then_some(&Model)
     }
+
     fn model_return_binding(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -113,6 +117,10 @@ impl ExecutionHost<MockTarget> for Host {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Retired observations receive segment results while the live caller receives the full composition.
 #[test]

@@ -8,7 +8,12 @@
 use std::{error::Error, num::NonZeroU16};
 
 use analyssa::{
-    analysis::{AnalysisContext, SsaVerifier, VerifyLevel},
+    PointerSize, StackArguments,
+    analysis::{
+        AnalysisContext, Budget, Exhaustion, SsaCfg, SsaVerifier, VerifyLevel, WorkBudget,
+        frame::{EscapedFrom, FrameAnchors},
+        pointsto::analyze_function,
+    },
     events::NullListener,
     ir::{
         CallData, CallInput, CallInputKey, Callee, ReturnTransfer,
@@ -26,9 +31,12 @@ use analyssa::{
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin, VariableRole},
     },
-    passes::MemoryOptimizationPass,
+    passes::{
+        MemoryOptimizationPass,
+        memory::{Released, release_execution_operands},
+    },
     scheduling::{FunctionPass, PassEnv},
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{MACHINE, MOCK_CALL_STACK_INPUT, MOCK_FIELDS_INITIALIZED, MockTarget, MockType},
 };
 
 /// Declares a variable defined at `(block, instr)`.
@@ -72,11 +80,10 @@ fn store(addr: SsaVarId, value: SsaVarId) -> SsaInstruction<MockTarget> {
     })
 }
 
-/// A store the host declares a save of the caller's state
-/// ([`InstructionRole::CallerStateSave`]).
+/// A store the host declares a save ([`InstructionRole::Save`]).
 fn save(addr: SsaVarId, value: SsaVarId) -> SsaInstruction<MockTarget> {
     let mut save = store(addr, value);
-    save.set_role(InstructionRole::CallerStateSave);
+    save.set_role(InstructionRole::Save);
     save
 }
 
@@ -595,6 +602,7 @@ fn a_forwarded_load_is_replaced_in_a_handler_s_merge() {
         handler_range: BlockRange::new(3, 4),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }]);
     ssa.recompute_uses();
 
@@ -1062,6 +1070,924 @@ fn cross_block_store_then_load(
     ssa
 }
 
+/// `-O0` code's guarded store into an array of its frame, then the reload of
+/// its loop counter: `n` is the counter's 32 bits extended, `B0` reads the
+/// counter at `p - 4` and enters `B1` when `n <u limit`; `B1` stores
+/// `p[n - 16] = 0` (four bytes at `p + 4n - 64`) and reads the counter
+/// again. `None` enters `B1` unguarded. `p` is the entry stack pointer
+/// where `frame`, else a pointer the function is entered with, whose memory
+/// is the program's and not the function's frame.
+fn guarded_store_then_reload(limit: Option<i64>, frame: bool) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(2, 8);
+    let base = entry_stack_pointer(&mut ssa, frame);
+    let count = ssa.create_variable(
+        VariableOrigin::Argument(1),
+        0,
+        DefSite::entry(),
+        MockType::U32,
+    );
+    let counter = var(&mut ssa, 0, 0, 0, MockType::Ptr);
+    let first = var(&mut ssa, 1, 0, 1, MockType::I32);
+    let index = var(&mut ssa, 2, 0, 2, MockType::U64);
+    let element = var(&mut ssa, 4, 1, 0, MockType::Ptr);
+    let zero = var(&mut ssa, 5, 1, 1, MockType::I32);
+    let again = var(&mut ssa, 6, 1, 3, MockType::I32);
+
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(ptr_add(counter, base, -4));
+    b0.add_instruction(load(first, counter));
+    b0.add_instruction(instr(SsaOp::IntConv {
+        dest: index,
+        operand: count,
+        target: MockType::U64,
+        overflow_check: false,
+        unsigned: true,
+    }));
+    match limit {
+        Some(limit) => {
+            let bound = var(&mut ssa, 3, 0, 3, MockType::U64);
+            b0.add_instruction(instr(SsaOp::Const {
+                dest: bound,
+                value: ConstValue::I64(limit),
+            }));
+            b0.add_instruction(instr(SsaOp::BranchCmp {
+                left: index,
+                right: bound,
+                cmp: CmpKind::Lt,
+                unsigned: true,
+                true_target: 1,
+                false_target: 2,
+            }));
+        }
+        None => b0.add_instruction(instr(SsaOp::Jump { target: 1 })),
+    }
+    ssa.add_block(b0);
+
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(instr(SsaOp::PtrAdd {
+        dest: element,
+        base,
+        index: Some(index),
+        stride: 4,
+        offset: -64,
+        result_type: MockType::Ptr,
+    }));
+    b1.add_instruction(instr(SsaOp::Const {
+        dest: zero,
+        value: ConstValue::I32(0),
+    }));
+    b1.add_instruction(store(element, zero));
+    b1.add_instruction(load(again, counter));
+    b1.add_instruction(instr(SsaOp::returns(Some(again))));
+    ssa.add_block(b1);
+
+    let mut b2 = SsaBlock::new(2);
+    b2.add_instruction(instr(SsaOp::returns(Some(first))));
+    ssa.add_block(b2);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A store through a guarded index leaves the counter's value known.** The
+/// guard `n <u 8` keeps the store at `p - 64` through `p - 33`, so the counter
+/// at `p - 4` still holds what `B0` read, and the reload is that value. The
+/// controls: a guard of `n <u 16`, under which the store reaches `p - 4`, and
+/// no guard, under which it reaches anything; each keeps the reload.
+#[test]
+fn a_guarded_indexed_store_keeps_the_counter_s_value_known() {
+    let reloads = |limit: Option<i64>| {
+        let mut ssa = guarded_store_then_reload(limit, true);
+        MemoryOptimizationPass
+            .run(
+                &mut ssa,
+                &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+            )
+            .unwrap();
+        assert_eq!(ssa.validate(), Ok(()));
+        // The loads alone: a store into the frame nothing reads again is
+        // dead at the exit, whatever becomes of the reload.
+        access_counts(&ssa).0
+    };
+    assert_eq!(reloads(Some(8)), 1, "the reload is the value B0 read");
+    assert_eq!(
+        reloads(Some(16)),
+        2,
+        "control: the store may reach the counter"
+    );
+    assert_eq!(reloads(None), 2, "control: an index nothing bounds");
+}
+
+/// **A read of memory that is not the function's frame is read again where
+/// the program reads it again.** The graph of
+/// [`a_guarded_indexed_store_keeps_the_counter_s_value_known`] over a pointer
+/// the function is entered with: the second read of `p - 4` is the program's
+/// own, as `which`'s `uidget` tests `current_user.home` and reads it again to
+/// free it, and both stay. The control: over the frame, the reload is the
+/// value `B0` read.
+#[test]
+fn a_reread_of_memory_outside_the_frame_stays() {
+    let reloads = |frame: bool| {
+        let mut ssa = guarded_store_then_reload(Some(8), frame);
+        MemoryOptimizationPass
+            .run(
+                &mut ssa,
+                &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+            )
+            .unwrap();
+        assert_eq!(ssa.validate(), Ok(()));
+        access_counts(&ssa).0
+    };
+    assert_eq!(reloads(false), 2, "both reads of the program's memory");
+    assert_eq!(
+        reloads(true),
+        1,
+        "control: the frame's reload is the value read"
+    );
+}
+
+/// What a counted loop's body does besides counting, in
+/// [`counted_in_memory`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Body {
+    /// Nothing.
+    Counts,
+    /// Nothing, its increment typed unsigned against the signed `0`.
+    CountsUnsigned,
+    /// Stores a byte over the counter's first byte too.
+    Clobbers,
+    /// Stores the counter's address to memory outside the frame first.
+    Escapes,
+    /// Stores the counter's address outside the frame first, and calls a
+    /// function nothing describes in the body, after its store.
+    EscapesAndCalls,
+    /// Nothing, and nothing stores the counter before the loop: the header
+    /// reads what the function was entered with on its first trip.
+    Entered,
+    /// As [`Self::Entered`], and the preheader reads the counter first, the
+    /// step the body adds, its increment typed unsigned against the signed
+    /// read.
+    EnteredRead,
+}
+
+/// `-O0` code's counted loop, its counter `i` a cell at `at` bytes from the
+/// entry stack pointer: `sp - 4` in the frame, `sp + 8` a stack argument the
+/// function reuses. `B0` stores `0`, the header `B1` reads `i` and leaves for
+/// `B3` once `i >= 8`, and `B2` reads it again and stores `i + 1`, or
+/// `i + step` where the preheader read the counter as `step`
+/// ([`Body::EnteredRead`]).
+fn counted_in_memory(body: Body, at: i64) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 12);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let counter = var(&mut ssa, 0, 0, 0, MockType::Ptr);
+    let zero = var(&mut ssa, 1, 0, 1, MockType::I32);
+    let read = var(&mut ssa, 2, 1, 0, MockType::I32);
+    let limit = var(&mut ssa, 3, 1, 1, MockType::I32);
+    let again = var(&mut ssa, 4, 2, 0, MockType::I32);
+    let one = var(&mut ssa, 5, 2, 1, MockType::I32);
+    let increment = if matches!(body, Body::CountsUnsigned | Body::EnteredRead) {
+        MockType::U32
+    } else {
+        MockType::I32
+    };
+    let next = var(&mut ssa, 6, 2, 2, increment);
+
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(ptr_add(counter, sp, at));
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: zero,
+        value: ConstValue::I32(0),
+    }));
+    let step = (body == Body::EnteredRead).then(|| var(&mut ssa, 9, 0, 2, MockType::I32));
+    if let Some(step) = step {
+        b0.add_instruction(load(step, counter));
+    }
+    if !matches!(body, Body::Entered | Body::EnteredRead) {
+        b0.add_instruction(store(counter, zero));
+    }
+    if matches!(body, Body::Escapes | Body::EscapesAndCalls) {
+        let outside = var(&mut ssa, 7, 0, 3, MockType::Ptr);
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: outside,
+            value: ConstValue::I32(0x1000),
+        }));
+        b0.add_instruction(instr(SsaOp::StoreIndirect {
+            addr: outside,
+            value: counter,
+            value_type: MockType::Ptr,
+            access: AccessQualifiers::FLAT,
+        }));
+    }
+    b0.add_instruction(instr(SsaOp::Jump { target: 1 }));
+    ssa.add_block(b0);
+
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(load(read, counter));
+    b1.add_instruction(instr(SsaOp::Const {
+        dest: limit,
+        value: ConstValue::I32(8),
+    }));
+    b1.add_instruction(instr(SsaOp::BranchCmp {
+        left: read,
+        right: limit,
+        cmp: CmpKind::Lt,
+        unsigned: false,
+        true_target: 2,
+        false_target: 3,
+    }));
+    ssa.add_block(b1);
+
+    let mut b2 = SsaBlock::new(2);
+    b2.add_instruction(load(again, counter));
+    b2.add_instruction(instr(SsaOp::Const {
+        dest: one,
+        value: ConstValue::I32(1),
+    }));
+    b2.add_instruction(instr(SsaOp::Add {
+        dest: next,
+        left: again,
+        right: step.unwrap_or(one),
+        flags: None,
+    }));
+    b2.add_instruction(store(counter, next));
+    if body == Body::EscapesAndCalls {
+        b2.add_instruction(instr(SsaOp::from(CallData::new(
+            None,
+            Callee::Direct(7u32),
+            Vec::new(),
+        ))));
+    }
+    if body == Body::Clobbers {
+        let byte = var(&mut ssa, 8, 2, 4, MockType::I8);
+        b2.add_instruction(instr(SsaOp::Const {
+            dest: byte,
+            value: ConstValue::I8(0),
+        }));
+        b2.add_instruction(instr(SsaOp::StoreIndirect {
+            addr: counter,
+            value: byte,
+            value_type: MockType::I8,
+            access: AccessQualifiers::FLAT,
+        }));
+    }
+    b2.add_instruction(instr(SsaOp::Jump { target: 1 }));
+    ssa.add_block(b2);
+
+    let mut b3 = SsaBlock::new(3);
+    b3.add_instruction(instr(SsaOp::returns(Some(read))));
+    ssa.add_block(b3);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A counter kept in the frame becomes the loop's phi.** The header reads
+/// either the `0` the preheader stored or the `i + 1` the latch stored, by the
+/// path taken: no one store dominates it, and the memory pass left it a
+/// load. Every new version of the cell is a store of exactly it, so the
+/// header reads a phi of the two stored values, the body what the header
+/// read, and with no load left the stores are dead too. So it does where the
+/// counter's address left the function before the loop: the address reaches
+/// the counter only where something writes through it, and nothing in the
+/// loop does. The controls: a byte stored over the counter in the body, which
+/// no value of the counter states, and a call in the body after the counter's
+/// address left, which may write it; each keeps the loads.
+///
+/// So it does where the counter is a stack argument the function reuses, as
+/// MSVC reuses a parameter's slot for a loop counter, whose stores stay: the
+/// caller's memory outlives the function. The control: nothing stores the
+/// counter before the loop, and the header reads the argument the function
+/// was entered with on its first trip, which no store states.
+#[test]
+fn a_counter_kept_in_the_frame_becomes_the_loop_s_phi() {
+    let run_at = |body: Body, at: i64| {
+        let mut ssa = counted_in_memory(body, at);
+        let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        for _ in 0..8 {
+            if MemoryOptimizationPass.run(&mut ssa, &env) != Ok(true) {
+                break;
+            }
+        }
+        assert_eq!(ssa.validate(), Ok(()));
+        let phis = ssa.block(1).map_or(0, |header| header.phi_nodes().len());
+        (access_counts(&ssa), phis)
+    };
+    let run = |body: Body| run_at(body, -4);
+    assert_eq!(
+        run(Body::Counts),
+        ((0, 0), 1),
+        "a phi, and nothing in memory"
+    );
+    // A `0` and an increment of one width are one integer whatever sign
+    // their types spell, and the phi is the integer that claims none.
+    assert_eq!(run(Body::CountsUnsigned), ((0, 0), 1), "the signs agree");
+    let mut unsigned = counted_in_memory(Body::CountsUnsigned, -4);
+    let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+    while MemoryOptimizationPass.run(&mut unsigned, &env) == Ok(true) {}
+    let phi = unsigned
+        .block(1)
+        .and_then(|header| header.phi_nodes().first())
+        .and_then(|phi| unsigned.variable(phi.result()))
+        .map(|variable| *variable.var_type());
+    assert_eq!(phi, Some(MockType::U32));
+    assert_eq!(run(Body::Clobbers).1, 0, "control: a byte over the counter");
+    assert_eq!(
+        run(Body::Escapes),
+        ((0, 1), 1),
+        "an address that left before the loop, which nothing writes through"
+    );
+    assert_eq!(
+        run(Body::EscapesAndCalls).1,
+        0,
+        "control: a call may write the counter through its escaped address"
+    );
+    // The body's read is the header's, which nothing between them writes.
+    assert_eq!(
+        run(Body::Clobbers).0.0,
+        1,
+        "control: the header's load stays"
+    );
+    assert_eq!(
+        run_at(Body::Counts, 8),
+        ((0, 2), 1),
+        "a stack argument: a phi, the stores the caller's"
+    );
+    assert_eq!(
+        run_at(Body::Entered, 8).1,
+        0,
+        "control: the argument the function was entered with"
+    );
+    assert_eq!(
+        run_at(Body::Entered, -4).1,
+        0,
+        "control: a cell of the frame nothing stored first"
+    );
+}
+
+/// The stack arguments the callers pass: the eight bytes past the return
+/// address, or, with `beyond`, the eight past those.
+fn passed(beyond: bool) -> StackArguments {
+    StackArguments {
+        first: if beyond { 16 } else { 8 },
+        bytes: 8,
+    }
+}
+
+/// [`counted_in_memory`] with its counter at `sp + 8`, run to a fixed point
+/// under `arguments`: the loads and stores left, the header's phis, and the
+/// preheader's instructions.
+fn counted_parameter(
+    body: Body,
+    arguments: Option<StackArguments>,
+) -> (SsaFunction<MockTarget>, (usize, usize), usize, usize) {
+    let mut ssa = counted_in_memory(body, 8);
+    ssa.facts_mut().stack_arguments = arguments;
+    let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+    for _ in 0..8 {
+        if MemoryOptimizationPass.run(&mut ssa, &env) != Ok(true) {
+            break;
+        }
+    }
+    assert_eq!(ssa.validate(), Ok(()));
+    let phis = ssa.block(1).map_or(0, |header| header.phi_nodes().len());
+    let preheader = ssa.block(0).map_or(0, |block| block.instructions().len());
+    let counts = access_counts(&ssa);
+    (ssa, counts, phis, preheader)
+}
+
+/// **A parameter's slot reused as a loop counter becomes the loop's phi.**
+/// MSVC keeps a counter in the slot its caller passed a parameter in, and
+/// the header reads the parameter on its first trip. The bytes the callers
+/// pass are the function's own ([`StackArguments`]): what it was entered
+/// with there is the parameter, which a load at entry reads, and no caller
+/// reads the slot back, so the stores into it are dead once the loads are
+/// answered. Where nothing reads the parameter before the loop the load is
+/// made at the top of the entry block; where the preheader reads it, that
+/// read answers the header's first trip. The controls state no arguments,
+/// and arguments that do not hold the counter: the header reads what no
+/// store states, and the loads stay.
+#[test]
+fn a_parameter_slot_reused_as_a_counter_becomes_the_loop_s_phi() {
+    let (_, counts, phis, preheader) = counted_parameter(Body::Entered, Some(passed(false)));
+    assert_eq!(
+        (counts, phis),
+        ((1, 0), 1),
+        "the parameter loaded at entry, and nothing else in memory"
+    );
+    assert_eq!(preheader, 5, "its address and its load at the top");
+    assert_eq!(
+        counted_parameter(Body::Entered, None).2,
+        0,
+        "control: no arguments stated"
+    );
+    assert_eq!(
+        counted_parameter(Body::Entered, Some(passed(true))).2,
+        0,
+        "control: arguments that do not hold the counter"
+    );
+    // The preheader's own read of the parameter, the step the body adds, is
+    // what the phi reads on the first trip, though it reads the bits as
+    // signed and the body stores them unsigned.
+    let (ssa, counts, phis, preheader) = counted_parameter(Body::EnteredRead, Some(passed(false)));
+    assert_eq!((counts, phis, preheader), ((1, 0), 1, 4), "nothing made");
+    let first = ssa.block(0).and_then(|block| {
+        block
+            .instructions()
+            .iter()
+            .find_map(|instruction| match instruction.op() {
+                SsaOp::LoadIndirect { dest, .. } => Some(*dest),
+                _ => None,
+            })
+    });
+    let operand = ssa
+        .block(1)
+        .and_then(|header| header.phi_nodes().first())
+        .and_then(|phi| phi.operand_from(0))
+        .map(PhiOperand::value);
+    assert!(first.is_some());
+    assert_eq!(operand, first, "the preheader's read enters the loop");
+    // A store of the counter before the loop: its stores are dead once the
+    // loads are answered, where the caller's would stay.
+    assert_eq!(
+        counted_parameter(Body::Counts, Some(passed(false))).1,
+        (0, 0),
+        "a parameter's slot holds nothing the caller reads"
+    );
+    assert_eq!(
+        counted_parameter(Body::Counts, Some(passed(true))).1,
+        (0, 2),
+        "control: the caller's memory"
+    );
+}
+
+/// `*(sp + stored) = 7`, a register save where `saved`, then, where
+/// `index`, an argument of type `index` compared with `4` by `guard`
+/// (`Some(unsigned)`), the read of `[sp + read + 4 * index]` on its taken
+/// arm, which returns it; the other arm returns nothing.
+fn indexed_read(
+    (stored, saved): (i64, bool),
+    read: i64,
+    index: MockType,
+    guard: Option<bool>,
+) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(2, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let at = ssa.create_variable(VariableOrigin::Argument(1), 0, DefSite::entry(), index);
+    let cell = var(&mut ssa, 0, 0, 0, MockType::Ptr);
+    let seven = var(&mut ssa, 1, 0, 1, MockType::I32);
+    let four = var(&mut ssa, 2, 0, 3, index);
+    let element = var(&mut ssa, 3, 1, 0, MockType::Ptr);
+    let value = var(&mut ssa, 4, 1, 1, MockType::I32);
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(ptr_add(cell, sp, stored));
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: seven,
+        value: ConstValue::I32(7),
+    }));
+    b0.add_instruction(if saved {
+        save(cell, seven)
+    } else {
+        store(cell, seven)
+    });
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: four,
+        value: ConstValue::I32(4),
+    }));
+    b0.add_instruction(instr(match guard {
+        Some(unsigned) => SsaOp::BranchCmp {
+            left: at,
+            right: four,
+            cmp: CmpKind::Lt,
+            unsigned,
+            true_target: 1,
+            false_target: 2,
+        },
+        None => SsaOp::Jump { target: 1 },
+    }));
+    ssa.add_block(b0);
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(instr(SsaOp::PtrAdd {
+        dest: element,
+        base: sp,
+        index: Some(at),
+        stride: 4,
+        offset: read,
+        result_type: MockType::Ptr,
+    }));
+    b1.add_instruction(load(value, element));
+    b1.add_instruction(instr(SsaOp::returns(Some(value))));
+    ssa.add_block(b1);
+    let mut b2 = SsaBlock::new(2);
+    b2.add_instruction(instr(SsaOp::returns(None)));
+    ssa.add_block(b2);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A read through an index its guard bounds reaches the bytes the bound
+/// places, and no store outside them.** `[sp - 16 + 4 * i]` under `i <u 4`
+/// reads `sp - 16` through `sp - 1`, so the store to `sp - 36` below it is
+/// read by nothing and is dead; MSVC's `local_10[i]`, a counter's four
+/// words, left nsis-x86's `push 2` and register save beside it stored. The
+/// controls: a store to `sp - 8`, which the read does reach; a signed `i < 4`,
+/// which a negative `i` passes, reaching below the array; and no guard.
+///
+/// A read through an index reads an object, which a register save is not,
+/// whatever its bound: `[sp - 18 + 4 * i]` reaches the upper half of a save
+/// at `sp - 20`, as nsis-x86's `local_242[len]` under a bound that lets
+/// `len` be `0` reaches the `push esi` below its buffer, and the save stays
+/// dead. The control: a store there that is no save.
+#[test]
+fn a_read_through_a_bounded_index_reaches_no_store_outside_its_bound() {
+    let stores_at = |stored: (i64, bool), read: i64, index: MockType, guard: Option<bool>| {
+        let mut ssa = indexed_read(stored, read, index, guard);
+        let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        while MemoryOptimizationPass.run(&mut ssa, &env) == Ok(true) {}
+        assert_eq!(ssa.validate(), Ok(()));
+        access_counts(&ssa).1
+    };
+    let stores = |stored: i64, index: MockType, guard: Option<bool>| {
+        stores_at((stored, false), -16, index, guard)
+    };
+    assert_eq!(stores(-36, MockType::U32, Some(true)), 0, "below the bound");
+    assert_eq!(
+        stores_at((-20, true), -18, MockType::U32, Some(true)),
+        0,
+        "a register save the bound reaches"
+    );
+    assert_eq!(
+        stores_at((-20, false), -18, MockType::U32, Some(true)),
+        1,
+        "control: a store there that is no save"
+    );
+    assert_eq!(
+        stores(-8, MockType::U32, Some(true)),
+        1,
+        "control: inside the bound"
+    );
+    assert_eq!(
+        stores(-36, MockType::I32, Some(false)),
+        1,
+        "control: a negative index passes a signed guard"
+    );
+    assert_eq!(
+        stores(-36, MockType::I32, None),
+        1,
+        "control: nothing bounds the index"
+    );
+}
+
+/// A register saved to `sp - 4` (a plain store where not `saved`), a call
+/// nothing describes, the save's restore, which nothing reads, then `7`
+/// stored to the same cell, as MSVC pushes an argument into a save's slot
+/// after the restores, a second such call, and return.
+fn reused_save_slot(saved: bool) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let register = ssa.create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::I32,
+    );
+    let cell = var(&mut ssa, 0, 0, 0, MockType::Ptr);
+    let restored = var(&mut ssa, 1, 0, 3, MockType::I32);
+    let seven = var(&mut ssa, 2, 0, 4, MockType::I32);
+    let call = || {
+        instr(SsaOp::from(CallData::new(
+            None,
+            Callee::Direct(7u32),
+            Vec::new(),
+        )))
+    };
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(ptr_add(cell, sp, -4));
+    b0.add_instruction(if saved {
+        save(cell, register)
+    } else {
+        store(cell, register)
+    });
+    b0.add_instruction(call());
+    b0.add_instruction(load(restored, cell));
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: seven,
+        value: ConstValue::I32(7),
+    }));
+    b0.add_instruction(store(cell, seven));
+    b0.add_instruction(call());
+    b0.add_instruction(instr(SsaOp::returns(None)));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A register save stays a save where its slot later holds an argument.**
+/// MSVC pushes an argument into the slot a register was saved in once the
+/// restores have popped it, so the cell holds a save, then data. A call
+/// nothing describes reads the frame's objects and no save, so the save is
+/// read by nothing before its restore, which nothing reads, and is dead,
+/// while the argument the second call reads stays. Judged by the cell, the
+/// argument made the slot no save, and the first call kept nsis-x86's
+/// `push ebx` in `sub_66df`. The control: the first store no save, which
+/// the first call may read.
+#[test]
+fn a_save_stays_a_save_where_its_slot_later_holds_an_argument() {
+    let stores = |saved: bool| {
+        let mut ssa = reused_save_slot(saved);
+        let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        while MemoryOptimizationPass.run(&mut ssa, &env) == Ok(true) {}
+        assert_eq!(ssa.validate(), Ok(()));
+        access_counts(&ssa).1
+    };
+    assert_eq!(stores(true), 1, "the argument alone");
+    assert_eq!(stores(false), 2, "control: data the first call may read");
+}
+
+/// A call that updates escaped memory and is handed `args`.
+fn escaped_update(args: Vec<SsaVarId>) -> SsaInstruction<MockTarget> {
+    let effects = CallEffects {
+        memory: CallMemory::Only(vec![CallAccess {
+            location: CallLocation::Escaped,
+            access: AccessMode::Update,
+        }]),
+        ..CallEffects::unknown()
+    };
+    instr(SsaOp::from(
+        CallData::new(None, Callee::Direct(7u32), args).with_effects(effects),
+    ))
+}
+
+/// `*(sp - 8) = 7`, a call updating escaped memory, `*(sp - 8) = 9`, then a
+/// call handed `sp - 16`, the address of another cell, and return. With
+/// `handed_first`, the address is handed to a call before all of that too.
+fn escapes_after_the_store(handed_first: bool) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let cell = var(&mut ssa, 1, 0, 0, MockType::Ptr);
+    let other = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+    let seven = var(&mut ssa, 3, 0, 2, MockType::I32);
+    let nine = var(&mut ssa, 4, 0, 3, MockType::I32);
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(ptr_add(cell, sp, -8));
+    b0.add_instruction(ptr_add(other, sp, -16));
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: seven,
+        value: ConstValue::I32(7),
+    }));
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: nine,
+        value: ConstValue::I32(9),
+    }));
+    if handed_first {
+        b0.add_instruction(escaped_update(vec![other]));
+    }
+    b0.add_instruction(store(cell, seven));
+    b0.add_instruction(escaped_update(Vec::new()));
+    b0.add_instruction(store(cell, nine));
+    b0.add_instruction(escaped_update(vec![other]));
+    b0.add_instruction(instr(SsaOp::returns(None)));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **Escaped memory holds no cell of the frame before an address of it
+/// leaves.** The first store into `sp - 8` is overwritten after a call that
+/// updates escaped memory: until the frame's address is handed to a call,
+/// nothing that call may reach holds a cell of the frame, so the store is
+/// read by nothing and is dead, though the function hands an address of its
+/// frame out later. The control: handed out before, the address may reach
+/// the cell, and the store stays for the call.
+#[test]
+fn escaped_memory_holds_no_frame_cell_before_an_address_of_it_leaves() {
+    let stores = |handed_first: bool| {
+        let mut ssa = escapes_after_the_store(handed_first);
+        let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        for _ in 0..8 {
+            if MemoryOptimizationPass.run(&mut ssa, &env) != Ok(true) {
+                break;
+            }
+        }
+        assert_eq!(ssa.validate(), Ok(()));
+        access_counts(&ssa).1
+    };
+    assert_eq!(stores(false), 1, "the first store is read by nothing");
+    assert_eq!(
+        stores(true),
+        2,
+        "control: the address left before the store"
+    );
+}
+
+/// MSVC's tail-merged pop: a call handed the address of a frame cell, then
+/// two paths, each pushing a constant into the cell (`push -3`, `push -2`),
+/// and the one `pop` both share, whose value is returned. With
+/// `both_push` false the second path pushes nothing, so what the call left
+/// reaches the pop.
+fn tail_merged_pop(both_push: bool) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 12);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let cell = var(&mut ssa, 0, 0, 0, MockType::Ptr);
+    let which = var(&mut ssa, 1, 0, 1, MockType::Bool);
+    let failed = var(&mut ssa, 2, 1, 0, MockType::I32);
+    let short = var(&mut ssa, 3, 2, 0, MockType::I32);
+    let popped = var(&mut ssa, 4, 3, 0, MockType::I32);
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(ptr_add(cell, sp, -8));
+    b0.add_instruction(instr(SsaOp::from(CallData::new(
+        Some(which),
+        Callee::Direct(7u32),
+        vec![cell],
+    ))));
+    b0.add_instruction(instr(SsaOp::Branch {
+        condition: which,
+        true_target: 1,
+        false_target: 2,
+    }));
+    ssa.add_block(b0);
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(instr(SsaOp::Const {
+        dest: failed,
+        value: ConstValue::I32(-3),
+    }));
+    b1.add_instruction(store(cell, failed));
+    b1.add_instruction(instr(SsaOp::Jump { target: 3 }));
+    ssa.add_block(b1);
+    let mut b2 = SsaBlock::new(2);
+    b2.add_instruction(instr(SsaOp::Const {
+        dest: short,
+        value: ConstValue::I32(-2),
+    }));
+    if both_push {
+        b2.add_instruction(store(cell, short));
+    }
+    b2.add_instruction(instr(SsaOp::Jump { target: 3 }));
+    ssa.add_block(b2);
+    let mut b3 = SsaBlock::new(3);
+    b3.add_instruction(load(popped, cell));
+    b3.add_instruction(instr(SsaOp::returns(Some(popped))));
+    ssa.add_block(b3);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A pop several paths' pushes reach is a phi of what they pushed**, though
+/// a call that may write the cell came before them and the frame's address
+/// left the function: the call's version of the cell reaches no pop, since
+/// each path pushes over it. The control: a path that pushes nothing hands
+/// the pop what the call left, and the pop stays a load.
+#[test]
+fn a_pop_several_pushes_reach_is_a_phi_of_what_they_pushed() {
+    let run = |both_push: bool| {
+        let mut ssa = tail_merged_pop(both_push);
+        let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        for _ in 0..8 {
+            if MemoryOptimizationPass.run(&mut ssa, &env) != Ok(true) {
+                break;
+            }
+        }
+        assert_eq!(ssa.validate(), Ok(()));
+        let phis = ssa.block(3).map_or(0, |merge| merge.phi_nodes().len());
+        (access_counts(&ssa).0, phis)
+    };
+    assert_eq!(run(true), (0, 1), "the pop is a phi of -3 and -2");
+    assert_eq!(
+        run(false),
+        (1, 0),
+        "control: the call's version reaches the pop"
+    );
+}
+
+/// What follows [`array_store_in_frame`]'s guarded store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// Nothing reads the array.
+    Nothing,
+    /// A read of the array's first element.
+    ReadsTheArray,
+    /// A read of the cell just past it.
+    ReadsPastIt,
+}
+
+/// `-O0` code's store into an array of its frame: `n` is a count's 32 bits
+/// extended, `B0` enters `B1` when `n <u limit` (`None`: always), and `B1`
+/// stores `a[n] = 0`, four bytes at `sp + 4n - 64`; `after` reads the frame
+/// in `B2`, where both paths meet.
+fn array_store_in_frame(limit: Option<i64>, after: After) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(1, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let count = ssa.create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::U32,
+    );
+    let index = var(&mut ssa, 0, 0, 0, MockType::U64);
+    let element = var(&mut ssa, 2, 1, 0, MockType::Ptr);
+    let zero = var(&mut ssa, 3, 1, 1, MockType::I32);
+    let read = var(&mut ssa, 4, 2, 0, MockType::Ptr);
+    let loaded = var(&mut ssa, 5, 2, 1, MockType::I32);
+
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(instr(SsaOp::IntConv {
+        dest: index,
+        operand: count,
+        target: MockType::U64,
+        overflow_check: false,
+        unsigned: true,
+    }));
+    match limit {
+        Some(limit) => {
+            let bound = var(&mut ssa, 1, 0, 1, MockType::U64);
+            b0.add_instruction(instr(SsaOp::Const {
+                dest: bound,
+                value: ConstValue::I64(limit),
+            }));
+            b0.add_instruction(instr(SsaOp::BranchCmp {
+                left: index,
+                right: bound,
+                cmp: CmpKind::Lt,
+                unsigned: true,
+                true_target: 1,
+                false_target: 2,
+            }));
+        }
+        None => b0.add_instruction(instr(SsaOp::Jump { target: 1 })),
+    }
+    ssa.add_block(b0);
+
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(instr(SsaOp::PtrAdd {
+        dest: element,
+        base: sp,
+        index: Some(index),
+        stride: 4,
+        offset: -64,
+        result_type: MockType::Ptr,
+    }));
+    b1.add_instruction(instr(SsaOp::Const {
+        dest: zero,
+        value: ConstValue::I32(0),
+    }));
+    b1.add_instruction(store(element, zero));
+    b1.add_instruction(instr(SsaOp::Jump { target: 2 }));
+    ssa.add_block(b1);
+
+    let mut b2 = SsaBlock::new(2);
+    let returned = match after {
+        After::Nothing => None,
+        After::ReadsTheArray | After::ReadsPastIt => {
+            let offset = if after == After::ReadsTheArray {
+                -64
+            } else {
+                -32
+            };
+            b2.add_instruction(ptr_add(read, sp, offset));
+            b2.add_instruction(load(loaded, read));
+            Some(loaded)
+        }
+    };
+    b2.add_instruction(instr(SsaOp::returns(returned)));
+    ssa.add_block(b2);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A store through a bounded index into the frame that nothing reads is
+/// dead.** Under `n <u 8` the store writes somewhere in `sp - 64` through
+/// `sp - 33`, and nothing past it reads those bytes before the function
+/// returns, so it goes. It stays where something reads a byte it may have
+/// written, and where nothing bounds where it lands. A read of the cell just
+/// past its reach does not keep it.
+#[test]
+fn an_unread_store_through_a_bounded_index_is_dead() {
+    let stores = |limit: Option<i64>, after: After| {
+        let mut ssa = array_store_in_frame(limit, after);
+        MemoryOptimizationPass
+            .run(
+                &mut ssa,
+                &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+            )
+            .unwrap();
+        assert_eq!(ssa.validate(), Ok(()));
+        access_counts(&ssa).1
+    };
+    assert_eq!(stores(Some(8), After::Nothing), 0, "nothing reads it");
+    assert_eq!(
+        stores(Some(8), After::ReadsPastIt),
+        0,
+        "a read past its reach"
+    );
+    assert_eq!(
+        stores(Some(8), After::ReadsTheArray),
+        1,
+        "control: a read of the array"
+    );
+    assert_eq!(
+        stores(None, After::ReadsPastIt),
+        1,
+        "control: an unbounded index"
+    );
+}
+
 /// Sanity anchor: with nothing between the store and the load, cross-block
 /// forwarding is legal and must still happen. Without this, a fix that simply
 /// disabled cross-block seeding would look correct.
@@ -1198,6 +2124,92 @@ fn frame_write(
     ssa
 }
 
+/// **No caller reads its callee's parameters back.** A store into a stack
+/// argument the callers pass ([`StackArguments`]) that nothing reads before
+/// the function returns is dead, as one into its frame is. A tail call
+/// hands the arguments on: its callee reads them where the function was
+/// passed them, so the store before it stays, as MSVC's `mov [esp+4], eax;
+/// jmp g` passes `g` its argument. The controls: the caller's memory, past
+/// the arguments, outlives the function, and the store stays.
+#[test]
+fn a_store_into_a_parameter_nothing_reads_is_dead() {
+    let run = |arguments: Option<StackArguments>, tail: bool| {
+        let effects = CallEffects {
+            memory: CallMemory::Only(vec![CallAccess {
+                location: CallLocation::Escaped,
+                access: AccessMode::Update,
+            }]),
+            ..CallEffects::unknown()
+        };
+        let jump = instr(SsaOp::from(
+            CallData::new(None, Callee::Direct(7u32), Vec::new())
+                .with_effects(effects)
+                .made_tail(),
+        ));
+        let mut ssa = frame_write(8, true, if tail { vec![jump] } else { Vec::new() });
+        ssa.facts_mut().stack_arguments = arguments;
+        assert!(
+            MemoryOptimizationPass
+                .run(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                )
+                .is_ok()
+        );
+        assert_eq!(ssa.validate(), Ok(()));
+        access_counts(&ssa).1
+    };
+    assert_eq!(
+        run(Some(passed(false)), false),
+        0,
+        "the parameter's store goes"
+    );
+    assert_eq!(run(Some(passed(false)), true), 1, "a tail call reads it");
+    assert_eq!(run(None, false), 1, "control: no arguments stated");
+    assert_eq!(
+        run(Some(passed(true)), false),
+        1,
+        "control: the caller's memory below the arguments"
+    );
+}
+
+/// **A call reaches no parameter whose address the function kept.** A call
+/// stating it updates escaped memory, between a store into a parameter's
+/// slot and a load of it: the load reads the store, as it would read a
+/// spill in the frame, since no caller holds the address of its callee's
+/// parameters ([`StackArguments`]). The controls: the caller's memory,
+/// which escaped memory holds, and no arguments stated; the load stays.
+#[test]
+fn a_call_reaches_no_parameter_the_function_keeps_to_itself() {
+    let run = |arguments: Option<StackArguments>| {
+        let mut ssa = SsaFunction::new(0, 8);
+        let sp = entry_stack_pointer(&mut ssa, true);
+        let value = var(&mut ssa, 1, 0, 0, MockType::I32);
+        let slot = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+        let loaded = var(&mut ssa, 3, 0, 4, MockType::I32);
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: value,
+            value: ConstValue::I32(7),
+        }));
+        b0.add_instruction(ptr_add(slot, sp, 8));
+        b0.add_instruction(store(slot, value));
+        b0.add_instruction(escaped_update(Vec::new()));
+        b0.add_instruction(load(loaded, slot));
+        b0.add_instruction(instr(SsaOp::returns(Some(loaded))));
+        ssa.add_block(b0);
+        ssa.recompute_uses();
+        ssa.facts_mut().stack_arguments = arguments;
+        let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        while MemoryOptimizationPass.run(&mut ssa, &env) == Ok(true) {}
+        assert_eq!(ssa.validate(), Ok(()));
+        access_counts(&ssa).0
+    };
+    assert_eq!(run(Some(passed(false))), 0, "the store answers the load");
+    assert_eq!(run(None), 1, "control: no arguments stated");
+    assert_eq!(run(Some(passed(true))), 1, "control: the caller's memory");
+}
+
 /// A write below the entry stack pointer that nothing reads before the function
 /// returns is dead: the caller cannot reach that memory afterwards. This is a
 /// callee-saved register save whose restore is gone.
@@ -1214,20 +2226,80 @@ fn a_frame_write_nothing_reads_is_removed() {
     assert_eq!(ssa.validate(), Ok(()));
 }
 
+/// **An address of the frame leaves where a value holding one is handed
+/// out.** A local's address stored through a number - an address the
+/// program formed, which no anchor of the frame places - leaves at that
+/// store, and before it nothing outside the function can name a byte of the
+/// frame: the store itself writes through the number, not through the
+/// address it hands out. The control: an address only accessed through
+/// never leaves.
+#[test]
+fn a_frame_address_leaves_where_a_value_holding_one_is_handed_out() {
+    let left = |handed: bool| {
+        let mut ssa = SsaFunction::new(0, 8);
+        let sp = entry_stack_pointer(&mut ssa, true);
+        let slot = var(&mut ssa, 1, 0, 0, MockType::Ptr);
+        let outside = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+        let seven = var(&mut ssa, 3, 0, 2, MockType::I32);
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(ptr_add(slot, sp, -8));
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: outside,
+            value: ConstValue::I32(0x1000),
+        }));
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: seven,
+            value: ConstValue::I32(7),
+        }));
+        b0.add_instruction(store(slot, seven));
+        if handed {
+            b0.add_instruction(store(outside, slot));
+        }
+        b0.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(b0);
+        ssa.recompute_uses();
+        let relation = analyze_function(&ssa, &AnalysisContext::new(MACHINE));
+        let graph = SsaCfg::from_ssa(&ssa);
+        let left = EscapedFrom::of(&ssa, &relation, &graph);
+        (
+            left.before(0, 4),
+            left.at(0, 4),
+            left.at(0, 3),
+            left.before(0, 5),
+        )
+    };
+    assert_eq!(
+        left(true),
+        (false, true, false, true),
+        "out by the store handing it, not before it"
+    );
+    assert_eq!(
+        left(false),
+        (false, false, false, false),
+        "the control: only accessed through"
+    );
+}
+
 /// **A frame word stored back unchanged is no write.** x86-64's stack probe
 /// `or qword [rsp], 0` loads a word of the frame it just allocated and stores
 /// the same value back; the frame's address goes to a call, so the store is
 /// one the call may observe and no overwrite ends it, yet it changes nothing
-/// the call could see, and goes. The controls keep it: a write through a
-/// pointer that may name the word between the load and the store makes the
-/// store a restore; and stored back through a pointer the function was
-/// handed, the word is not the function's own (a device register written
-/// back may act on it).
+/// the call could see, and goes. So it does where the function writes,
+/// between the load and the store, through a pointer it reads from memory it
+/// was handed: before an address of the frame has left, nothing outside the
+/// function can name the word, and the pointer read then names none of it
+/// whatever leaves after. The controls keep it: once the frame's address went
+/// to an earlier call, a pointer read after may name the word, and the write
+/// through it makes the store a restore; and stored back through a pointer
+/// the function was handed, the word is not the function's own (a device
+/// register written back may act on it).
 #[test]
 fn a_frame_word_stored_back_unchanged_is_no_write() {
-    // `between`: a write through the handed pointer before the store back;
-    // `own`: the word is the frame's, else the handed pointer's.
-    let run = |between: bool, own: bool| {
+    // `between`: a write through a pointer read from the handed pointer
+    // before the store back; `own`: the word is the frame's, else the handed
+    // pointer's; `left`: an earlier call was handed the frame's address
+    // first.
+    let run = |between: bool, own: bool, left: bool| {
         let mut ssa = SsaFunction::new(1, 8);
         let sp = entry_stack_pointer(&mut ssa, true);
         let handed = ssa.create_variable(
@@ -1236,19 +2308,31 @@ fn a_frame_word_stored_back_unchanged_is_no_write() {
             DefSite::entry(),
             MockType::Ptr,
         );
+        // The call handing the frame's address out first, where there is
+        // one, stands after the slot's address.
+        let early = usize::from(left);
         let slot = var(&mut ssa, 1, 0, 0, MockType::Ptr);
-        let loaded = var(&mut ssa, 2, 0, 1, MockType::I32);
-        let seven = var(&mut ssa, 3, 0, 2, MockType::I32);
+        let loaded = var(&mut ssa, 2, 0, 1 + early, MockType::I32);
+        let seven = var(&mut ssa, 3, 0, 2 + early, MockType::I32);
         let word = if own { slot } else { handed };
         let mut b0 = SsaBlock::new(0);
         b0.add_instruction(ptr_add(slot, sp, -8));
+        if left {
+            b0.add_instruction(instr(SsaOp::from(CallData::new(
+                None,
+                Callee::Direct(7u32),
+                vec![slot],
+            ))));
+        }
         b0.add_instruction(load(loaded, word));
         b0.add_instruction(instr(SsaOp::Const {
             dest: seven,
             value: ConstValue::I32(7),
         }));
         if between {
-            b0.add_instruction(store(handed, seven));
+            let read = var(&mut ssa, 4, 0, 3 + early, MockType::Ptr);
+            b0.add_instruction(load(read, handed));
+            b0.add_instruction(store(read, seven));
         }
         b0.add_instruction(store(word, loaded));
         b0.add_instruction(instr(SsaOp::from(CallData::new(
@@ -1273,10 +2357,17 @@ fn a_frame_word_stored_back_unchanged_is_no_write() {
             .flat_map(SsaBlock::instructions)
             .any(|row| matches!(row.op(), SsaOp::StoreIndirect { value, .. } if *value == loaded))
     };
-    assert!(!run(false, true), "the probe's write-back goes");
-    assert!(run(true, true), "a write between makes it a restore");
+    assert!(!run(false, true, false), "the probe's write-back goes");
     assert!(
-        run(false, false),
+        !run(true, true, false),
+        "a write between through a pointer read before the frame's address left"
+    );
+    assert!(
+        run(true, true, true),
+        "control: a write between through a pointer read after the address left makes it a restore"
+    );
+    assert!(
+        run(false, false, false),
         "the handed pointer's word is not the frame's"
     );
 }
@@ -1355,6 +2446,78 @@ fn a_stack_word_stored_back_in_a_probe_loop_is_no_write() {
     assert_eq!(run(true), 1, "the handed pointer's word stays written");
 }
 
+/// **A stack word reached through a reloaded address is the stack's.** A
+/// local's address spilled to a slot and read back (`-O0` keeps every
+/// pointer in the frame) is no value computed from the entry stack pointer,
+/// but it holds the local's address, as the points-to relation says: a word
+/// read through it and stored straight back writes nothing, and goes, with
+/// the local's address then handed to a call that may read it. The control:
+/// the address read back from memory the function was handed may be a
+/// device's, and the store stays.
+#[test]
+fn a_stack_word_reached_through_a_reloaded_address_is_the_stack_s() {
+    let run = |handed_slot: bool| {
+        let mut ssa = SsaFunction::new(1, 8);
+        let sp = entry_stack_pointer(&mut ssa, true);
+        let handed = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        let slot = var(&mut ssa, 1, 0, 0, MockType::Ptr);
+        let local = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+        let reloaded = var(&mut ssa, 3, 0, 3, MockType::Ptr);
+        let loaded = var(&mut ssa, 4, 0, 4, MockType::I32);
+        let mut b0 = SsaBlock::new(0);
+        // The slot lies below the local, out of the reach of its address
+        // handed out, which runs from its byte up.
+        b0.add_instruction(ptr_add(slot, sp, -24));
+        b0.add_instruction(ptr_add(local, sp, -16));
+        // The address is spilled and read back whole, a pointer's width.
+        b0.add_instruction(instr(SsaOp::StoreIndirect {
+            addr: slot,
+            value: local,
+            value_type: MockType::I64,
+            access: AccessQualifiers::FLAT,
+        }));
+        b0.add_instruction(instr(SsaOp::LoadIndirect {
+            dest: reloaded,
+            addr: if handed_slot { handed } else { slot },
+            value_type: MockType::I64,
+            access: AccessQualifiers::FLAT,
+        }));
+        b0.add_instruction(load(loaded, reloaded));
+        b0.add_instruction(store(reloaded, loaded));
+        b0.add_instruction(instr(SsaOp::from(CallData::new(
+            None,
+            Callee::Direct(7u32),
+            vec![local],
+        ))));
+        b0.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(b0);
+        ssa.recompute_uses();
+        assert!(
+            MemoryOptimizationPass
+                .run(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                )
+                .is_ok()
+        );
+        assert_eq!(ssa.validate(), Ok(()));
+        ssa.blocks()
+            .iter()
+            .flat_map(SsaBlock::instructions)
+            .any(|row| matches!(row.op(), SsaOp::StoreIndirect { value, .. } if *value == loaded))
+    };
+    assert!(!run(false), "the local's word written back goes");
+    assert!(
+        run(true),
+        "control: an address read from memory it was handed"
+    );
+}
+
 /// **A frame word stored back after its load is forwarded keeps one store.**
 /// gcc's `-O0` `OPAQUE(src)` loads a spilled pointer and stores it straight
 /// back: `*slot = sym; v = *slot; *slot = v`, the address then handed to a
@@ -1411,12 +2574,13 @@ fn a_frame_word_stored_back_after_its_load_keeps_one_store() {
 
 /// A load nothing reads of the word at the entry stack pointer goes: it is
 /// the caller's last stack word, which a realigning i386 `main` copies (`push
-/// [ecx - 4]`, the return address), and reading it cannot fault. The control
-/// reads one word above it, the caller's own memory, which may fault, and
-/// stays.
+/// [ecx - 4]`, the return address), and reading it cannot fault; so does one
+/// of a stack argument the callers pass ([`StackArguments`]). The controls
+/// read one word above the entry word, the caller's own memory, which may
+/// fault, and stays.
 #[test]
 fn an_unread_load_of_the_entry_word_is_removed() {
-    let run = |offset: i64| {
+    let run = |offset: i64, arguments: Option<StackArguments>| {
         let mut ssa = SsaFunction::new(0, 8);
         let sp = entry_stack_pointer(&mut ssa, true);
         let cell = var(&mut ssa, 1, 0, 0, MockType::Ptr);
@@ -1427,6 +2591,7 @@ fn an_unread_load_of_the_entry_word_is_removed() {
         b0.add_instruction(instr(SsaOp::returns(None)));
         ssa.add_block(b0);
         ssa.recompute_uses();
+        ssa.facts_mut().stack_arguments = arguments;
         assert!(
             MemoryOptimizationPass
                 .run(
@@ -1438,20 +2603,33 @@ fn an_unread_load_of_the_entry_word_is_removed() {
         assert_eq!(ssa.validate(), Ok(()));
         access_counts(&ssa).0
     };
-    assert_eq!(run(0), 0, "the entry word's load goes");
-    assert_eq!(run(4), 0, "a part of the entry word is the entry word");
-    assert_eq!(run(8), 1, "the control: the caller's memory above it stays");
+    assert_eq!(run(0, None), 0, "the entry word's load goes");
+    assert_eq!(
+        run(4, None),
+        0,
+        "a part of the entry word is the entry word"
+    );
+    assert_eq!(
+        run(8, Some(passed(false))),
+        0,
+        "a stack argument the callers pass"
+    );
+    assert_eq!(
+        run(8, None),
+        1,
+        "the control: the caller's memory above it stays"
+    );
+    assert_eq!(
+        run(8, Some(passed(true))),
+        1,
+        "the control: below the arguments the callers pass"
+    );
 }
 
-/// **Release removes everything only the released operands kept, across the
-/// renumbering each removal's repair makes.** The return hands its caller
-/// `first`, `second` and `handed`, and `handed` copies a reload of a frame
-/// slot. The first round removes those three; the reload is unread only then,
-/// so a second round removes it and the slot's address, after the repair
-/// moved the reload to an id the walk never reached. `kept`, which the return
-/// returns, and `stray`, dead code the released operands never reached, stay.
-#[test]
-fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Error>> {
+/// A function whose return hands its caller `first`, `second` and `handed`,
+/// `handed` a copy of a reload of a frame slot, and returns `kept`; `stray`
+/// is dead code no released operand reaches.
+fn handing_back_a_reload() -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 8);
     let sp = entry_stack_pointer(&mut ssa, true);
     // Values of no local, which a repair renumbers once their neighbours go.
@@ -1492,14 +2670,28 @@ fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Er
         results: Default::default(),
         transfer: Some(Box::new(ReturnTransfer {
             target: None,
+            stack: None,
             handover: [handover(1, first), handover(2, second), handover(3, handed)].into(),
         })),
     }));
     ssa.add_block(b0);
     // Every instruction of a repaired function has an identity.
     ssa.repair_ssa();
+    ssa
+}
 
-    let removed = ssa.release_execution_operands(&AnalysisContext::new(MACHINE), |_| false)?;
+/// **Release removes everything only the released operands kept, across the
+/// renumbering each removal's repair makes.** The return hands its caller
+/// `first`, `second` and `handed`, and `handed` copies a reload of a frame
+/// slot. The first round removes those three; the reload is unread only then,
+/// so a second round removes it and the slot's address, after the repair
+/// moved the reload to an id the walk never reached. `kept`, which the return
+/// returns, and `stray`, dead code the released operands never reached, stay.
+#[test]
+fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Error>> {
+    let mut ssa = handing_back_a_reload();
+
+    let removed = release_execution_operands(&mut ssa, &AnalysisContext::new(MACHINE), |_| false)?;
 
     assert_eq!(ssa.validate(), Ok(()));
     let ops: Vec<_> = ssa
@@ -1508,7 +2700,14 @@ fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Er
         .flat_map(|block| block.instructions())
         .map(|instruction| instruction.op().clone())
         .collect();
-    assert_eq!(removed, Some(5), "{ops:?}");
+    assert_eq!(
+        removed,
+        Some(Released {
+            removed: 5,
+            exhausted: vec![],
+        }),
+        "{ops:?}"
+    );
     assert!(
         matches!(
             ops.as_slice(),
@@ -1523,6 +2722,159 @@ fn release_follows_what_it_reached_across_renumbering() -> Result<(), Box<dyn Er
             ]
         ),
         "{ops:?}"
+    );
+    Ok(())
+}
+
+/// **What a removed save read is walked under the ids its removal left.** A
+/// diamond joins two constants into `p`, saved to a frame slot and reloaded;
+/// the return hands the reload back. The release removes the handed copy and
+/// the reload, then the save, which only the reload observed; that session's
+/// repair drops `p`, read by nothing once the save goes, and moves every
+/// value after it. The next round walks what the save read: the slot's
+/// address goes. `stray`, dead code no released operand reaches, stays,
+/// though it now holds the id the address held when the save was removed.
+#[test]
+fn a_removed_saves_reads_are_walked_under_their_new_ids() -> Result<(), Box<dyn Error>> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let mut value = |block, index, ty| {
+        ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(block, index),
+            ty,
+        )
+    };
+    let condition = value(0, 0, MockType::I32);
+    let one = value(1, 0, MockType::I32);
+    let two = value(2, 0, MockType::I32);
+    let p = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(3), MockType::I32);
+    let mut value = |block, index, ty| {
+        ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(block, index),
+            ty,
+        )
+    };
+    let slot = value(3, 0, MockType::Ptr);
+    let stray = value(3, 1, MockType::Ptr);
+    let reread = value(3, 3, MockType::I32);
+    let handed = value(3, 4, MockType::I32);
+    let constant = |dest, value| {
+        instr(SsaOp::Const {
+            dest,
+            value: ConstValue::I32(value),
+        })
+    };
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(constant(condition, 1));
+    b0.add_instruction(instr(SsaOp::Branch {
+        condition,
+        true_target: 1,
+        false_target: 2,
+    }));
+    ssa.add_block(b0);
+    for (index, dest, number) in [(1, one, 1), (2, two, 2)] {
+        let mut arm = SsaBlock::new(index);
+        arm.add_instruction(constant(dest, number));
+        arm.add_instruction(instr(SsaOp::Jump { target: 3 }));
+        ssa.add_block(arm);
+    }
+    let mut b3 = SsaBlock::new(3);
+    let mut join = PhiNode::new(p, VariableOrigin::Phi);
+    join.add_operand(PhiOperand::new(one, 1));
+    join.add_operand(PhiOperand::new(two, 2));
+    b3.add_phi(join);
+    b3.add_instruction(ptr_add(slot, sp, -8));
+    b3.add_instruction(instr(SsaOp::Copy {
+        dest: stray,
+        src: sp,
+    }));
+    b3.add_instruction(store(slot, p));
+    b3.add_instruction(load(reread, slot));
+    b3.add_instruction(instr(SsaOp::Copy {
+        dest: handed,
+        src: reread,
+    }));
+    b3.add_instruction(instr(SsaOp::Return {
+        value: None,
+        state: Box::default(),
+        results: Default::default(),
+        transfer: Some(Box::new(ReturnTransfer {
+            target: None,
+            stack: None,
+            handover: [CallInput {
+                key: CallInputKey::new(1),
+                value: handed,
+            }]
+            .into(),
+        })),
+    }));
+    ssa.add_block(b3);
+    ssa.repair_ssa();
+
+    let released = release_execution_operands(&mut ssa, &AnalysisContext::new(MACHINE), |_| false)?
+        .ok_or("operands are released")?;
+
+    assert_eq!(ssa.validate(), Ok(()));
+    let tail: Vec<_> = ssa
+        .block(3)
+        .map(|block| {
+            block
+                .instructions()
+                .iter()
+                .map(|instruction| instruction.op().clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        matches!(
+            tail.as_slice(),
+            [SsaOp::Copy { .. }, SsaOp::Return { transfer: None, .. }]
+        ),
+        "stray stays, alone: {tail:?}"
+    );
+    assert_eq!(
+        released.removed, 4,
+        "handed, the reload, the save, the slot: {tail:?}"
+    );
+    Ok(())
+}
+
+/// **Release keeps what an analysis that ran out cannot judge, and says
+/// so.** With no Memory SSA cell to spare, the reload of the frame slot is
+/// no load nothing reads that cannot fault, as far as the release can tell:
+/// the copies of the released operands go, the reload and its address stay,
+/// and the budget is reported.
+#[test]
+fn release_keeps_what_an_exhausted_memory_cannot_judge() -> Result<(), Box<dyn Error>> {
+    let mut ssa = handing_back_a_reload();
+    let context = AnalysisContext::new(MACHINE)
+        .with_budget(WorkBudget::DEFAULT.with_limit(Budget::MemorySsaCells, 0));
+    let released = release_execution_operands(&mut ssa, &context, |_| false)?
+        .ok_or("operands are released")?;
+    assert_eq!(ssa.validate(), Ok(()));
+    assert_eq!(released.removed, 3, "first, second and handed");
+    assert!(
+        matches!(
+            released.exhausted.as_slice(),
+            [Exhaustion {
+                budget: Budget::MemorySsaCells,
+                limit: 0,
+                ..
+            }]
+        ),
+        "{:?}",
+        released.exhausted
+    );
+    assert!(
+        ssa.blocks()
+            .iter()
+            .flat_map(|block| block.instructions())
+            .any(|instruction| matches!(instruction.op(), SsaOp::LoadIndirect { .. })),
+        "the reload stays"
     );
     Ok(())
 }
@@ -2036,8 +3388,9 @@ fn a_merged_stack_pointer_overwrites_the_bytes_it_names() {
 /// A phi joining addresses at one depth below a stack alignment is a place of
 /// the frame measured from the alignment, as one joining addresses of the
 /// entry stack pointer is measured from entry: `which-x86`'s `main` pushes every
-/// call's arguments through the phi of its stack pointer. The controls are the
-/// arms at different depths.
+/// call's arguments through the phi of its stack pointer. Arms at different
+/// depths join an address between them, of the frame still: a write through
+/// it nothing reads goes, and one a later write may not cover stays.
 #[test]
 fn a_stack_pointer_merged_below_an_alignment_addresses_the_frame() {
     let run = |other, rewritten| {
@@ -2054,7 +3407,11 @@ fn a_stack_pointer_merged_below_an_alignment_addresses_the_frame() {
         access_counts(&ssa).1
     };
     assert_eq!(run(-8, false), 0, "the write is the frame's and unread");
-    assert_eq!(run(-16, false), 1, "the phi has no one place");
+    assert_eq!(
+        run(-16, false),
+        0,
+        "between the depths, the write is the frame's and unread"
+    );
     assert_eq!(run(-8, true), 1, "the first write is overwritten");
     assert_eq!(run(-16, true), 2, "the writes name different bytes");
 }
@@ -2062,9 +3419,10 @@ fn a_stack_pointer_merged_below_an_alignment_addresses_the_frame() {
 /// Two arms that leave the stack pointer at one depth join it in a phi, and
 /// a write through the phi is a cell of the frame like a write through either
 /// arm's value: nothing reads it, so it goes, as it does through the header of
-/// a loop that leaves the stack pointer where it found it. The controls: arms
-/// leaving it at different depths, and a loop sinking it each time round, join
-/// an address of no one place, and the write through it stays.
+/// a loop that leaves the stack pointer where it found it, and through arms
+/// leaving it at different depths, which join an address between them. The
+/// control: a loop sinking it each time round joins an address nowhere known,
+/// and the write through it stays.
 #[test]
 fn a_stack_pointer_merged_at_one_depth_addresses_the_frame() {
     let mut ssa = merged_frame_write(-8, false, false);
@@ -2092,7 +3450,11 @@ fn a_stack_pointer_merged_at_one_depth_addresses_the_frame() {
             )
             .is_ok()
     );
-    assert_eq!(access_counts(&ssa).1, 1, "the phi has no one place");
+    assert_eq!(
+        access_counts(&ssa).1,
+        0,
+        "between the depths, the write is the frame's and unread"
+    );
 
     let mut ssa = looped_frame_write(-16, 16);
     assert!(
@@ -2119,6 +3481,68 @@ fn a_stack_pointer_merged_at_one_depth_addresses_the_frame() {
         access_counts(&ssa).1,
         1,
         "a loop sinking the stack has none"
+    );
+}
+
+/// **A stack pointer merged at different depths lies between them.** The
+/// phi joining `sp - 8` and `sp - 16` is an anchor of the frame of its own,
+/// anywhere from the lower depth to the higher, measured from itself: no byte
+/// of the frame is its offset on every path. Below an alignment it lies over
+/// the alignment's span too. The controls: arms at one depth root the phi at
+/// the entry stack pointer, and a loop sinking the stack pointer each time
+/// round leaves its header nowhere known.
+#[test]
+fn a_stack_pointer_merged_at_different_depths_lies_between_them() {
+    let anchors = |ssa: &SsaFunction<MockTarget>| {
+        let entry = ssa.entry_stack_pointer().expect("an entry stack pointer");
+        (entry, FrameAnchors::of(ssa, entry, PointerSize::Bit64))
+    };
+    let phi_of = |ssa: &SsaFunction<MockTarget>, block: usize| {
+        ssa.block(block)
+            .and_then(|block| block.phi_nodes().first())
+            .map(PhiNode::result)
+            .expect("a phi")
+    };
+
+    let ssa = merged_frame_write(-16, false, false);
+    let (_, frame) = anchors(&ssa);
+    let merged = phi_of(&ssa, 3);
+    assert_eq!(
+        frame.interval(merged),
+        Some((-128, -64)),
+        "between the depths"
+    );
+    assert_eq!(frame.place(merged), None, "at no one place");
+    assert_eq!(
+        frame.canonical(merged, -32),
+        Some((merged, -32)),
+        "measured from itself"
+    );
+
+    let ssa = merged_frame_write(-16, false, true);
+    let (_, frame) = anchors(&ssa);
+    let merged = phi_of(&ssa, 3);
+    assert_eq!(
+        frame.interval(merged),
+        Some((-128 - 120, -64)),
+        "below an alignment, over its span too"
+    );
+
+    let ssa = merged_frame_write(-8, false, false);
+    let (entry, frame) = anchors(&ssa);
+    let merged = phi_of(&ssa, 3);
+    assert_eq!(frame.place(merged), Some(-64), "the control: one depth");
+    assert_eq!(
+        frame.canonical(merged, -32),
+        Some((entry, -96)),
+        "the control: measured from the entry stack pointer"
+    );
+
+    let ssa = looped_frame_write(-16, 8);
+    let (_, frame) = anchors(&ssa);
+    assert!(
+        !frame.contains(phi_of(&ssa, 1)),
+        "the control: a loop sinking the stack pointer"
     );
 }
 
@@ -2239,6 +3663,108 @@ fn a_call_carrying_its_stack_arguments_does_not_keep_their_writes() {
     }
 }
 
+/// `push 0x64; pop edi` in a function whose frame escapes: the stack pointer
+/// descends to `sp - 12` and the push writes there, the pop reads it back and
+/// the stack pointer rises to `sp - 8`, then a call handed the local at
+/// `sp - 8` updates escaped memory and the popped value is returned. `rise`
+/// is the role the pop's stack pointer adjustment carries, where it carries
+/// one.
+fn pushed_and_popped(rise: Option<InstructionRole>) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let local = var(&mut ssa, 1, 0, 0, MockType::Ptr);
+    let pushed = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+    let value = var(&mut ssa, 3, 0, 2, MockType::I32);
+    let popped = var(&mut ssa, 4, 0, 4, MockType::I32);
+    let risen = var(&mut ssa, 5, 0, 5, MockType::Ptr);
+    let stack_pointer = InstructionRole::StackPointer;
+    let mut b0 = SsaBlock::new(0);
+    let mut allocate = ptr_add(local, sp, -8);
+    allocate.set_role(stack_pointer);
+    b0.add_instruction(allocate);
+    let mut push = ptr_add(pushed, local, -4);
+    push.set_role(stack_pointer);
+    b0.add_instruction(push);
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: value,
+        value: ConstValue::I32(0x64),
+    }));
+    b0.add_instruction(store(pushed, value));
+    b0.add_instruction(load(popped, pushed));
+    let mut pop = ptr_add(risen, pushed, 4);
+    if let Some(role) = rise {
+        pop.set_role(role);
+    }
+    b0.add_instruction(pop);
+    b0.add_instruction(instr(SsaOp::from(CallData::new(
+        None,
+        Callee::Direct(7u32),
+        vec![risen],
+    ))));
+    b0.add_instruction(instr(SsaOp::returns(Some(popped))));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A cell the stack pointer rises past loses its write.** The push of
+/// `push 0x64; pop edi` is read by its pop and by nothing after: once the
+/// stack pointer rises past the cell, the platform may write it at any
+/// moment, so no later access can read what the push left, though a call
+/// that may update escaped memory follows in a frame whose address it was
+/// handed. The role on the pop's adjustment
+/// ([`InstructionRole::StackPointer`]) says the stack pointer rose there.
+///
+/// The controls: without the role nothing says the cell was released, and
+/// the call may read it; with a red zone reaching the cell, the platform
+/// keeps the cell below the stack pointer, and the call may read it still;
+/// and a machine stating no red zone releases nothing.
+#[test]
+fn a_cell_the_stack_pointer_rises_past_loses_its_write() {
+    for (rise, red_zone, kept, said) in [
+        (
+            Some(InstructionRole::StackPointer),
+            Some(0),
+            0,
+            "the pop released the cell",
+        ),
+        (
+            None,
+            Some(0),
+            1,
+            "the control: nothing says the stack pointer rose",
+        ),
+        (
+            Some(InstructionRole::StackPointer),
+            Some(4),
+            1,
+            "the control: the red zone keeps the cell",
+        ),
+        (
+            Some(InstructionRole::StackPointer),
+            None,
+            1,
+            "the control: the machine states no red zone",
+        ),
+    ] {
+        let mut ssa = pushed_and_popped(rise);
+        // Run to its fixpoint, as a normalization runs it: the pop is forwarded
+        // the push's value first, and only then reads nothing.
+        let machine = match red_zone {
+            Some(bytes) => MACHINE.with_red_zone(bytes),
+            None => MACHINE,
+        };
+        let env = PassEnv::new(&0u32, &NullListener, AnalysisContext::new(machine));
+        let mut rounds = 0;
+        while MemoryOptimizationPass.run(&mut ssa, &env) == Ok(true) {
+            rounds += 1;
+            assert!(rounds < 8, "the pass settles");
+        }
+        assert_eq!(ssa.validate(), Ok(()));
+        assert_eq!(access_counts(&ssa).1, kept, "{said}");
+    }
+}
+
 /// `*(sp - 8) = 7` and `*(sp - 16) = 7`, then a call handed `sp - 16` owning
 /// the 4 bytes at `sp - 8` with `access`, then another handed it owning the 4
 /// at `sp - 24`, then return.
@@ -2333,7 +3859,7 @@ fn escaped_frame_call(owned: CallLocation<MockTarget>) -> SsaFunction<MockTarget
 /// `*(sp - 8) = saved`, a call, then `*(sp - 8)` read back into nothing, then
 /// return: a register save, the call the function makes, and the restore. With
 /// `caller_state`, the store is declared a save of the caller's state
-/// ([`InstructionRole::CallerStateSave`]).
+/// ([`InstructionRole::Save`]).
 fn save_around_a_call(caller_state: bool) -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 8);
     let sp = entry_stack_pointer(&mut ssa, true);
@@ -2423,7 +3949,7 @@ fn escaped_memory_does_not_hold_a_register_save() {
 }
 
 /// What the read in [`save_in_an_escaped_frame`] goes through.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SaveReader {
     /// A pointer the caller handed in.
     Incoming,
@@ -2432,6 +3958,10 @@ enum SaveReader {
     Element,
     /// The save's own address, a fixed offset from the entry stack pointer.
     Save,
+    /// A pointer the caller handed in, past a call that keeps nothing of the
+    /// local's address and reaches through it from where it points up
+    /// without bound.
+    Lent,
 }
 
 /// A register save at `sp - 8`, a local at `sp - 16` whose address a call is
@@ -2473,7 +4003,28 @@ fn save_in_an_escaped_frame(reader: SaveReader, stated: bool) -> SsaFunction<Moc
     }));
     b0.add_instruction(ptr_add(local, sp, -16));
     b0.add_instruction(store(local, value));
-    b0.add_instruction(if stated {
+    b0.add_instruction(if reader == SaveReader::Lent {
+        let effects = CallEffects {
+            memory: CallMemory::Only(vec![
+                CallAccess {
+                    location: CallLocation::Escaped,
+                    access: AccessMode::Update,
+                },
+                CallAccess {
+                    location: CallLocation::Pointee {
+                        arg: 0,
+                        extent: PointeeExtent::Unbounded,
+                    },
+                    access: AccessMode::Update,
+                },
+            ]),
+            captures: Capture::Nothing,
+            ..CallEffects::unknown()
+        };
+        instr(SsaOp::from(
+            CallData::new(None, Callee::Direct(7u32), vec![local]).with_effects(effects),
+        ))
+    } else if stated {
         let arguments = CallLocation::Frame {
             origin: FrameOrigin::Entry,
             offset: -24,
@@ -2498,7 +4049,7 @@ fn save_in_an_escaped_frame(reader: SaveReader, stated: bool) -> SsaFunction<Moc
     b0.add_instruction(load(
         loaded,
         match reader {
-            SaveReader::Incoming => incoming,
+            SaveReader::Incoming | SaveReader::Lent => incoming,
             SaveReader::Element => element,
             SaveReader::Save => save_slot,
         },
@@ -2514,10 +4065,13 @@ fn save_in_an_escaped_frame(reader: SaveReader, stated: bool) -> SsaFunction<Moc
 /// read, but not its register save. A pointer the function was handed reaches
 /// the frame only through the escaped address, which is the local's, and an
 /// element of the local is the local's; a save is no object, and a pointer to
-/// one reaches none. The control reads the save's own cell, which keeps it.
+/// one reaches none. So is a call lent the local's address that reaches
+/// through it from where it points up without bound: what it reaches is the
+/// local, an object, and no save above it. The control reads the save's own
+/// cell, which keeps it.
 #[test]
 fn an_escaped_local_does_not_keep_a_register_save() {
-    for reader in [SaveReader::Incoming, SaveReader::Element] {
+    for reader in [SaveReader::Incoming, SaveReader::Element, SaveReader::Lent] {
         let mut ssa = save_in_an_escaped_frame(reader, false);
         assert!(
             MemoryOptimizationPass
@@ -2620,6 +4174,79 @@ fn a_block_copy_from_outside_does_not_keep_a_register_save() {
             access_counts(&ssa).1,
             usize::from(!from_outside),
             "copied from outside, the save goes; copied from itself, it stays"
+        );
+    }
+}
+
+/// **A block copy through addresses the function did not form reaches the
+/// frame only as escaped memory does.** The address of `-16` escapes to a
+/// call; a local at `-24` below it is then stored and never read again; a
+/// block copy from a pointer the function was handed follows. The copy reads what
+/// escaped memory holds of the frame, from `-16` up, and not the local below
+/// it, whose store is dead. The control copies from the local itself, which
+/// keeps the store.
+#[test]
+fn a_block_copy_from_outside_reads_only_what_escaped() {
+    for from_outside in [true, false] {
+        let mut ssa = SsaFunction::new(0, 8);
+        let sp = entry_stack_pointer(&mut ssa, true);
+        let incoming = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        let destination = ssa.create_variable(
+            VariableOrigin::Argument(1),
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        let escaped = var(&mut ssa, 3, 0, 0, MockType::Ptr);
+        let below = var(&mut ssa, 4, 0, 2, MockType::Ptr);
+        let value = var(&mut ssa, 5, 0, 3, MockType::I32);
+        let size = var(&mut ssa, 6, 0, 5, MockType::I64);
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(ptr_add(escaped, sp, -16));
+        b0.add_instruction(instr(SsaOp::from(CallData::new(
+            None,
+            Callee::Direct(7u32),
+            vec![escaped],
+        ))));
+        b0.add_instruction(ptr_add(below, sp, -24));
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: value,
+            value: ConstValue::I32(7),
+        }));
+        b0.add_instruction(store(below, value));
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: size,
+            value: ConstValue::I64(4),
+        }));
+        b0.add_instruction(instr(SsaOp::CopyBlk {
+            dest_addr: destination,
+            src_addr: if from_outside { incoming } else { below },
+            size,
+            element_bytes: 1,
+            backward: None,
+            dest_access: AccessQualifiers::FLAT,
+            src_access: AccessQualifiers::FLAT,
+        }));
+        b0.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(b0);
+        ssa.recompute_uses();
+        assert!(
+            MemoryOptimizationPass
+                .run(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            access_counts(&ssa).1,
+            usize::from(!from_outside),
+            "copied from outside, the local's store goes; copied from it, it stays"
         );
     }
 }
@@ -3055,6 +4682,7 @@ fn clause(
         handler_range: BlockRange::new(handler_start, handler_end),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }
 }
 
@@ -3549,9 +5177,11 @@ fn frame_cells_around_a_call(
 /// ([`CallLocation::Pointee`]) and keeps nothing it is passed there
 /// ([`Capture::AnyBut`]), so the frame's other cells stay the function's own,
 /// and a write to one nothing reads goes, while the copy the call reads stays.
-/// The controls keep both writes: a call that may keep the address, one whose
-/// memory is not listed (which could reach the frame through it in a way it
-/// does not state), and one passed the address again where it may keep it.
+/// A call that may keep the address, and one passed it again where it may
+/// keep it, let the bytes from it up escape, and the write below it stays the
+/// function's own to drop. The control keeps both writes: a call whose memory
+/// is not listed, which could reach the frame through it in a way it does not
+/// state.
 #[test]
 fn a_call_that_keeps_no_frame_address_reaches_only_what_it_states() {
     let reading = |captures: Capture, memory: bool| {
@@ -3590,8 +5220,8 @@ fn a_call_that_keeps_no_frame_address_reaches_only_what_it_states() {
     );
     assert_eq!(
         frame_cells_around_a_call(reading(Capture::Any, true), &[true], false),
-        2,
-        "a call that may keep the address"
+        1,
+        "a call that may keep the address lets the bytes from it up escape"
     );
     assert_eq!(
         frame_cells_around_a_call(reading(Capture::Any.sparing(0), false), &[true], false),
@@ -3600,20 +5230,32 @@ fn a_call_that_keeps_no_frame_address_reaches_only_what_it_states() {
     );
     assert_eq!(
         frame_cells_around_a_call(reading(Capture::Any.sparing(0), true), &[true, true], false),
-        2,
-        "the address passed again where the call may keep it"
+        1,
+        "the address passed again where the call may keep it, the bytes from it up"
     );
 }
 
-/// **A count a call states its reach by is the constant its argument holds.**
+/// **A count a call states its reach by is the number its argument holds.**
 /// `memcpy(dst, src, n)` writes `n` bytes from `dst`, and a call passing a
-/// constant count reaches that many: reading four bytes from the lower of two
-/// frame cells reaches nothing of the upper one, and the write there nothing
-/// reads goes. The controls keep it: a count of sixteen reaches it, and so
-/// does a count no constant states, which bounds nothing.
+/// count of four reaches that many, whether the four is a constant or the
+/// number masks settle a value to, `(n & 0) | 4`: reading four bytes from the
+/// lower of two frame cells reaches nothing of the upper one, and the write
+/// there nothing reads goes. The controls keep it: a count of sixteen reaches
+/// it, and so does a count read back from the frame, which bounds nothing.
 #[test]
-fn a_count_a_call_states_its_reach_by_is_its_constant_argument() {
-    let stores_left = |count: Option<i32>| {
+fn a_count_a_call_states_its_reach_by_is_the_number_its_argument_holds() {
+    /// How the call is handed its count.
+    #[derive(Clone, Copy)]
+    enum Count {
+        /// The constant.
+        Constant(i32),
+        /// A value the function is entered with, every bit cleared, and
+        /// the number set into it.
+        Settled(i32),
+        /// A word read back from the frame.
+        Loaded,
+    }
+    let stores_left = |count: Count| {
         let mut ssa = SsaFunction::new(0, 8);
         let sp = entry_stack_pointer(&mut ssa, true);
         let seven = var(&mut ssa, 1, 0, 0, MockType::I32);
@@ -3629,24 +5271,65 @@ fn a_count_a_call_states_its_reach_by_is_its_constant_argument() {
         b0.add_instruction(ptr_add(upper, sp, -8));
         b0.add_instruction(store(lower, seven));
         b0.add_instruction(store(upper, seven));
-        match count {
-            Some(bytes) => b0.add_instruction(instr(SsaOp::Const {
-                dest: counted,
-                value: ConstValue::I32(bytes),
-            })),
-            None => b0.add_instruction(instr(SsaOp::LoadIndirect {
-                dest: counted,
-                addr: sp,
-                value_type: MockType::I32,
-                access: Default::default(),
-            })),
-        }
+        let counted = match count {
+            Count::Constant(bytes) => {
+                b0.add_instruction(instr(SsaOp::Const {
+                    dest: counted,
+                    value: ConstValue::I32(bytes),
+                }));
+                counted
+            }
+            Count::Settled(bytes) => {
+                let entered = ssa.create_variable(
+                    VariableOrigin::EntryLiveIn,
+                    0,
+                    DefSite::entry(),
+                    MockType::I32,
+                );
+                let none = var(&mut ssa, 5, 0, b0.instruction_count(), MockType::I32);
+                b0.add_instruction(instr(SsaOp::Const {
+                    dest: none,
+                    value: ConstValue::I32(0),
+                }));
+                let cleared = var(&mut ssa, 6, 0, b0.instruction_count(), MockType::I32);
+                b0.add_instruction(instr(SsaOp::And {
+                    dest: cleared,
+                    left: entered,
+                    right: none,
+                    flags: None,
+                }));
+                b0.add_instruction(instr(SsaOp::Const {
+                    dest: counted,
+                    value: ConstValue::I32(bytes),
+                }));
+                let set = var(&mut ssa, 7, 0, b0.instruction_count(), MockType::I32);
+                b0.add_instruction(instr(SsaOp::Or {
+                    dest: set,
+                    left: cleared,
+                    right: counted,
+                    flags: None,
+                }));
+                set
+            }
+            Count::Loaded => {
+                b0.add_instruction(instr(SsaOp::LoadIndirect {
+                    dest: counted,
+                    addr: sp,
+                    value_type: MockType::I32,
+                    access: Default::default(),
+                }));
+                counted
+            }
+        };
         let mut effects = CallEffects::unknown();
         effects.memory = CallMemory::Only(vec![
             CallAccess {
                 location: CallLocation::Pointee {
                     arg: 0,
-                    extent: PointeeExtent::InArgument(1),
+                    extent: PointeeExtent::InArgument {
+                        index: 1,
+                        element_bytes: 1,
+                    },
                 },
                 access: AccessMode::Read,
             },
@@ -3680,15 +5363,20 @@ fn a_count_a_call_states_its_reach_by_is_its_constant_argument() {
         access_counts(&ssa).1
     };
     assert_eq!(
-        stores_left(Some(4)),
+        stores_left(Count::Constant(4)),
         1,
         "four bytes reach the lower cell alone"
     );
-    assert_eq!(stores_left(Some(16)), 2, "sixteen reach both");
     assert_eq!(
-        stores_left(None),
+        stores_left(Count::Settled(4)),
+        1,
+        "and so do four the masks settle"
+    );
+    assert_eq!(stores_left(Count::Constant(16)), 2, "sixteen reach both");
+    assert_eq!(
+        stores_left(Count::Loaded),
         2,
-        "a count no constant states bounds nothing"
+        "a count read back from the frame bounds nothing"
     );
 }
 
@@ -3725,6 +5413,75 @@ fn a_function_calling_one_that_returns_twice_lets_its_frame_escape() {
         frame_cells_around_a_call(Some(lending), &[true], false),
         1,
         "the control: nothing returns twice"
+    );
+}
+
+/// Whether an address of the frame has left a function that stages a
+/// local's address as a call's stack argument by its return, `role` the
+/// staging store's, for a call that keeps the address or not.
+///
+/// ```text
+/// local = sp-8; *(sp-16) = local; call f(local); return
+/// ```
+fn staged_address_escapes(role: Option<InstructionRole>, kept: bool) -> bool {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let address = var(&mut ssa, 1, 0, 0, MockType::Ptr);
+    let argument = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+    let mut lending = CallEffects::unknown();
+    lending.memory = CallMemory::Only(vec![CallAccess {
+        location: CallLocation::Pointee {
+            arg: 0,
+            extent: PointeeExtent::Bytes(4),
+        },
+        access: AccessMode::Write,
+    }]);
+    lending.captures = if kept { Capture::Any } else { Capture::Nothing };
+    lending.calls_back = false;
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(ptr_add(address, sp, -8));
+    b0.add_instruction(ptr_add(argument, sp, -16));
+    let mut staging = instr(SsaOp::StoreIndirect {
+        addr: argument,
+        value: address,
+        value_type: MockType::Ptr,
+        access: AccessQualifiers::FLAT,
+    });
+    if let Some(role) = role {
+        staging.set_role(role);
+    }
+    b0.add_instruction(staging);
+    b0.add_instruction(instr(SsaOp::from(
+        CallData::new(None, Callee::Direct(7), vec![address]).with_effects(lending),
+    )));
+    b0.add_instruction(instr(SsaOp::returns(None)));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    let relation = analyze_function(&ssa, &AnalysisContext::new(MACHINE));
+    let graph = SsaCfg::from_ssa(&ssa);
+    EscapedFrom::of(&ssa, &relation, &graph).at(0, 4)
+}
+
+/// **A store that stages a call's stack argument lets no address of the frame
+/// escape of its own.** An i386 caller pushes a local's address for a callee
+/// that states what it writes through it and keeps nothing: the call that
+/// takes the address names it, and decides, as for one passed in a register
+/// ([`InstructionRole::Argument`]). The controls: the same store with no role
+/// may be read back anywhere, and a call that may keep the address lets it
+/// go whatever the store.
+#[test]
+fn a_store_staging_a_call_argument_hands_the_address_to_the_call() {
+    assert!(
+        !staged_address_escapes(Some(InstructionRole::Argument), false),
+        "the call that takes it keeps nothing"
+    );
+    assert!(
+        staged_address_escapes(None, false),
+        "the control: a store with no role leaves"
+    );
+    assert!(
+        staged_address_escapes(Some(InstructionRole::Argument), true),
+        "the control: the call may keep it"
     );
 }
 
@@ -4130,21 +5887,59 @@ fn a_cache_line_operation_keeps_no_register_save() {
     );
 }
 
-/// **A call in an aligned frame names the bytes it owns from the alignment.**
-/// The argument store below the aligned value is what the call writes, so a
-/// later call reaching the escaped frame does not read it, and only the local's
-/// write stays. The control names the same offset from entry, a different cell:
-/// the argument store is then still handed on to the later call.
+/// A call of function 7 with `args`, stating that it updates escaped memory
+/// and reaches `frame` as `access`, made with the stack pointer `stack`
+/// ([`CallData::stack_input`]).
+fn stated_call_at(
+    args: Vec<SsaVarId>,
+    frame: CallLocation<MockTarget>,
+    access: AccessMode,
+    stack: SsaVarId,
+) -> SsaInstruction<MockTarget> {
+    let effects = CallEffects {
+        memory: CallMemory::Only(vec![
+            CallAccess {
+                location: CallLocation::Escaped,
+                access: AccessMode::Update,
+            },
+            CallAccess {
+                location: frame,
+                access,
+            },
+        ]),
+        ..CallEffects::unknown()
+    };
+    instr(SsaOp::from(
+        CallData::new(None, Callee::Direct(7u32), args)
+            .with_implicit_input(MOCK_CALL_STACK_INPUT, stack)
+            .with_effects(effects),
+    ))
+}
+
+/// **A call in an aligned frame names the bytes it owns from the stack
+/// pointer it is made with.** The argument store eight bytes below the
+/// aligned stack pointer is what the call writes, so a later call reaching the
+/// escaped frame does not read it, and only the local's write stays; and so it
+/// is where the frame aligns twice, `main`'s `and sp, -16` and an over-aligned
+/// local's mask of another address of the frame, which leave no one alignment
+/// to measure from. The control names the same offset from entry, a different
+/// cell: the argument store is then still handed on to the later call.
 #[test]
-fn a_call_owns_the_bytes_it_names_below_the_alignment() {
-    let run = |origin: FrameOrigin| {
+fn a_call_owns_the_bytes_it_names_below_its_stack_pointer() {
+    let run = |origin: FrameOrigin, twice: bool| {
         let mut ssa = SsaFunction::new(0, 8);
         let sp = entry_stack_pointer(&mut ssa, true);
         let mask = var(&mut ssa, 2, 0, 0, MockType::I64);
         let anchor = var(&mut ssa, 3, 0, 1, MockType::Ptr);
         let value = var(&mut ssa, 4, 0, 2, MockType::I32);
-        let argument = var(&mut ssa, 5, 0, 3, MockType::Ptr);
-        let local = var(&mut ssa, 6, 0, 5, MockType::Ptr);
+        // The over-aligned local's four rows come before the arguments'.
+        let shift = if twice { 4 } else { 0 };
+        let argument = var(&mut ssa, 5, 0, 3 + shift, MockType::Ptr);
+        let local = var(&mut ssa, 6, 0, 5 + shift, MockType::Ptr);
+        // The stack pointer the calls are made with, 16 bytes below the
+        // aligned value (`sub sp, 16`): the bytes are decoded through it.
+        let at_call = var(&mut ssa, 10, 0, 7 + shift, MockType::Ptr);
+        let mut args = vec![local];
         let mut b0 = SsaBlock::new(0);
         b0.add_instruction(instr(SsaOp::Const {
             dest: mask,
@@ -4160,22 +5955,53 @@ fn a_call_owns_the_bytes_it_names_below_the_alignment() {
             dest: value,
             value: ConstValue::I32(7),
         }));
+        if twice {
+            // An over-aligned local: another address of the frame, masked
+            // to 64 bytes, and handed to the calls.
+            let wide = var(&mut ssa, 7, 0, 3, MockType::I64);
+            let below = var(&mut ssa, 8, 0, 4, MockType::Ptr);
+            let over = var(&mut ssa, 9, 0, 5, MockType::Ptr);
+            b0.add_instruction(instr(SsaOp::Const {
+                dest: wide,
+                value: ConstValue::I32(-64),
+            }));
+            b0.add_instruction(ptr_add(below, anchor, -128));
+            b0.add_instruction(instr(SsaOp::And {
+                dest: over,
+                left: below,
+                right: wide,
+                flags: None,
+            }));
+            b0.add_instruction(store(over, value));
+            args.push(over);
+        }
         b0.add_instruction(ptr_add(argument, anchor, -8));
         b0.add_instruction(store(argument, value));
         b0.add_instruction(ptr_add(local, anchor, -16));
         b0.add_instruction(store(local, value));
+        b0.add_instruction(ptr_add(at_call, anchor, -16));
+        // The argument store, 8 below the aligned value: 8 above the call's
+        // stack pointer, or 8 below entry for the control.
         let owned = CallLocation::Frame {
             origin,
+            offset: match origin {
+                FrameOrigin::Call => 8,
+                FrameOrigin::Entry => -8,
+            },
+            bytes: 4,
+        };
+        b0.add_instruction(stated_call_at(
+            args.clone(),
+            owned,
+            AccessMode::Write,
+            at_call,
+        ));
+        let later = CallLocation::Frame {
+            origin: FrameOrigin::Call,
             offset: -8,
             bytes: 4,
         };
-        b0.add_instruction(stated_call(vec![local], owned, AccessMode::Write));
-        let later = CallLocation::Frame {
-            origin: FrameOrigin::Alignment,
-            offset: -24,
-            bytes: 4,
-        };
-        b0.add_instruction(stated_call(vec![local], later, AccessMode::Write));
+        b0.add_instruction(stated_call_at(args, later, AccessMode::Write, at_call));
         b0.add_instruction(instr(SsaOp::returns(None)));
         ssa.add_block(b0);
         ssa.recompute_uses();
@@ -4190,12 +6016,19 @@ fn a_call_owns_the_bytes_it_names_below_the_alignment() {
         assert_eq!(ssa.validate(), Ok(()));
         access_counts(&ssa).1
     };
-    assert_eq!(
-        run(FrameOrigin::Alignment),
-        1,
-        "only the local's write stays"
-    );
-    assert_eq!(run(FrameOrigin::Entry), 2, "control: another cell");
+    for twice in [false, true] {
+        let over = usize::from(twice);
+        assert_eq!(
+            run(FrameOrigin::Call, twice),
+            1 + over,
+            "only the local's write stays (twice: {twice})"
+        );
+        assert_eq!(
+            run(FrameOrigin::Entry, twice),
+            2 + over,
+            "control: another cell (twice: {twice})"
+        );
+    }
 }
 
 /// **A call's read of the frame above its arguments keeps no register save.**
@@ -4457,8 +6290,18 @@ enum Spill {
     AcrossBlocks,
     /// At `sp - 8`, whose address the call is handed and may keep.
     Escaping,
+    /// At `sp - 8`, whose address the call is handed, which states that it
+    /// may write a static field alone: the runtime's error cell.
+    PastAFieldWrite,
+    /// At `p - 8`, `p` a pointer the runtime handed out earlier (the record
+    /// `getpwnam` returns), across a call that may write a static field
+    /// alone: the runtime's storage that `p` points into.
+    InAFieldWritten,
     /// At `sp + 8`, the caller's memory.
     CallerCell,
+    /// At `sp - 8`, across a call that also updates what a pointer it was
+    /// handed points at, which no address of the frame derives.
+    ThroughAPointer,
     /// At `(sp & -16) - 8`, in a realigned frame.
     Realigned,
 }
@@ -4489,6 +6332,13 @@ fn spill_across_an_escaped_call(spill: Spill) -> SsaFunction<MockTarget> {
             flags: None,
         }));
         aligned
+    } else if spill == Spill::InAFieldWritten {
+        ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        )
     } else {
         sp
     };
@@ -4497,17 +6347,45 @@ fn spill_across_an_escaped_call(spill: Spill) -> SsaFunction<MockTarget> {
     let offset = if spill == Spill::CallerCell { 8 } else { -8 };
     b0.add_instruction(ptr_add(slot, base, offset));
     b0.add_instruction(store(slot, incoming));
+    let pointee = CallAccess {
+        location: CallLocation::Pointee {
+            arg: 0,
+            extent: PointeeExtent::Unbounded,
+        },
+        access: AccessMode::Update,
+    };
     let effects = CallEffects {
-        memory: CallMemory::Only(vec![CallAccess {
-            location: CallLocation::Escaped,
-            access: AccessMode::Update,
-        }]),
+        memory: CallMemory::Only(
+            if matches!(spill, Spill::PastAFieldWrite | Spill::InAFieldWritten) {
+                vec![CallAccess {
+                    location: CallLocation::Field(7),
+                    access: AccessMode::MayWrite,
+                }]
+            } else {
+                let escaped = CallAccess {
+                    location: CallLocation::Escaped,
+                    access: AccessMode::Update,
+                };
+                if spill == Spill::ThroughAPointer {
+                    vec![escaped, pointee]
+                } else {
+                    vec![escaped]
+                }
+            },
+        ),
+        // A routine a model states runs no program code.
+        calls_back: !matches!(spill, Spill::PastAFieldWrite | Spill::InAFieldWritten),
         ..CallEffects::unknown()
     };
-    let args = if spill == Spill::Escaping {
-        vec![slot]
-    } else {
-        Vec::new()
+    let args = match spill {
+        Spill::Escaping | Spill::PastAFieldWrite => vec![slot],
+        Spill::ThroughAPointer => vec![ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        )],
+        _ => Vec::new(),
     };
     b0.add_instruction(instr(SsaOp::from(
         CallData::new(None, Callee::Direct(7u32), args).with_effects(effects),
@@ -4541,7 +6419,16 @@ fn spill_across_an_escaped_call(spill: Spill) -> SsaFunction<MockTarget> {
 /// bl raise; pop {r1, pc}` gives the caller's `r1` back. Within a block, from
 /// a dominating block, and in a realigned frame alike. The controls keep the
 /// load: a frame whose address the call may keep, and a cell of the caller's
-/// memory above the entry stack pointer.
+/// memory above the entry stack pointer. A call that also writes through a
+/// pointer it was handed, which no address of the frame derives, leaves the
+/// frame's cells alone too: the pointer was formed before the frame was
+/// (dash's `sub_8044` keeps a format in a cell across `sub_d8b0`'s update of
+/// its stream's buffer). A call that writes only a static
+/// field, the runtime's `errno`, leaves every frame cell alone, escaped or not:
+/// no static field is a cell of the frame (dash's `argstr` reloads a frame cell
+/// whose address escaped past every `read`). Its control: a cell through a
+/// pointer the runtime handed out may lie in the field, so it is read again
+/// (`p->pw_uid` after a second `getpwnam`).
 #[test]
 fn a_call_reaching_escaped_memory_leaves_a_private_frame_alone() {
     let loads = |spill: Spill| {
@@ -4566,10 +6453,155 @@ fn a_call_reaching_escaped_memory_leaves_a_private_frame_alone() {
     assert_eq!(loads(Spill::Realigned), 0, "forwarded in a realigned frame");
     assert_eq!(loads(Spill::Escaping), 1, "the call may write the frame");
     assert_eq!(
+        loads(Spill::PastAFieldWrite),
+        0,
+        "a static field is no cell of the frame"
+    );
+    assert_eq!(
+        loads(Spill::InAFieldWritten),
+        1,
+        "the field may be what a pointer reaches"
+    );
+    assert_eq!(
         loads(Spill::CallerCell),
         1,
         "the caller's memory may escape"
     );
+    assert_eq!(
+        loads(Spill::ThroughAPointer),
+        0,
+        "a pointer no frame address derives"
+    );
+}
+
+/// What [`spill_past_a_store`] stores through between its spill and the
+/// reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredThrough {
+    /// A pointer the function was handed, in the spill's block.
+    Handed,
+    /// A pointer the function was handed, in the block the reload is in,
+    /// which the spill's block dominates.
+    HandedAcrossBlocks,
+    /// An address of the frame stepped by an index nothing bounds.
+    Frame,
+}
+
+/// `*(sp - 8) = incoming`, a store of 9 through what `through` names, then
+/// `*(sp - 8)` read back and returned.
+fn spill_past_a_store(through: StoredThrough) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let incoming = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::I32,
+    );
+    let handed = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let index = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::I64,
+    );
+    let across = through == StoredThrough::HandedAcrossBlocks;
+    let mut b0 = SsaBlock::new(0);
+    let slot = var(&mut ssa, 1, 0, 0, MockType::Ptr);
+    b0.add_instruction(ptr_add(slot, sp, -8));
+    b0.add_instruction(store(slot, incoming));
+    let mut b1 = SsaBlock::new(1);
+    let (block, at) = if across {
+        b0.add_instruction(instr(SsaOp::Jump { target: 1 }));
+        (1, 0)
+    } else {
+        (0, b0.instructions().len())
+    };
+    let nine = var(&mut ssa, 2, block, at, MockType::I32);
+    let target = if through == StoredThrough::Frame {
+        let stepped = var(&mut ssa, 3, block, at.saturating_add(1), MockType::Ptr);
+        Some(stepped)
+    } else {
+        None
+    };
+    let reloaded_at = at.saturating_add(if target.is_some() { 3 } else { 2 });
+    let restored = var(&mut ssa, 4, block, reloaded_at, MockType::I32);
+    let crossing = {
+        let mut rows = vec![instr(SsaOp::Const {
+            dest: nine,
+            value: ConstValue::I32(9),
+        })];
+        let address = match target {
+            Some(stepped) => {
+                rows.push(instr(SsaOp::PtrAdd {
+                    dest: stepped,
+                    base: sp,
+                    index: Some(index),
+                    stride: 1,
+                    offset: -64,
+                    result_type: MockType::Ptr,
+                }));
+                stepped
+            }
+            None => handed,
+        };
+        rows.push(store(address, nine));
+        rows.push(load(restored, slot));
+        rows.push(instr(SsaOp::returns(Some(restored))));
+        rows
+    };
+    let tail = if across { &mut b1 } else { &mut b0 };
+    for row in crossing {
+        tail.add_instruction(row);
+    }
+    ssa.add_block(b0);
+    if across {
+        ssa.add_block(b1);
+    }
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **A store through a pointer the function was handed leaves a private
+/// frame's cells alone, for forwarding as for the memory SSA.** The pointer
+/// was formed before the frame was, and no address of the frame leaves, so a
+/// value spilled before the store is still there after it, within a block and
+/// from a dominating one alike (`nsis`'s `sub_60f7` stores a byte through the
+/// string it was handed between its length's spill and the reload). Memory
+/// SSA versions the cell by that answer; the forwarding walk asks the same.
+/// The control stores through an address of the frame an unbounded index
+/// steps, which may be the cell, and the reload stays.
+#[test]
+fn a_store_through_a_handed_pointer_leaves_a_private_frame_alone() {
+    let loads = |through: StoredThrough| {
+        let mut ssa = spill_past_a_store(through);
+        assert!(
+            MemoryOptimizationPass
+                .run(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                )
+                .is_ok()
+        );
+        assert_eq!(ssa.validate(), Ok(()), "{through:?}");
+        access_counts(&ssa).0
+    };
+    assert_eq!(
+        loads(StoredThrough::Handed),
+        0,
+        "forwarded within the block"
+    );
+    assert_eq!(
+        loads(StoredThrough::HandedAcrossBlocks),
+        0,
+        "forwarded from the dominator"
+    );
+    assert_eq!(loads(StoredThrough::Frame), 1, "the store may be the cell");
 }
 
 /// **A joined value stored in one block is read back in the block it
@@ -4645,4 +6677,411 @@ fn a_joined_value_is_forwarded_from_a_dominating_store() {
     };
     assert_eq!(joined(true), 0, "the phi is forwarded");
     assert_eq!(joined(false), 0, "the constant is forwarded");
+}
+
+/// Where [`store_below_an_escaped_local`] keeps the local whose address its
+/// call is handed, and what else it does with the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapedLocal {
+    /// At `sp - 16`, above the store at `sp - 32`.
+    Above,
+    /// At `sp - 48`, below the store: the bytes from it up escape.
+    Below,
+    /// At `sp - 16`, and the store's own address kept at `sp - 24` and read
+    /// back before the read through the pointer read back.
+    Reloaded,
+    /// At `sp - 16`, and the read through `(sp ^ 0) - 32`: the store's own
+    /// address, formed from the stack pointer by an operation the address
+    /// walk does not fold.
+    Disguised,
+    /// At `sp - 16`, and the read through `bswap(bswap(sp)) - 32`.
+    Swapped,
+    /// At `sp - 16`, and the read through `h - (h - (sp - 32))`, `h` a
+    /// pointer the caller handed in.
+    Difference,
+}
+
+/// `*local = 7`, `*(sp - 32) = 7`, a read through a pointer the caller
+/// handed in, a call handed `local` that states it updates escaped memory and
+/// may keep what it is handed, then the read returned; with `local` where
+/// `escaped` says. With [`EscapedLocal::Reloaded`], the address `sp - 32` is
+/// kept at `sp - 24`, read back, and read through in place of the handed
+/// pointer; with [`EscapedLocal::Disguised`], [`EscapedLocal::Swapped`] and
+/// [`EscapedLocal::Difference`], it is formed again from the stack pointer
+/// by operations the address walk does not fold, and read through.
+fn store_below_an_escaped_local(escaped: EscapedLocal) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let incoming = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let value = var(&mut ssa, 1, 0, 0, MockType::I32);
+    let local = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+    let below = var(&mut ssa, 3, 0, 3, MockType::Ptr);
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: value,
+        value: ConstValue::I32(7),
+    }));
+    let local_offset = if escaped == EscapedLocal::Below {
+        -48
+    } else {
+        -16
+    };
+    b0.add_instruction(ptr_add(local, sp, local_offset));
+    b0.add_instruction(store(local, value));
+    b0.add_instruction(ptr_add(below, sp, -32));
+    b0.add_instruction(store(below, value));
+    let through = if escaped == EscapedLocal::Reloaded {
+        let slot = var(&mut ssa, 4, 0, 5, MockType::Ptr);
+        let reloaded = var(&mut ssa, 5, 0, 7, MockType::Ptr);
+        b0.add_instruction(ptr_add(slot, sp, -24));
+        b0.add_instruction(instr(SsaOp::StoreIndirect {
+            addr: slot,
+            value: below,
+            value_type: MockType::Ptr,
+            access: AccessQualifiers::FLAT,
+        }));
+        b0.add_instruction(instr(SsaOp::LoadIndirect {
+            dest: reloaded,
+            addr: slot,
+            value_type: MockType::Ptr,
+            access: AccessQualifiers::FLAT,
+        }));
+        reloaded
+    } else if escaped == EscapedLocal::Disguised {
+        let number = var(&mut ssa, 7, 0, 5, MockType::I64);
+        let zero = var(&mut ssa, 8, 0, 6, MockType::I64);
+        let mixed = var(&mut ssa, 9, 0, 7, MockType::I64);
+        let pointer = var(&mut ssa, 10, 0, 8, MockType::Ptr);
+        let disguised = var(&mut ssa, 11, 0, 9, MockType::Ptr);
+        b0.add_instruction(instr(SsaOp::PtrToInt {
+            dest: number,
+            operand: sp,
+            target: MockType::I64,
+        }));
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: zero,
+            value: ConstValue::I64(0),
+        }));
+        b0.add_instruction(instr(SsaOp::Xor {
+            dest: mixed,
+            left: number,
+            right: zero,
+            flags: None,
+        }));
+        b0.add_instruction(instr(SsaOp::IntToPtr {
+            dest: pointer,
+            operand: mixed,
+            target: MockType::Ptr,
+        }));
+        b0.add_instruction(ptr_add(disguised, pointer, -32));
+        disguised
+    } else if escaped == EscapedLocal::Swapped {
+        let number = var(&mut ssa, 7, 0, 5, MockType::I64);
+        let once = var(&mut ssa, 8, 0, 6, MockType::I64);
+        let twice = var(&mut ssa, 9, 0, 7, MockType::I64);
+        let pointer = var(&mut ssa, 10, 0, 8, MockType::Ptr);
+        let disguised = var(&mut ssa, 11, 0, 9, MockType::Ptr);
+        b0.add_instruction(instr(SsaOp::PtrToInt {
+            dest: number,
+            operand: sp,
+            target: MockType::I64,
+        }));
+        b0.add_instruction(instr(SsaOp::BSwap {
+            dest: once,
+            src: number,
+        }));
+        b0.add_instruction(instr(SsaOp::BSwap {
+            dest: twice,
+            src: once,
+        }));
+        b0.add_instruction(instr(SsaOp::IntToPtr {
+            dest: pointer,
+            operand: twice,
+            target: MockType::Ptr,
+        }));
+        b0.add_instruction(ptr_add(disguised, pointer, -32));
+        disguised
+    } else if escaped == EscapedLocal::Difference {
+        let handed = var(&mut ssa, 7, 0, 5, MockType::I64);
+        let number = var(&mut ssa, 8, 0, 6, MockType::I64);
+        let distance = var(&mut ssa, 9, 0, 7, MockType::I64);
+        let back = var(&mut ssa, 10, 0, 8, MockType::I64);
+        let disguised = var(&mut ssa, 11, 0, 9, MockType::Ptr);
+        b0.add_instruction(instr(SsaOp::PtrToInt {
+            dest: handed,
+            operand: incoming,
+            target: MockType::I64,
+        }));
+        b0.add_instruction(instr(SsaOp::PtrToInt {
+            dest: number,
+            operand: below,
+            target: MockType::I64,
+        }));
+        b0.add_instruction(instr(SsaOp::Sub {
+            dest: distance,
+            left: handed,
+            right: number,
+            flags: None,
+        }));
+        b0.add_instruction(instr(SsaOp::Sub {
+            dest: back,
+            left: handed,
+            right: distance,
+            flags: None,
+        }));
+        b0.add_instruction(instr(SsaOp::IntToPtr {
+            dest: disguised,
+            operand: back,
+            target: MockType::Ptr,
+        }));
+        disguised
+    } else {
+        incoming
+    };
+    let read = var(&mut ssa, 6, 0, b0.instructions().len(), MockType::I32);
+    b0.add_instruction(load(read, through));
+    let effects = CallEffects {
+        memory: CallMemory::Only(vec![CallAccess {
+            location: CallLocation::Escaped,
+            access: AccessMode::Update,
+        }]),
+        ..CallEffects::unknown()
+    };
+    b0.add_instruction(instr(SsaOp::from(
+        CallData::new(None, Callee::Direct(7u32), vec![local]).with_effects(effects),
+    )));
+    b0.add_instruction(instr(SsaOp::returns(Some(read))));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **Of a frame whose local escaped, the bytes below every escaped local
+/// stay the function's own.** nsis's `sub_4122` hands `GetWindowRect` its
+/// `RECT` and pushes `SetWindowPos`'s arguments below it: neither a read
+/// through a pointer the caller handed in nor a call reaching escaped memory
+/// reads them, so a write below the local that nothing else reads goes, while
+/// the local's own write stays for the call. The controls: with the local
+/// below the write, the bytes from the local up escape and the write stays;
+/// with the write's address kept in the frame and read back, the read through
+/// it still reads what was written; and with the address formed from the
+/// stack pointer by an operation no offset places, the read may be of any
+/// cell, the write's among them.
+#[test]
+fn a_write_below_every_escaped_local_is_the_functions_own() {
+    let run = |escaped: EscapedLocal| {
+        let mut ssa = store_below_an_escaped_local(escaped);
+        assert!(
+            MemoryOptimizationPass
+                .run(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                )
+                .is_ok()
+        );
+        assert_eq!(ssa.validate(), Ok(()), "{escaped:?}");
+        ssa
+    };
+    assert_eq!(
+        access_counts(&run(EscapedLocal::Above)),
+        (1, 1),
+        "the handed pointer's read and the local's write stay; the write below goes"
+    );
+    assert_eq!(
+        access_counts(&run(EscapedLocal::Below)),
+        (1, 2),
+        "the bytes from the local up escape, the write among them"
+    );
+    for disguised in [
+        EscapedLocal::Disguised,
+        EscapedLocal::Swapped,
+        EscapedLocal::Difference,
+    ] {
+        assert_eq!(
+            access_counts(&run(disguised)),
+            (1, 2),
+            "a read through a frame address no offset places: {disguised:?}"
+        );
+    }
+    let reloaded = run(EscapedLocal::Reloaded);
+    let returned = reloaded
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .find_map(|instruction| match instruction.op() {
+            SsaOp::Return { value, .. } => *value,
+            _ => None,
+        });
+    let seven = reloaded
+        .blocks()
+        .iter()
+        .flat_map(|block| block.instructions())
+        .find_map(|instruction| match instruction.op() {
+            SsaOp::Const {
+                dest,
+                value: ConstValue::I32(7),
+            } => Some(*dest),
+            _ => None,
+        });
+    assert!(
+        (returned.is_some() && returned == seven) || access_counts(&reloaded).1 >= 2,
+        "the read through the address read back reads the write: {reloaded}"
+    );
+}
+
+/// `*(sp - 8) = 7`, a read through a pointer the caller handed in, then
+/// `*(sp + i)` returned, `i` an index the caller supplies, scaled by `stride`.
+fn a_read_indexed_from_the_entry_stack_pointer(stride: u64) -> SsaFunction<MockTarget> {
+    let mut ssa = SsaFunction::new(0, 8);
+    let sp = entry_stack_pointer(&mut ssa, true);
+    let incoming = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::Ptr,
+    );
+    let index = ssa.create_variable(
+        VariableOrigin::EntryLiveIn,
+        0,
+        DefSite::entry(),
+        MockType::I64,
+    );
+    let value = var(&mut ssa, 1, 0, 0, MockType::I32);
+    let slot = var(&mut ssa, 2, 0, 1, MockType::Ptr);
+    let handed = var(&mut ssa, 3, 0, 3, MockType::I32);
+    let walked = var(&mut ssa, 4, 0, 4, MockType::Ptr);
+    let read = var(&mut ssa, 5, 0, 5, MockType::I32);
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: value,
+        value: ConstValue::I32(7),
+    }));
+    b0.add_instruction(ptr_add(slot, sp, -8));
+    b0.add_instruction(store(slot, value));
+    b0.add_instruction(load(handed, incoming));
+    b0.add_instruction(instr(SsaOp::PtrAdd {
+        dest: walked,
+        base: sp,
+        index: Some(index),
+        stride,
+        offset: 0,
+        result_type: MockType::Ptr,
+    }));
+    b0.add_instruction(load(read, walked));
+    b0.add_instruction(instr(SsaOp::returns(Some(read))));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    ssa
+}
+
+/// **An index walks the stack across the entry stack pointer.** AAPCS64's
+/// `va_arg` reads the register save area just below the caller's stack
+/// arguments at a negative offset from them, `*(gr_top + gr_offs)`: a read
+/// indexed from the entry stack pointer may read the frame below it, so the
+/// write there stays, whatever the index's scale.
+#[test]
+fn an_index_walks_the_stack_across_the_entry_stack_pointer() {
+    for stride in [1, 8] {
+        let mut ssa = a_read_indexed_from_the_entry_stack_pointer(stride);
+        assert!(
+            MemoryOptimizationPass
+                .run(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                )
+                .is_ok()
+        );
+        assert_eq!(ssa.validate(), Ok(()));
+        assert_eq!(
+            access_counts(&ssa),
+            (2, 1),
+            "the write below the entry stack pointer stays: stride {stride}"
+        );
+    }
+}
+
+/// Counts the static reads of `field` that survive the memory pass over
+/// `t1 = field; between; t2 = field; return t1 - t2`.
+fn static_rereads_across(field: u32, between: SsaOp<MockTarget>) -> usize {
+    let mut ssa = SsaFunction::new(0, 8);
+    let first = var(&mut ssa, 0, 0, 0, MockType::I32);
+    let _between = var(&mut ssa, 1, 0, 1, MockType::I32);
+    let second = var(&mut ssa, 2, 0, 2, MockType::I32);
+    let difference = var(&mut ssa, 3, 0, 3, MockType::I32);
+    let read = |dest| SsaOp::LoadStaticField {
+        dest,
+        field,
+        access: AccessQualifiers::default(),
+    };
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(instr(read(first)));
+    b0.add_instruction(instr(between));
+    b0.add_instruction(instr(read(second)));
+    b0.add_instruction(instr(SsaOp::Sub {
+        dest: difference,
+        left: first,
+        right: second,
+        flags: None,
+    }));
+    b0.add_instruction(instr(SsaOp::returns(Some(difference))));
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    MemoryOptimizationPass
+        .run(
+            &mut ssa,
+            &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+        )
+        .expect("the pass runs");
+    assert_eq!(ssa.validate(), Ok(()));
+    ssa.iter_instructions()
+        .filter(|(_, _, instruction)| {
+            matches!(instruction.op(), SsaOp::LoadStaticField { field: read, .. } if *read == field)
+        })
+        .count()
+}
+
+/// **A static access that may run a type initializer runs code between two
+/// reads.** `A`'s initializer, run by the first access to `A.y`, may write
+/// `B.x`, so `B.x` read before and after it is read twice. A script's global
+/// runs nothing, and the second read is the first's value; nor does a second
+/// access of the same field run anything, its type's initializer run by the
+/// first ([`analyssa::analysis::Initializers`]).
+#[test]
+fn a_static_access_that_may_run_an_initializer_keeps_the_reads_around_it() {
+    let b = MOCK_FIELDS_INITIALIZED.start + 5;
+    let read_a = |dest| SsaOp::LoadStaticField {
+        dest,
+        field: MOCK_FIELDS_INITIALIZED.start + 7,
+        access: AccessQualifiers::default(),
+    };
+    assert_eq!(
+        static_rereads_across(b, read_a(SsaVarId::from_index(1))),
+        2,
+        "A's initializer may write B.x between the reads"
+    );
+    let read_global = SsaOp::LoadStaticField {
+        dest: SsaVarId::from_index(1),
+        field: 3,
+        access: AccessQualifiers::default(),
+    };
+    assert_eq!(
+        static_rereads_across(b, read_global),
+        1,
+        "a script's global runs nothing"
+    );
+    let read_b = SsaOp::LoadStaticField {
+        dest: SsaVarId::from_index(1),
+        field: b,
+        access: AccessQualifiers::default(),
+    };
+    assert_eq!(
+        static_rereads_across(b, read_b),
+        1,
+        "B's initializer ran at the first read of B.x"
+    );
 }

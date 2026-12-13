@@ -309,7 +309,15 @@ fn exercise_everything(ssa: &SsaFunction<MockTarget>) {
         .with_budget(starved),
     );
     let copy = ssa.clone();
-    let _ = passes::ranges::analyze(&copy, &starved, &BTreeMap::new());
+    let _ = passes::ranges::analyze(
+        &copy,
+        &AnalysisContext::new(Machine {
+            ptr_size: ptr,
+            ..MACHINE
+        })
+        .with_budget(starved),
+        &BTreeMap::new(),
+    );
 
     let mut copy = ssa.clone();
     copy.repair_ssa();
@@ -449,6 +457,7 @@ fn a_value_defined_by_several_phis_does_not_abort_a_rebuild() {
         handler_range: BlockRange::new(ranges[1].0, ranges[1].1),
         filter_range: BlockRange::new(ranges[2].0, ranges[2].1),
         selector: None,
+        guards_itself: false,
     };
     ssa.set_exception_handlers(vec![
         handler(16_776_983, [(1, 2), (2, 3), (21, 22)]),

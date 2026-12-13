@@ -11,7 +11,9 @@ use analyssa::{
         SsaVerifier, VerifyLevel,
         budget::{Budget, Exhaustion, WorkBudget},
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, ModelCall, StaticExecution},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ModelCall, ProcessEnvironment, StaticExecution,
+        },
     },
     ir::{
         Callee,
@@ -28,14 +30,19 @@ use analyssa::{
 struct Host {
     observed: RefCell<Vec<Option<Vec<u8>>>>,
 }
-impl ExecutionHost<MockTarget> for Host {
-    fn stack_extent(&self, _: &SsaFunction<MockTarget>, _: Option<&u32>) -> Option<Range<i64>> {
-        Some(-8192..0)
-    }
+impl CallResolver<MockTarget> for Host {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 9).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {
+    fn stack_extent(&self, _: &SsaFunction<MockTarget>, _: Option<&u32>) -> Option<Range<i64>> {
+        Some(-8192..0)
+    }
+}
+
+impl CodeRelifter<MockTarget> for Host {}
 impl CallModel<MockTarget> for Host {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         let bytes = call
@@ -169,18 +176,20 @@ fn exact_peak_bounds_preserve_thirty_one_to_thirty_three_byte_consumers() -> Res
             else {
                 return Err(Error::new("exact bound refused"));
             };
-            // The one run the loop decoded, written back one store per byte in
-            // address order: each store in the rewritten body is the byte.
+            // The one run the loop decoded, its bytes stored one by one and so
+            // written back one store per byte in address order: each store in
+            // the rewritten body is the byte.
             let [run] = runs.as_slice() else {
                 return Err(Error::new(format!("one run expected: {runs:?}")));
             };
             assert_eq!((run.header, run.run, run.stores.len()), (1, 0, bytes));
+            assert!(run.stores.iter().all(|store| store.bytes == 1));
             let stored: Vec<u8> = run
                 .stores
                 .iter()
-                .map(|id| {
+                .map(|store| {
                     let (block, index) = rewritten
-                        .locate_instruction(*id)
+                        .locate_instruction(store.id)
                         .ok_or_else(|| Error::new("store not in the body"))?;
                     let instruction = rewritten
                         .block(block)

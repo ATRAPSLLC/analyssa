@@ -127,7 +127,10 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     bitset::BitSet,
-    graph::{GraphBase, NodeId, Predecessors, Successors, algorithms::DominatorTree},
+    graph::{
+        GraphBase, NodeId, Predecessors, Successors,
+        algorithms::{DominatorTree, strongly_connected_components},
+    },
     ir::{block::SsaBlock, function::SsaFunction, ops::SsaOp, variable::SsaVarId},
     target::Target,
 };
@@ -201,11 +204,13 @@ pub struct InductionVar {
     pub phi_result: SsaVarId,
     /// The initial value (from preheader or outside loop).
     pub init_value: SsaVarId,
-    /// The block providing the initial value.
+    /// The block the initial value comes in from: its phi operand's
+    /// predecessor, which need not be the block defining it.
     pub init_block: NodeId,
     /// The updated value (from inside loop, typically latch).
     pub update_value: SsaVarId,
-    /// The block providing the updated value.
+    /// The block the updated value comes back from: its phi operand's
+    /// predecessor, the latch, which need not be the block defining it.
     pub update_block: NodeId,
     /// The type of update operation.
     pub update_kind: InductionUpdateKind,
@@ -270,7 +275,7 @@ impl LoopInfo {
     /// Returns true if this loop contains the given block.
     #[must_use]
     pub fn contains(&self, node: NodeId) -> bool {
-        self.body.contains_checked(node.index())
+        self.body.contains(node.index())
     }
 
     /// Returns the number of blocks in the loop.
@@ -470,6 +475,76 @@ impl LoopInfo {
     }
 }
 
+/// The cycle each block lies on: its strongly connected component, where
+/// the component holds a cycle (several blocks, or one block branching to
+/// itself), and none for a block on no cycle. A cycle holds whatever loops
+/// round through it, an irreducible one too, and a loop nested in another
+/// lies on the outer one's cycle.
+///
+/// The one notion of "an edge leaves a loop" the structural passes ask of an
+/// edge ([`Self::leaves_past`]): jump threading of an edge it would make, and
+/// duplicate merging of an edge it finds, so what one makes the other does not
+/// undo by another reading of where the loop ends.
+#[derive(Debug, Clone)]
+pub struct Cycles {
+    /// The cycle of each block, by its component's index.
+    of: Vec<Option<usize>>,
+}
+
+impl Cycles {
+    /// The cycles of `graph`.
+    ///
+    /// # Arguments
+    ///
+    /// * `graph` - The control-flow graph.
+    #[must_use]
+    pub fn of<G: Successors>(graph: &G) -> Self {
+        let mut of = vec![None; graph.node_count()];
+        for (index, component) in strongly_connected_components(graph).into_iter().enumerate() {
+            let looped = component.len() > 1
+                || component
+                    .first()
+                    .is_some_and(|node| graph.successors(*node).any(|next| next == *node));
+            if looped {
+                for node in component {
+                    if let Some(slot) = of.get_mut(node.index()) {
+                        *slot = Some(index);
+                    }
+                }
+            }
+        }
+        Self { of }
+    }
+
+    /// The cycle `block` lies on, if any.
+    #[must_use]
+    pub fn cycle(&self, block: usize) -> Option<usize> {
+        self.of.get(block).copied().flatten()
+    }
+
+    /// Each block with the cycle it lies on, if any, in block order.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+        self.of.iter().copied().enumerate()
+    }
+
+    /// Whether `from`'s edge into `to`, past the test `test`, leaves a loop:
+    /// `from` lies on a cycle that neither `test` nor `to` lies on. Such an
+    /// edge goes out of the loop without the test after it running, which a
+    /// compiler does when it threads the loop's exit past a test the way out
+    /// decides, and which the source does not write.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The block the edge leaves.
+    /// * `to` - The block the edge enters.
+    /// * `test` - The test the edge goes past.
+    #[must_use]
+    pub fn leaves_past(&self, from: usize, to: usize, test: usize) -> bool {
+        let own = self.cycle(from);
+        own.is_some() && self.cycle(test) != own && self.cycle(to) != own
+    }
+}
+
 /// Loop forest containing all loops in a function.
 ///
 /// Provides efficient queries for loop membership, nesting, and iteration.
@@ -479,6 +554,8 @@ pub struct LoopForest {
     loops: Vec<LoopInfo>,
     /// Map from block to the innermost loop containing it.
     block_to_loop: Vec<Option<usize>>,
+    /// Each loop's index, by its header.
+    by_header: BTreeMap<NodeId, usize>,
 }
 
 impl LoopForest {
@@ -488,6 +565,7 @@ impl LoopForest {
         Self {
             loops: Vec::new(),
             block_to_loop: vec![None; block_count],
+            by_header: BTreeMap::new(),
         }
     }
 
@@ -516,6 +594,7 @@ impl LoopForest {
                 *slot = Some(loop_index);
             }
         }
+        self.by_header.entry(loop_info.header).or_insert(loop_index);
         self.loops.push(loop_info);
     }
 
@@ -548,7 +627,7 @@ impl LoopForest {
     /// Returns the loop with the given header.
     #[must_use]
     pub fn loop_for_header(&self, header: NodeId) -> Option<&LoopInfo> {
-        self.loops.iter().find(|l| l.header == header)
+        self.loops.get(*self.by_header.get(&header)?)
     }
 
     /// Returns the loop depth for a block (0 if not in any loop).
@@ -760,7 +839,7 @@ fn expand_loop_body<G: Predecessors>(
         if loop_info.body.insert(node.index()) {
             for pred in graph.predecessors(node) {
                 if pred != loop_info.header
-                    && !loop_info.body.contains_checked(pred.index())
+                    && !loop_info.body.contains(pred.index())
                     && dominators.dominates(loop_info.header, pred)
                 {
                     worklist.push(pred);
@@ -774,7 +853,7 @@ fn expand_loop_body<G: Predecessors>(
 fn compute_preheader<G: Predecessors>(graph: &G, info: &mut LoopInfo) {
     let mut first = None;
     for pred in graph.predecessors(info.header) {
-        if !info.body.contains_checked(pred.index()) {
+        if !info.body.contains(pred.index()) {
             match first {
                 None => first = Some(pred),
                 Some(known) if pred != known => {
@@ -794,7 +873,7 @@ fn compute_exits<G: Successors>(graph: &G, info: &mut LoopInfo) {
     for index in info.body.iter() {
         let block = NodeId::new(index);
         for successor in graph.successors(block) {
-            if !info.body.contains_checked(successor.index()) {
+            if !info.body.contains(successor.index()) {
                 info.exits.push(LoopExit {
                     exiting_block: block,
                     exit_block: successor,
@@ -833,61 +912,56 @@ fn classify_loop(info: &LoopInfo) -> LoopType {
 }
 
 /// Computes deterministic parent, child and depth relations.
+///
+/// Two natural loops of different headers are disjoint or one holds the
+/// other, so a loop's parent is the smallest other loop holding its header,
+/// the lower index among loops of one size. Taken from the largest loop down,
+/// with each body's blocks noted as that loop's as it is taken, the loop
+/// noted at a header when its own loop is reached is that parent, and the
+/// parent's depth is already known: each block of each body is visited once,
+/// where comparing every loop with every other was the square of the loops.
 fn compute_nesting(loops: &mut [LoopInfo]) {
-    let n = loops.len();
-
-    let mut header_to_idx = FxHashMap::with_capacity_and_hasher(n, Default::default());
-
-    let mut sizes = Vec::with_capacity(n);
-    for (index, info) in loops.iter().enumerate() {
-        header_to_idx.insert(info.header, index);
-        sizes.push(info.body.count());
-    }
-    for i in 0..n {
-        let Some(header) = loops.get(i).map(|info| info.header) else {
+    let mut order: Vec<(usize, usize)> = loops
+        .iter()
+        .enumerate()
+        .map(|(index, info)| (info.body.count(), index))
+        .collect();
+    // Largest first; of one size, the higher index first, so the lower one is
+    // the last noted and so the parent.
+    order.sort_unstable_by(|left, right| right.cmp(left));
+    let mut innermost: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut parents: Vec<Option<usize>> = vec![None; loops.len()];
+    let mut depths: Vec<usize> = vec![0; loops.len()];
+    for &(_, index) in &order {
+        let Some(info) = loops.get(index) else {
             continue;
         };
-        let mut parent = None;
-        for j in 0..n {
-            if j != i && loops.get(j).is_some_and(|info| info.contains(header)) {
-                let key = (sizes.get(j).copied().unwrap_or(usize::MAX), j);
-                if parent.is_none_or(|known| key < known) {
-                    parent = Some(key);
-                }
+        let parent = innermost.get(&info.header.index()).copied();
+        if let Some(parent) = parent {
+            let depth = depths.get(parent).copied().unwrap_or(0).saturating_add(1);
+            if let Some(slot) = depths.get_mut(index) {
+                *slot = depth;
             }
         }
-        if let Some((_, index)) = parent {
-            let header = loops.get(index).map(|info| info.header);
-            if let Some(info) = loops.get_mut(i) {
-                info.parent = header;
-            }
+        if let Some(slot) = parents.get_mut(index) {
+            *slot = parent;
+        }
+        for block in info.body.iter() {
+            innermost.insert(block, index);
         }
     }
-    for i in 0..n {
-        let Some((parent, header)) = loops
-            .get(i)
-            .and_then(|info| Some((info.parent?, info.header)))
-        else {
-            continue;
-        };
-        if let Some(index) = header_to_idx.get(&parent)
-            && let Some(info) = loops.get_mut(*index)
-        {
-            info.children.push(header);
-        }
-    }
-    for i in 0..n {
-        let mut depth = 0usize;
-        let mut current = loops.get(i).and_then(|info| info.parent);
-        while let Some(parent) = current {
-            depth = depth.saturating_add(1);
-            current = header_to_idx
-                .get(&parent)
-                .and_then(|index| loops.get(*index))
-                .and_then(|info| info.parent);
-        }
-        if let Some(info) = loops.get_mut(i) {
+    let headers: Vec<NodeId> = loops.iter().map(|info| info.header).collect();
+    for index in 0..loops.len() {
+        let parent = parents.get(index).copied().flatten();
+        let depth = depths.get(index).copied().unwrap_or(0);
+        if let Some(info) = loops.get_mut(index) {
+            info.parent = parent.and_then(|parent| headers.get(parent).copied());
             info.depth = depth;
+        }
+        if let (Some(parent), Some(header)) = (parent, headers.get(index))
+            && let Some(info) = loops.get_mut(parent)
+        {
+            info.children.push(*header);
         }
     }
 }
@@ -963,7 +1037,7 @@ fn analyze_update_instruction<T: Target>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, ops::Range};
 
     use super::*;
     use crate::{
@@ -976,6 +1050,61 @@ mod tests {
         },
         testing::MockTarget,
     };
+
+    /// **An edge leaves a loop where it leaves the cycle it is on.** An outer
+    /// loop `1 -> 2 -> 3 -> 1` holds an inner one `2 -> 3 -> 2`, a test `4`
+    /// after the outer loop, and a self-loop `5`: the inner loop's exit `3 -> 1`
+    /// stays on the outer cycle and leaves no loop, the outer loop's exit `1 ->
+    /// 5` past `4` leaves it, an edge into the test's own cycle does not, and
+    /// a block on no cycle leaves none.
+    #[test]
+    fn an_edge_leaves_a_loop_where_it_leaves_its_cycle() {
+        let mut graph: DirectedGraph<(), ()> = DirectedGraph::new();
+        for _ in 0..6 {
+            graph.add_node(());
+        }
+        for (from, to) in [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 2),
+            (3, 1),
+            (1, 4),
+            (4, 5),
+            (5, 5),
+        ] {
+            graph
+                .add_edge(NodeId::new(from), NodeId::new(to), ())
+                .expect("edge endpoints exist");
+        }
+        let cycles = Cycles::of(&graph);
+        assert_eq!(
+            cycles.cycle(2),
+            cycles.cycle(1),
+            "the inner loop lies on the outer cycle"
+        );
+        assert!(cycles.cycle(0).is_none() && cycles.cycle(4).is_none());
+        assert!(
+            cycles.cycle(5).is_some(),
+            "a block branching to itself is a cycle"
+        );
+        assert!(
+            !cycles.leaves_past(3, 1, 2),
+            "the inner exit stays on the outer cycle"
+        );
+        assert!(
+            cycles.leaves_past(1, 5, 4),
+            "the outer exit past the test leaves"
+        );
+        assert!(
+            !cycles.leaves_past(1, 2, 4),
+            "into its own cycle it leaves nothing"
+        );
+        assert!(
+            !cycles.leaves_past(0, 5, 4),
+            "a block on no cycle leaves none"
+        );
+    }
 
     /// **A block no path from the entry reaches is in no loop.** The loop
     /// `0 -> 1 -> 2 -> 0` never leaves, and `3`, which nothing reaches,
@@ -1313,6 +1442,50 @@ mod tests {
             Some(4095)
         );
         assert!(graph.inspected.get() >= 4095);
+    }
+
+    /// **Each loop's parent is the smallest other loop holding its header.**
+    /// `A` holds the siblings `B` and `C`, `C` holds `E`, and `D` stands
+    /// apart: each child is listed under its parent in the order the loops
+    /// are, and each depth counts the loops above it.
+    #[test]
+    fn nesting_names_the_smallest_loop_holding_each_header() {
+        let loop_of = |header: usize, body: Range<usize>| {
+            let mut info = LoopInfo::new(NodeId::new(header), 32);
+            for member in body {
+                info.body.insert(member);
+            }
+            info
+        };
+        let mut loops = vec![
+            loop_of(0, 0..12),
+            loop_of(1, 1..4),
+            loop_of(5, 5..10),
+            loop_of(20, 20..25),
+            loop_of(6, 6..8),
+        ];
+        compute_nesting(&mut loops);
+        let parents: Vec<Option<NodeId>> = loops.iter().map(|info| info.parent).collect();
+        let depths: Vec<usize> = loops.iter().map(|info| info.depth).collect();
+        assert_eq!(
+            parents,
+            [
+                None,
+                Some(NodeId::new(0)),
+                Some(NodeId::new(0)),
+                None,
+                Some(NodeId::new(5))
+            ]
+        );
+        assert_eq!(depths, [0, 1, 1, 0, 2]);
+        assert_eq!(
+            loops.first().map(|info| info.children.clone()),
+            Some(vec![NodeId::new(1), NodeId::new(5)])
+        );
+        assert_eq!(
+            loops.get(2).map(|info| info.children.clone()),
+            Some(vec![NodeId::new(6)])
+        );
     }
 
     /// Nested loop parent and depth selection agree with the explicit containment order.

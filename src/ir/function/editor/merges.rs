@@ -32,16 +32,18 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     /// nowhere. The original's rows, row for row, do the copy's work on its
     /// path now, so each takes in the facts of the row it stands for
     /// ([`InstructionFacts::absorb_twin`]): the copy's call is a call site of
-    /// the original's. What the copy's ways out ran after it runs on no way
-    /// now ([`BlockProvenance::forget_exits`]), and a copy that was the whole
-    /// block leaves it standing for nothing
-    /// ([`BlockProvenance::clear`]): an edge sent past it runs past nothing.
-    /// The graph changed, so the caller declares the session repaired
+    /// the original's. The copy's code still ran at its own addresses: what
+    /// its ways out ran past is passed on its jump to the original
+    /// ([`BlockProvenance::join_exits`]), and a copy that was the whole block
+    /// passes there every host block it held
+    /// ([`BlockProvenance::pass_held_on`]), whose rows may all be gone: a
+    /// reload the analysis proved redundant still read its cell. The graph
+    /// changed, so the caller declares the session repaired
     /// ([`Self::declare_repaired`]), and finishing it retires the copy's
     /// values.
     ///
-    /// [`BlockProvenance::forget_exits`]: crate::ir::block::BlockProvenance::forget_exits
-    /// [`BlockProvenance::clear`]: crate::ir::block::BlockProvenance::clear
+    /// [`BlockProvenance::join_exits`]: crate::ir::block::BlockProvenance::join_exits
+    /// [`BlockProvenance::pass_held_on`]: crate::ir::block::BlockProvenance::pass_held_on
     ///
     /// # Arguments
     ///
@@ -93,14 +95,13 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         if let Some(block) = self.ssa.block_mut(copy) {
             block.instructions_mut().truncate(at);
             block.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: original }));
-            // The copy's ways out are the original's now, which run their
-            // own code: what the copy's ran after it runs nowhere. A copy that
-            // was the whole block leaves it standing for nothing at all: the
-            // original's rows hold its code, as their twins.
+            // The copy's ways out are the original's now, and what they ran
+            // past still ran on the way from the copy. A copy that was the
+            // whole block holds no code now, and runs past what it held.
             if at == 0 {
-                block.provenance_mut().clear();
+                block.provenance_mut().pass_held_on(original);
             } else {
-                block.provenance_mut().forget_exits();
+                block.provenance_mut().join_exits(original);
             }
         }
         for target in successors {
@@ -141,11 +142,12 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     /// its meaning, and the loop is entered at its test alone. The latch's
     /// branch does the guard's work on its path now, so it takes in the
     /// facts of the guard's branch ([`InstructionFacts::absorb_twin`]), and
-    /// what the guard's way out ran after it runs on no way now
-    /// ([`BlockProvenance::forget_exits`]). The graph changed, so the caller
-    /// declares the session repaired ([`Self::declare_repaired`]).
+    /// what the guard's ways out ran past still ran on its way to the
+    /// forwarder, which is passed there ([`BlockProvenance::join_exits`]). The
+    /// graph changed, so the caller declares the session repaired
+    /// ([`Self::declare_repaired`]).
     ///
-    /// [`BlockProvenance::forget_exits`]: crate::ir::block::BlockProvenance::forget_exits
+    /// [`BlockProvenance::join_exits`]: crate::ir::block::BlockProvenance::join_exits
     ///
     /// # Arguments
     ///
@@ -227,7 +229,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
         self.replace_terminator_op(guard, SsaOp::Jump { target: forwarder })?;
         if let Some(block) = self.ssa.block_mut(guard) {
-            block.provenance_mut().forget_exits();
+            block.provenance_mut().join_exits(forwarder);
         }
         if let Some(block) = self.ssa.block_mut(skipped) {
             for phi in block.phi_nodes_mut() {
@@ -697,8 +699,11 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     /// The predecessor's jump is removed, successor phis are converted into
     /// `Copy` instructions, successor instructions are appended, self-targets
     /// inside the moved instructions are redirected to the predecessor, and
-    /// the successor block is cleared. Phi operands in other blocks that
-    /// referenced the successor are rewritten to the predecessor.
+    /// the successor block is cleared. Phi operands that referenced the
+    /// successor are rewritten to the predecessor, the predecessor's own
+    /// included: where the successor branched back into the predecessor, a
+    /// loop of the two, the predecessor now branches to itself, and its phis
+    /// take that value from itself.
     ///
     /// # Arguments
     ///
@@ -713,8 +718,12 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if either block is missing, or if the predecessor does
-    /// not end in an unconditional jump to the successor.
+    /// Returns an error if either block is missing, the two are one block,
+    /// the predecessor does not end in an unconditional jump to the
+    /// successor, or the merge would change what the function does: the
+    /// successor is entered another way (another block names it, or it starts
+    /// a handler or a filter, which the runtime enters), or one of its phis
+    /// has other than the one operand the predecessor gives it.
     pub fn coalesce_unconditional_successor(
         &mut self,
         predecessor_idx: usize,
@@ -732,11 +741,41 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             )));
         }
 
+        if predecessor_idx == successor_idx {
+            return Err(Error::new(format!(
+                "block B{predecessor_idx} cannot absorb itself"
+            )));
+        }
         let Some(successor) = self.ssa.block(successor_idx) else {
             return Err(Error::new(format!("missing block B{successor_idx}")));
         };
         if successor.instructions().is_empty() {
             return Ok(false);
+        }
+        // The merge is sound only where the successor runs only after the
+        // predecessor: its sole way in, its phis each the one value that edge
+        // brings.
+        let entered_otherwise = self.ssa.blocks().iter().enumerate().any(|(index, block)| {
+            index != predecessor_idx && block.successors().contains(&successor_idx)
+        }) || self
+            .ssa
+            .exception_handlers()
+            .iter()
+            .any(|handler| handler.entry_blocks().any(|entry| entry == successor_idx));
+        if entered_otherwise {
+            return Err(Error::new(format!(
+                "B{successor_idx} is entered other than from B{predecessor_idx}"
+            )));
+        }
+        if let Some(phi) = successor
+            .phi_nodes()
+            .iter()
+            .find(|phi| !matches!(phi.operands(), [only] if only.predecessor() == predecessor_idx))
+        {
+            return Err(Error::new(format!(
+                "B{successor_idx}'s phi {} takes other than one value from B{predecessor_idx}",
+                phi.result()
+            )));
         }
 
         let phi_copies: Vec<SsaInstruction<T>> = successor
@@ -778,10 +817,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
 
         let block_count = self.ssa.block_count();
-        for block_idx in 0..block_count {
-            if block_idx == predecessor_idx || block_idx == successor_idx {
-                continue;
-            }
+        for block_idx in (0..block_count).filter(|block_idx| *block_idx != successor_idx) {
             self.retarget_phi_operands(block_idx, successor_idx, predecessor_idx)?;
         }
 

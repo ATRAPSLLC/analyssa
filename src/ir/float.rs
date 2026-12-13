@@ -255,6 +255,8 @@ impl FloatExceptions {
     }
 }
 
+crate::heap_free!(FloatExceptions);
+
 /// Writes the flags' names joined by `|` in bit order (`inexact|invalid`), or
 /// `none` for the empty set.
 impl fmt::Display for FloatExceptions {
@@ -572,6 +574,11 @@ pub enum RaisingArithmetic {
         /// Whether the integer is signed.
         signed: bool,
     },
+    /// The conversion of one value to an x87 packed-decimal integer,
+    /// truncated ([`FloatBits::packed_decimal`]): invalid for a NaN of either
+    /// kind, an infinity and a magnitude of `10^18` or more, and inexact
+    /// where the truncation drops a fraction.
+    ToDecimal,
     /// The compare of two values, which raises invalid of a signalling NaN,
     /// and of a quiet one where it signals (`comisd` beside `ucomisd`).
     Compare {
@@ -665,6 +672,22 @@ impl FloatRules {
         nan_encoding: NanEncoding::Ieee,
     };
 
+    /// Java's and Dalvik's: a conversion to an integer saturates and gives
+    /// zero of a NaN (JLS 5.1.3), no mode flushes subnormals (every Java
+    /// float operation is strict since 17), and the NaN an operation gives is
+    /// left unstated, as the language leaves its bits to the runtime.
+    pub const JAVA: Self = Self {
+        out_of_range: Some(OutOfRangeConversion::Saturate { nan_maximum: false }),
+        default_nan: None,
+        nan_conversion: None,
+        nan_operands: None,
+        extended_nan_operands: None,
+
+        program_flushes_subnormals: false,
+
+        nan_encoding: NanEncoding::Ieee,
+    };
+
     /// Whether a value of `format` computed of `values` is one the flush
     /// mode the program may set leaves alone: none of them subnormal, or no
     /// flush mode reaching the format ([`Self::program_flushes_subnormals`]).
@@ -743,6 +766,16 @@ impl FloatRules {
                 (RaisingArithmetic::ToInteger { width, signed }, [a]) => {
                     let converted = a.to_integer_clamped(width, signed, false, rounding)?;
                     return Some((converted.exceptions, None));
+                }
+                (RaisingArithmetic::ToDecimal, [a]) => {
+                    let exceptions = if a.packed_decimal().is_none() {
+                        FloatExceptions::INVALID
+                    } else if a.integral(FloatRounding::TowardZero)?.bits() == a.bits() {
+                        FloatExceptions::NONE
+                    } else {
+                        FloatExceptions::INEXACT
+                    };
+                    return Some((exceptions, None));
                 }
                 (RaisingArithmetic::Compare { signaling }, [a, b]) => {
                     let (_, exceptions) =
@@ -907,6 +940,8 @@ pub enum FloatFormat {
     /// IEEE 754 binary128.
     Quad = 5,
 }
+
+crate::heap_free!(FloatFormat);
 
 /// The format's code.
 impl From<FloatFormat> for u8 {
@@ -1243,6 +1278,8 @@ pub struct FloatBits {
     bits: [u64; 2],
 }
 
+crate::heap_free!(FloatBits);
+
 /// Applies `$body` with `$float` bound to the `rustc_apfloat` type of
 /// `$format`, one of the formats [`FloatBits`] holds.
 macro_rules! with_format {
@@ -1457,6 +1494,36 @@ impl FloatBits {
         )
     }
 
+    /// The constant's unbiased exponent as a value of its format, x86's
+    /// `vgetexp` (Intel SDM `getexp_fp`): `floor(log2(|x|))`, exact. A NaN is
+    /// quieted, either zero is negative infinity and either infinity positive
+    /// infinity; `None` for a subnormal, which a denormals-are-zero mode
+    /// decides.
+    #[must_use]
+    pub fn exponent(self) -> Option<Self> {
+        if self.is_nan() {
+            return Some(self.quieted());
+        }
+        let format = self.format;
+        let sign = self.sign_bit();
+        let infinity = with_format!(format, F => F::INFINITY.to_bits());
+        if self.bits() & !sign == 0 {
+            return Self::new(format, infinity | sign);
+        }
+        if !self.is_finite() {
+            return Self::new(format, infinity);
+        }
+        if self.is_subnormal() {
+            return None;
+        }
+        let (exponent, _) = self.fields()?;
+        let bias = BitWidth::new(format.exponent_bits().checked_sub(1)?).mask_u128();
+        let unbiased = i128::try_from(exponent)
+            .ok()?
+            .checked_sub(i128::try_from(bias).ok()?)?;
+        Self::new(format, format.from_integer(unbiased))
+    }
+
     /// The fraction field's bits, the quiet bit and the payload below it,
     /// which x87's arithmetic orders two NaNs by.
     #[must_use]
@@ -1495,6 +1562,20 @@ impl FloatBits {
     #[must_use]
     pub fn abs(self) -> Self {
         self.with_sign(false)
+    }
+
+    /// The constant as a flush-to-zero mode reads or writes it: a subnormal
+    /// number its signed zero, any other value itself.
+    #[must_use]
+    pub fn flushed(self) -> Self {
+        if !self.is_subnormal() {
+            return self;
+        }
+        let zero = Self {
+            format: self.format,
+            bits: [0, 0],
+        };
+        zero.with_sign(self.is_negative())
     }
 
     /// Whether the sign bit is set: a negative number, negative zero or a
@@ -1549,6 +1630,104 @@ impl FloatBits {
     #[must_use]
     pub fn checked_div(self, rhs: Self, rounding: Option<FloatRounding>) -> Option<Self> {
         self.binary(rhs, Binary::Div, rounding)
+    }
+
+    /// Arm's fused reciprocal step of `a` and `b` (`FPRecipStepFused`,
+    /// AArch64 `frecps`), or its square-root step where `square_root`
+    /// (`FPRSqrtStepFused`, `frsqrts`): `2 - a * b`, or `(3 - a * b) / 2`,
+    /// rounded once by `rounding`. `a` is negated first, so a NaN of it
+    /// propagates negated ([`FloatRules::propagated`]); an infinity times a
+    /// zero is exactly 2.0, or 1.5, and any other infinity the product's.
+    /// `None` where `rules` states no NaN or the result is not one value.
+    #[must_use]
+    pub fn arm_step_fused(
+        a: Self,
+        b: Self,
+        square_root: bool,
+        rounding: Option<FloatRounding>,
+        rules: &FloatRules,
+    ) -> Option<Self> {
+        let negated = a.negate();
+        if negated.is_nan() || b.is_nan() {
+            return rules.propagated(&[negated, b]);
+        }
+        let format = a.format();
+        let (infinite, zero) = (|x: Self| !x.is_finite(), |x: Self| x.abs().bits() == 0);
+        let three = Self::new(format, format.from_integer(3))?;
+        if (infinite(negated) && zero(b)) || (zero(negated) && infinite(b)) {
+            return if square_root {
+                three.scaled_by_power(-1)
+            } else {
+                Self::new(format, format.from_integer(2))
+            };
+        }
+        if infinite(negated) || infinite(b) {
+            return negated.checked_mul(b, rounding);
+        }
+        if !square_root {
+            return negated.checked_mul_add(
+                b,
+                Self::new(format, format.from_integer(2))?,
+                rounding,
+            );
+        }
+        // Halving one factor is exact unless it is subnormal; where both are,
+        // their product is tiny, three less it rounds to a normal number, and
+        // halving that is exact.
+        let half = three.scaled_by_power(-1)?;
+        match (b.scaled_by_power(-1), negated.scaled_by_power(-1)) {
+            (Some(half_b), _) => negated.checked_mul_add(half_b, half, rounding),
+            (None, Some(half_a)) => half_a.checked_mul_add(b, half, rounding),
+            (None, None) => negated
+                .checked_mul_add(b, three, rounding)?
+                .scaled_by_power(-1),
+        }
+    }
+
+    /// Arm's reciprocal step of `a` and `b` under the standard FPSCR
+    /// (`FPRecipStep`, AArch32 `vrecps`), or its square-root step where
+    /// `square_root` (`FPRSqrtStep`, `vrsqrts`): the product rounded to
+    /// nearest, an infinity times a zero a product of zero, then `2` less it,
+    /// or `3` less it halved, rounded to nearest once. Subnormal operands
+    /// and results are zero (`FPSCR.FZ` set) and a NaN operand gives the
+    /// default NaN (`FPSCR.DN` set), whatever the program's FPSCR says.
+    #[must_use]
+    pub fn arm_step_standard(
+        a: Self,
+        b: Self,
+        square_root: bool,
+        rules: &FloatRules,
+    ) -> Option<Self> {
+        let format = a.format();
+        if a.is_nan() || b.is_nan() {
+            return rules.default_nan?.of(format);
+        }
+        let nearest = Some(FloatRounding::NearestEven);
+        let (a, b) = (a.flushed(), b.flushed());
+        let (infinite, zero) = (|x: Self| !x.is_finite(), |x: Self| x.abs().bits() == 0);
+        let product = if (infinite(a) && zero(b)) || (zero(a) && infinite(b)) {
+            Self::new(format, 0)?
+        } else {
+            a.checked_mul(b, nearest)?.flushed()
+        };
+        let result = if square_root {
+            let three = Self::new(format, format.from_integer(3))?;
+            // `(3 - p) / 2` rounded once is `1.5 - p / 2` wherever halving the
+            // product is exact; where it is not, the product is tiny and the
+            // difference rounds to 3, which halves exactly.
+            match product.scaled_by_power(-1) {
+                Some(half_product) => three
+                    .scaled_by_power(-1)?
+                    .checked_sub(half_product, nearest)?,
+                // An infinite product's difference is infinite, which halving
+                // leaves.
+                None if infinite(product) => three.checked_sub(product, nearest)?,
+                None => three.checked_sub(product, nearest)?.scaled_by_power(-1)?,
+            }
+        } else {
+            Self::new(format, format.from_integer(2))?.checked_sub(product, nearest)?
+        };
+        Some(result.flushed())
     }
 
     /// `self * rhs + addend` of three constants of one format, rounded once by
@@ -1800,6 +1979,74 @@ impl FloatBits {
             FloatFormat::Double => f64::from_bits(self.bits[0]).to_string(),
             _ => with_format!(self.format, F => F::from_bits(self.bits()).to_string()),
         }
+    }
+
+    /// The x87 packed-decimal integer an `fbstp` stores where the value has
+    /// no packed-decimal integer ([`Self::packed_decimal`]): bits 62 to 79
+    /// set, every other clear.
+    pub const PACKED_DECIMAL_INDEFINITE: u128 = 0xFFFF_C000_0000_0000_0000;
+
+    /// The value an x87 packed-decimal integer holds, as x87's extended
+    /// format reads it (`fbld`): eighteen decimal digits, two to a byte from
+    /// the lowest byte, low digit in the low nibble, and the sign in bit 79,
+    /// minus zero's included; bits 72 to 78 are ignored. Every such integer is
+    /// exact in the extended format.
+    ///
+    /// # Returns
+    ///
+    /// `None` for a digit above nine, whose value the processor leaves
+    /// undefined, and for bits past the eighty an integer holds.
+    #[must_use]
+    pub fn from_packed_decimal(bits: u128) -> Option<Self> {
+        if bits.checked_shr(80)? != 0 {
+            return None;
+        }
+        let mut magnitude: i128 = 0;
+        for digit in (0..18u32).rev() {
+            let value = bits.checked_shr(digit.checked_mul(4)?)? & 0xf;
+            if value > 9 {
+                return None;
+            }
+            magnitude = magnitude
+                .checked_mul(10)?
+                .checked_add(i128::try_from(value).ok()?)?;
+        }
+        let format = FloatFormat::X87Extended;
+        let value = Self::new(format, format.from_integer(magnitude))?;
+        Some(if bits.checked_shr(79)? & 1 == 1 {
+            value.negate()
+        } else {
+            value
+        })
+    }
+
+    /// The x87 packed-decimal integer of the value rounded toward zero, as
+    /// `fbstp` stores it after rounding by the control word: the magnitude's
+    /// eighteen digits, two to a byte from the lowest byte, and the sign in
+    /// bit 79, minus zero's included ([`Self::from_packed_decimal`] reads it
+    /// back).
+    ///
+    /// # Returns
+    ///
+    /// `None` for a NaN, an infinity and a magnitude of `10^18` or more,
+    /// which have none: the processor raises invalid and stores
+    /// [`Self::PACKED_DECIMAL_INDEFINITE`].
+    #[must_use]
+    pub fn packed_decimal(self) -> Option<u128> {
+        let mut magnitude = self.to_integer()?.unsigned_abs();
+        if magnitude >= 10u128.checked_pow(18)? {
+            return None;
+        }
+        let mut bits: u128 = 0;
+        for digit in 0..18u32 {
+            let value = magnitude.checked_rem(10)?;
+            bits |= value.checked_shl(digit.checked_mul(4)?)?;
+            magnitude = magnitude.checked_div(10)?;
+        }
+        if self.is_negative() {
+            bits |= 1u128.checked_shl(79)?;
+        }
+        Some(bits)
     }
 
     /// The constant converted to an integer, rounded toward zero; `None` for
@@ -2998,6 +3245,91 @@ mod tests {
     /// compute by.
     const NEAREST: Option<FloatRounding> = Some(FloatRounding::NearestEven);
 
+    /// **An x87 packed-decimal integer converts both ways exactly.** `fbld`
+    /// of the bytes `34 12 00 ..` is 1234, with bit 79 set -1234, and with no
+    /// digit and the sign minus zero; a digit above nine has no value, nor
+    /// has a pattern past 80 bits. `fbstp`'s conversion writes 1234 and -1234
+    /// back as those bytes and the largest eighteen-digit integer as nine
+    /// `0x99` bytes; it truncates 2.5 to 2, raising inexact, and has none
+    /// for `10^18`, an infinity or a NaN, each raising invalid.
+    #[test]
+    fn an_x87_packed_decimal_converts_both_ways_exactly() {
+        let x87 = |value: i128| {
+            FloatBits::new(
+                FloatFormat::X87Extended,
+                FloatFormat::X87Extended.from_integer(value),
+            )
+            .expect("an x87 value")
+        };
+        let sign = 1u128 << 79;
+        assert_eq!(FloatBits::from_packed_decimal(0x1234), Some(x87(1234)));
+        assert_eq!(
+            FloatBits::from_packed_decimal(0x1234 | sign),
+            Some(x87(-1234))
+        );
+        assert_eq!(
+            FloatBits::from_packed_decimal(sign).map(FloatBits::bits),
+            Some(x87(0).negate().bits()),
+            "minus zero"
+        );
+        assert_eq!(
+            FloatBits::from_packed_decimal(0x7f << 72 | 0x56),
+            Some(x87(56)),
+            "bits 72 to 78 are ignored"
+        );
+        assert_eq!(
+            FloatBits::from_packed_decimal(0x1a),
+            None,
+            "a digit above nine"
+        );
+        assert_eq!(FloatBits::from_packed_decimal(1 << 80), None);
+        assert_eq!(x87(1234).packed_decimal(), Some(0x1234));
+        assert_eq!(x87(-1234).packed_decimal(), Some(0x1234 | sign));
+        let largest = 10i128.pow(18) - 1;
+        assert_eq!(
+            x87(largest).packed_decimal(),
+            Some(0x99_9999_9999_9999_9999)
+        );
+        let two_and_a_half = FloatBits::new(
+            FloatFormat::X87Extended,
+            FloatFormat::X87Extended.from_integer(5),
+        )
+        .expect("five")
+        .binary_rounded(
+            x87(2),
+            FloatBinary::Divide,
+            FloatRounding::NearestEven,
+            true,
+        )
+        .expect("a quotient")
+        .value;
+        assert_eq!(two_and_a_half.packed_decimal(), Some(0x2));
+        let infinity = FloatBits::new(FloatFormat::X87Extended, 0x7fff_8000_0000_0000_0000)
+            .expect("an infinity");
+        let nan =
+            FloatBits::new(FloatFormat::X87Extended, 0x7fff_c000_0000_0000_0000).expect("a NaN");
+        for none in [x87(10i128.pow(18)), x87(-(10i128.pow(18))), infinity, nan] {
+            assert_eq!(none.packed_decimal(), None, "{none:?}");
+        }
+        let raised = |value: FloatBits| {
+            FloatRules::NONE.raises(
+                RaisingArithmetic::ToDecimal,
+                &[value],
+                NEAREST,
+                FloatExceptions::INVALID.union(FloatExceptions::INEXACT),
+            )
+        };
+        assert_eq!(raised(x87(1234)), Some(FloatExceptions::NONE));
+        assert_eq!(raised(two_and_a_half), Some(FloatExceptions::INEXACT));
+        for invalid in [x87(10i128.pow(18)), infinity, nan] {
+            assert_eq!(
+                raised(invalid),
+                Some(FloatExceptions::INVALID),
+                "{invalid:?}"
+            );
+        }
+    }
+
     /// Ratified V 1.0 reciprocal table, independent of the integer midpoint computation.
     const RECIPROCAL_TABLE: [u8; 128] = [
         127, 125, 123, 121, 119, 117, 116, 114, 112, 110, 109, 107, 105, 104, 102, 100, 99, 97, 96,
@@ -3022,6 +3354,46 @@ mod tests {
             55, 54, 53,
         ],
     ];
+
+    /// **`vgetexp` is `floor(log2|x|)`, exact, with Intel's special cases.**
+    /// In half, single and double precision: powers of two and values between
+    /// them, of either sign; both zeros give negative infinity, both
+    /// infinities positive infinity, a NaN comes back quiet, and a subnormal
+    /// is left to the denormals mode.
+    #[test]
+    fn get_exponent_is_the_floor_of_log2_of_the_magnitude() {
+        for format in [FloatFormat::Half, FloatFormat::Single, FloatFormat::Double] {
+            let of = |value: f64| {
+                FloatFormat::Double
+                    .convert(u128::from(value.to_bits()), format)
+                    .and_then(|bits| FloatBits::new(format, bits))
+                    .expect("representable")
+            };
+            for (value, exponent) in [
+                (8.0, 3.0),
+                (-8.0, 3.0),
+                (12.5, 3.0),
+                (1.0, 0.0),
+                (0.75, -1.0),
+                (-0.125, -3.0),
+                (-0.1875, -3.0),
+                (0.0, f64::NEG_INFINITY),
+                (-0.0, f64::NEG_INFINITY),
+                (f64::INFINITY, f64::INFINITY),
+                (f64::NEG_INFINITY, f64::INFINITY),
+            ] {
+                assert_eq!(
+                    of(value).exponent(),
+                    Some(of(exponent)),
+                    "{format:?} getexp({value})"
+                );
+            }
+            let nan = FloatBits::new(format, format.canonical_nan_bits()).expect("a NaN");
+            assert!(nan.exponent().is_some_and(FloatBits::is_nan));
+            let subnormal = FloatBits::new(format, 1).expect("the least subnormal");
+            assert_eq!(subnormal.exponent(), None);
+        }
+    }
 
     /// The constant `value` as an x87 extended float, exactly.
     fn x87(value: f64) -> FloatBits {
@@ -4641,6 +5013,43 @@ mod tests {
         assert_eq!(
             FloatClassLayout::X87.class(extended(0x0000_8000_0000_0000_0001)),
             c3 | c2
+        );
+    }
+
+    /// **Java converts to an integer by saturating**: a NaN gives zero, a
+    /// value past either end the nearest integer the width holds, and an
+    /// in-range value its truncation.
+    #[test]
+    fn java_conversion_saturates_and_gives_zero_of_a_nan() {
+        let rule = FloatRules::JAVA.out_of_range.expect("Java states it");
+        let single = |value: f32| {
+            FloatBits::new(FloatFormat::Single, u128::from(value.to_bits())).expect("single")
+        };
+        let double = |value: f64| {
+            FloatBits::new(FloatFormat::Double, u128::from(value.to_bits())).expect("double")
+        };
+        assert_eq!(rule.convert(single(f32::NAN), 32, true), Some(0));
+        assert_eq!(
+            rule.convert(single(1e20), 32, true),
+            Some(u128::from(i32::MAX.cast_unsigned()))
+        );
+        assert_eq!(
+            rule.convert(single(f32::NEG_INFINITY), 32, true),
+            Some(u128::from(i32::MIN.cast_unsigned()))
+        );
+        assert_eq!(
+            rule.convert(single(-7.9), 32, true),
+            Some(u128::from((-7i32).cast_unsigned()))
+        );
+        assert_eq!(rule.convert(double(f64::NAN), 64, true), Some(0));
+        assert_eq!(
+            rule.convert(double(1e300), 64, true),
+            Some(u128::from(i64::MAX.cast_unsigned()))
+        );
+        let java = FloatRules::JAVA;
+        assert!(
+            !java.program_flushes_subnormals,
+            "no mode flushes subnormals"
         );
     }
 }

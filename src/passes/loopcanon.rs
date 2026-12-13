@@ -44,7 +44,7 @@ use crate::{
     graph::NodeId,
     ir::{
         block::SsaBlock,
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         instruction::SsaInstruction,
         ops::SsaOp,
         phi::{PhiNode, PhiOperand},
@@ -81,10 +81,7 @@ where
 {
     let mut total_modified: usize = 0;
 
-    let mut rounds = env
-        .context()
-        .budget()
-        .rounds(Budget::CanonicalizationRounds);
+    let mut rounds = env.context().rounds(Budget::CanonicalizationRounds);
     while rounds.next_round() {
         let forest = ssa.analyze_loops();
         if forest.is_empty() {
@@ -243,8 +240,8 @@ fn get_non_loop_predecessors(predecessors: &[Vec<usize>], loop_info: &LoopInfo) 
 ///
 /// # Returns
 ///
-/// `true` when the preheader was inserted; `false` when the edit failed and
-/// the function was restored as it was found.
+/// `true` when the preheader was inserted; `false` when the edit failed, was
+/// recorded declined and the function was restored as it was found.
 fn insert_preheader<T>(
     ssa: &mut SsaFunction<T>,
     loop_info: &LoopInfo,
@@ -302,66 +299,64 @@ where
         })
         .unwrap_or_default();
 
-    let result = ssa.edit(
-        SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-        |editor| {
-            let mut preheader = SsaBlock::new(preheader_idx);
-            let mut preheader_phi_map: FxHashMap<SsaVarId, SsaVarId> = FxHashMap::default();
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut preheader = SsaBlock::new(preheader_idx);
+        let mut preheader_phi_map: FxHashMap<SsaVarId, SsaVarId> = FxHashMap::default();
 
-            for (header_result, origin, operands) in &phi_info {
-                // The header phi's value on entry, gathered where the entries now
-                // meet: that phi, on those edges.
-                let new_var = editor.derive_variable_for_origin(
-                    *header_result,
-                    *origin,
-                    0,
-                    DefSite::phi(preheader_idx),
-                    Derivation::LoopSplit,
-                );
-                let mut preheader_phi = PhiNode::new(new_var, *origin);
-                for op in operands {
-                    preheader_phi.add_operand(*op);
-                }
-                preheader_phi_map.insert(*header_result, new_var);
-                preheader.phi_nodes_mut().push(preheader_phi);
+        for (header_result, origin, operands) in &phi_info {
+            // The header phi's value on entry, gathered where the entries now
+            // meet: that phi, on those edges.
+            let new_var = editor.derive_variable_for_origin(
+                *header_result,
+                *origin,
+                0,
+                DefSite::phi(preheader_idx),
+                Derivation::LoopSplit,
+            );
+            let mut preheader_phi = PhiNode::new(new_var, *origin);
+            for op in operands {
+                preheader_phi.add_operand(*op);
             }
+            preheader_phi_map.insert(*header_result, new_var);
+            preheader.phi_nodes_mut().push(preheader_phi);
+        }
 
-            preheader.add_instruction(SsaInstruction::synthetic(SsaOp::Jump {
-                target: header_idx,
-            }));
-            editor.append_block(preheader)?;
+        preheader.add_instruction(SsaInstruction::synthetic(SsaOp::Jump {
+            target: header_idx,
+        }));
+        editor.append_block(preheader)?;
 
-            for &pred_idx in non_loop_preds {
-                editor.redirect_terminator_target(pred_idx, header_idx, preheader_idx)?;
+        for &pred_idx in non_loop_preds {
+            editor.redirect_terminator_target(pred_idx, header_idx, preheader_idx)?;
+        }
+
+        for (header_result, non_loop_values) in &header_phi_operands {
+            if non_loop_values.is_empty() {
+                continue;
             }
+            let replacement = if let [single] = non_loop_values.as_slice() {
+                single.value()
+            } else if let Some(&preheader_var) = preheader_phi_map.get(header_result) {
+                preheader_var
+            } else {
+                continue;
+            };
+            editor.replace_phi_predecessor_group_for_result(
+                header_idx,
+                *header_result,
+                non_loop_preds,
+                PhiOperand::new(replacement, preheader_idx),
+            )?;
+        }
 
-            for (header_result, non_loop_values) in &header_phi_operands {
-                if non_loop_values.is_empty() {
-                    continue;
-                }
-                let replacement = if let [single] = non_loop_values.as_slice() {
-                    single.value()
-                } else if let Some(&preheader_var) = preheader_phi_map.get(header_result) {
-                    preheader_var
-                } else {
-                    continue;
-                };
-                editor.replace_phi_predecessor_group_for_result(
-                    header_idx,
-                    *header_result,
-                    non_loop_preds,
-                    PhiOperand::new(replacement, preheader_idx),
-                )?;
-            }
-
-            // Every value the new edges carry is stated: each header phi's entry
-            // operands meet in the preheader, and a value defined above the loop
-            // still dominates every use, the preheader being on every entry path.
-            editor.declare_repaired();
-            Ok(())
-        },
-    );
-    if result.is_err() {
+        // Every value the new edges carry is stated: each header phi's entry
+        // operands meet in the preheader, and a value defined above the loop
+        // still dominates every use, the preheader being on every entry path.
+        editor.declare_repaired();
+        Ok(())
+    });
+    if let Err(error) = result {
+        env.declined(format_args!("a preheader for B{header_idx}'s loop"), &error);
         return false;
     }
 
@@ -427,62 +422,60 @@ where
         })
         .unwrap_or_default();
 
-    let result = ssa.edit(
-        SsaEditOptions::new().with_rollback(SsaRollbackPolicy::OnFailure),
-        |editor| {
-            let mut unified_latch = SsaBlock::new(unified_latch_idx);
-            let mut latch_phi_vars: FxHashMap<SsaVarId, SsaVarId> = FxHashMap::default();
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut unified_latch = SsaBlock::new(unified_latch_idx);
+        let mut latch_phi_vars: FxHashMap<SsaVarId, SsaVarId> = FxHashMap::default();
 
-            for (header_result, origin, latch_operands) in &phi_info {
-                if latch_operands.len() > 1 {
-                    // The header phi's value coming back around, gathered where the
-                    // latches now meet.
-                    let new_var = editor.derive_variable_for_origin(
-                        *header_result,
-                        *origin,
-                        0,
-                        DefSite::phi(unified_latch_idx),
-                        Derivation::LoopSplit,
-                    );
-                    let mut latch_phi = PhiNode::new(new_var, *origin);
-                    for op in latch_operands {
-                        latch_phi.add_operand(*op);
-                    }
-                    latch_phi_vars.insert(*header_result, new_var);
-                    unified_latch.phi_nodes_mut().push(latch_phi);
-                } else if let [single] = latch_operands.as_slice() {
-                    latch_phi_vars.insert(*header_result, single.value());
+        for (header_result, origin, latch_operands) in &phi_info {
+            if latch_operands.len() > 1 {
+                // The header phi's value coming back around, gathered where the
+                // latches now meet.
+                let new_var = editor.derive_variable_for_origin(
+                    *header_result,
+                    *origin,
+                    0,
+                    DefSite::phi(unified_latch_idx),
+                    Derivation::LoopSplit,
+                );
+                let mut latch_phi = PhiNode::new(new_var, *origin);
+                for op in latch_operands {
+                    latch_phi.add_operand(*op);
                 }
+                latch_phi_vars.insert(*header_result, new_var);
+                unified_latch.phi_nodes_mut().push(latch_phi);
+            } else if let [single] = latch_operands.as_slice() {
+                latch_phi_vars.insert(*header_result, single.value());
             }
+        }
 
-            unified_latch.add_instruction(SsaInstruction::synthetic(SsaOp::Jump {
-                target: header_idx,
-            }));
-            editor.append_block(unified_latch)?;
+        unified_latch.add_instruction(SsaInstruction::synthetic(SsaOp::Jump {
+            target: header_idx,
+        }));
+        editor.append_block(unified_latch)?;
 
-            for &latch_idx in &latches {
-                editor.redirect_terminator_target(latch_idx, header_idx, unified_latch_idx)?;
+        for &latch_idx in &latches {
+            editor.redirect_terminator_target(latch_idx, header_idx, unified_latch_idx)?;
+        }
+
+        for (header_result, _, _) in &phi_info {
+            if let Some(&var) = latch_phi_vars.get(header_result) {
+                editor.replace_phi_predecessor_group_for_result(
+                    header_idx,
+                    *header_result,
+                    &latches,
+                    PhiOperand::new(var, unified_latch_idx),
+                )?;
             }
+        }
 
-            for (header_result, _, _) in &phi_info {
-                if let Some(&var) = latch_phi_vars.get(header_result) {
-                    editor.replace_phi_predecessor_group_for_result(
-                        header_idx,
-                        *header_result,
-                        &latches,
-                        PhiOperand::new(var, unified_latch_idx),
-                    )?;
-                }
-            }
-
-            // Every value the new edges carry is stated: each header phi's latch
-            // operands meet in the unified latch, and no latch dominates a use
-            // outside its own path, so nothing else reads across the new block.
-            editor.declare_repaired();
-            Ok(())
-        },
-    );
-    if result.is_err() {
+        // Every value the new edges carry is stated: each header phi's latch
+        // operands meet in the unified latch, and no latch dominates a use
+        // outside its own path, so nothing else reads across the new block.
+        editor.declare_repaired();
+        Ok(())
+    });
+    if let Err(error) = result {
+        env.declined(format_args!("one latch for B{header_idx}'s loop"), &error);
         return false;
     }
 
@@ -570,13 +563,6 @@ where
     }
 }
 
-/// Re-export the predicates pass struct (defined in
-/// [`crate::passes::predicates`]) and add an [`FunctionPass`] impl. The
-/// struct is `OpaquePredicatePass<T>`; analyssa's blanket below makes it fit
-/// any host, since a [`FunctionPass`] is not
-/// bound to one.
-pub use crate::passes::predicates::OpaquePredicatePass;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,6 +631,7 @@ mod tests {
             handler_range: BlockRange::new(PROTECTED.1, PROTECTED.1 + 1),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 

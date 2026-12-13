@@ -3,65 +3,41 @@
 use std::num::NonZeroU16;
 
 use analyssa::{
-    Endianness, PointerSize,
+    PointerSize,
     analysis::{
         AnalysisContext,
         address::AddressBase,
         budget::{Budget, WorkBudget},
         cache::FunctionAnalyses,
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
         memory::{
-            AliasResult, ArrayIndex, IndirectLocation, MemoryDefSite, MemoryLocation, MemoryOp,
-            MemorySsa, MemorySsaStats, MemoryVersion, analyze_alias,
+            AliasResult, ArrayIndex, IndirectLocation, MemoryDefSite, MemoryLocation,
+            MemoryLocator, MemoryOp, MemorySsa, MemorySsaStats, MemoryVersion, analyze_alias,
         },
     },
     ir::{
         AccessMode, CallAccess, CallData, CallEffects, CallLocation, CallMemory, CallTermination,
-        Callee, Capture,
+        Callee, Capture, ElementTable,
         block::SsaBlock,
         exception::{BlockRange, SsaExceptionHandler},
         function::SsaFunction,
         instruction::SsaInstruction,
         ops::{
-            AccessQualifiers, AtomicAccessWidth, AtomicOrdering, FenceKind, MemoryAccessSemantics,
-            SsaOp,
+            AccessQualifiers, AtomicAccessWidth, AtomicOrdering, CompareBlkData, FenceKind,
+            MemoryAccessSemantics, SsaOp,
         },
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin, VariableRole},
     },
-    testing::{MACHINE, MockTarget, MockType, memory_effect_fixture},
+    testing::{BytesImage, MACHINE, MockTarget, MockType, function_of, memory_effect_fixture},
 };
 
 /// An image with one read-only extent at `0x1000` and one writable at
 /// `0x2000`, as a host serves them.
-#[derive(Debug)]
-struct TestImage;
-
-impl ImageData for TestImage {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        [
-            (0x1000, 0x1010, Mutability::ReadOnly),
-            (0x2000, 0x2010, Mutability::Writable),
-        ]
-        .into_iter()
-        .find(|(start, end, _)| (*start..*end).contains(&address))
-        .map(|(start, end, mutability)| ImageRegion {
-            start,
-            end,
-            mutability,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        const BYTES: [u8; 0x10] = [0x2a; 0x10];
-        let region = self.region(address)?;
-        let start = usize::try_from(address.checked_sub(region.start)?).ok()?;
-        BYTES.get(start..start.checked_add(len)?)
-    }
+fn test_image() -> BytesImage {
+    BytesImage::new()
+        .with_span(0x1000, [0x2a; 0x10], Mutability::ReadOnly)
+        .with_span(0x2000, [0x2a; 0x10], Mutability::Writable)
 }
 
 /// One exception clause over block ranges, with no filter.
@@ -82,6 +58,7 @@ fn handler_clause(
         handler_range: BlockRange::new(handler_start, handler_end),
         filter_range: None,
         selector: None,
+        guards_itself: false,
     }
 }
 
@@ -424,12 +401,32 @@ fn indirect_distinct_bases_may_alias() {
     assert_eq!(analyze_alias(&from_one, &from_two), AliasResult::MayAlias);
 }
 
-/// An unknown access width overlaps anything at that base and never proves a
-/// single cell - not even against an identical location.
+/// An unknown access width overlaps anything at or above its offset off that
+/// base and never proves a single cell - not even against an identical
+/// location. What it touches begins at its address, so a cell wholly below it
+/// is apart: a callee reaching a buffer from where it points on reaches no
+/// local below the buffer (dash's `sub_8044` keeps its format below the
+/// buffer `sub_d780` writes).
 #[test]
 fn indirect_unknown_width_never_must_aliases() {
     let unsized_cell = indirect(1, 0, None);
     let sized_far_away = indirect(1, 4096, Some(32));
+    let below = indirect(1, -64, Some(32));
+    assert_eq!(
+        analyze_alias(&unsized_cell, &below),
+        AliasResult::NoAlias,
+        "a cell below what an unknown extent begins at"
+    );
+    assert_eq!(
+        analyze_alias(&below, &unsized_cell),
+        AliasResult::NoAlias,
+        "either way round"
+    );
+    assert_eq!(
+        analyze_alias(&indirect(1, -16, Some(32)), &unsized_cell),
+        AliasResult::MayAlias,
+        "a cell straddling its start"
+    );
 
     assert_eq!(
         analyze_alias(&unsized_cell, &unsized_cell.clone()),
@@ -1220,7 +1217,7 @@ fn distinct_stack_slots_get_disjoint_memory_locations() {
 /// that one is in no placed region, so it keeps clobbering the image cell.
 #[test]
 fn a_frame_store_defines_no_version_of_an_image_cell() {
-    let image = TestImage;
+    let image = test_image();
     let context = AnalysisContext::new(MACHINE).with_image(&image);
     // 0x2000 is writable in the test image; the frame is addressed from the
     // declared entry stack pointer.
@@ -1331,7 +1328,7 @@ fn a_frame_store_defines_no_version_of_an_image_cell() {
 fn a_stated_call_is_counted_apart_from_the_barriers() {
     let (ssa, ..) = store_through_a_returned_pointer(false, false);
     let stats = MemorySsa::build(&ssa, &AnalysisContext::new(MACHINE)).stats();
-    assert_eq!(stats.call_count, 1);
+    assert_eq!(stats.accesses_count, 1);
     assert_eq!(stats.barrier_count, 0);
 }
 
@@ -1401,9 +1398,11 @@ fn store_through_a_returned_pointer(
         world: true,
         calls_back: true,
         captures: Capture::Any,
+        result_into: None,
         termination: CallTermination::Returns,
         returns_twice,
         may_throw: false,
+        reaches: Vec::new(),
     };
     block.add_instruction(instr(SsaOp::from(
         CallData::new(
@@ -1468,6 +1467,120 @@ fn a_store_through_what_a_call_returns_reaches_no_private_frame_byte() {
     assert!(
         versioned(false, true),
         "the control: a call that returns twice lets the frame go"
+    );
+}
+
+/// **A store to a symbol's address reaches no frame byte, escaped or not.**
+/// Frame byte `-8` holds a constant and a call is handed its address, so the
+/// slot is memory the program let go of; then a store at the address of the
+/// symbol `0x2000`, with no image to place it. A symbol's address is the
+/// image's, wherever in the image it lies, and no byte of the image is one of
+/// the frame: the store defines no version of the slot. The control is a
+/// store at the number `0x2000`, which nothing relates to the image: a number
+/// may be any address the program let go of, the slot among them.
+#[test]
+fn a_store_at_a_symbol_reaches_no_frame_byte() {
+    let versioned = |address: ConstValue<MockTarget>| {
+        let mut ssa = SsaFunction::<MockTarget>::new(0, 8);
+        let sp = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::Ptr,
+        );
+        if let Some(variable) = ssa.variable_mut(sp) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let value = local(&mut ssa, 1, 0, 0);
+        let slot = ssa.create_variable(
+            VariableOrigin::Local(2),
+            0,
+            DefSite::instruction(0, 1),
+            MockType::Ptr,
+        );
+        let stated = ssa.create_variable(
+            VariableOrigin::Local(3),
+            0,
+            DefSite::instruction(0, 4),
+            MockType::Ptr,
+        );
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(instr(SsaOp::Const {
+            dest: value,
+            value: ConstValue::I32(7),
+        }));
+        block.add_instruction(instr(SsaOp::PtrAdd {
+            dest: slot,
+            base: sp,
+            index: None,
+            stride: 0,
+            offset: -8,
+            result_type: MockType::Ptr,
+        }));
+        block.add_instruction(instr(SsaOp::StoreIndirect {
+            addr: slot,
+            value,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        }));
+        let effects = CallEffects {
+            memory: CallMemory::Only(vec![CallAccess {
+                location: CallLocation::Escaped,
+                access: AccessMode::Update,
+            }]),
+            world: true,
+            calls_back: true,
+            captures: Capture::Any,
+            result_into: None,
+            termination: CallTermination::Returns,
+            returns_twice: false,
+            may_throw: false,
+            reaches: Vec::new(),
+        };
+        block.add_instruction(instr(SsaOp::from(
+            CallData::new(None, Callee::Direct(7), vec![slot]).with_effects(effects),
+        )));
+        block.add_instruction(instr(SsaOp::Const {
+            dest: stated,
+            value: address,
+        }));
+        let after_call = block.instructions().len();
+        block.add_instruction(instr(SsaOp::StoreIndirect {
+            addr: stated,
+            value,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        }));
+        let after_store = block.instructions().len();
+        block.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        let cell = MemoryLocation::Indirect(IndirectLocation::new(
+            AddressBase::Value(sp),
+            None,
+            0,
+            -64,
+            Some(32),
+            None,
+            PointerSize::Bit64,
+        ));
+        let memory = MemorySsa::build(&ssa, &AnalysisContext::new(MACHINE));
+        let before = memory.version_before(&cell, 0, after_call);
+        let after = memory.version_before(&cell, 0, after_store);
+        assert!(
+            before.is_some(),
+            "the slot is versioned: {:?}",
+            memory.locations()
+        );
+        before != after
+    };
+    assert!(
+        !versioned(ConstValue::Symbol(0x2000)),
+        "a symbol's address is the image's"
+    );
+    assert!(
+        versioned(ConstValue::I64(0x2000)),
+        "the control: a number may be any address the program let go of"
     );
 }
 
@@ -1547,6 +1660,38 @@ fn a_slot_and_a_stated_absolute_address_are_disjoint() {
         at(AddressBase::Symbol, 0x1000).may_alias(&at(AddressBase::Number, 0x1000)),
         "the two absolute spaces are not known to agree"
     );
+}
+
+/// **A segment-qualified access may name the runtime's state.** A store
+/// through `fs` or `gs` (`mov fs:[0x30], eax`, anti-debug code writing the
+/// PEB's `BeingDebugged`) is an access in its own address space, which may
+/// lie in any static field: the runtime keeps its state there, and a call
+/// reporting it (`IsDebuggerPresent`) reads that field, so the store stays
+/// ahead of the call. The control: a frame slot is no static field, in any
+/// space.
+#[test]
+fn a_segment_qualified_access_may_name_a_static_field() {
+    let at = |base: AddressBase, space: Option<NonZeroU16>| {
+        MemoryLocation::<MockTarget>::Indirect(IndirectLocation::new(
+            base,
+            None,
+            0,
+            0x30 * 8,
+            Some(32),
+            space,
+            PointerSize::Bit64,
+        ))
+    };
+    let state = MemoryLocation::<MockTarget>::StaticField(7);
+    for space in [NonZeroU16::new(1), NonZeroU16::new(2)] {
+        let segmented = at(AddressBase::Number, space);
+        assert!(segmented.may_alias(&state), "{segmented:?}");
+        assert!(state.may_alias(&segmented), "symmetric: {segmented:?}");
+        let held = at(AddressBase::Value(SsaVarId::from_index(0)), space);
+        assert!(held.may_alias(&state), "{held:?}");
+    }
+    // Control: a slot of the frame is no static field.
+    assert!(!at(AddressBase::Local(0), NonZeroU16::new(1)).may_alias(&state));
 }
 
 /// A symbol is measured where the host measures its symbols and a bare integer
@@ -1968,8 +2113,9 @@ fn a_store_in_a_handler_gets_a_phi_at_the_rejoin() {
 ///
 /// Block dominance says the guard ran wholly before the handler; the runtime
 /// leaves it part-way. So the region's store may or may not have happened, and
-/// the handler's entry version has to say "unknown" rather than name that
-/// store - otherwise a later pass forwards a value the throw pre-empted.
+/// the handler is entered with a merge of what the region held before the
+/// store and the store, rather than with the store - otherwise a later pass
+/// forwards a value the throw pre-empted.
 #[test]
 fn a_store_before_a_handler_is_not_visible_inside_it() {
     let mut ssa = SsaFunction::<MockTarget>::new(0, 3);
@@ -2023,12 +2169,31 @@ fn a_store_before_a_handler_is_not_visible_inside_it() {
         "the handler must be renamed at all -- it was unreachable before"
     );
 
-    let definition =
-        version.and_then(|version| mem_ssa.definition(&MemoryVersion::new(location, version)));
+    let definition = version
+        .and_then(|version| mem_ssa.definition(&MemoryVersion::new(location.clone(), version)));
     assert!(
-        matches!(definition, Some(MemoryDefSite::ExceptionEntry { block: 2 })),
+        matches!(definition, Some(MemoryDefSite::Phi { block: 2 })),
+        "the handler merges what the region may have held, got {definition:?}"
+    );
+    let from_region: Vec<Option<u32>> = mem_ssa
+        .memory_phis(2)
+        .iter()
+        .filter(|phi| Some(phi.result_version) == version)
+        .flat_map(|phi| {
+            phi.operands
+                .iter()
+                .filter(|operand| operand.predecessor == 1 && operand.exceptional)
+                .map(|operand| Some(operand.version))
+        })
+        .collect();
+    assert_eq!(
+        from_region,
+        vec![
+            mem_ssa.version_at_entry(&location, 1),
+            mem_ssa.version_at_exit(&location, 1)
+        ],
         "the region's store must not be assumed to have run: the runtime \
-         dispatched here from part-way through it, got {definition:?}"
+         dispatched here from part-way through it, before the store or after"
     );
 }
 
@@ -2202,5 +2367,473 @@ fn a_location_no_phi_merges_enters_on_its_dominators_version() {
         mem_ssa.version_at_entry(&merged, 3),
         mem_ssa.version_at_exit(&merged, 0),
         "the location the arms store is merged at the join, not inherited"
+    );
+}
+
+/// **An array fill writes that array's elements and nothing else.** A field
+/// store before it still reaches a load of the field after it, while the
+/// element it overwrites is defined by the fill, not by the store before it.
+#[test]
+fn an_array_fill_writes_its_array_elements_only() {
+    let types = [MockType::Ref, MockType::Ref, MockType::I32, MockType::I32];
+    let (ssa, vars) = function_of(&types, |vars| {
+        let &[array, object, index, value] = vars else {
+            return Vec::new();
+        };
+        vec![
+            SsaOp::Const {
+                dest: index,
+                value: ConstValue::I32(1),
+            },
+            SsaOp::Const {
+                dest: value,
+                value: ConstValue::I32(5),
+            },
+            SsaOp::StoreElement {
+                array,
+                index,
+                value,
+                elem_type: MockType::I32,
+            },
+            SsaOp::StoreField {
+                object,
+                field: 1,
+                value,
+                access: AccessQualifiers::FLAT,
+            },
+            SsaOp::ArrayFill {
+                array,
+                elements: ElementTable::new(4, vec![9, 0, 0, 0, 8, 0, 0, 0]).expect("two words"),
+            },
+            SsaOp::returns(None),
+        ]
+    });
+    let &[array, object, ..] = vars.as_slice() else {
+        panic!("four variables");
+    };
+    let memory = MemorySsa::build(&ssa, &AnalysisContext::new(MACHINE));
+    let reaching = |location: &MemoryLocation<MockTarget>| {
+        memory
+            .version_before(location, 0, 5)
+            .and_then(|version| memory.definition(&MemoryVersion::new(location.clone(), version)))
+    };
+    assert_eq!(
+        reaching(&MemoryLocation::InstanceField(object, 1)),
+        Some(MemoryDefSite::Store { block: 0, instr: 3 }),
+        "the fill leaves the field alone"
+    );
+    assert_eq!(
+        reaching(&MemoryLocation::ArrayElement(
+            array,
+            ArrayIndex::Constant(1)
+        )),
+        Some(MemoryDefSite::Store { block: 0, instr: 4 }),
+        "the fill overwrites the element"
+    );
+}
+
+/// A handler two protected blocks throw to merges, from the one that stores,
+/// what it held before the store as well as the store.
+///
+/// `B0` branches to `B1`, which stores the field, and to `B2`, which does
+/// not; both are protected, and `B3` handles them and loads the field. `B1`
+/// does not dominate `B3`, so its store places a merge there. A throw out of
+/// `B1` may come before the store, so the merge takes the version `B1` was
+/// entered with from it too. It took the store alone, and the handler read
+/// the store as having run.
+#[test]
+fn a_handler_merge_takes_what_a_storing_block_held_before_its_store() {
+    let mut ssa = SsaFunction::<MockTarget>::new(0, 4);
+    let obj = local(&mut ssa, 0, 0, 0);
+    let condition = local(&mut ssa, 1, 0, 1);
+    let inside = local(&mut ssa, 2, 1, 0);
+    let loaded = local(&mut ssa, 3, 3, 0);
+
+    let mut b0 = SsaBlock::new(0);
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: obj,
+        value: ConstValue::I32(42),
+    }));
+    b0.add_instruction(instr(SsaOp::Const {
+        dest: condition,
+        value: ConstValue::I32(1),
+    }));
+    b0.add_instruction(instr(SsaOp::Branch {
+        condition,
+        true_target: 1,
+        false_target: 2,
+    }));
+    ssa.add_block(b0);
+    let mut b1 = SsaBlock::new(1);
+    b1.add_instruction(instr(SsaOp::Const {
+        dest: inside,
+        value: ConstValue::I32(7),
+    }));
+    b1.add_instruction(instr(SsaOp::StoreField {
+        access: AccessQualifiers::FLAT,
+        object: obj,
+        field: 1u32,
+        value: inside,
+    }));
+    b1.add_instruction(instr(SsaOp::returns(None)));
+    ssa.add_block(b1);
+    let mut b2 = SsaBlock::new(2);
+    b2.add_instruction(instr(SsaOp::returns(None)));
+    ssa.add_block(b2);
+    let mut b3 = SsaBlock::new(3);
+    b3.add_instruction(instr(SsaOp::LoadField {
+        access: AccessQualifiers::FLAT,
+        dest: loaded,
+        object: obj,
+        field: 1u32,
+    }));
+    b3.add_instruction(instr(SsaOp::returns(Some(loaded))));
+    ssa.add_block(b3);
+    ssa.set_exception_handlers(vec![handler_clause(1, 3, 3, 4)]);
+    ssa.recompute_uses();
+
+    let mem_ssa = MemorySsa::<MockTarget>::build(&ssa, &AnalysisContext::new(MACHINE));
+    let location = MemoryLocation::<MockTarget>::InstanceField(obj, 1u32);
+    let entered = mem_ssa.version_at_entry(&location, 1);
+    let stored = mem_ssa.version_at_exit(&location, 1);
+    assert_ne!(entered, stored, "B1 stores the field");
+    let handled = mem_ssa
+        .version_at_entry(&location, 3)
+        .expect("the handler is renamed");
+    let from_storing_block: Vec<u32> = mem_ssa
+        .memory_phis(3)
+        .iter()
+        .filter(|phi| phi.result_version == handled)
+        .flat_map(|phi| {
+            phi.operands
+                .iter()
+                .filter(|operand| operand.predecessor == 1)
+                .map(|operand| operand.version)
+        })
+        .collect();
+    assert_eq!(
+        from_storing_block.into_iter().map(Some).collect::<Vec<_>>(),
+        vec![entered, stored],
+        "before the store and after"
+    );
+}
+
+/// An extent placed in absolute memory: its first byte, and its bytes where
+/// it ends.
+type Extent = (i64, Option<u32>);
+
+/// The values a block operation's classification reads: a destination at
+/// `0x2000` and a source at `0x1000`, absolute so that an extent is a number,
+/// a size that is `size` where it is a constant, and a direction flag that is
+/// `down` where it is a constant. An element value of two bytes for a fill.
+struct BlockOperands {
+    ssa: SsaFunction<MockTarget>,
+    dest: SsaVarId,
+    src: SsaVarId,
+    size: SsaVarId,
+    flag: SsaVarId,
+    element: SsaVarId,
+}
+
+impl BlockOperands {
+    fn new(size: Option<i32>, down: Option<bool>) -> Self {
+        let mut ssa = SsaFunction::new(0, 8);
+        let dest = local(&mut ssa, 0, 0, 0);
+        let src = local(&mut ssa, 1, 0, 1);
+        let size_var = local(&mut ssa, 2, 0, 2);
+        let flag = ssa.create_variable(
+            VariableOrigin::Local(3),
+            0,
+            DefSite::instruction(0, 3),
+            MockType::I1,
+        );
+        let element = ssa.create_variable(
+            VariableOrigin::Local(4),
+            0,
+            DefSite::instruction(0, 4),
+            MockType::U16,
+        );
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(instr(SsaOp::Const {
+            dest,
+            value: ConstValue::I32(0x2000),
+        }));
+        block.add_instruction(instr(SsaOp::Const {
+            dest: src,
+            value: ConstValue::I32(0x1000),
+        }));
+        if let Some(size) = size {
+            block.add_instruction(instr(SsaOp::Const {
+                dest: size_var,
+                value: ConstValue::I32(size),
+            }));
+        }
+        if let Some(down) = down {
+            block.add_instruction(instr(SsaOp::Const {
+                dest: flag,
+                value: if down {
+                    ConstValue::True
+                } else {
+                    ConstValue::False
+                },
+            }));
+        }
+        block.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        Self {
+            ssa,
+            dest,
+            src,
+            size: size_var,
+            flag,
+            element,
+        }
+    }
+
+    /// What `op` touches, as `(first byte, bytes, mode)` per location: the
+    /// bytes `None` for an extent without end, the location `None` for one
+    /// placed nowhere.
+    fn accesses(&self, op: &SsaOp<MockTarget>) -> Vec<(Option<Extent>, AccessMode)> {
+        let Some(MemoryOp::Accesses {
+            accesses, owned, ..
+        }) = MemoryLocator::new(&self.ssa, MACHINE).classify(op, 0, 0)
+        else {
+            panic!("a block operation touches several placed locations: {op:?}");
+        };
+        assert!(owned.is_empty(), "only a call's callee owns frame bytes");
+        accesses
+            .into_iter()
+            .map(|(location, mode)| {
+                let placed = match location {
+                    MemoryLocation::Indirect(cell) => {
+                        assert_eq!(cell.base, AddressBase::Number);
+                        Some((cell.offset_bits / 8, cell.size_bits.map(|bits| bits / 8)))
+                    }
+                    MemoryLocation::Unknown => None,
+                    other => panic!("an address places no {other:?}"),
+                };
+                (placed, mode)
+            })
+            .collect()
+    }
+
+    /// A copy of four-byte elements, its flag stated where `flagged`.
+    fn copy(&self, flagged: bool, access: AccessQualifiers) -> SsaOp<MockTarget> {
+        SsaOp::CopyBlk {
+            dest_addr: self.dest,
+            src_addr: self.src,
+            size: self.size,
+            element_bytes: 4,
+            backward: flagged.then_some(self.flag),
+            src_access: access,
+            dest_access: access,
+        }
+    }
+}
+
+/// **A block operation reaches the extent its size and direction place.**
+/// x86 `rep movsd` copies `ecx` elements from `[esi]` to `[edi]`, up from
+/// the addresses, or down from them after `std`. Memory SSA placed no block
+/// operation: every one read and wrote unknown memory, so a copy into a
+/// local of the frame read and clobbered every cell of it, and the register
+/// saves of nsis-x86's `sub_6c11` were never restored as they were saved.
+/// Each operation of the family reaches its bytes from its address up, its
+/// last element's bytes down where its flag is set, both where the flag is
+/// no constant, and without end where no constant states its size; a size of
+/// zero reaches nothing. A write replaces only an exact extent.
+#[test]
+fn a_block_operation_reaches_the_extent_its_size_and_direction_place() {
+    let (dest, src) = (0x2000i64, 0x1000i64);
+    let up = BlockOperands::new(Some(16), Some(false));
+    assert_eq!(
+        up.accesses(&up.copy(false, AccessQualifiers::FLAT)),
+        vec![
+            (Some((dest, Some(16))), AccessMode::Write),
+            (Some((src, Some(16))), AccessMode::Read),
+        ],
+        "a copy reaches its bytes from each address up"
+    );
+    assert_eq!(
+        up.accesses(&up.copy(true, AccessQualifiers::FLAT)),
+        vec![
+            (Some((dest, Some(16))), AccessMode::Write),
+            (Some((src, Some(16))), AccessMode::Read),
+        ],
+        "a flag that is a constant clear is the same"
+    );
+    let down = BlockOperands::new(Some(16), Some(true));
+    assert_eq!(
+        down.accesses(&down.copy(true, AccessQualifiers::FLAT)),
+        vec![
+            (Some((dest + 4 - 16, Some(16))), AccessMode::Write),
+            (Some((src + 4 - 16, Some(16))), AccessMode::Read),
+        ],
+        "after `std` it reaches down from its first element"
+    );
+    let either = BlockOperands::new(Some(16), None);
+    assert_eq!(
+        either.accesses(&either.copy(true, AccessQualifiers::FLAT)),
+        vec![
+            (Some((dest + 4 - 16, Some(28))), AccessMode::MayWrite),
+            (Some((src + 4 - 16, Some(28))), AccessMode::Read),
+        ],
+        "a flag no constant states reaches either way"
+    );
+    let unsized_up = BlockOperands::new(None, None);
+    assert_eq!(
+        unsized_up.accesses(&unsized_up.copy(false, AccessQualifiers::FLAT)),
+        vec![
+            (Some((dest, None)), AccessMode::MayWrite),
+            (Some((src, None)), AccessMode::Read),
+        ],
+        "a size no constant states reaches up without end"
+    );
+    let unsized_down = BlockOperands::new(None, Some(true));
+    assert_eq!(
+        unsized_down.accesses(&unsized_down.copy(true, AccessQualifiers::FLAT)),
+        vec![(None, AccessMode::MayWrite), (None, AccessMode::Read)],
+        "and down, anywhere"
+    );
+    let empty = BlockOperands::new(Some(0), Some(true));
+    assert_eq!(
+        empty.accesses(&empty.copy(true, AccessQualifiers::FLAT)),
+        vec![],
+        "a size of zero reaches nothing"
+    );
+    let volatile = AccessQualifiers {
+        volatile: true,
+        ..AccessQualifiers::FLAT
+    };
+    assert_eq!(
+        up.accesses(&up.copy(false, volatile)),
+        vec![
+            (Some((dest, Some(16))), AccessMode::Update),
+            (Some((src, Some(16))), AccessMode::Update),
+        ],
+        "a volatile copy observes and may change both ends"
+    );
+    assert_eq!(
+        up.accesses(&SsaOp::MoveBlk {
+            dest_addr: up.dest,
+            src_addr: up.src,
+            size: up.size,
+            src_access: AccessQualifiers::FLAT,
+            dest_access: AccessQualifiers::FLAT,
+        }),
+        vec![
+            (Some((dest, Some(16))), AccessMode::Write),
+            (Some((src, Some(16))), AccessMode::Read),
+        ],
+        "a move reaches its whole extent whichever way it copies"
+    );
+    let fill = |operands: &BlockOperands| SsaOp::InitBlk {
+        dest_addr: operands.dest,
+        value: operands.element,
+        size: operands.size,
+        backward: Some(operands.flag),
+        access: AccessQualifiers::FLAT,
+    };
+    assert_eq!(
+        down.accesses(&fill(&down)),
+        vec![(Some((dest + 2 - 16, Some(16))), AccessMode::Write)],
+        "a fill walking down ends at its first element, of its value's width"
+    );
+    let unknown = SsaVarId::from_index(40);
+    let scan = |operands: &BlockOperands| SsaOp::ScanBlk {
+        remaining: unknown,
+        next: unknown,
+        flags: unknown,
+        address: operands.src,
+        value: operands.element,
+        count: operands.size,
+        flags_in: None,
+        backward: None,
+        element_bytes: 2,
+        while_equal: true,
+        access: AccessQualifiers::FLAT,
+    };
+    assert_eq!(
+        up.accesses(&scan(&up)),
+        vec![(Some((src, Some(32))), AccessMode::Read)],
+        "a scan reads at most its count of elements"
+    );
+    assert_eq!(
+        up.accesses(&SsaOp::LoadBlk {
+            value: unknown,
+            next: unknown,
+            address: up.src,
+            count: up.size,
+            value_in: None,
+            backward: Some(up.flag),
+            element_bytes: 1,
+            access: AccessQualifiers::FLAT,
+        }),
+        vec![(Some((src, Some(16))), AccessMode::Read)],
+        "a read of a block reads its count of elements"
+    );
+    assert_eq!(
+        up.accesses(&SsaOp::CompareBlk(Box::new(CompareBlkData {
+            remaining: unknown,
+            left_next: unknown,
+            right_next: unknown,
+            flags: unknown,
+            left: up.dest,
+            right: up.src,
+            count: up.size,
+            flags_in: None,
+            backward: None,
+            element_bytes: 8,
+            while_equal: true,
+            left_access: AccessQualifiers::FLAT,
+            right_access: AccessQualifiers::FLAT,
+        }))),
+        vec![
+            (Some((dest, Some(128))), AccessMode::Read),
+            (Some((src, Some(128))), AccessMode::Read),
+        ],
+        "a compare reads both blocks"
+    );
+    assert_eq!(
+        up.accesses(&SsaOp::CopyObj {
+            dest_addr: up.dest,
+            src_addr: up.src,
+            value_type: 0,
+        }),
+        vec![
+            (Some((dest, None)), AccessMode::MayWrite),
+            (Some((src, None)), AccessMode::Read),
+        ],
+        "an object reaches its type's bytes, which the operation does not state"
+    );
+}
+
+/// **A wider extent covers a narrower one inside it, and two that share a
+/// bit overlap.** An eight-byte store at bit 0 leaves nothing a four-byte
+/// cell at bit 32 held: it covers it and overlaps it. A two-byte store at
+/// bit 16 overlaps the four-byte cell at bit 0 and covers none of it. A cell
+/// covers itself. Cells side by side share no bit, an unknown width proves
+/// nothing, and neither does another base or an index the other lacks.
+#[test]
+fn indirect_extents_cover_and_overlap_where_they_provably_do() {
+    let wide = indirect(1, 0, Some(64));
+    let high = indirect(1, 32, Some(32));
+    let low = indirect(1, 0, Some(32));
+    let middle = indirect(1, 16, Some(16));
+    assert!(wide.must_cover(&high) && wide.must_overlap(&high));
+    assert!(!high.must_cover(&wide) && high.must_overlap(&wide));
+    assert!(middle.must_overlap(&low) && !middle.must_cover(&low));
+    assert!(low.must_cover(&low.clone()));
+    assert!(!low.must_overlap(&high), "side by side");
+    let unsized_cell = indirect(1, 0, None);
+    assert!(!unsized_cell.must_overlap(&low) && !unsized_cell.must_cover(&low));
+    assert!(!indirect(2, 0, Some(64)).must_overlap(&low), "another base");
+    assert!(
+        !indirect_indexed(1, 3, 4, 0, Some(64)).must_overlap(&low),
+        "an index the cell lacks"
+    );
+    assert!(
+        indirect_indexed(1, 3, 4, 0, Some(64)).must_cover(&indirect_indexed(1, 3, 4, 32, Some(32))),
+        "one index contribution"
     );
 }

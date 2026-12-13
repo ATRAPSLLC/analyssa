@@ -3,17 +3,17 @@
 //! it is already on the stack runs as a fresh activation, as deep as the
 //! configured depth allows.
 
-use std::process;
-
 use analyssa::{
     Result,
     analysis::{
         budget::{Budget, Exhaustion, WorkBudget},
         context::AnalysisContext,
         execution::{
-            CallModel, Completion, ExecutionHost, LibraryModel, StaticExecution, StaticFacts,
+            CallModel, CallResolver, CallSite, CodeRelifter, Completion, ExecutionHost,
+            HandOffReason, LibraryModel, ProcessEnvironment, StaticExecution, StaticFacts,
+            StringUnit,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         Callee,
@@ -22,8 +22,7 @@ use analyssa::{
         value::ConstValue,
         variable::SsaVarId,
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// Read-only text: [`TEXT_LEN`] letters and a terminator.
@@ -65,41 +64,11 @@ const COUNTDOWN: u32 = 9;
 const PARTNER: u32 = 10;
 
 /// [`TEXT`] read-only at [`TEXT_AT`], [`DATA_LEN`] writable bytes at [`DATA_AT`].
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        [
-            (TEXT_AT, TEXT.len() as u64, Mutability::ReadOnly),
-            (DATA_AT, DATA_LEN, Mutability::Writable),
-        ]
-        .into_iter()
-        .map(|(start, len, mutability)| (start, start.wrapping_add(len), mutability))
-        .find(|(start, end, _)| (*start..*end).contains(&address))
-        .map(|(start, end, mutability)| ImageRegion {
-            start,
-            end,
-            mutability,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let from = usize::try_from(address.checked_sub(TEXT_AT)?).ok()?;
-        TEXT.get(from..from.checked_add(len)?)
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-}
-
-/// Ends the test: a fixture the builder rejects is a broken test.
-fn abort<E, R>(_: E) -> R {
-    process::abort()
+fn text_and_data() -> BytesImage {
+    BytesImage::new()
+        .with_span(TEXT_AT, TEXT, Mutability::ReadOnly)
+        .with_unread_span(DATA_AT, DATA_LEN, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
@@ -112,7 +81,7 @@ fn run(
     host: &dyn ExecutionHost<MockTarget>,
     budget: WorkBudget,
 ) -> StaticFacts<MockTarget> {
-    let image = Image;
+    let image = text_and_data();
     let context = AnalysisContext::new(MACHINE)
         .with_image(&image)
         .with_budget(budget);
@@ -122,11 +91,15 @@ fn run(
 /// A host that models every call with one model.
 struct ModelHost(LibraryModel);
 
-impl ExecutionHost<MockTarget> for ModelHost {
+impl CallResolver<MockTarget> for ModelHost {
     fn model(&self, _: &u32) -> Option<&dyn CallModel<MockTarget>> {
         Some(&self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for ModelHost {}
+
+impl CodeRelifter<MockTarget> for ModelHost {}
 
 /// Calls the modelled function on `arguments`, built in the entry block,
 /// then returns.
@@ -140,8 +113,8 @@ fn calling(
             b.call(tmp(MockType::U64), Callee::Direct(MODELLED), arguments)?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    builder.finish().unwrap_or_else(abort)
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
 }
 
 /// `memcpy(COPY_AT, TEXT_AT, len)`.
@@ -166,7 +139,8 @@ fn length(string: u64) -> SsaFunction<MockTarget> {
 }
 
 /// A model's copy costs a step per byte it copies, and a run that cannot pay
-/// for it ends exhausted rather than copying for free.
+/// for it ends exhausted rather than copying for free: it stops there, its
+/// path handing control on at the call with the bytes the copy left.
 #[test]
 fn a_model_charges_the_run_for_each_byte_it_copies() {
     let host = ModelHost(LibraryModel::Copy);
@@ -201,14 +175,26 @@ fn a_model_charges_the_run_for_each_byte_it_copies() {
         "{:?}",
         starved.completion()
     );
-    assert!(starved.image_writes().is_empty());
+    assert!(starved.is_stopped());
+    assert_eq!(
+        starved.image_writes(),
+        vec![(COPY_AT, vec![b'A'; TEXT_LEN])]
+    );
+    assert!(
+        matches!(starved.hand_offs().as_slice(), [handed] if handed.reason == HandOffReason::Stopped),
+        "{:?}",
+        starved.hand_offs()
+    );
 }
 
 /// A string scan costs the bytes it inspected, whether it found the
 /// terminator or stopped at the string limit.
 #[test]
 fn a_model_charges_the_run_for_each_byte_it_scans() {
-    let host = ModelHost(LibraryModel::Length);
+    let host = ModelHost(LibraryModel::Length {
+        unit: StringUnit::Byte,
+        bound: None,
+    });
     let empty = run(&length(EMPTY_AT), &host, WorkBudget::DEFAULT);
     let whole = run(&length(TEXT_AT), &host, WorkBudget::DEFAULT);
     assert_eq!(
@@ -251,8 +237,8 @@ fn start() -> SsaFunction<MockTarget> {
             b.call_void(Callee::Direct(COUNTDOWN), vec![])?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    builder.finish().unwrap_or_else(abort)
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
 }
 
 /// `countdown`: while the counter is not zero, decrements it, calls `next`,
@@ -267,7 +253,7 @@ fn countdown(next: u32) -> SsaFunction<MockTarget> {
             b.branch_cmp(count, zero, CmpKind::Eq, false, 2, 1)?;
             Ok((counter, count))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let one = b.const_value(tmp(MockType::U8), ConstValue::U8(1))?;
@@ -286,18 +272,22 @@ fn countdown(next: u32) -> SsaFunction<MockTarget> {
             b.store_indirect(slot, count, MockType::U8)?;
             b.ret(None)
         })
-        .unwrap_or_else(abort);
-    builder.in_block(2, |b| b.ret(None)).unwrap_or_else(abort);
-    builder.finish().unwrap_or_else(abort)
+        .expect("the test fixture holds");
+    builder
+        .in_block(2, |b| b.ret(None))
+        .expect("the test fixture holds");
+    builder.finish().expect("the test fixture holds")
 }
 
-/// The bodies of [`COUNTDOWN`] and [`PARTNER`].
+/// The bodies of [`COUNTDOWN`] and [`PARTNER`], and whether a call the run
+/// does not follow may go on.
 struct Bodies {
     countdown: SsaFunction<MockTarget>,
     partner: SsaFunction<MockTarget>,
+    unfollowed: bool,
 }
 
-impl ExecutionHost<MockTarget> for Bodies {
+impl CallResolver<MockTarget> for Bodies {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         match *method {
             COUNTDOWN => Some(&self.countdown),
@@ -305,12 +295,24 @@ impl ExecutionHost<MockTarget> for Bodies {
             _ => None,
         }
     }
+
+    fn admit_unevaluated_call(&self, _: CallSite<'_, MockTarget>) -> bool {
+        self.unfollowed
+    }
 }
+
+impl ProcessEnvironment<MockTarget> for Bodies {}
+
+impl CodeRelifter<MockTarget> for Bodies {}
 
 /// A body that calls itself, or calls a partner that calls it back, runs each
 /// entry as its own activation: every one writes the count it read before
 /// the inner call to its own slot after it. A depth too small for the
-/// recursion ends the run exhausted at that depth, publishing nothing.
+/// recursion ends the run exhausted at that depth, where a call the run does
+/// not follow may not go on: it stops, its path handing control on at the
+/// call past the depth with what it wrote before, the data and no slot;
+/// where it may, the call past the depth is one, and every activation above
+/// it writes its slot.
 #[test]
 fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
     // A run is one activation's writes, so each slot is a run of its own.
@@ -325,6 +327,7 @@ fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
             Bodies {
                 countdown: countdown(COUNTDOWN),
                 partner: countdown(COUNTDOWN),
+                unfollowed: false,
             },
         ),
         (
@@ -332,6 +335,7 @@ fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
             Bodies {
                 countdown: countdown(PARTNER),
                 partner: countdown(COUNTDOWN),
+                unfollowed: false,
             },
         ),
     ] {
@@ -360,6 +364,23 @@ fn a_reentered_body_runs_as_its_own_activation_within_the_depth() {
             }),
             "{name}"
         );
-        assert!(shallow.image_writes().is_empty(), "{name}");
+        assert!(shallow.is_stopped(), "{name}");
+        assert_eq!(shallow.image_writes(), [(DATA_AT, vec![0])], "{name}");
+        assert_eq!(shallow.hand_offs().len(), 1, "{name}");
+
+        let host = Bodies {
+            unfollowed: true,
+            ..host
+        };
+        let cut = run(
+            &root,
+            &host,
+            WorkBudget::DEFAULT.with_limit(Budget::ExecutionDepth, depth.saturating_sub(1)),
+        );
+        assert!(cut.is_complete(), "{name}: {:?}", cut.completion());
+        let writes = cut.image_writes();
+        for slot in written.iter().skip(1) {
+            assert!(writes.contains(slot), "{name}: {slot:?} in {writes:?}");
+        }
     }
 }

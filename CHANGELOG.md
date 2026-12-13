@@ -5,7 +5,611 @@ All notable changes to this crate are documented here. The format follows
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
-## [Unreleased]
+## [0.8.0] - 2026-12-12
+
+Every bounded analysis states its bound and answers the host's interrupt, every
+edit is applied whole or undone, and static execution follows much more of what
+real binaries do. Limits that were constants, recursion depths or no bound at
+all are named `Budget` entries a host sets. The walks they bounded run on stacks
+of their own, so a chain or nest of any depth is read rather than cut off, and
+an analysis that runs out or is interrupted says so (`Unfinished`) instead of
+answering as though it had finished. Edit sessions and pass groups snapshot the
+function cheaply, so a refused edit is undone and recorded as declined, never
+left half applied. The analyses a pipeline reads again and again are kept with
+the function's state and computed again only once it changes. Control-flow
+unflattening and a context-sensitive specializer are new over any target, and
+many costs that were quadratic or worse on large functions are linear.
+
+Upgrading from 0.7:
+
+- enable the new `testing` feature in `[dev-dependencies]` to keep `MockTarget`,
+  `MockType` and the fixtures;
+- split a `Target` implementation into `TargetTypes`, `TargetVectors`,
+  `TargetManaged`, `TargetSymbols` and `Target`, and answer the new required
+  `Target::static_access_runs_initializer`;
+- state every widening an operation makes as an `IntConv`
+  (`Target::operand_width` is gone);
+- hand the `AnalysisContext` to the solvers that now take it, and handle their
+  `Unfinished`;
+- run a pass's edits through `PassEnv::edit`;
+- use `ConcreteStepper` or `SymbolicEvaluator` where you used `SsaEvaluator`,
+  and a block's `PhiNode`s where you matched `SsaOp::Phi`;
+- read event history through `EventCounts` rather than offsets into the log;
+- add `guards_itself: false` to an `SsaExceptionHandler` literal.
+
+### Added
+
+#### Passes
+
+- Control-flow unflattening over any target (`passes::unflattening`:
+  `UnflatteningPass`, `CffDetector`, `Dispatcher`, `UnflattenConfig`,
+  `DetectionWeights`, `ResolutionStats`): structural dispatcher detection,
+  state-variable identification, resolution of each case's next state and
+  rewiring, for dense, biased and sparse `SwitchCases`, any integer width and
+  overflow comparison chains, folding peer callees' state
+  (`FunctionPass::reads_peer_ssa`, forwarded by `AsSsaPass`). Registered in
+  `deobfuscation_spec`, `all_passes` and `PassScheduler::new` behind
+  `PipelineConfig::include_unflattening` (default `false`).
+- A sound, bounded, context-sensitive SSA partial evaluator
+  (`analysis::execution::specialize`: `Specializer`, `SpecializationConfig`,
+  `SpecializationMetrics`, `SpecializationOutcome`, `SpecializationRefusal`,
+  `SpecializedFunction`) for removing control-flow flattening and devirtualizing
+  bytecode VMs over any `SsaFunction<T>`, with transactional residual
+  construction, finite value-set generalization, private-stack memory
+  forwarding, handler callee inlining and strict `volatile` preservation, under
+  budgets of its own (`Budget::SpecContexts`, `SpecContextsPerBlock`,
+  `SpecSteps`, `SpecCallDepth`).
+- `VolatileRegionsPass` (`passes::volatility`): marks volatile every access
+  whose constant address lands in a range the host declares volatile, so the
+  memory pass keeps the reloads and stores the binary performs. Not in a preset.
+- `InductionRebasePass` (`passes::rebase`), in the normalization preset's loop
+  group: a loop counter every use of which adds one constant, indexes a constant
+  address or is tested for equality with a constant is rebased by it (aarch64's
+  `j` from 1 with `buf + j - 1` is `i` from 0 with `buf + i`;
+  `EventKind::InductionRebased`).
+- Frame cell promotion (`CellPromotion`, `PromotedEntry`): a load of a frame
+  cell, or of a stack argument the function reuses as a local, whose every
+  reaching version is a store of exactly the cell becomes a phi of what was
+  stored, so an `-O0` loop counter kept in the frame is its loop's phi.
+
+#### Budgets and interrupts
+
+- **Breaking.** Named `Budget` entries, each a work budget a host states and an
+  exhausted run reports, where most were a constant, a recursion depth or no
+  bound at all:
+  - points-to and memory: `ObjectCells`, `ReachChoices`, `ReachSealedCells`,
+    `ReachOrigins`, `ReachSteps`, `StackArgumentWords`, `MemberPathVisits`,
+    `MemberPathDepth`;
+  - bits and expressions: `KnownBitsQuestions`, `BitReads`,
+    `FlagCompositions`, `ResultFlagRounds`, `DoublewordTerms`, `DoublewordSums`,
+    `ReshapeTraces`, `SelectDepth`, `SymbolicNodes`;
+  - control flow: `UnthreadChoices`, `UnthreadWayBlocks`,
+    `UnthreadCarriedSteps`, `ThreadPathLinks`, `StructureRecoveries`,
+    `StructureContinuations`, `StructureFactBlocks`;
+  - fixpoints: `SparseDenseVisits`, `DataflowVisits`, `DiscoveryRounds`,
+    `BindingRounds`, `InterfaceRounds`;
+  - events: `RetainedEvents`.
+- `Unfinished` (`Exhausted`, `Interrupted`): why a bounded analysis gave no
+  answer. Points-to, memory SSA, its dependencies, binding times, index bounds,
+  faultless reads, the liveness webs and taint report it (`unfinished`,
+  `interrupted`; **Breaking.** `DependencyRefusal::Interrupted`).
+- `Probe`, an interrupt as an analysis holds it, asked every `Probe::STEPS`
+  steps (`AnalysisContext::probe`, `AnalysisContext::rounds`, `Rounds::asking`);
+  `Allowance`, what one run may spend of each budget and the demands it turned
+  away; `SymbolicEvaluator::with_budget` and `exhausted`; `Released`;
+  `LivenessResult::all`.
+- **Breaking.** `StructureOptions::budget` and `StructureOptions::interrupt`,
+  with `StructureMetrics::recoveries`, `exhausted` and `interrupted`.
+
+#### Function state and kept analyses
+
+- `SsaFunction::state`, `FunctionState` and `Stamp`: every mutable part of a
+  function carries the stamp of the write that last changed it, and equal states
+  are one state of the function.
+- `AnalysisStore` (`ir::store`, `SsaFunction::analyses`): every analysis a
+  function keeps between questions, shared with its copies and kept under the
+  stamps of the parts it reads (`Analysis::READS`, `PartSet`, `Part`) and its
+  key. A large answer is shared by the readers holding it (`Held`,
+  `AnalysisStore::shared`) and leaves with the last of them. Kept so far:
+  normalized addresses, known bits, conversion chains, frame anchors and entry
+  points, block edges and dominators while a run is open (`AnalysisStore::run`),
+  phi operand equalities (`KeptPhiEqualities`), solved points-to relations and
+  refutations.
+- A function's points-to relation, definitions and uses, value ranges and memory
+  SSA are shared under its state and the key of the context they were found
+  under (`PointsToOf`, `DefUseOf`, `RangesOf`, `MemorySsaOf`, `ContextKey`),
+  through `PassEnv` and `FunctionAnalyses::under`. `SsaFunction::update_facts`
+  and `SsaFunction::release_analyses`.
+
+#### Edit sessions, events and pipelines
+
+- `PassEnv::edit`: the one way a pass runs an edit session. A refused session is
+  undone with its events and recorded as declined (`EventKind::EditDeclined`,
+  `PassEnv::declined`, `PassEnv::settle`), so a refusal never reads as a pass
+  that found nothing.
+- `GroupOutcome::of`, `scheduling::GROUP_VERIFY_LEVEL` and
+  `PipelineReport::rounds_changed_by_both`, which shows two opposite passes
+  going round before the round cap is spent.
+- `EventLog::within` and `EventLog::exhaustion`, `EventCounts` (with
+  `EventCounts::since`), `EventLog::counts`, `EventKind::ALL`,
+  `EventKind::index` and `EventKind::OutputRemoved`.
+- `SsaEditReport::variables` and `VariableRemap::remap_ids` for callers holding
+  ids across a session's repair; `SsaEditor::set_exceptional_phi_operand`,
+  `SsaEditor::note_substitution` and `SsaEditor::replace_uses_past`.
+
+#### SSA, the IR and graphs
+
+- One SSA construction in `ir::function` for any pass that puts its own
+  variables into SSA form (`Graph`, `Visitor`, `Scope`, `Asked`, `Walked`,
+  `Operand`), shared by `construct_ssa`, `construct_at_boundaries`,
+  `reconstruct_values` and memory SSA, which placed and walked each their own.
+- `dataflow::propagation` (`Flow`, `Domain`, `Cause`, `Revision`): conditional
+  propagation, of which constant propagation and the range analysis are two
+  domains, so they decide the flow alike; `analysis::decide` is public.
+- **Breaking.** `liveness::GroupAccesses` and `liveness::Liveness`: each rename
+  group's liveness, exact, and through throws (`Liveness::through_throws`).
+  **Breaking.** `DominanceFrontiers`, each node's frontier ascending, where each
+  was a bit per node. **Breaking.** `VerifierError::PhiWidthMismatch` and
+  `VerifierError::MisplacedDefinitionSite`.
+- Graphs: `Adjacency::predecessors_of`, `Cycles` (`Cycles::leaves_past`, the one
+  notion of an edge leaving a loop past a test), `DominatedRegions`, and
+  `BlockEdges` (`SsaCfg::edges`, `EhDominance::raise_reaches`).
+- Operations: `BinaryOpKind::op` and `UnaryOpKind::op`;
+  `SsaOp::sets_read_flags`, `integer_operands`, `visit_types_mut`,
+  `visit_fields_mut`, `format_source_mut`, `drop_flags`, `read_into` and
+  `self_inverse_operand`; `NumericOp::comparison`;
+  `VectorUnaryKind::crosses_lanes`; `SsaEffects::is_atomic` and `is_ordered`;
+  `Target::admits_copy` and `Target::copy_keeps_bits`.
+- Functions and blocks: `SsaFunction::source_chain`, `conversion_chain`,
+  `body_definitions`, `shares_regions`, `leaves_by_computed_transfer`,
+  `terminal_direct_calls`, `misplaced_definitions`, `renumber_values`,
+  `agreed_type`, `stack_pointer_values`, `calls_returning_twice`,
+  `machine_reads` and `is_retired`; `JoinedValues` (`JoinDirection`,
+  `join_group`); `DefUseIndex::last_read_in_block`;
+  `VarMap::get_or_insert_with`; `SsaBlock::find_phi_defining_mut`,
+  `phi_position` and `passed_on_every_way`; `analysis::exceptional_shares`;
+  `LiveVariables::read_at`, `read_on_exit` and `live_from`; `Runs`; and
+  `heap::HeapBytes`, what a value keeps alive on the heap, for a host weighing
+  what it keeps against a budget.
+- **Breaking.** `SsaExceptionHandler::guards_itself`: the handler may be code
+  its clause protects (ART's try items covering their own handler, an MSVC x64
+  continuation), and `SsaExceptionHandler::layout` refuses such an overlap only
+  where it is not set.
+- **Breaking.** `SsaOp::CallClobber::callee_defined`: the registers a call
+  leaves hold what its callee left, which the program may read, rather than what
+  a convention leaves undefined.
+- **Breaking.** `InstructionRole::StackPointer`, `InstructionRole::Argument` and
+  `InstructionRole::RegisterConvention`, and `Machine::red_zone`
+  (`Machine::with_red_zone`), which `Machine::executes_like` ignores.
+  `Target::call_stack_input` and `CallData::handed` and `handed_inputs`: the
+  stack pointer a call is made with is a stack position, not a value the callee
+  is handed.
+- **Breaking.** `Target::static_access_runs_initializer`, required: whether
+  reaching a static field may run its type's initializer (a CIL or JVM field,
+  not a script's global). Such an access may throw and is a barrier in memory
+  SSA (`SsaOp::static_field`, `SsaOp::runs_initializer`,
+  `analysis::Initializers`, `MemoryOp::Initializing`, and
+  `analysis::everyway::EveryWay`, the must-analysis behind it and
+  `FaultlessReads`).
+
+#### Structuring
+
+- `structure::Nesting` (`Nesting::jump`), the loops and `switch`es open at a
+  point, which `Region::jumps` and a printer both read; `Region::rebuilt`,
+  `Region::head` and `Region::leaves`; `Structured::sink_into_arms`
+  (`if (c) { a; goto L; } b; L:` is `if (c) a; else b; L:`);
+  `FoldPolicy::renders_copies_in_predecessors` and
+  `FoldPolicy::folds_into_copy`.
+
+#### Bits, constants and operations
+
+- Double-width values computed in halves, as a 32-bit target computes a
+  `long long`: zero tests, comparisons, products, shifts (ARM's included) and
+  `and`, `or` and `xor` read as the operation of the whole values and fold where
+  each side's halves are one value's (`Doubleword::compared`, `whole_sides`,
+  `product`, `shifted`, `shift_by_word`, `bitwise`, `ComparedHalves`,
+  `HalvesRelation`).
+- Comparisons: `convert::peel_equality` (`x + c == k` is `x == k - c`, through
+  truncations and extensions); a three-way comparison tested against a constant
+  is the relation it gives (the JVM's `lcmp`, `fcmpl`, `fcmpg` and Dalvik's
+  `cmp` forms); an equality of a choice between two constants with a constant is
+  the choice's condition.
+- Known bits: of `x ^ x`, `x - x` and `x + x`; `KnownBits::settled`;
+  `IntegerBits::added` and `subtracted`; `FlagCondition::holds_when_set` and
+  `holds_in_word`; **Breaking.** `Machine::flags` (`FlagConventions`,
+  `Machine::with_flag_conventions`, `FlagConventions::stated_word`), what the
+  target's flags mean where architectures disagree.
+- Floats: Arm's reciprocal and reciprocal square-root steps
+  (`VectorBinaryKind::RecipStepFused`, `RsqrtStepFused`, `RecipStepStandard`,
+  `RsqrtStepStandard`), `FloatDotRule::RoundToOdd` (AArch32's `vdot.bf16`),
+  `FloatBits::exponent` (x86's `vgetexp`), and x87 packed decimal (**Breaking.**
+  `Kernel::DecimalToFloat`, `Kernel::FloatToDecimal`,
+  `RaisingArithmetic::ToDecimal`, `Kernel::fixed_float_format`, which
+  `Computation::is_valid` requires; `FloatBits::from_packed_decimal`,
+  `packed_decimal`, `PACKED_DECIMAL_INDEFINITE`). `FlagConventions` and
+  `SubtractionCarry` derive `Hash`.
+
+#### Memory, points-to and calls
+
+- Points-to places an access by its bytes: two accesses alias where their bytes
+  may meet (`PointsTo::may_overlap`, `moved_by`, `reach`, `frame_bytes`,
+  `frameless`, `holds_frame_address`, `Footprint::is_stack`); `AliasOracle`,
+  what a forward analysis of memory asks of aliasing; `EscapedFrom` (`of`,
+  `formed_kept`, `before`), where an address of the frame leaves; `BlockReach`,
+  what a block or object operation reaches.
+- The frame is tiled by what the host knows of it (`FrameSpace`;
+  `FunctionFacts::stack_arguments`, `stack_depth`, `frame_saves`,
+  `frame_objects`; **Breaking.** `Constraint::StackArguments`, `FrameFloor`,
+  `CallArguments`, `FrameSave` and `FrameObject`): stack arguments are the
+  function's own while it runs, saved registers and the words a call is staged
+  with bound what an escaped address reaches, and a known record or array is one
+  object from its first byte to its end.
+- Memory SSA: `MemorySsa::points_to`, `footprint`, `frame_left`, `index_bound`,
+  `redefines` and `definition_sites`; `IndirectLocation::span_within`,
+  `disjoint_within`, `must_cover`, `must_overlap` and `frame_left`, so index
+  ranges set accesses apart.
+- `Reaches`, `FaultlessReads` (`Faultless`), `analysis::handed`,
+  `analysis::variadic` (`ArgReads`, `ArgSegment`, `reach::CountedRuns`),
+  `FrameAnchors::reach`, `always_within` and `span`; `StatedCalls`; a span cell
+  (`PointsTo::cell_bytes`) moved by a scaled index (`Shift::Indexed`).
+- Call effects: `CallEffects::reaches` (`PointerReach`),
+  `changes_observed_memory` and `restate_frame`; **Breaking.**
+  `CallEffects::result_into`; **Breaking.** `PointeeExtent::InArgument` is
+  `{ index, element_bytes }`, with `PointeeExtent::Object` and
+  `PointeeExtent::ThroughArgument` (`accept`'s `*addrlen`); **Breaking.**
+  `Shift::Allocating`, `Shift::Aligned` and `Shift::Spanning`.
+- Library models: `LibraryModel::captures`, `result_into`, `elements` and
+  `read_only`; `RoutineFacts`, the cells holding the runtime's error state and
+  its own storage; `LibraryModel::Computes` (`Computation::StringHash`,
+  `StringEquals`). **Breaking.** `LibraryModel::ReadsArguments`, `ReadsState`
+  and `CopyUntil`; `DataWrites::confined`, `retained`, `result_into` and
+  `returns_storage`; bounded string routines (`Length::bound`, `StringBound`,
+  `StringResult`, `StringScan::filled`); wide strings (`StringUnit`:
+  `LibraryModel::Length`, `CopyString` and `AppendString` are `{ unit }`, and
+  `Memory::read_string`, `string_length` and `read_units`,
+  `Access::read_string`, `string_length`, `read_units` and `string_units`, and
+  `ModelCall::read_string`, `string_length`, `read_bounded_string` and
+  `read_through` count in units; `Duplication::unit`, `prefix` (`LengthPrefix`),
+  `null_source` (`NullSource`) and `limit` (`Limit`); `Deallocation::header`,
+  which `ModelCall::deallocate` takes); heaps (`CreateHeap::base`,
+  `DestroyHeap::result`, `FreeResult::kind` and `deliver`);
+  `ModelCall::clobber_through`.
+
+#### Static execution
+
+- Launches: `ExecutionHost::launch` (`Launch`, `LaunchCell`, `Launched`). A
+  value and a byte derived from the launch are marked, a run that reads any of
+  it holds for that launch alone (`StaticFacts::launch_read`), and
+  `StaticFacts::keep_launch_independent` keeps what holds for every launch.
+- Hand-offs: a transfer to code the run cannot know, or a mapping it cannot
+  place, hands control on as an exit does (`HandOff`, `HandOffReason`,
+  `StaticFacts::hand_offs`, `ModelControl::HandOff`).
+- Values: **Breaking.** `Span`, the strided numbers or offsets a value may be
+  where paths met, kept through arithmetic, calls and memory and narrowed by
+  comparisons, a store through such a pointer reaching only those offsets
+  (`Storing`, `Through::storing`, `WriteReach::Between`,
+  `Address::names_itself`); **Breaking.** `Value::Within`, an address under one
+  root at an offset nobody knows; partial facts of numbers computed from numbers
+  alone (`Value::numeric_integer`, `of_numbers_alone`, `integer_like`); known
+  low bits of any root (**Breaking.** `RootCongruence`, was `StackCongruence`).
+- Protections: paths holding different protections join (`InForce`); storage
+  without read access (`InstructionPermissions::readable`, `NO_ACCESS`,
+  `FindingKind::UnreadableRead`); **Breaking.** `MemoryRefusal::NotExecutable`
+  and `FindingKind::UnexecutableFetch`; an allocator installing a non-read-write
+  protection installs it over its block.
+- System calls and mappings: `KernelError` and `Placement::Failure` (a negated
+  or flagged `errno`), `Delivery::Kernel`, `FreeResult::Kernel`,
+  `AllocationFlags::placing` (`FixedPlacement`: `MAP_FIXED`,
+  `MAP_FIXED_NOREPLACE`), `Allocation::fails_unless`, `CallModel::flag_tests`
+  (`FlagTests`), and `AnalysisContext::with_reserved`, the numbers no mapping
+  holds (`FindingKind::UnmappedWrite`).
+- Code: `ImageData::instruction_bytes` and `instruction_run` (`InstructionRun`),
+  `TransferOrder` and `StaticFacts::code_transfer_order`,
+  `CodeMemory::write_sites`, `rebound_cells` and `allocation_size`, `WritePath`,
+  and **Breaking.** `ReadOnlyExtents::read_only_overlap`.
+- Returned frames: a use of a frame whose activation returned is found
+  (`FindingKind::Ended`, `Memory::end_frame`, `returned_frame`, `has_returned`),
+  and a heap block whose address never escaped is the execution's own
+  (`Memory::escape_heap`, `holds_heap_privately`).
+- Also: `ExecutionUsage::retention` (`Retention`, `Tally`); **Breaking.**
+  `ReturnTransfer::stack`; values nothing reads again are forgotten where paths
+  meet and before a call; `ModelCall::write_integer`, `write_count` and
+  `writes_exactly`; **Breaking.** `LoopEffect::values` (`WholeValue`,
+  `ResidualStore`); `Address::linear_coordinate`; `SharedVarMap::shares`,
+  `union_with` and `retain`; `Definitions::values`.
+
+#### Testing
+
+- `testing::sample_ops`, one sample of every operation;
+  `testing::whole_compute`; `testing::assert_runs_as_the_graph`, a structuring
+  recovery run against its graph; `testing::Differential`, `Program` and
+  `Rewrite`, every normalization pass judged by what the function does;
+  `testing::BytesImage`; `testing::TripsAt`. New fuzz targets run the default
+  pipeline, structuring, static execution, specialization and points-to, and
+  verify functions decoded from arbitrary bytes.
+- **Breaking.** `MockTarget`'s function facts are `MockSummary`.
+
+### Changed
+
+#### Breaking API changes
+
+- Targets: `Target` is split by concern into `TargetTypes`, `TargetVectors`,
+  `TargetManaged` and `TargetSymbols`, which `Target` extends, each hook
+  defaulted. A context reads call models from the function's own facts
+  (`AnalysisContext::with_own_models`, `Target::call_model`,
+  `AnalysisContext::with_models` for a catalog read apart);
+  `AnalysisContext::models` and `CallModels::of_function_facts` are gone, and a
+  context's key compares only the budgets an answer can read
+  (`WorkBudget::read_by_analyses`, `Budget::schedules_passes`).
+- Solvers take the `AnalysisContext` and fail with `Unfinished`:
+  `DataFlowSolver::solve`, `solve_sparse_dense`, `ranges::analyze` and
+  `RangeFacts`, `pointsto::solve`, `pointsto::analyze_function`,
+  `SolvedPointsTo::solve`, `IndexBounds::new`, `FaultlessReads::new`,
+  `Gathering::run`, `recovery::structure_ssa` and `TaintAnalysis::propagate`.
+  `Rounds` carries its probe's lifetime (`WorkBudget::rounds` gives
+  `Rounds<'static>`, `Rounds::next_round` is not `const`), and
+  `StructureOptions::bare` gives structuring's default budget.
+- Bounded readers take the `Allowance` they are counted against and read each
+  value once on a stack of their own: `Machine::fold_known_bits`,
+  `bits::Reader::new`, `Doubleword::new`, the flag routers, the reshape traces
+  and `select::fold`. `ConcreteStepper::resolve_with_trace` takes no depth;
+  `SymbolicExpr::combining_exceeds` takes its node limit, and
+  `SymbolicExpr::simplify` and `Display` read any depth; `unread_loads` says why
+  a load was not judged; `release_execution_operands` returns `Released`.
+- Known bits: `bits::Reader::new` and `bits::KnownBits::of` take the target's
+  `Machine`, whose `evaluate_integer_bits` is the one transfer; `KnownBits`
+  holds an `IntegerBits` (`KnownBits::value` and `possibly_set` are not
+  `const`); `consts::KnownBits` is `consts::KnownBitsFold`.
+- Machine instead of pointer width: `MemoryLocator::new(ssa, machine)`,
+  `FaultlessReads::new(ssa, image, context)` and
+  `FoldForest::compute(ssa, defuse, policy, machine, image)`.
+- Kept analyses moved into the `AnalysisStore`: `Kept`, `KeptAnalyses`,
+  `KeptBits`, `KeptFrameAnchors`, `AddressForms`, `Roots`, `ChainRoots` and
+  `SsaFunction::address_forms`, `kept_bits`, `kept_frame_anchors`,
+  `kept_phi_equalities` and `solved_points_to` are gone; `refutations` and
+  `refutations_mut` are `refutation` and `record_refutation`;
+  `FunctionAnalyses::kept_in` is `under`; `PassEnv::invalidate`,
+  `RangeFacts::invalidate` and `is_computed` are gone; `cache::Analysis` is
+  `cache::AnalysisKind`.
+- Function state: a value's facts are a part of their own
+  (`Part::VariableFacts`, `Part::COUNT` stamps, `PartSet::COMPUTATION`,
+  `PartSet::without`); a write that changes nothing takes no stamp, so
+  `update_variable`, `update_variable_facts`, `update_variables`,
+  `SsaVariable`'s setters (`set_type`, `set_def_site`, `set_role`, `set_facts`,
+  `set_origin`, `set_id`, `set_uses`), `refresh_phi_facts` and
+  `MachineStates::renumbered` say whether they changed anything, while
+  `variable_mut` and `variables_mut` still renew the state;
+  `SsaFunction::facts_mut`, `PassEnv::new`, `PassEnv::with_image` and
+  `PassEnv::with_interrupt` are no longer `const`; `Target::record_image_read`
+  and `record_mapped_read` return whether the facts gained anything.
+- Memory: `FrameEscape` is `EscapedFrom`, judged from the points-to relation;
+  `Footprint::Placed` holds a `LetGo` and an `Exposure`, and
+  `FrameEscape::escapes` and `FrameEscape::derived` have no replacement;
+  `CallEscape::may_share_object` is `PointsTo::may_overlap`;
+  `MemorySsa::build_with_cfg` and `MemorySsaOf::of` take the points-to relation
+  and value ranges as closures and no dominator tree; `Footprint::overlaps`
+  takes where the frame's address has left; `MemoryOp::Call` is
+  `MemoryOp::Accesses` (`MemorySsaStats::call_count` is `accesses_count`); an
+  atomic access states its direction in its effect kind
+  (`MemoryAccessSemantics::Atomic`); `MemoryPhiOperand::exceptional`,
+  `MemoryPhi::add_exceptional_operand` and `MemoryPhi::operand_from`;
+  `FrameOrigin::Call` replaces `FrameOrigin::Alignment`.
+- Edits and pipelines: every edit session is applied whole or not at all; a
+  rolled-back group is re-run a pass at a time, so only the failing pass is
+  lost, `PipelineReport::rollbacks` names the failing pass and
+  `PipelineSpec::diagnose` records the trace; `PassTransaction::run_group` takes
+  the level to verify at; `PassEnv::events` and `record` borrow from the
+  environment; the flag folds (`analysis::flags::fold_flag_conditions`,
+  `fold_result_flag_branches`, `fold_result_flag_reads`) moved to
+  `passes::flags` and return `Result<bool>`; checked rewrites take `EhDominance`
+  (`Rewiring::replace_uses_checked_with`, `replace_uses_checked_indexed`,
+  `SsaEditor::replace_uses_past`), and `EhDominance::definition_reaches` takes
+  the definition and the using block alone.
+- Events: an `EventLog` keeps what `Budget::RetainedEvents` allows and counts
+  every event by kind; `EventLog::merge` and `take` move events rather than
+  clone them; `EventListener::counts` replaces offsets into the log.
+- Graphs: `compute_dominance_frontiers` reads `G: Predecessors` and a
+  `DominatorTree` keeps no copy of them (`ReverseGraph` states its own);
+  `Adjacency::from_rows` hands `fill` its own `graph::Row`;
+  `ControlDependences::controllers` and `rows` are ascending slices;
+  `ParallelCopy` destinations are `Hash`; `BitSet::union_with` grows to a longer
+  operand.
+- IR: `SsaOp::uses` and `SsaOp::successors` return `SsaUses` and
+  `SsaSuccessors`, held inline; `SsaExceptionHandler::class_token_or_filter` and
+  `filter_offset` are `u64`; `Target::handler_resumes_protected` states only how
+  static execution enters a resumption; `SsaOp::defines_undefined` answers only
+  for registers a convention leaves undefined; `SsaOp::similarity_class` is not
+  `const`; a target's `TypeRef`, `MethodRef`, `FieldRef`, `SigRef`, `SymbolRef`,
+  `ExceptionKind`, `Type`, `OriginalInstruction` and `LocalSignature` are
+  `Send + Sync`.
+- Static execution: one value held as a number and as the address it names joins
+  to that address (`Numbers::join`, `Bank::join`, `Memory::join`);
+  `InstructionSources::permissions` and `permissions_over` return `InForce`;
+  `ArgumentProjection` has `reaches` and `sources`, which `CallInputs::project`
+  moves each operand's object by; `MemoryWriteGuard::check_unresolved_write` and
+  `Access::admit_unresolved_write` take a `WriteReach`, and
+  `check_unresolved_write`, `check_unresolved_data_write` and
+  `check_numeric_write` a `WritePath`; `Numbers::number_of` and
+  `Numbers::number` name an address's number; `ContinuationBinding::bit_offset`;
+  `ReleaseFault::Repeated` and `OtherFamily` carry an `Ending`;
+  `BlockProvenance::forget_exits` is `join_exits`, with `pass_held_on`;
+  `ModelCall::with_reaches` is not `const`;
+  `CodeMemory::instruction_permissions` and `instruction_permissions_over`
+  return `InForce`; `InstructionRole::CallerStateSave` is `Save`;
+  `MachineOutput::value` takes whether the call failed and
+  `ProtectionResult::ZeroOrNegatedErrno` is `ProtectionResult::Kernel`;
+  `LibraryModel::memory` takes `RoutineFacts`; `Scalar::pointer_add` takes the
+  pointer's width.
+- Crate: the `testing` module, `MockTarget` and `MockType` need the `testing`
+  feature, and a fixture that cannot be built fails its test instead of
+  aborting; `testing::MOCK_FIELDS_INITIALIZED` names the mock's managed fields.
+
+#### Behaviour
+
+- Walks that stopped at a fixed depth (address normalization, symbol and
+  conversion chains, `trace_to_phi`, branch conditions, guards and truth tests
+  read back through copies and negations, the opaque-predicate reads,
+  `ConstEvaluator`) read as deep as the code goes, each value once. Structuring
+  and `SymbolicExpr` keep their work on stacks of their own, so a nest or an
+  expression of any depth no longer overflows a thread's stack.
+- The host's interrupt reaches every bounded loop (the range fixpoint, the
+  points-to solve, memory SSA, every pass's round loop, the scheduler), and an
+  interrupted analysis is kept by no store that outlives its context.
+- The passes of a pipeline run share one points-to relation, definitions and
+  uses index and memory SSA while the function stands unchanged; passes that
+  find nothing open no edit session.
+- Static execution: reads code as data where no region serves it; keeps a
+  pointer a loop steps at its root; keeps the bits partly known numbers agree
+  on; keeps a path holding a reserved error apart from one holding an address;
+  ends a path that comes back round to a state it held; enters no body past
+  `Budget::ExecutionDepth` where the host admits the call unfollowed; leaves
+  unsupported models' calls unfollowed instead of stuck; runs a never-returning
+  callee that leaves by a computed transfer; makes a model write past the buffer
+  limit unknown instead of ending the run; decides null tests of addresses never
+  placed at null; joins loop paths only at one round; defines flags from what it
+  knows of operands and results; returns through an enclosing activation's word;
+  and refines a model's flags argument on each side of a fork.
+- Memory: the memory pass kills by the versions memory SSA gives and takes up
+  only frame cells across blocks; `MemorySsa::may_alias` keeps the frame private
+  from accesses through values no frame address derives; an access of no stated
+  width reaches from its offset up; the moot-test pass takes a load as a value
+  only where it cannot fault; `IdleLoopPass` proves loops end by their orbits;
+  points-to gives a read through what may be anywhere only the escaped bytes and
+  unnamed locations.
+- Loop rejoining joins a second loop only where it is the compiler's copy of the
+  first; jump threading and duplicate merging share `Cycles::leaves_past`.
+- Structuring weighs every choice between finished recoveries by gotos against
+  statements placed again, grows nested conditions only where needed, and splits
+  loops entered at more than one block in batches by segment.
+- `narrowable_phis` narrows a phi web to each width its extensions come from;
+  `reshape::collapse_reshape` reads a reshape and its inverse as the value; an
+  algebraic identity's zero or one has its operand's type; the registers a
+  function names are a set in key order; `DefinitionOrder` ranks unplaced values
+  alike across numberings.
+- `unsafe_code`, `clippy::unreachable`, `clippy::todo` and
+  `clippy::unimplemented` are denied.
+
+### Performance
+
+- Quadratic and worse costs made linear: memory SSA clobbers indexed by base and
+  offset; structuring's split trials stop at the first refusing block and build
+  each graph's facts once (a chain of 1,600 loops in 0.5 s, from 12.3 s);
+  `switch` fall-through decided in one walk; equality propagation rewrites each
+  value once (1.57 GB to 10.6 MB for a value compared in 4,000 branches); SSA
+  rebuild and the call graph use `Classes`; webs probe the cheaper side and
+  decide interference per component (a 4,000-phi header from 294e9 to 1.0e9
+  instructions); phi lookups keep positions (4,000 phis from quadratic to
+  linear); `prune_phi_operands`, `eliminate_trivial_phis`, `resolve_chains`,
+  `eliminate_dead_phis`, `ParallelCopy::sequence`, `reconstruct_values`,
+  `repair_ssa` and `get_definition` read each part once.
+- Writes that change nothing no longer renew the function's state, so kept
+  analyses hold through them; frame anchors are found once per function state
+  (`rg`, 4,378 functions: 14.5% fewer instructions).
+- Structuring builds dominance, post-dominance, loops and convergence once for
+  all recoveries, splits each join once and shares split graphs' rows: each step
+  a further 6.9% to 14% fewer instructions over the fixture binaries, and
+  splitting each join once 15% fewer for RISC-V dash.
+- Dominator trees allocate per graph, not per node; SSA construction holds each
+  rename group's sets as the blocks they are; `SsaUses` and `SsaSuccessors` hold
+  small lists inline (1.80% fewer instructions over `dash-arm`);
+  `AnalysisCache::get_or_insert_with` builds a key once across threads.
+- Points-to propagates only what each location gained since it was last visited,
+  and shares one set per class of locations.
+- Static execution holds memory in dense 128-byte pages under 64-page chunks
+  shared until written, records state only where paths can meet, visits only the
+  roots a store may alias, shares registers and pages between copies, and reads
+  image code a run at a time: on a census of packed binaries, a third of the
+  instructions and two thirds of the peak memory off a run that reads the same.
+
+### Fixed
+
+- Points-to and the frame: the frame is no longer collapsed into one cell by
+  string cursors, walks over adjacent objects, indexes a byte before an object,
+  calls reaching through several objects or bytes below the floor; an access
+  through a span lets the frame go only where it may straddle the entry stack
+  pointer; a stated reach makes an object that may run past it; a `Select` is
+  either of its arms; a call with no stated result points into escaped memory;
+  reaches meet bytes merged into one cell in either order.
+- Memory SSA and frame liveness: block and object operations are placed at their
+  extents, not as unknown memory; a whole vector load or store states its width;
+  a handler's memory phi merges what each throwing block was entered with; a
+  register save stays a save where its slot later holds data; a bounded index
+  reads only its bytes; stack arguments reused as locals are promoted; stores at
+  unplaced symbols and read-only calls no longer detach slot values;
+  `Group::holds` and `Group::apart` (**Breaking.**) keep a value stored to its
+  own slot attached (`Gathered::detached`).
+- SSA and the verifier: construction matches placed phis by block and group;
+  `reconstruct_values` and `construct_at_boundaries` merge at handlers a
+  protected block throws to; callers holding ids across an edit session see them
+  remapped; the verifier reports uses defined only in unreachable blocks, empty
+  entered blocks and values read in a handler before their definition;
+  `SsaOp::stack_effect` follows the operand walk; `SsaOp::may_throw` covers
+  reads through possibly null references; dead-code elimination removes unread
+  flags outputs and gives a clobbered register's join the value its path last
+  held; dominance frontiers read the graph asked of.
+- Constants and folding: IEEE 754 float ordering in `ConstValue::relation`;
+  `ConstValue::ceq_at` across widths; integer kernels read mixed widths at the
+  wider; narrow `PtrAdd` wraps at its width; one-lane vector folds and bit
+  counts take the destination's type; masked vector operations with inactive
+  lanes fold; lane high multiplies at 64 bits; `MulNegate` and `AbsDiff` read
+  rounding; float-converting kernels raise; `ValueRange` has one top and one
+  join; memory optimization composes loads wider than a word; exact float
+  widenings and their comparisons fold without reading rounding; double logical
+  nots and halves of no stated width are read.
+- Control flow and passes: `do`/`while` latches stay in their loop; branches and
+  flag tests are decided by ranges and residues, and again when their inputs
+  move; range analysis reaches every handler; a switch whose cases loop back is
+  not folded; branches on composed flags words read the tested bit; constant
+  propagation and reaching definitions start inputs as unknown; a negative
+  switch selector takes the default; jump threading never adds a second loop
+  entry and bypasses paths that compute values read past them; block merging
+  retargets the absorbing block's phis; duplicate merging keeps throwing copies
+  under different clauses apart; flags folds handle throws and mixed widths;
+  global value numbering keys on type; a two-way test is read only where a block
+  ends in two edges.
+- Edit sessions: every pass's session goes through `PassEnv::edit`, so a refusal
+  is undone and recorded rather than left half applied or reported as nothing;
+  events of an undone session are dropped; editor operations judge every phi
+  before rewriting any and refuse unsound merges.
+- Static execution: a callee is entered with the register view it reads; a stack
+  parameter keeps its caller's span; opaque roots keep their alignment; equality
+  forks hold the number they prove; the path budget counts live paths; loop
+  bounds keep their stride; stored values meet at their hull; model writes stay
+  within declared reaches and their own storage; a returned frame's pointers
+  stay that frame's; writes to storage left without write access fault anywhere;
+  unfollowed routines end only escaped heap blocks.
+
+### Removed
+
+All **Breaking.**
+
+- `SsaEvaluator` (`analysis::evaluator`), with `EvaluatorMark` and its
+  checkpoints and rollback: `ConcreteStepper` (`analysis::stepper`) steps
+  concrete values along one path, with `ExecutionTrace`, no longer generic, and
+  `ControlFlow`; `SymbolicEvaluator` builds expression trees.
+- `SsaOp::Phi`: a phi is only its block's `PhiNode` (`SsaBlock::phi_nodes`).
+- `Target::operand_width`: every operation computes an operand at its type's own
+  width (`Target::bit_width`); a host states each widening as an `IntConv`.
+- `analysis::patterns` (`PatternDetector`, `DispatcherPattern`, `SourceBlock`,
+  `OpaquePredicatePattern`, `PredicateResolution`).
+- Edit and pipeline options with nothing left to choose: `SsaRollbackPolicy`,
+  `SsaEditOptions::rollback` and `with_rollback`,
+  `SsaFunction::take_edit_failure`, `GroupPolicy::GroupThenIsolate`.
+- Superseded APIs: `FunctionRoots::raise_reaches` (by
+  `EhDominance::raise_reaches`), `FrameAnchors::in_entry_word` (by
+  `always_within`), `SsaEditor::replace_uses_within` (by `replace_uses_past`),
+  `analysis::place_pruned_phis` and `phis::PhiPlacementConfig` (by SSA
+  construction), `liveness::compute_live_in_blocks` (by
+  `GroupAccesses::live_in`), `operands::peel` (by `SsaFunction::peeled`),
+  `SymbolicExpr::combining_reaches_limits` (by `combining_exceeds`),
+  `address_origins` and `for_each_reach` (by `Reaches`),
+  `SparseDenseRun::reached_fixpoint` (by `Unfinished`), `ValueRange::union` (by
+  `join`), `ConstEvaluator::with_max_depth`, `SsaEffectKind::Atomic` (by
+  `SsaEffects::is_atomic`), and the event offset readers
+  `EventListener::recorded_count`, `count_by_kind_since` and
+  `EventLog::count_by_kind_since` (by `EventCounts::since`).
+- `BitSet::contains_checked`, `insert_checked` and `union_growing`: the plain
+  forms answer for any index and length.
 
 ## [0.7.1] - 2026-11-24
 

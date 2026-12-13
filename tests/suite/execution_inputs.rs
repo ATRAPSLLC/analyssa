@@ -1,6 +1,6 @@
 //! Keyed call inputs retain their values independently of language arguments.
 
-use std::{cell::RefCell, process};
+use std::cell::RefCell;
 
 use analyssa::{
     analysis::{
@@ -8,8 +8,8 @@ use analyssa::{
         consts::Machine,
         context::AnalysisContext,
         execution::{
-            CallModel, CallSite, Completion, ExecutionHost, LibraryModel, ModelCall, ModelControl,
-            ParameterBindings, StaticExecution, Value,
+            CallModel, CallResolver, CallSite, CodeRelifter, LibraryModel, ModelCall, ModelControl,
+            ParameterBindings, ProcessEnvironment, StaticExecution, Value,
         },
     },
     ir::{
@@ -35,7 +35,7 @@ type Function = SsaFunction<MockTarget>;
 
 /// Finishes and verifies fixtures before any execution result is examined.
 fn verified(builder: SsaFunctionBuilder<MockTarget>) -> Function {
-    let body = builder.finish().unwrap_or_else(|_| process::abort());
+    let body = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&body)
             .verify(VerifyLevel::Standard)
@@ -64,7 +64,7 @@ fn sum_body() -> Function {
             let result = b.add(SsaDefSpec::tmp(MockType::I64), ordinary, hidden)?;
             b.ret(Some(result))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
@@ -103,7 +103,7 @@ fn sum_caller(kind: u8, tail: bool, keys: &[CallInputKey]) -> Function {
             })?;
             b.ret(Some(result))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
@@ -113,7 +113,7 @@ struct BodyHost {
     key: CallInputKey,
 }
 
-impl ExecutionHost<MockTarget> for BodyHost {
+impl CallResolver<MockTarget> for BodyHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 5).then_some(&self.body)
     }
@@ -142,6 +142,10 @@ impl ExecutionHost<MockTarget> for BodyHost {
         (*method == 5 && receiver.integer() == Some(1)).then_some(5)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for BodyHost {}
+
+impl CodeRelifter<MockTarget> for BodyHost {}
 
 /// Direct, indirect and virtual bodies receive the same values before normal
 /// or tail transfer; repeated semantic keys take their last supplied value.
@@ -221,11 +225,15 @@ struct SumModel {
     control: ModelControl,
 }
 
-impl ExecutionHost<MockTarget> for SumModel {
+impl CallResolver<MockTarget> for SumModel {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for SumModel {}
+
+impl CodeRelifter<MockTarget> for SumModel {}
 
 impl CallModel<MockTarget> for SumModel {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
@@ -240,16 +248,16 @@ impl CallModel<MockTarget> for SumModel {
             "hidden values do not change language arity"
         );
         assert!(call.implicit_input(CallInputKey::new(9)).is_none());
-        let ordinary = call.integer(0).unwrap_or_else(|| process::abort());
+        let ordinary = call.integer(0).expect("the test fixture holds");
         let hidden = call
             .implicit_input(KEY)
             .and_then(Value::integer)
-            .unwrap_or_else(|| process::abort());
+            .expect("the test fixture holds");
         self.seen.borrow_mut().push((alternative, ordinary, hidden));
         call.return_value(Value::Const(ConstValue::I64(
             ordinary
                 .checked_add(hidden)
-                .unwrap_or_else(|| process::abort()),
+                .expect("the test fixture holds"),
         )));
         call.set_control(self.control);
     }
@@ -302,15 +310,14 @@ fn implicit_input_models_preserve_trap_nonreturn_and_unsupported_control() {
             .with_host(&host)
             .run();
         assert_eq!(*host.seen.borrow(), vec![(0, 1, 41)]);
-        assert_eq!(facts.is_complete(), control != ModelControl::Unsupported);
-        assert!(facts.returned().is_none());
+        // A model that cannot state the call leaves it one the run does not
+        // follow: it returns nothing the run knows, and the run goes on.
+        assert!(facts.is_complete(), "{control:?}: {:?}", facts.completion());
+        assert!(facts.returned().and_then(Value::constant).is_none());
         assert_eq!(
             facts.usage().traps,
             usize::from(control == ModelControl::Trap)
         );
-        if control == ModelControl::Unsupported {
-            assert!(matches!(facts.completion(), Completion::Stuck { .. }));
-        }
     }
 }
 
@@ -350,7 +357,7 @@ fn stack_caller_with(pure: bool, through_return: bool, domain: StackInput) -> Fu
     builder
         .function_mut()
         .variable_mut(stack)
-        .unwrap_or_else(|| process::abort())
+        .expect("the test fixture holds")
         .set_role(VariableRole::EntryStackPointer);
     builder
         .in_block(0, |b| {
@@ -391,18 +398,22 @@ fn stack_caller_with(pure: bool, through_return: bool, domain: StackInput) -> Fu
             let loaded = b.load_indirect(SsaDefSpec::tmp(MockType::U8), slot, MockType::U8)?;
             b.ret(Some(loaded))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
 /// Clobbers according to the model interface, or preserves memory and lifetimes.
 struct MemoryModel(bool);
 
-impl ExecutionHost<MockTarget> for MemoryModel {
+impl CallResolver<MockTarget> for MemoryModel {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for MemoryModel {}
+
+impl CodeRelifter<MockTarget> for MemoryModel {}
 impl CallModel<MockTarget> for MemoryModel {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         if self.0 {
@@ -495,7 +506,7 @@ fn pointer_reader() -> Function {
             let byte = b.load_indirect(SsaDefSpec::tmp(MockType::U8), input, MockType::U8)?;
             b.ret(Some(byte))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
@@ -511,7 +522,7 @@ fn pointer_caller(tail: bool) -> Function {
     builder
         .function_mut()
         .variable_mut(stack)
-        .unwrap_or_else(|| process::abort())
+        .expect("the test fixture holds")
         .set_role(VariableRole::EntryStackPointer);
     builder
         .in_block(0, |b| {
@@ -533,17 +544,21 @@ fn pointer_caller(tail: bool) -> Function {
             })?;
             b.ret(Some(result))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
 /// Reads the same hidden pointer through the model interface as a body would.
 struct PointerReader;
-impl ExecutionHost<MockTarget> for PointerReader {
+impl CallResolver<MockTarget> for PointerReader {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for PointerReader {}
+
+impl CodeRelifter<MockTarget> for PointerReader {}
 impl CallModel<MockTarget> for PointerReader {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         let byte = call
@@ -595,11 +610,15 @@ fn implicit_pointer_capture_preserves_tail_storage_retirement_for_bodies_and_mod
 
 /// Explicitly leaves a model return unknown, rather than omitting a result.
 struct ExplicitUnknown;
-impl ExecutionHost<MockTarget> for ExplicitUnknown {
+impl CallResolver<MockTarget> for ExplicitUnknown {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for ExplicitUnknown {}
+
+impl CodeRelifter<MockTarget> for ExplicitUnknown {}
 impl CallModel<MockTarget> for ExplicitUnknown {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
         call.return_value(Value::Unknown);
@@ -644,7 +663,7 @@ fn pointer_alias_body(hidden: bool, write: bool) -> Function {
             }
             b.ret(Some(input))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
@@ -654,10 +673,11 @@ struct AliasingBodyHost {
     hidden: bool,
     bind: bool,
 }
-impl ExecutionHost<MockTarget> for AliasingBodyHost {
+impl CallResolver<MockTarget> for AliasingBodyHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 5).then_some(&self.body)
     }
+
     fn parameters(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -685,6 +705,10 @@ impl ExecutionHost<MockTarget> for AliasingBodyHost {
         }
     }
 }
+
+impl ProcessEnvironment<MockTarget> for AliasingBodyHost {}
+
+impl CodeRelifter<MockTarget> for AliasingBodyHost {}
 
 /// A fully justified mapping has an exact independent byte result. Without a
 /// mapping, either action may still reach storage whose pointer the caller supplied.
@@ -749,11 +773,15 @@ struct StagedContractModel {
     explicit_return: bool,
 }
 
-impl ExecutionHost<MockTarget> for StagedContractModel {
+impl CallResolver<MockTarget> for StagedContractModel {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 5).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for StagedContractModel {}
+
+impl CodeRelifter<MockTarget> for StagedContractModel {}
 
 impl CallModel<MockTarget> for StagedContractModel {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
@@ -868,7 +896,7 @@ struct UnsupportedRegisterHost {
     body: Function,
 }
 
-impl ExecutionHost<MockTarget> for UnsupportedRegisterHost {
+impl CallResolver<MockTarget> for UnsupportedRegisterHost {
     fn body(&self, method: &u32) -> Option<&Function> {
         (*method == 5).then_some(&self.body)
     }
@@ -894,6 +922,10 @@ impl ExecutionHost<MockTarget> for UnsupportedRegisterHost {
     }
 }
 
+impl ProcessEnvironment<MockTarget> for UnsupportedRegisterHost {}
+
+impl CodeRelifter<MockTarget> for UnsupportedRegisterHost {}
+
 /// An unsupported register read still exposes its possible stack alias to an unknown consumer.
 #[test]
 fn unsupported_register_views_preserve_stack_escape() {
@@ -912,7 +944,7 @@ fn unsupported_register_views_preserve_stack_escape() {
                 }
                 block.ret(None)
             })
-            .unwrap_or_else(|_| process::abort());
+            .expect("the test fixture holds");
         let host = UnsupportedRegisterHost {
             body: verified(builder),
         };

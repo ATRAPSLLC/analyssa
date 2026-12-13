@@ -10,9 +10,9 @@ use analyssa::{
         Machine, VerifyLevel,
         context::AnalysisContext,
         execution::{
-            Address, CallModel, CallSite, CallStack, Completion, ExecutionHost, FindingKind,
-            MemoryRefusal, ModelCall, ReturnAddressStorage, ReturnContract, Root, StaticExecution,
-            Value,
+            Address, CallModel, CallResolver, CallSite, CallStack, CodeRelifter, Completion,
+            FindingKind, MemoryRefusal, ModelCall, ProcessEnvironment, ReturnAddressStorage,
+            ReturnContract, Root, StaticExecution, Value,
         },
     },
     ir::{
@@ -159,10 +159,13 @@ fn stacked(overwrite: Overwrite, tail: bool) -> Result<Stacked> {
     })
 }
 
-impl ExecutionHost<MockTarget> for Stacked {
+impl CallResolver<MockTarget> for Stacked {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 2).then_some(&self.callee)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for Stacked {
     fn body_return(
         &self,
         _: &SsaFunction<MockTarget>,
@@ -170,12 +173,14 @@ impl ExecutionHost<MockTarget> for Stacked {
     ) -> StdResult<Option<ReturnContract>, MemoryRefusal> {
         stack_contract()
     }
+
     fn call_stack(&self, _: CallSite<'_, MockTarget>) -> Option<CallStack> {
         Some(CallStack {
             stack_pointer: Some(self.caller_stack),
             adjustment: if self.tail { 0 } else { -8 },
         })
     }
+
     fn call_return_address(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -183,6 +188,8 @@ impl ExecutionHost<MockTarget> for Stacked {
         Ok(Some(continuation()))
     }
 }
+
+impl CodeRelifter<MockTarget> for Stacked {}
 
 fn run(host: &Stacked) -> analyssa::analysis::execution::StaticFacts<MockTarget> {
     let context = AnalysisContext::new(machine());
@@ -346,10 +353,13 @@ fn linked(link: Link) -> Result<Linked> {
     })
 }
 
-impl ExecutionHost<MockTarget> for Linked {
+impl CallResolver<MockTarget> for Linked {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == 2).then_some(&self.callee)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for Linked {
     fn body_return(
         &self,
         body: &SsaFunction<MockTarget>,
@@ -367,6 +377,7 @@ impl ExecutionHost<MockTarget> for Linked {
             storage: ReturnAddressStorage::Register { entry, key: None },
         }))
     }
+
     fn call_return_address(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -374,6 +385,8 @@ impl ExecutionHost<MockTarget> for Linked {
         Ok(Some(continuation()))
     }
 }
+
+impl CodeRelifter<MockTarget> for Linked {}
 
 /// A link-register callee returning through the register's entry value
 /// returns to its caller; one returning through another value, or naming
@@ -432,10 +445,13 @@ impl CallModel<MockTarget> for Writes {
 /// stack.
 struct Modelled(Writes);
 
-impl ExecutionHost<MockTarget> for Modelled {
+impl CallResolver<MockTarget> for Modelled {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         (*method == 2).then_some(&self.0)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for Modelled {
     fn body_return(
         &self,
         _: &SsaFunction<MockTarget>,
@@ -444,6 +460,8 @@ impl ExecutionHost<MockTarget> for Modelled {
         stack_contract()
     }
 }
+
+impl CodeRelifter<MockTarget> for Modelled {}
 
 /// A root handing a model the address of its own return word: what the
 /// model writes there is what the root returns through.

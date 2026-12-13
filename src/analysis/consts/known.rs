@@ -1,11 +1,19 @@
 //! Bits known of a value whose operands are known only in part.
 
-use std::{cell::RefCell, collections::BTreeMap, iter};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    iter,
+};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    analysis::{consts::Machine, reshape},
+    analysis::{
+        budget::{Allowance, Budget},
+        consts::Machine,
+        reshape,
+    },
     ir::{
         float::FloatRounding,
         function::SsaFunction,
@@ -18,60 +26,168 @@ use crate::{
     target::Target,
 };
 
-/// How many definitions [`Machine::fold_known_bits`] follows from a value to the
-/// constants its bits come from: a lane through a lowered register merge is
-/// a handful of reshapes, a permute and a mask deep.
-pub const KNOWN_BITS_DEPTH: u32 = 16;
-
 /// The bits of values that are known though the values are not constants,
 /// by the rules [`Machine::fold_known_bits`] states, each value's bits
 /// answered once.
-pub struct KnownBits<'a, T: Target> {
+///
+/// The definitions are followed back to the constants the bits come from on
+/// a stack of their own: a lane through a lowered register merge is a
+/// handful of reshapes, a permute and a mask deep. Each question is answered
+/// once, and one fold answers at most [`Budget::KnownBitsQuestions`] of
+/// them: a pass asks a fold of every operation it looks at, and past them
+/// the rest are unknown, which the fold's [`Allowance`] records.
+pub struct KnownBitsFold<'a, T: Target> {
     /// The machine the operations compute as.
-    pub machine: Machine,
+    machine: Machine,
     /// The function, for the definitions.
-    pub ssa: &'a SsaFunction<T>,
+    ssa: &'a SsaFunction<T>,
     /// Known constant values.
-    pub constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
-    /// Each value's bits answered so far, by value, first bit and width,
-    /// with the depth left when they were: an unknown answer holds for no
-    /// greater depth.
-    pub memo: RefCell<KnownAnswers>,
+    constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
+    /// Each value's bits answered so far, by value, first bit and width.
+    memo: RefCell<KnownAnswers>,
+    /// The questions the fold may answer, and what it was refused.
+    allowance: &'a Allowance,
+    /// The questions answered so far.
+    asked: Cell<usize>,
+    /// Whether the fold has answered every question it may.
+    spent: Cell<bool>,
 }
 
-/// The bits [`KnownBits`] has answered, by value, first bit and width, with
-/// the depth left when it answered.
-pub type KnownAnswers = FxHashMap<(SsaVarId, u32, u32), (u32, Option<u128>)>;
+/// A question [`KnownBitsFold`] answers: the bits of a value, from a first bit,
+/// so many wide.
+pub type BitsAsked = (SsaVarId, u32, u32);
 
-impl<T: Target> KnownBits<'_, T> {
-    /// The `width` bits of `var` from bit `start`, when they are known,
-    /// following at most `depth` definitions.
-    fn bits(&self, var: SsaVarId, start: u32, width: u32, depth: u32) -> Option<u128> {
+/// The bits [`KnownBitsFold`] has answered, by the question.
+pub type KnownAnswers = FxHashMap<BitsAsked, Option<u128>>;
+
+impl<'a, T: Target> KnownBitsFold<'a, T> {
+    /// The known bits of `ssa`'s values as `machine` computes them,
+    /// `constants` known, within `allowance`.
+    pub fn new(
+        machine: Machine,
+        ssa: &'a SsaFunction<T>,
+        constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
+        allowance: &'a Allowance,
+    ) -> Self {
+        Self {
+            machine,
+            ssa,
+            constants,
+            memo: RefCell::default(),
+            allowance,
+            asked: Cell::new(0),
+            spent: Cell::new(false),
+        }
+    }
+
+    /// Takes one more question of the fold's [`Budget::KnownBitsQuestions`],
+    /// returning whether one is left.
+    fn ask(&self) -> bool {
+        if self.spent.get() {
+            return false;
+        }
+        let asked = self.asked.get().saturating_add(1);
+        self.asked.set(asked);
+        if !self.allowance.admits(Budget::KnownBitsQuestions, asked) {
+            self.spent.set(true);
+            return false;
+        }
+        true
+    }
+
+    /// The `width` bits of `var` from bit `start`, when they are known: each
+    /// question the definitions ask answered once, on a stack of the
+    /// answer's own, a question asked of itself, which no well-formed
+    /// function holds, answered as knowing nothing.
+    fn bits(&self, var: SsaVarId, start: u32, width: u32) -> Option<u128> {
+        let asked = (var, start, width);
+        if let Some(known) = self.known(asked, &RefCell::default()) {
+            return known;
+        }
+        let mut open: Vec<BitsAsked> = vec![asked];
+        let mut waiting: FxHashSet<BitsAsked> = FxHashSet::default();
+        while let Some(&next) = open.last() {
+            if self.memo.borrow().contains_key(&next) {
+                open.pop();
+                continue;
+            }
+            // Only charge the budget once per unique question, not a second
+            // time when revisiting `next` after its sub-questions settle.
+            if !waiting.contains(&next) && !self.ask() {
+                self.memo.borrow_mut().insert(next, None);
+                break;
+            }
+            let missing = RefCell::new(Vec::new());
+            let answer = self.ssa.get_definition(next.0).and_then(|op| {
+                self.evaluated(op, next.1, next.2, &|var, start, width| {
+                    self.known((var, start, width), &missing).flatten()
+                })
+            });
+            let missing = missing.into_inner();
+            if missing.is_empty() || missing.iter().any(|asked| waiting.contains(asked)) {
+                let answer = if missing.is_empty() { answer } else { None };
+                self.memo.borrow_mut().insert(next, answer);
+                waiting.remove(&next);
+                open.pop();
+            } else {
+                waiting.insert(next);
+                open.extend(missing);
+            }
+        }
+        self.memo.borrow().get(&asked).copied().flatten()
+    }
+
+    /// The answer to `asked` where it is known without reading a definition:
+    /// a constant's bits, or one answered before. `None` otherwise, the
+    /// question added to `missing`.
+    fn known(&self, asked: BitsAsked, missing: &RefCell<Vec<BitsAsked>>) -> Option<Option<u128>> {
+        let (var, start, width) = asked;
         if let Some(constant) = self.constants.get(&var) {
             return Some(
                 constant
-                    .as_lanes(self.machine.ptr_size)?
-                    .bits_at(start, width),
+                    .as_lanes(self.machine.ptr_size)
+                    .map(|lanes| lanes.bits_at(start, width)),
             );
         }
-        let key = (var, start, width);
-        if let Some(&(answered, bits)) = self.memo.borrow().get(&key)
-            && (bits.is_some() || answered >= depth)
-        {
-            return bits;
+        if let Some(known) = self.memo.borrow().get(&asked) {
+            return Some(*known);
         }
-        let bits = depth
-            .checked_sub(1)
-            .and_then(|depth| self.defined(self.ssa.get_definition(var)?, start, width, depth));
-        self.memo.borrow_mut().insert(key, (depth, bits));
-        bits
+        missing.borrow_mut().push(asked);
+        None
     }
 
     /// The `width` bits from bit `start` of the result `op` computes from
-    /// known bits, following at most `depth` further definitions.
-    pub fn defined(&self, op: &SsaOp<T>, start: u32, width: u32, depth: u32) -> Option<u128> {
+    /// known bits, each question it asks of its operands answered on a stack
+    /// of its own ([`Self::bits`]).
+    pub fn defined(&self, op: &SsaOp<T>, start: u32, width: u32) -> Option<u128> {
+        loop {
+            let missing = RefCell::new(Vec::new());
+            let answer = self.evaluated(op, start, width, &|var, start, width| {
+                self.known((var, start, width), &missing).flatten()
+            });
+            let missing = missing.into_inner();
+            if missing.is_empty() {
+                return answer;
+            }
+            if self.spent.get() {
+                return None;
+            }
+            for (var, start, width) in missing {
+                self.bits(var, start, width);
+            }
+        }
+    }
+
+    /// The `width` bits from bit `start` of the result `op` computes, the
+    /// bits of its operands as `known` says them.
+    fn evaluated(
+        &self,
+        op: &SsaOp<T>,
+        start: u32,
+        width: u32,
+        known: &dyn Fn(SsaVarId, u32, u32) -> Option<u128>,
+    ) -> Option<u128> {
         let ssa = self.ssa;
-        let known = |var: SsaVarId, start: u32, width: u32| self.bits(var, start, width, depth);
         let mask = BitWidth::new(width).checked_mask_u128()?;
         // The lane holding the bits, of lanes `lane_bits` wide, and their
         // first bit in it.
@@ -238,7 +354,7 @@ impl<T: Target> KnownBits<'_, T> {
                 }
                 None
             }
-            _ => reshape::known_slice(ssa, op, start, width, &known),
+            _ => reshape::known_slice(ssa, op, start, width, known, self.allowance),
         }
     }
 }

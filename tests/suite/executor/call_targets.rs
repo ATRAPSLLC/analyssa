@@ -1,17 +1,20 @@
 //! A call every visit sends to one method becomes a direct call to it: an
 //! indirect call, and a direct one that entered another method than it names.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use analyssa::{
-    Error, Result,
+    Error, PointerSize, Result,
     analysis::{
         SsaVerifier, VerifyLevel,
         budget::WorkBudget,
         context::AnalysisContext,
         execution::{
-            Address, CallModel, CallSite, CodeMemory, ExecutionHost, ModelCall, StaticExecution,
-            Value,
+            Address, CallModel, CallResolver, CallSite, CodeMemory, CodeRelifter, CodeTransfer,
+            ModelCall, ProcessEnvironment, Root, StaticExecution, Value, WriteSite,
         },
     },
     ir::{
@@ -28,7 +31,7 @@ use analyssa::{
 /// since enters the version recovered from it.
 struct Host;
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn method_for_call(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -55,6 +58,10 @@ impl ExecutionHost<MockTarget> for Host {
         matches!(*method, 7 | 8).then_some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 impl CallModel<MockTarget> for Host {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
@@ -186,7 +193,7 @@ struct Bodies {
     offered: RefCell<Vec<(u32, bool)>>,
 }
 
-impl ExecutionHost<MockTarget> for Bodies {
+impl CallResolver<MockTarget> for Bodies {
     fn method_at_call(
         &self,
         _: CallSite<'_, MockTarget>,
@@ -199,7 +206,11 @@ impl ExecutionHost<MockTarget> for Bodies {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         matches!(*method, 7 | 8).then_some(&self.callee)
     }
+}
 
+impl ProcessEnvironment<MockTarget> for Bodies {}
+
+impl CodeRelifter<MockTarget> for Bodies {
     fn observes_code_transfer(&self, _: Option<&u32>, to: &u32, computed: bool) -> bool {
         self.offered.borrow_mut().push((*to, computed));
         true
@@ -248,5 +259,258 @@ fn a_computed_call_target_is_offered_as_computed() -> Result<()> {
     assert!(facts.is_complete(), "{:?}", facts.completion());
     assert_eq!(*host.offered.borrow(), vec![(8, false), (7, true)]);
     assert_eq!(facts.code_transfers().len(), 2);
+    // The path called method 8 first, then method 7.
+    let [direct, computed] = facts.code_transfers() else {
+        return Err(Error::new("two transfers"));
+    };
+    let entered = |transfer: &CodeTransfer| {
+        facts
+            .body_methods()
+            .get(transfer.to_body)
+            .copied()
+            .flatten()
+    };
+    let (eight, seven) = if entered(direct) == Some(8) {
+        (*direct, *computed)
+    } else {
+        (*computed, *direct)
+    };
+    let order = facts.code_transfer_order();
+    assert_eq!(order.first, BTreeSet::from([eight]));
+    assert_eq!(
+        order.after,
+        BTreeMap::from([(seven, BTreeSet::from([eight]))])
+    );
+    Ok(())
+}
+
+/// **Each transfer records the ones its paths took just before it.** The
+/// root calls method 8 on one path and method 7 on the other, then method 8
+/// where they meet: that call follows each, and each is a path's first.
+#[test]
+fn a_transfer_records_the_ones_each_path_took_before_it() -> Result<()> {
+    let mut callee = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+    callee.in_block(0, |block| {
+        let value = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(42))?;
+        block.ret(Some(value))
+    })?;
+    let mut root = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+    let condition = root.function_mut().create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::I1,
+    );
+    root.in_block(0, |block| block.branch(condition, 1, 2))?;
+    for (index, method) in [(1, 8), (2, 7)] {
+        root.in_block(index, |block| {
+            block.call(
+                SsaDefSpec::tmp(MockType::I64),
+                Callee::Direct(method),
+                Vec::new(),
+            )?;
+            block.jump(3)
+        })?;
+    }
+    root.in_block(3, |block| {
+        let result = block.call(
+            SsaDefSpec::tmp(MockType::I64),
+            Callee::Direct(8),
+            Vec::new(),
+        )?;
+        block.ret(Some(result))
+    })?;
+    let root = root.finish_verified(VerifyLevel::Full)?;
+    let host = Bodies {
+        callee: callee.finish_verified(VerifyLevel::Full)?,
+        offered: RefCell::new(Vec::new()),
+    };
+    let context = AnalysisContext::new(MACHINE);
+    let facts = StaticExecution::new(&root, &context)
+        .with_host(&host)
+        .with_code_transfers(8)
+        .run();
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    let at = |block: usize| {
+        facts
+            .code_transfers()
+            .iter()
+            .copied()
+            .find(|transfer| transfer.from_body == 0 && transfer.block == block)
+            .ok_or_else(|| Error::new(format!("a transfer at block {block}")))
+    };
+    let (first, second, met) = (at(1)?, at(2)?, at(3)?);
+    let order = facts.code_transfer_order();
+    assert_eq!(order.first, BTreeSet::from([first, second]));
+    assert_eq!(
+        order.after,
+        BTreeMap::from([(met, BTreeSet::from([first, second]))])
+    );
+    Ok(())
+}
+
+/// **A transfer after paths met is the first of a path that took none.**
+/// The root calls method 7 on one way and nothing on the other, each way
+/// defining its own number, then where they meet calls method 8 with the
+/// number either brought: the paths join, and the call where they meet
+/// follows the call of method 7 on one path, and is the first of the other
+/// all the same, whichever way the run takes first.
+#[test]
+fn a_transfer_after_paths_met_is_the_first_of_one_that_took_none() -> Result<()> {
+    for (taken_way, none_way) in [(1, 2), (2, 1)] {
+        let mut callee = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        callee.in_block(0, |block| {
+            let value = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(42))?;
+            block.ret(Some(value))
+        })?;
+        let mut root = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+        let condition = root.function_mut().create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I1,
+        );
+        root.in_block(0, |block| block.branch(condition, 1, 2))?;
+        let met = root.in_block(3, |block| block.empty_phi(SsaDefSpec::tmp(MockType::I64)))?;
+        let one = root.in_block(taken_way, |block| {
+            block.call(
+                SsaDefSpec::tmp(MockType::I64),
+                Callee::Direct(7),
+                Vec::new(),
+            )?;
+            let one = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(1))?;
+            block.jump(3)?;
+            Ok(one)
+        })?;
+        let two = root.in_block(none_way, |block| {
+            let two = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(2))?;
+            block.jump(3)?;
+            Ok(two)
+        })?;
+        root.add_phi_operand(3, met, taken_way, one)?;
+        root.add_phi_operand(3, met, none_way, two)?;
+        root.in_block(3, |block| {
+            let result =
+                block.call(SsaDefSpec::tmp(MockType::I64), Callee::Direct(8), vec![met])?;
+            block.ret(Some(result))
+        })?;
+        let root = root.finish_verified(VerifyLevel::Full)?;
+        let host = Bodies {
+            callee: callee.finish_verified(VerifyLevel::Full)?,
+            offered: RefCell::new(Vec::new()),
+        };
+        let context = AnalysisContext::new(MACHINE);
+        let facts = StaticExecution::new(&root, &context)
+            .with_host(&host)
+            .with_code_transfers(8)
+            .run();
+        assert!(facts.is_complete(), "{:?}", facts.completion());
+        let at = |block: usize| {
+            facts
+                .code_transfers()
+                .iter()
+                .copied()
+                .find(|transfer| transfer.from_body == 0 && transfer.block == block)
+                .ok_or_else(|| Error::new(format!("a transfer at block {block}")))
+        };
+        let (taken, met) = (at(taken_way)?, at(3)?);
+        let order = facts.code_transfer_order();
+        assert_eq!(order.first, BTreeSet::from([taken, met]));
+        assert_eq!(
+            order.after,
+            BTreeMap::from([(met, BTreeSet::from([taken]))])
+        );
+    }
+    Ok(())
+}
+
+/// Method 8's code lies at `0x500`, a byte the program writes.
+struct Written {
+    callee: SsaFunction<MockTarget>,
+}
+
+impl CallResolver<MockTarget> for Written {
+    fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
+        (*method == 8).then_some(&self.callee)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Written {}
+
+impl CodeRelifter<MockTarget> for Written {
+    fn observes_code_transfer(&self, _: Option<&u32>, _: &u32, _: bool) -> bool {
+        true
+    }
+
+    fn code_spans(&self, method: &u32) -> Vec<(Address, usize)> {
+        if *method == 8 {
+            vec![(Address::new(Root::Symbol, 0x500, PointerSize::Bit64), 1)]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// **A transfer into written code names the instructions that wrote it.**
+/// The root stores the byte method 8's code lies at, then calls it: the
+/// call's transfer names that store. Code no instruction wrote names none.
+#[test]
+fn a_transfer_into_written_code_names_its_writers() -> Result<()> {
+    for written in [true, false] {
+        let mut callee = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        callee.in_block(0, |block| {
+            let value = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(42))?;
+            block.ret(Some(value))
+        })?;
+        let mut root = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        // The store is the block's third instruction, after its two
+        // constants.
+        let store = written.then_some(2);
+        root.in_block(0, |block| {
+            let at =
+                block.const_value(SsaDefSpec::tmp(MockType::Ptr), ConstValue::Symbol(0x500))?;
+            let byte = block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(0xc3))?;
+            if written {
+                block.store_indirect(at, byte, MockType::U8)?;
+            }
+            let result = block.call(
+                SsaDefSpec::tmp(MockType::I64),
+                Callee::Direct(8),
+                Vec::new(),
+            )?;
+            block.ret(Some(result))
+        })?;
+        let root = root.finish_verified(VerifyLevel::Full)?;
+        let host = Written {
+            callee: callee.finish_verified(VerifyLevel::Full)?,
+        };
+        let context = AnalysisContext::new(MACHINE);
+        let facts = StaticExecution::new(&root, &context)
+            .with_host(&host)
+            .with_code_transfers(8)
+            .run();
+        assert!(facts.is_complete(), "{:?}", facts.completion());
+        let [transfer] = facts.code_transfers() else {
+            return Err(Error::new("one transfer"));
+        };
+        let expected: BTreeMap<CodeTransfer, BTreeSet<WriteSite>> = store
+            .map(|instruction| {
+                (
+                    *transfer,
+                    BTreeSet::from([WriteSite {
+                        body: 0,
+                        block: 0,
+                        instruction,
+                    }]),
+                )
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(
+            *facts.code_transfer_writers(),
+            expected,
+            "written={written}"
+        );
+    }
     Ok(())
 }

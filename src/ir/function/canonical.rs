@@ -21,9 +21,10 @@
 //!
 //! - **Protected blocks**: Exception handler entry blocks and Leave targets are
 //!   never removed, even if empty, to preserve valid exception handling.
-//! - **Orphaned phi operands**: When a removed block's kept predecessors
-//!   can't be determined, orphaned operands are distributed to unaccounted-for
-//!   predecessors as a best-effort recovery.
+//! - **Orphaned phi operands**: An operand from a removed block no kept
+//!   block flowed into is dropped. Nothing says which edge its value would
+//!   arrive on, so it is attributed to none; a phi left without an operand
+//!   for one of its block's edges is malformed, and verification reports it.
 //! - **All-code-removed**: If after stripping, the method has no useful code
 //!   (only jumps between empty blocks), the entry block is replaced with a
 //!   simple `Return` to produce valid IL.
@@ -127,7 +128,7 @@ impl<T: Target> SsaFunction<T> {
         // Protect the first block of every clause part. Read through the total
         // `parts()` view, so a clause the verifier would reject still keeps its
         // boundaries alive.
-        for handler in &self.exception_handlers {
+        for handler in self.exception_handlers.iter() {
             for (_, range) in handler.parts() {
                 if range.start() < block_count {
                     protected_blocks.insert(range.start());
@@ -144,63 +145,83 @@ impl<T: Target> SsaFunction<T> {
             }
         }
 
-        // Phase 2: Identify empty blocks and build remapping.
+        // Build predecessor map for Phase 3 (liveness of empty blocks) and
+        // Phase 5 (PHI predecessor updates).
+        let mut predecessors: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (block_idx, block) in self.blocks.iter().enumerate() {
+            block.for_each_successor(|target| {
+                predecessors.entry(target).or_default().push(block_idx);
+            });
+        }
+
+        // Phase 2: Identify removable empty blocks.
         // An empty block has no instructions AND no phi nodes.
         // Exception: Keep block 0 (entry) and protected exception handler blocks even if empty.
-        let mut block_remap: Vec<Option<usize>> = Vec::with_capacity(block_count);
-        let mut new_index = 0usize;
-
+        let mut removable = BitSet::new(block_count);
         for (old_index, block) in self.blocks.iter().enumerate() {
             let is_empty = block.instructions().is_empty() && block.phi_nodes().is_empty();
             let is_entry = old_index == 0;
             let is_protected = protected_blocks.contains(old_index);
 
             if is_empty && !is_entry && !is_protected {
-                block_remap.push(None); // This block will be removed
+                removable.insert(old_index);
+            }
+        }
+
+        // An empty block that some kept block jumps to must either fall through
+        // to a surviving block or be kept itself so no terminator target dangles.
+        // An unreferenced empty block with no surviving fall-through is dead and
+        // drops cleanly. Scan backwards so keeping a block makes it available
+        // as a fall-through target for preceding empty blocks.
+        let mut has_fallthrough_target = BitSet::new(block_count);
+        for old_index in (0..block_count).rev() {
+            if !removable.contains(old_index) {
+                continue;
+            }
+            let next = old_index.saturating_add(1);
+            let reaches_kept = next < block_count
+                && (!removable.contains(next) || has_fallthrough_target.contains(next));
+            if reaches_kept {
+                has_fallthrough_target.insert(old_index);
+            } else if predecessors.contains_key(&old_index) {
+                removable.remove(old_index);
+            }
+        }
+
+        // Assign contiguous dense new indices in original block order so
+        // `block_remap` matches Phase 6's `kept_blocks` order exactly.
+        let mut block_remap: Vec<Option<usize>> = Vec::with_capacity(block_count);
+        let mut new_index = 0usize;
+        for old_index in 0..block_count {
+            if removable.contains(old_index) {
+                block_remap.push(None);
             } else {
                 block_remap.push(Some(new_index));
                 new_index = new_index.saturating_add(1);
             }
         }
 
-        // Phase 3: Build redirect map for removed blocks.
-        // For each removed block, find its ultimate jump target (following jump chains).
-        // If we can't find a redirect for a block, we must keep it instead of removing it.
+        // Phase 3: Build redirect map for removed blocks that fall through to a
+        // surviving block. Removed dead blocks with no predecessors and no
+        // fall-through target have no entry in `redirect_map` and are dropped.
         let mut redirect_map: BTreeMap<usize, usize> = BTreeMap::new();
         // What an edge redirected past each removed block runs through: the
         // host blocks the removed chain stood for.
         let mut passed: BTreeMap<usize, BlockProvenance> = BTreeMap::new();
 
         for old_index in 0..self.blocks.len() {
-            if matches!(block_remap.get(old_index), Some(None)) {
-                // This block is being removed - find where it would jump to
-                if let Some((target, chain)) = self.find_ultimate_target(old_index, &block_remap) {
-                    redirect_map.insert(old_index, target);
-                    let mut through = BlockProvenance::default();
-                    for removed in chain.iter().filter_map(|&index| self.blocks.get(index)) {
-                        through.pass_through(removed.provenance());
-                    }
-                    if !through.is_empty() {
-                        passed.insert(old_index, through);
-                    }
-                } else {
-                    // Can't find a redirect target - we must keep this block.
-                    // Reassign it a new index.
-                    if let Some(slot) = block_remap.get_mut(old_index) {
-                        *slot = Some(new_index);
-                        new_index = new_index.saturating_add(1);
-                    }
+            if matches!(block_remap.get(old_index), Some(None))
+                && let Some((target, chain)) = self.find_ultimate_target(old_index, &block_remap)
+            {
+                redirect_map.insert(old_index, target);
+                let mut through = BlockProvenance::default();
+                for removed in chain.iter().filter_map(|&index| self.blocks.get(index)) {
+                    through.pass_through(removed.provenance());
+                }
+                if !through.is_empty() {
+                    passed.insert(old_index, through);
                 }
             }
-        }
-
-        // Build predecessor map for PHI updates (needed for Phase 5).
-        // For each block, collect all blocks that have edges TO it.
-        let mut predecessors: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (block_idx, block) in self.blocks.iter().enumerate() {
-            block.for_each_successor(|target| {
-                predecessors.entry(target).or_default().push(block_idx);
-            });
         }
 
         // Phase 4: Update all branch targets in remaining blocks. An edge
@@ -214,61 +235,92 @@ impl<T: Target> SsaFunction<T> {
                 .copied()
                 .or_else(|| block_remap.get(target).copied().flatten())
         };
-        for block in self.blocks.iter_mut() {
-            let mut through: Vec<(usize, &BlockProvenance)> = Vec::new();
-            block.for_each_successor(|target| {
-                if let Some(chain) = passed.get(&target)
-                    && let Some(onward) = moved(target)
-                {
-                    through.push((onward, chain));
-                }
+        for block_idx in 0..self.blocks.len() {
+            let needs_instr_remap = self.blocks.get(block_idx).is_some_and(|block| {
+                let mut changed = false;
+                block.for_each_successor(|target| {
+                    if let Some(mapped) = moved(target)
+                        && mapped != target
+                    {
+                        changed = true;
+                    }
+                });
+                changed
             });
-            block.provenance_mut().retarget(moved);
-            for (onward, chain) in through {
-                block.provenance_mut().pass_through_on(onward, chain);
+            let needs_provenance = self.blocks.get(block_idx).is_some_and(|block| {
+                let mut has_through = false;
+                block.for_each_successor(|target| {
+                    if passed.contains_key(&target) && moved(target).is_some() {
+                        has_through = true;
+                    }
+                });
+                has_through || !block.provenance().is_empty()
+            });
+            if !needs_instr_remap && !needs_provenance {
+                continue;
+            }
+            let Some(block) = self.blocks.get_mut(block_idx) else {
+                continue;
+            };
+            if needs_provenance {
+                let mut through: Vec<(usize, &BlockProvenance)> = Vec::new();
+                block.for_each_successor(|target| {
+                    if let Some(chain) = passed.get(&target)
+                        && let Some(onward) = moved(target)
+                    {
+                        through.push((onward, chain));
+                    }
+                });
+                block.provenance_mut().retarget(moved);
+                for (onward, chain) in through {
+                    block.provenance_mut().pass_through_on(onward, chain);
+                }
             }
             // A removed block whose control was forwarded resolves to where it
             // went; a kept one to its new index; any other target is left.
-            for instr in block.instructions_mut() {
-                instr.op_mut().remap_branch_targets(|target| {
-                    redirect_map
-                        .get(&target)
-                        .copied()
-                        .or_else(|| block_remap.get(target).copied().flatten())
-                });
+            if needs_instr_remap {
+                for instr in block.instructions_mut() {
+                    instr.op_mut().remap_branch_targets(|target| {
+                        redirect_map
+                            .get(&target)
+                            .copied()
+                            .or_else(|| block_remap.get(target).copied().flatten())
+                    });
+                }
             }
         }
 
         // Phase 5: Update PHI node predecessors.
         // When a predecessor block is removed, we find the kept blocks that would have
-        // flowed into the removed block and use those as the new predecessors.
-        //
-        // Special case: Some PHI operands may reference orphaned blocks (blocks with no
-        // predecessors). This happens when deobfuscation passes modify the CFG without
-        // properly updating PHI predecessors. We try to recover these by assigning
-        // orphaned values to unaccounted-for predecessors.
+        // flowed into the removed block and use those as the new predecessors. An
+        // operand from a removed block no kept block flowed into is dropped.
 
-        // Process each block's PHI nodes
+        // Process each block's PHI nodes (skip blocks with no phis or no affected
+        // predecessors so untouched blocks keep sharing their `Shared` phi list).
         for block_idx in 0..self.blocks.len() {
-            // Get the predecessors of THIS block (the one containing the PHI)
-            // These are the OLD indices of blocks that jump to this block.
-            let phi_block_preds: Vec<usize> =
-                predecessors.get(&block_idx).cloned().unwrap_or_default();
-
-            // Also compute the NEW indices of kept predecessors
-            let kept_phi_block_preds: Vec<usize> = phi_block_preds
-                .iter()
-                .filter_map(|&old_pred| block_remap.get(old_pred).and_then(|opt| *opt))
-                .collect();
-
+            let needs_phi_update = self.blocks.get(block_idx).is_some_and(|block| {
+                block.phi_nodes().iter().any(|phi| {
+                    phi.operands().iter().any(|operand| {
+                        let old_pred = operand.predecessor();
+                        if operand.is_exceptional() {
+                            !matches!(block_remap.get(old_pred), Some(Some(new_pred)) if *new_pred == old_pred)
+                        } else {
+                            redirect_map.contains_key(&old_pred)
+                                || matches!(block_remap.get(old_pred), Some(None))
+                                || matches!(block_remap.get(old_pred), Some(Some(new_pred)) if *new_pred != old_pred)
+                        }
+                    })
+                })
+            });
+            if !needs_phi_update {
+                continue;
+            }
             let Some(block) = self.blocks.get_mut(block_idx) else {
                 continue;
             };
             for phi in block.phi_nodes_mut() {
                 // Collect changes first (to avoid borrow issues)
                 let mut changes: Vec<(usize, Option<PhiOperand>, Vec<PhiOperand>)> = Vec::new();
-                // Track orphaned values (removed operands with no replacement)
-                let mut orphaned_values: Vec<SsaVarId> = Vec::new();
 
                 for (op_idx, operand) in phi.operands().iter().enumerate() {
                     let old_pred = operand.predecessor();
@@ -299,11 +351,6 @@ impl<T: Target> SsaFunction<T> {
                             &redirect_map,
                         );
 
-                        if kept_preds.is_empty() {
-                            // Orphaned operand - track the value for potential recovery below
-                            orphaned_values.push(value);
-                        }
-
                         let replacements: Vec<PhiOperand> = kept_preds
                             .into_iter()
                             .map(|new_pred| PhiOperand::new(value, new_pred))
@@ -316,6 +363,9 @@ impl<T: Target> SsaFunction<T> {
                         let mut moved = *operand;
                         moved.set_predecessor(*new_pred);
                         changes.push((op_idx, Some(moved), Vec::new()));
+                    } else if matches!(block_remap.get(old_pred), Some(None)) {
+                        // Dead unreachable predecessor was dropped with no redirect.
+                        changes.push((op_idx, None, Vec::new()));
                     }
                 }
 
@@ -335,29 +385,6 @@ impl<T: Target> SsaFunction<T> {
                         }
                     }
                 }
-
-                // Post-processing: try to recover orphaned values by assigning them
-                // to unaccounted-for predecessors.
-                if !orphaned_values.is_empty() {
-                    // Get the predecessors that are currently accounted for in the
-                    // PHI, by the terminator edges its normal operands name.
-                    let accounted_preds: BTreeSet<usize> =
-                        phi.normal_operands().map(PhiOperand::predecessor).collect();
-
-                    // Find predecessors that are NOT accounted for
-                    let unaccounted_preds: Vec<usize> = kept_phi_block_preds
-                        .iter()
-                        .copied()
-                        .filter(|pred| !accounted_preds.contains(pred))
-                        .collect();
-
-                    // Assign orphaned values to unaccounted predecessors
-                    for (orphan_val, &unaccounted_pred) in
-                        orphaned_values.iter().zip(unaccounted_preds.iter())
-                    {
-                        phi.add_operand(PhiOperand::new(*orphan_val, unaccounted_pred));
-                    }
-                }
             }
         }
 
@@ -374,11 +401,11 @@ impl<T: Target> SsaFunction<T> {
             block.set_id(new_idx);
         }
 
-        *self.blocks = kept_blocks;
+        **self.blocks = kept_blocks;
         self.remap_variable_def_sites_after_block_compaction(&block_remap);
 
         // Phase 7: Remap exception handler block indices.
-        for handler in &mut self.exception_handlers {
+        for handler in self.exception_handlers.iter_mut() {
             handler.remap_block_indices(&block_remap);
         }
 
@@ -455,15 +482,13 @@ impl<T: Target> SsaFunction<T> {
             }
         }
 
-        for var in &mut self.variables {
+        self.variables.modify_each(|_, var| {
             let site = var.def_site();
             let is_function_entry = site == DefSite::entry() && !old_entry_phis.contains(&var.id());
-            if !is_function_entry {
-                var.set_def_site(site.with_block(site.block().saturating_add(1)));
-            }
-        }
+            !is_function_entry && var.set_def_site(site.with_block(site.block().saturating_add(1)))
+        });
 
-        for handler in &mut self.exception_handlers {
+        for handler in self.exception_handlers.iter_mut() {
             handler.remap_block_indices(&block_remap);
         }
 
@@ -579,14 +604,11 @@ impl<T: Target> SsaFunction<T> {
         // the verifier must be able to see through. See
         // `SsaFunction::collect_read_variables`.
         let still_read = self.collect_read_variables();
-        for var in &mut self.variables {
+        self.variables.modify_each(|_, var| {
             let site = var.def_site();
             let readable = still_read.contains(var.id());
             let Some(Some(new_block)) = block_remap.get(site.block()) else {
-                if !readable {
-                    var.set_def_site(DefSite::entry());
-                }
-                continue;
+                return !readable && var.set_def_site(DefSite::entry());
             };
 
             if let Some(instr_idx) = site.index() {
@@ -594,14 +616,14 @@ impl<T: Target> SsaFunction<T> {
                     .get(*new_block)
                     .is_some_and(|count| instr_idx < *count)
                 {
-                    var.set_def_site(DefSite::instruction(*new_block, instr_idx));
-                } else if !readable {
-                    var.set_def_site(DefSite::entry());
+                    var.set_def_site(DefSite::instruction(*new_block, instr_idx))
+                } else {
+                    !readable && var.set_def_site(DefSite::entry())
                 }
             } else {
-                var.set_def_site(DefSite::phi(*new_block));
+                var.set_def_site(DefSite::phi(*new_block))
             }
-        }
+        });
     }
 
     /// Ensures the function has a valid terminator path from the entry block.
@@ -725,9 +747,54 @@ impl<T: Target> SsaFunction<T> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ir::{block::SsaBlock, function::SsaFunction, instruction::SsaInstruction, ops::SsaOp},
-        testing::MockTarget,
+        ir::{
+            block::SsaBlock,
+            function::SsaFunction,
+            instruction::SsaInstruction,
+            ops::SsaOp,
+            phi::{PhiNode, PhiOperand},
+            variable::{DefSite, VariableOrigin},
+        },
+        testing::{MockTarget, MockType},
     };
+
+    /// **An operand nothing carries is dropped, not given another edge.** The
+    /// join `B2` is entered from `B0`, and its phi names only the empty `B1`,
+    /// which nothing enters. Removing `B1` leaves its operand on no edge:
+    /// nothing says `B0` brings that value, so the phi does not claim it does.
+    #[test]
+    fn an_operand_nothing_carries_is_dropped() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 1);
+        let held = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let merged =
+            ssa.create_variable(VariableOrigin::Local(0), 0, DefSite::phi(2), MockType::I32);
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
+        ssa.add_block(entry);
+        ssa.add_block(SsaBlock::new(1));
+        let mut join = SsaBlock::new(2);
+        let mut phi = PhiNode::new(merged, VariableOrigin::Local(0));
+        phi.add_operand(PhiOperand::new(held, 1));
+        join.add_phi(phi);
+        join.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(merged))));
+        ssa.add_block(join);
+        ssa.recompute_uses();
+
+        ssa.canonicalize();
+
+        let operands: Vec<usize> = ssa
+            .blocks()
+            .iter()
+            .flat_map(|block| block.phi_nodes())
+            .flat_map(|phi| phi.operands().iter().map(PhiOperand::predecessor))
+            .collect();
+        assert_eq!(operands, Vec::<usize>::new(), "{ssa}");
+    }
 
     /// An edge redirected past an empty block that still stands for a host
     /// block - a host whose blocks fall through, emptied - passes through it.
@@ -761,5 +828,61 @@ mod tests {
             [Some(1)],
             "on the edge redirected past the removed block, renumbered"
         );
+    }
+
+    /// Trailing empty blocks with no predecessors are unreachable dead blocks
+    /// left behind by block merging or pruning and are compacted away.
+    #[test]
+    fn trailing_unreferenced_empty_blocks_are_compacted() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 0);
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(entry);
+        ssa.add_block(SsaBlock::new(1));
+        ssa.add_block(SsaBlock::new(2));
+        ssa.recompute_uses();
+
+        ssa.canonicalize();
+
+        assert_eq!(ssa.block_count(), 1, "dead trailing empty blocks removed");
+    }
+
+    /// A referenced empty block at the end cannot fall through and stays, while
+    /// a following unreferenced empty block is still compacted away cleanly.
+    #[test]
+    fn referenced_empty_block_without_fallthrough_stays_in_order() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 0);
+        let cond = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+            condition: cond,
+            true_target: 1,
+            false_target: 2,
+        }));
+        ssa.add_block(entry);
+        let mut ret_block = SsaBlock::new(1);
+        ret_block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(ret_block);
+        ssa.add_block(SsaBlock::new(2));
+        ssa.add_block(SsaBlock::new(3));
+        ssa.recompute_uses();
+
+        ssa.canonicalize();
+
+        assert_eq!(ssa.block_count(), 3);
+        let entry = ssa.block(0).unwrap_or_else(|| panic!("entry stays"));
+        assert!(matches!(
+            entry.control_terminator(),
+            Some(SsaOp::Branch {
+                true_target: 1,
+                false_target: 2,
+                ..
+            })
+        ));
     }
 }

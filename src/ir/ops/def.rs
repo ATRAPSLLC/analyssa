@@ -10,11 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ir::{
+        elements::ElementTable,
         float::{
             FloatClassLayout, FloatExceptionLayout, FloatExceptions, FloatFormat, FloatRounding,
         },
         ops::{
             calls::{CallData, CallInput, CallOutput, ReturnTransfer},
+            cases::SwitchCases,
             execution::Computation,
             kinds::{
                 AccessQualifiers, AtomicAccessWidth, AtomicOrdering, AtomicRmwOp, AtomicStatus,
@@ -1353,13 +1355,19 @@ pub enum SsaOp<T: Target> {
         false_target: usize,
     },
 
-    /// Switch statement: jump to `targets[value]` or default if out of range.
+    /// Multi-way branch: jump to the case whose key equals `value`, or to
+    /// `default` when no key does.
+    ///
+    /// Keys match in `value`'s width (see [`SwitchCases`]): an index table
+    /// (CIL `switch`, a jump table) is the dense table from key zero, a Dalvik
+    /// `packed-switch` the dense table from its first key, a `sparse-switch`
+    /// a keyed table.
     Switch {
-        /// Value operand variable.
+        /// The selector.
         value: SsaVarId,
-        /// Switch target block indices.
-        targets: Vec<usize>,
-        /// Default switch target block.
+        /// The cases: each key and the block it transfers to.
+        cases: SwitchCases,
+        /// The block a selector matching no key transfers to.
         default: usize,
     },
 
@@ -1996,19 +2004,33 @@ pub enum SsaOp<T: Target> {
         access: AccessQualifiers,
     },
 
-    /// Typed native **call-clobber** marker - defines fresh, undefined values
-    /// for the caller-saved registers a preceding [`Self::Call`] clobbers (the
-    /// `Call` op carries a single `dest`, so the remaining clobbered registers
-    /// need an owning def for the verifier). It is pure (the call already
-    /// happened) and freely eliminable when its outputs are unread.
+    /// Typed native **call-clobber** marker - defines fresh values for the
+    /// registers a preceding [`Self::Call`] may leave changed (the `Call` op
+    /// carries a single `dest`, so the remaining registers need an owning def
+    /// for the verifier). It is pure (the call already happened) and freely
+    /// eliminable when its outputs are unread.
+    ///
+    /// Under a calling convention the outputs are the caller-saved registers
+    /// it destroys: undefined, the program relying on nothing they hold
+    /// ([`Self::defines_undefined`]). Code that follows no convention hands
+    /// its callee every register and may read any of them after the call, so
+    /// there each output holds what the callee left in it
+    /// ([`Self::CallClobber::callee_defined`]): unknown, but a value.
     CallClobber {
-        /// The caller-saved register values invalidated by the call.
+        /// The register values the call may have changed.
         outputs: Vec<SsaVarId>,
         /// Physical keys bound to fresh output definitions by their list positions.
         ///
         /// Missing entries remain unknown. A key never rewrites a pre-call SSA value.
         #[cfg_attr(feature = "serde", serde(default))]
         machine: Option<Box<[CallOutput]>>,
+        /// Whether each output holds what the callee left in its register,
+        /// which the program may read: a call from code that follows no
+        /// convention, whose callee may hand a register back unchanged (UPX's
+        /// bit reader keeps `rdi`) or computed. `false` where a convention
+        /// leaves the outputs undefined.
+        #[cfg_attr(feature = "serde", serde(default))]
+        callee_defined: bool,
     },
 
     /// Native atomic load with explicit ordering, width, and volatility: an
@@ -2431,16 +2453,6 @@ pub enum SsaOp<T: Target> {
         zeroed: bool,
     },
 
-    /// Phi node: merges values from different predecessors.
-    ///
-    /// This is placed at the beginning of blocks with multiple predecessors.
-    Phi {
-        /// Destination SSA variable.
-        dest: SsaVarId,
-        /// Incoming phi operands by predecessor block.
-        operands: Vec<(usize, SsaVarId)>,
-    },
-
     /// Extracts a runtime-positioned bit range into the target layout.
     ///
     /// Result bit `i` is source bit `offset + i`, with bits outside the source
@@ -2507,4 +2519,52 @@ pub enum SsaOp<T: Target> {
     ///
     /// [`Kernel`]: crate::ir::ops::Kernel
     Compute(Box<KindedVecData<Computation>>),
+
+    /// Allocate an instance without constructing it: `dest = alloc Type`.
+    ///
+    /// The instance's fields hold their zero values. Where the program runs a
+    /// constructor, that is an ordinary call on `dest` after this (Dalvik
+    /// `new-instance` then `invoke-direct <init>`, the JVM's `new` then
+    /// `invokespecial`); [`SsaOp::NewObj`] is the form that does both at once.
+    /// May throw: the class may be abstract, an interface or not loadable, and
+    /// the heap may be exhausted.
+    AllocObj {
+        /// Destination SSA variable: the new instance.
+        dest: SsaVarId,
+        /// The class instantiated.
+        class: T::TypeRef,
+    },
+
+    /// Store a constant table into an array's first elements:
+    /// `array[0..n] = data`.
+    ///
+    /// `elements` holds the `n` elements stored (Dalvik `fill-array-data`, a
+    /// CIL `InitializeArray` over a field's initial bytes). Elements from `n`
+    /// on keep what they held. Throws when `array` is null or shorter than
+    /// `n` elements, storing nothing.
+    ArrayFill {
+        /// The array filled.
+        array: SsaVarId,
+        /// The elements stored, from index 0.
+        elements: ElementTable,
+    },
+
+    /// Take an object's monitor: `monitor-enter object`.
+    ///
+    /// Blocks until no other thread holds the monitor, then holds it once more
+    /// (monitors are re-entrant). An acquire: no later memory access moves
+    /// above it. Throws when `object` is null.
+    MonitorEnter {
+        /// The object whose monitor is taken.
+        object: SsaVarId,
+    },
+
+    /// Release an object's monitor once: `monitor-exit object`.
+    ///
+    /// A release: no earlier memory access moves below it. Throws when
+    /// `object` is null or the thread does not hold its monitor.
+    MonitorExit {
+        /// The object whose monitor is released.
+        object: SsaVarId,
+    },
 }

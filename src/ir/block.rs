@@ -30,7 +30,12 @@
 //!
 //! All types in this module are `Send` and `Sync`.
 
-use std::{collections::VecDeque, fmt, mem, ops::Add};
+use std::{
+    collections::VecDeque,
+    fmt, mem,
+    ops::{Add, Deref, DerefMut},
+    sync::OnceLock,
+};
 
 use rustc_hash::FxHashMap;
 #[cfg(feature = "serde")]
@@ -38,9 +43,130 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BitSet,
-    ir::{instruction::SsaInstruction, ops::SsaOp, phi::PhiNode, variable::SsaVarId},
+    ir::{
+        instruction::SsaInstruction,
+        ops::{SsaOp, SsaSuccessors},
+        phi::{PhiNode, PhiOperand},
+        shared::Shared,
+        variable::SsaVarId,
+    },
     target::Target,
 };
+
+/// A block's phi nodes, and the position of each among them by the value it
+/// defines, found the first time a lookup asks of a block with more than a
+/// few ([`Self::position`]).
+///
+/// A change to the list goes through [`DerefMut`], which forgets the
+/// positions, so they are found again from the nodes as they then are. A
+/// change to one node ([`Self::node_mut`]) keeps them: most change its
+/// operands, which move no node, and the node lent records the value it
+/// defined, so a lookup that finds it defining another reads the nodes
+/// instead until the next change forgets the positions. `Debug` and
+/// serialization see the nodes alone.
+#[derive(Clone, Default)]
+struct Phis {
+    /// The phi nodes, in order.
+    nodes: Vec<PhiNode>,
+    /// The position of the first node defining each value, once asked.
+    positions: OnceLock<FxHashMap<SsaVarId, usize>>,
+    /// The node last lent to change, and the value it defined when it was.
+    lent: Option<(usize, SsaVarId)>,
+}
+
+impl Phis {
+    /// How many nodes a lookup reads one by one before it finds the
+    /// positions of all of them.
+    const READ_IN_TURN: usize = 16;
+
+    /// The position of the first node defining `var`.
+    fn position(&self, var: SsaVarId) -> Option<usize> {
+        if self.nodes.len() <= Self::READ_IN_TURN {
+            return self.nodes.iter().position(|phi| phi.result() == var);
+        }
+        let positions = self.positions.get_or_init(|| {
+            let mut positions = FxHashMap::default();
+            for (position, phi) in self.nodes.iter().enumerate() {
+                positions.entry(phi.result()).or_insert(position);
+            }
+            positions
+        });
+        if self.lent_defines_another() {
+            return self.nodes.iter().position(|phi| phi.result() == var);
+        }
+        positions.get(&var).copied()
+    }
+
+    /// Whether the node last lent now defines another value than it did.
+    fn lent_defines_another(&self) -> bool {
+        self.lent.is_some_and(|(position, result)| {
+            self.nodes
+                .get(position)
+                .is_some_and(|phi| phi.result() != result)
+        })
+    }
+
+    /// The node at `position`, to change, keeping the positions.
+    fn node_mut(&mut self, position: usize) -> Option<&mut PhiNode> {
+        if self.lent_defines_another() {
+            self.positions.take();
+        }
+        self.lent = self.nodes.get(position).map(|phi| (position, phi.result()));
+        self.nodes.get_mut(position)
+    }
+
+    /// Every node's operands, to change: no node moves and no value a node
+    /// defines changes, so the positions stay.
+    fn operands_mut(&mut self) -> impl Iterator<Item = &mut PhiOperand> {
+        self.nodes.iter_mut().flat_map(PhiNode::operands_mut)
+    }
+}
+
+impl From<Vec<PhiNode>> for Phis {
+    fn from(nodes: Vec<PhiNode>) -> Self {
+        Self {
+            nodes,
+            positions: OnceLock::new(),
+            lent: None,
+        }
+    }
+}
+
+impl Deref for Phis {
+    type Target = Vec<PhiNode>;
+
+    fn deref(&self) -> &Vec<PhiNode> {
+        &self.nodes
+    }
+}
+
+impl DerefMut for Phis {
+    fn deref_mut(&mut self) -> &mut Vec<PhiNode> {
+        self.positions.take();
+        self.lent = None;
+        &mut self.nodes
+    }
+}
+
+impl fmt::Debug for Phis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.nodes.fmt(f)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for Phis {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.nodes.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for Phis {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<PhiNode>::deserialize(deserializer).map(Self::from)
+    }
+}
 
 /// Result of a variable replacement operation.
 ///
@@ -218,14 +344,40 @@ impl BlockProvenance {
         self.passed.retain(|(_, hosts)| !hosts.is_empty());
     }
 
-    /// Forgets what each edge out of the block runs through to one successor:
-    /// the block's ways out were replaced, and the code they ran after it,
-    /// on to each block, runs on no way out now. What every edge out runs
-    /// through, ahead of all of them, stays.
-    pub fn forget_exits(&mut self) {
-        self.passed.retain(|(edge, _)| edge.is_none());
-        let kept: Vec<u64> = self.hosts().collect();
-        self.tests.retain(|host| kept.contains(host));
+    /// Records that the block's ways out were replaced by one, to
+    /// `successor`: the code each of them ran past on its way out still ran
+    /// on the path through the block, which now goes on to `successor`, so it
+    /// is passed on that edge. What every edge out runs through stays so.
+    ///
+    /// A block merged into a copy of where it went, or a guard whose test
+    /// another block now asks, leaves by a jump; the host blocks its old ways
+    /// out passed hold code the binary ran there, and the references it made.
+    pub fn join_exits(&mut self, successor: usize) {
+        let (every, exits): (Vec<_>, Vec<_>) = mem::take(&mut self.passed)
+            .into_iter()
+            .partition(|(edge, _)| edge.is_none());
+        self.passed = every;
+        for host in exits.into_iter().flat_map(|(_, hosts)| hosts) {
+            self.pass(Some(successor), host);
+        }
+    }
+
+    /// Records that the block holds none of its code any more and goes on to
+    /// `successor`, past it: every host block it held is passed through on
+    /// that edge, and every way out it had is joined into it
+    /// ([`Self::join_exits`]).
+    ///
+    /// A block a compiler duplicated, merged back into the block it copies,
+    /// becomes a jump to it: the original's rows do its work on that path,
+    /// as twins of its rows where any is left, and its own host blocks still
+    /// ran, at their own addresses, with the references they made, though
+    /// no row of them is left.
+    pub fn pass_held_on(&mut self, successor: usize) {
+        let held = mem::take(&mut self.carried);
+        self.join_exits(successor);
+        for host in held {
+            self.pass(Some(successor), host);
+        }
     }
 
     /// Takes in what `other`, the block's one successor `successor`, stands
@@ -375,10 +527,10 @@ pub struct SsaBlock<T: Target> {
     /// Phi nodes at block entry.
     ///
     /// These are evaluated "simultaneously" before any instructions.
-    phi_nodes: Vec<PhiNode>,
+    phi_nodes: Shared<Phis>,
 
     /// SSA instructions in execution order.
-    instructions: Vec<SsaInstruction<T>>,
+    instructions: Shared<Vec<SsaInstruction<T>>>,
 
     /// The host blocks this block stands for.
     provenance: BlockProvenance,
@@ -399,35 +551,6 @@ impl<T: Target> Clone for SsaBlock<T> {
             provenance: provenance.clone(),
         }
     }
-
-    /// Overwrites `self` from `source`, **reusing this block's existing
-    /// allocations**.
-    ///
-    /// Hand-written for the same reason as
-    /// [`SsaFunction::clone_from`](crate::ir::function::SsaFunction): the
-    /// derived `Clone` supplies only the default `clone_from`
-    /// (`*self = source.clone()`), which drops and reallocates this block's
-    /// `phi_nodes` and `instructions` buffers on every call. `Vec::clone_from`
-    /// calls `clone_from` element-wise over the overlap, so specializing here is
-    /// what lets a `SsaFunction` snapshot's capacity reuse reach *inside* the
-    /// per-block vectors instead of stopping at the `blocks` spine - the
-    /// instruction buffer is the largest per-block allocation the optimization
-    /// pipeline's repeated rollback snapshots would otherwise re-make.
-    ///
-    /// The exhaustive destructure is deliberate: adding a field makes this fail
-    /// to compile rather than silently producing a stale-in-one-field clone.
-    fn clone_from(&mut self, source: &Self) {
-        let Self {
-            id,
-            phi_nodes,
-            instructions,
-            provenance,
-        } = source;
-        self.id = *id;
-        self.phi_nodes.clone_from(phi_nodes);
-        self.instructions.clone_from(instructions);
-        self.provenance.clone_from(provenance);
-    }
 }
 
 impl<T: Target> SsaBlock<T> {
@@ -440,8 +563,8 @@ impl<T: Target> SsaBlock<T> {
     pub fn new(id: usize) -> Self {
         Self {
             id,
-            phi_nodes: Vec::new(),
-            instructions: Vec::new(),
+            phi_nodes: Shared::default(),
+            instructions: Shared::default(),
             provenance: BlockProvenance::default(),
         }
     }
@@ -457,8 +580,8 @@ impl<T: Target> SsaBlock<T> {
     pub fn with_capacity(id: usize, phi_capacity: usize, instr_capacity: usize) -> Self {
         Self {
             id,
-            phi_nodes: Vec::with_capacity(phi_capacity),
-            instructions: Vec::with_capacity(instr_capacity),
+            phi_nodes: Shared::new(Phis::from(Vec::with_capacity(phi_capacity))),
+            instructions: Shared::new(Vec::with_capacity(instr_capacity)),
             provenance: BlockProvenance::default(),
         }
     }
@@ -506,8 +629,12 @@ impl<T: Target> SsaBlock<T> {
     /// it holds, and nothing returns it. Cheap to call once a block has stopped
     /// growing, and a no-op on a block that is already exact.
     pub fn shrink_to_fit(&mut self) {
-        self.phi_nodes.shrink_to_fit();
-        self.instructions.shrink_to_fit();
+        if let Some(phis) = self.phi_nodes.unshared_mut() {
+            phis.shrink_to_fit();
+        }
+        if let Some(instructions) = self.instructions.unshared_mut() {
+            instructions.shrink_to_fit();
+        }
     }
 
     /// Returns the number of phi nodes.
@@ -547,8 +674,8 @@ impl<T: Target> SsaBlock<T> {
     /// The block ID is preserved. A block that hands its code to another hands
     /// its [`BlockProvenance`] over before it is cleared.
     pub fn clear(&mut self) {
-        self.phi_nodes.clear();
-        self.instructions.clear();
+        self.phi_nodes.replace(Phis::default());
+        self.instructions.replace(Vec::new());
         self.provenance.clear();
     }
 
@@ -572,11 +699,35 @@ impl<T: Target> SsaBlock<T> {
     /// record could last place it.
     #[must_use]
     pub fn passed_on(&self, successor: usize) -> Vec<u64> {
+        let mut on = self.passed_on_every_way();
+        on.extend(self.provenance.passed_on(successor));
+        on.sort_unstable();
+        on.dedup();
+        on
+    }
+
+    /// The host blocks every way out of the block runs through with nothing
+    /// of them left to execute, ascending: those the record passes on every
+    /// edge out, and those it passes on an edge to a block that is no
+    /// successor of this one any more ([`Self::passed_on`]).
+    ///
+    /// They lie ahead of whatever the block still runs, however it leaves:
+    /// by a branch, and also by a return, which enters no block that would
+    /// name them. A dead delay slot a branch was folded past is one: its
+    /// rows are gone, but the block runs through its bytes on the way out.
+    #[must_use]
+    pub fn passed_on_every_way(&self) -> Vec<u64> {
         let successors = self.successors();
-        let mut on = self.provenance.passed_on(successor);
-        for edge in self.provenance.passed_edges().flatten() {
-            if edge != successor && !successors.contains(&edge) {
-                on.extend(self.provenance.passed_on(edge));
+        let mut on: Vec<u64> = Vec::new();
+        for edge in self.provenance.passed_edges() {
+            if edge.is_none_or(|edge| !successors.contains(&edge)) {
+                on.extend(
+                    self.provenance
+                        .passed
+                        .iter()
+                        .filter(|(known, _)| *known == edge)
+                        .flat_map(|(_, hosts)| hosts.iter().copied()),
+                );
             }
         }
         on.sort_unstable();
@@ -602,7 +753,7 @@ impl<T: Target> SsaBlock<T> {
 
     /// Gets a mutable phi node by index.
     pub fn phi_mut(&mut self, index: usize) -> Option<&mut PhiNode> {
-        self.phi_nodes.get_mut(index)
+        self.phi_nodes.node_mut(index)
     }
 
     /// Gets an instruction by index.
@@ -659,9 +810,9 @@ impl<T: Target> SsaBlock<T> {
     /// - Switch: all case targets plus default
     /// - Return/Throw/etc: no successors
     #[must_use]
-    pub fn successors(&self) -> Vec<usize> {
+    pub fn successors(&self) -> SsaSuccessors {
         self.control_terminator()
-            .map_or_else(Vec::new, SsaOp::successors)
+            .map_or_else(SsaSuccessors::new, SsaOp::successors)
     }
 
     /// Calls `f` for every successor block index of this block, without
@@ -740,11 +891,9 @@ impl<T: Target> SsaBlock<T> {
                     *true_target = target;
                     *false_target = target;
                 }
-                SsaOp::Switch {
-                    targets, default, ..
-                } => {
+                SsaOp::Switch { cases, default, .. } => {
                     *default = target;
-                    for t in targets.iter_mut() {
+                    for t in cases.targets_mut() {
                         *t = target;
                     }
                 }
@@ -793,7 +942,7 @@ impl<T: Target> SsaBlock<T> {
         let mut replaced: usize = 0;
         let mut skipped: usize = 0;
 
-        for instr in &mut self.instructions {
+        for instr in self.instructions.iter_mut() {
             let op = instr.op();
             // Skip if this would create a self-referential instruction
             if op.defs().any(|dest| dest == new_var) {
@@ -852,13 +1001,11 @@ impl<T: Target> SsaBlock<T> {
         let mut result = self.replace_uses(old_var, new_var, carried);
 
         // Replace in phi node operands
-        for phi in &mut self.phi_nodes {
-            for operand in phi.operands_mut() {
-                if operand.value() == old_var {
-                    // The value changes; the edge it arrived on does not.
-                    operand.set_value(new_var);
-                    result.replaced = result.replaced.saturating_add(1);
-                }
+        for operand in self.phi_nodes.operands_mut() {
+            if operand.value() == old_var {
+                // The value changes; the edge it arrived on does not.
+                operand.set_value(new_var);
+                result.replaced = result.replaced.saturating_add(1);
             }
         }
 
@@ -936,10 +1083,29 @@ impl<T: Target> SsaBlock<T> {
         }
     }
 
-    /// Finds a phi node that defines the given variable.
+    /// Finds the first phi node that defines the given variable.
+    ///
+    /// A block of more than a few phi nodes finds the position of each the
+    /// first time it is asked, and keeps them until its phi nodes change, so
+    /// asking of each of a block's phi nodes in turn is linear in their
+    /// number.
     #[must_use]
     pub fn find_phi_defining(&self, var: SsaVarId) -> Option<&PhiNode> {
-        self.phi_nodes.iter().find(|phi| phi.result() == var)
+        self.phi_nodes.get(self.phi_position(var)?)
+    }
+
+    /// The position among this block's phi nodes of the first that defines
+    /// the given variable ([`Self::find_phi_defining`]).
+    #[must_use]
+    pub fn phi_position(&self, var: SsaVarId) -> Option<usize> {
+        self.phi_nodes.position(var)
+    }
+
+    /// The first phi node that defines the given variable, to change
+    /// ([`Self::find_phi_defining`]).
+    pub fn find_phi_defining_mut(&mut self, var: SsaVarId) -> Option<&mut PhiNode> {
+        let position = self.phi_nodes.position(var)?;
+        self.phi_nodes.node_mut(position)
     }
 
     /// Checks if this block is a trampoline block.
@@ -1015,6 +1181,19 @@ impl<T: Target> SsaBlock<T> {
         let phi_defs = self.phi_nodes.iter().map(PhiNode::result);
         let instr_defs = self.instructions.iter().filter_map(SsaInstruction::def);
         phi_defs.chain(instr_defs)
+    }
+
+    /// The last position from `from` on at which a row defining `value`
+    /// still precedes every row here reading it: the first such reader's,
+    /// else the terminator's, else the end.
+    #[must_use]
+    pub fn ahead_of_readers(&self, value: SsaVarId, from: usize) -> usize {
+        self.instructions
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find(|(_, row)| row.is_terminator() || row.uses().contains(&value))
+            .map_or(self.instructions.len(), |(at, _)| at)
     }
 
     /// Returns all variables used in this block.
@@ -1111,7 +1290,7 @@ impl<T: Target> SsaBlock<T> {
             .max()
             .map_or(0, |m| m.saturating_add(1));
         let mut phi_defs = BitSet::new(max_phi_var);
-        for phi in &self.phi_nodes {
+        for phi in self.phi_nodes.iter() {
             phi_defs.insert(phi.result().index());
         }
 
@@ -1251,11 +1430,11 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "B{}:", self.id)?;
 
-        for phi in &self.phi_nodes {
+        for phi in self.phi_nodes.iter() {
             writeln!(f, "  {phi}")?;
         }
 
-        for instr in &self.instructions {
+        for instr in self.instructions.iter() {
             writeln!(f, "  {instr}")?;
         }
 
@@ -1267,9 +1446,53 @@ where
 mod tests {
     use super::*;
     use crate::{
-        ir::{value::ConstValue, variable::SsaVarId},
+        ir::{
+            value::ConstValue,
+            variable::{SsaVarId, VariableOrigin},
+        },
         testing::MockTarget,
     };
+
+    /// **A block of many phi nodes finds each by the value it defines, as
+    /// its phi nodes are.** Forty nodes, more than are read in turn, are each
+    /// found; a node removed is found no more and the ones after it move up;
+    /// a node given a new result is found by it alone; a copy answers alike,
+    /// and a node changed through the mutable lookup is the one found next.
+    #[test]
+    fn a_block_of_many_phis_finds_each_by_the_value_it_defines() {
+        let var = SsaVarId::from_index;
+        let mut block = SsaBlock::<MockTarget>::new(0);
+        for index in 0..40 {
+            block.add_phi(PhiNode::new(var(index), VariableOrigin::Phi));
+        }
+        let found = |block: &SsaBlock<MockTarget>, index: usize| {
+            block.find_phi_defining(var(index)).map(PhiNode::result)
+        };
+        assert!((0..40).all(|index| found(&block, index) == Some(var(index))));
+        assert_eq!(found(&block, 40), None);
+
+        block.phi_nodes_mut().retain(|phi| phi.result() != var(7));
+        assert_eq!(found(&block, 7), None, "a removed node is found no more");
+        assert_eq!(
+            found(&block, 39),
+            Some(var(39)),
+            "the ones after it moved up"
+        );
+
+        if let Some(phi) = block.phi_mut(0) {
+            phi.set_result(var(100));
+        }
+        assert_eq!(found(&block, 0), None, "its old result defines nothing");
+        assert_eq!(found(&block, 100), Some(var(100)));
+
+        let copy = block.clone();
+        assert_eq!(found(&copy, 100), Some(var(100)), "a copy answers alike");
+        if let Some(phi) = block.find_phi_defining_mut(var(100)) {
+            phi.set_result(var(101));
+        }
+        assert_eq!(found(&block, 101), Some(var(101)));
+        assert_eq!(found(&copy, 100), Some(var(100)), "the copy keeps its own");
+    }
 
     /// A block ending in an ordinary computation, which is malformed but
     /// representable and is exactly what `set_target` must not overwrite.
@@ -1413,6 +1636,24 @@ mod tests {
             .provenance_mut()
             .pass_through_on(7, &host(&[0x70]));
         assert_eq!(branching.passed_on(6), [0x70]);
+        assert_eq!(branching.passed_on_every_way(), [0x70], "the stale edge's");
+
+        // Every way out, a return included, runs past what every edge does,
+        // and not past what the edge to a successor alone does.
+        let mut leaving = block_ending_in_a_computation();
+        leaving.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 6 }));
+        leaving.provenance_mut().pass_through_on(6, &host(&[0x60]));
+        leaving.provenance_mut().pass_through(&host(&[0x50]));
+        assert_eq!(leaving.passed_on_every_way(), [0x50]);
+        assert_eq!(leaving.passed_on(6), [0x50, 0x60]);
+        let mut returning = block_ending_in_a_computation();
+        returning.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        returning.provenance_mut().pass_through(&host(&[0x50]));
+        assert_eq!(
+            returning.passed_on_every_way(),
+            [0x50],
+            "a return's way out"
+        );
     }
 
     /// A block's record travels with its clones, and a cleared block stands
@@ -1546,5 +1787,33 @@ mod tests {
         let mut block = block_of(vec![SsaOp::Nop, SsaOp::Nop]);
         block.settle_terminator();
         assert_eq!(op_names(&block), ["Nop", "Nop"]);
+    }
+
+    /// **A definition placed as late as its readers allow goes right ahead
+    /// of the first of them from where it may start**, else of the
+    /// terminator, else at the end: a reader before `from` does not hold it
+    /// back, and a `from` past the end is the end.
+    #[test]
+    fn ahead_of_readers_is_the_first_reader_from_where_it_may_start() {
+        let value = SsaVarId::from_index(0);
+        let other = SsaVarId::from_index(1);
+        let read = |read| SsaOp::Copy {
+            dest: SsaVarId::from_index(2),
+            src: read,
+        };
+        let block = block_of(vec![
+            read(value),
+            SsaOp::Nop,
+            read(other),
+            read(value),
+            SsaOp::returns(None),
+        ]);
+        assert_eq!(block.ahead_of_readers(value, 0), 0);
+        assert_eq!(block.ahead_of_readers(value, 1), 3);
+        assert_eq!(block.ahead_of_readers(value, 4), 4, "the terminator");
+        assert_eq!(block.ahead_of_readers(other, 3), 4, "no reader left");
+        assert_eq!(block.ahead_of_readers(value, 9), 5, "past the end");
+        let open = block_of(vec![SsaOp::Nop, read(other)]);
+        assert_eq!(open.ahead_of_readers(value, 0), 2, "no terminator");
     }
 }

@@ -1,9 +1,6 @@
 //! Integration tests for the target-agnostic pass pipeline with `MockTarget`.
 
-use std::process;
-
 use analyssa::{
-    Result,
     analysis::{
         VerifyLevel,
         budget::{Budget, WorkBudget},
@@ -20,30 +17,26 @@ use analyssa::{
 };
 
 use crate::common::{
-    assert_event, assert_has_op, assert_pass_changes, run_pass_boundary, terminator_at,
+    assert_event, assert_has_op, assert_pass_changes, ok_or_fail, run_pass_boundary, terminator_at,
 };
-
-fn result_or_abort<T>(result: Result<T>) -> T {
-    result.unwrap_or_else(|_| process::abort())
-}
 
 fn trampoline_pipeline_fixture() -> SsaFunction<MockTarget> {
     let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
     builder.ensure_block(2);
-    result_or_abort(builder.in_block(0, |block| {
+    ok_or_fail(builder.in_block(0, |block| {
         block.jump(1)?;
         Ok(())
     }));
-    result_or_abort(builder.in_block(1, |block| {
+    ok_or_fail(builder.in_block(1, |block| {
         block.jump(2)?;
         Ok(())
     }));
-    result_or_abort(builder.in_block(2, |block| {
+    ok_or_fail(builder.in_block(2, |block| {
         let value = block.const_i32(mock_i32(), 1)?;
         block.ret(Some(value))?;
         Ok(())
     }));
-    result_or_abort(builder.finish_verified(VerifyLevel::Full))
+    ok_or_fail(builder.finish_verified(VerifyLevel::Full))
 }
 
 #[test]

@@ -12,7 +12,8 @@ use crate::{
     },
     ir::{
         evaluation::NumericOp,
-        float::{FloatClassLayout, FloatFormat, FloatRounding, FloatRules},
+        float::{FloatBits, FloatClassLayout, FloatFormat, FloatRounding, FloatRules},
+        integer::IntegerType,
         lanes::VectorConst,
         ops::{
             CmpKind, Computation, ControlledKind, FloatFunctionKind, Kernel, KindedVecData, SsaOp,
@@ -24,26 +25,35 @@ use crate::{
     target::{Endianness, Target},
 };
 
-/// Encodes a nonnegative count at its result width without changing the input width.
+/// Encodes a nonnegative count as the destination holds it: a constant of
+/// its declared integer type, whatever count it is (a scan, a population, a
+/// parity), so two counts of one value compare equal to each other and to a
+/// literal of that type. A one-bit destination holds a truth value, as every
+/// one-bit result does; a destination of no declared integer type takes a
+/// 32-bit signed integer, or the width it states. `None` for a count the
+/// destination cannot hold.
 #[inline(always)]
 pub fn bit_count_result<T: Target>(
     count: u32,
-    width: Option<u32>,
-    unsigned: bool,
+    dest: Destination,
+    ptr_size: PointerSize,
 ) -> Option<ConstValue<T>> {
-    let width = width.unwrap_or(32);
-    if width == 32 {
-        return Some(if unsigned {
-            ConstValue::U32(count)
-        } else {
-            ConstValue::I32(i32::try_from(count).ok()?)
-        });
-    }
+    let width = dest
+        .integer_type
+        .map(IntegerType::bits)
+        .or(dest.bits)
+        .unwrap_or(32);
     if !(1..=128).contains(&width) || (width < 32 && count >= 1u32 << width) {
         return None;
     }
+    if width == 1 {
+        return Some(ConstValue::from_bool(count != 0));
+    }
+    if let Some(integer) = dest.integer_type {
+        return integer.constant(u128::from(count), ptr_size);
+    }
     match width {
-        1 => Some(ConstValue::from_bool(count != 0)),
+        32 => Some(ConstValue::I32(i32::try_from(count).ok()?)),
         _ => ConstValue::of_lane(width, u128::from(count)),
     }
 }
@@ -154,6 +164,34 @@ pub fn fold_compute<T: Target>(
         let float = get_const(*input)?.read_float(ptr_size)?;
         let value = u64::try_from(float.to_integer_modular(bits)?).ok()?;
         return ConstValue::integer(bits, true, value.cast_signed());
+    }
+    // An x87 packed-decimal integer is its ten bytes: read as the extended
+    // float it holds, and a float written as one, or as the indefinite where
+    // it has none.
+    if data.kind.kernel == Kernel::DecimalToFloat {
+        let [input] = data.inputs.as_slice() else {
+            return None;
+        };
+        let bytes = get_const(*input)?.as_lanes(ptr_size)?;
+        if bytes.bits() != 80 {
+            return None;
+        }
+        return Some(ConstValue::Float(FloatBits::from_packed_decimal(
+            bytes.bits_at(0, 80),
+        )?));
+    }
+    if data.kind.kernel == Kernel::FloatToDecimal {
+        let [input] = data.inputs.as_slice() else {
+            return None;
+        };
+        let float = get_const(*input)?.read_float(ptr_size)?;
+        let packed = float
+            .packed_decimal()
+            .unwrap_or(FloatBits::PACKED_DECIMAL_INDEFINITE);
+        let bytes = (0..10u32)
+            .map(|index| Some(packed.checked_shr(index.checked_mul(8)?)? & 0xff))
+            .collect::<Option<Vec<_>>>()?;
+        return VectorConst::from_lanes(8, bytes).map(ConstValue::Vector);
     }
     let values = data
         .inputs
@@ -617,8 +655,14 @@ pub fn fold_op<T: Target>(
                 Some(index) => Some(get_const(*index)?),
                 None => None,
             };
-            let address = base.pointer_add(index.as_ref(), *stride, *offset, ptr_size)?;
-            if ptr_size.bits() <= 64 {
+            // A pointer narrower than the machine's (x86's address-size
+            // override, a script's 32-bit pointer) is computed and wraps at
+            // its own width.
+            let width = types.pointer_size_of(result_type);
+            let address = base.pointer_add(index.as_ref(), *stride, *offset, width)?;
+            if width != ptr_size {
+                Some(address)
+            } else if ptr_size.bits() <= 64 {
                 address.as_u64().map(ConstValue::NativeUInt)
             } else {
                 Some(address)
@@ -683,7 +727,7 @@ pub fn fold_op<T: Target>(
                 _ => return None,
             };
             let count = kind.bit_count(&get_const(*src)?, ptr_size)?;
-            bit_count_result(count, dest_width, matches!(kind, NumericOp::BitScanReverse))
+            bit_count_result(count, dest, ptr_size)
         }
 
         // Conditional select

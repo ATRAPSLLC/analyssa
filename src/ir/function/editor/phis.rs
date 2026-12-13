@@ -109,6 +109,62 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         Ok(changed)
     }
 
+    /// Makes the exceptional operand of a phi that `from` hands it as `value`
+    /// hand it `with` instead.
+    ///
+    /// For a caller placing a copy of what a throw delivers: an operand for a
+    /// throw describes a program point rather than an edge, so it is named by
+    /// the block that throws and the value it carries. `with` must hold
+    /// `value`'s content wherever `from` can raise; the edit is checked when
+    /// the session finishes. Terminator edges are left alone.
+    ///
+    /// # Arguments
+    ///
+    /// * `block_idx` - Block holding the phi.
+    /// * `phi_idx` - Index of the phi in the block.
+    /// * `from` - The throwing block the operand comes from.
+    /// * `value` - The value the operand carries now.
+    /// * `with` - The value it carries from here on.
+    ///
+    /// # Returns
+    ///
+    /// Whether an operand changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the block or phi does not exist.
+    pub fn set_exceptional_phi_operand(
+        &mut self,
+        block_idx: usize,
+        phi_idx: usize,
+        from: usize,
+        value: SsaVarId,
+        with: SsaVarId,
+    ) -> Result<bool> {
+        let Some(phi) = self
+            .ssa
+            .block_mut(block_idx)
+            .and_then(|block| block.phi_nodes_mut().get_mut(phi_idx))
+        else {
+            return Err(Error::new(format!("missing phi {phi_idx} in B{block_idx}")));
+        };
+        let mut changed = false;
+        for operand in phi.operands_mut() {
+            if operand.is_exceptional()
+                && operand.predecessor() == from
+                && operand.value() == value
+                && value != with
+            {
+                *operand = PhiOperand::exceptional(with, operand.predecessor());
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_changed(SsaEditScope::UsesOnly);
+        }
+        Ok(changed)
+    }
+
     /// Gives `new_pred` the values `old_pred` carries into `block_idx`'s phis,
     /// keeping `old_pred`'s own.
     ///
@@ -218,9 +274,8 @@ impl<'a, T: Target> SsaEditor<'a, T> {
 
         let phi_idx = block.phi_nodes().len();
         block.phi_nodes_mut().push(phi);
-        if let Some(var) = self.ssa.variable_mut(result) {
-            var.set_def_site(DefSite::phi(block_idx));
-        }
+        self.ssa
+            .update_variable(result, |var| var.set_def_site(DefSite::phi(block_idx)));
         // A phi the caller states whole defines a value; no edge changes.
         self.mark_changed(SsaEditScope::InstructionsOnly);
         Ok(phi_idx)
@@ -309,11 +364,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         };
 
         let mut changed = false;
-        if let Some(phi) = block
-            .phi_nodes_mut()
-            .iter_mut()
-            .find(|phi| phi.result() == phi_result)
-        {
+        if let Some(phi) = block.find_phi_defining_mut(phi_result) {
             let before = phi.operands().len();
             phi.operands_mut()
                 .retain(|operand| !old_preds.contains(&operand.predecessor()));
@@ -420,7 +471,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the block or phi node does not exist.
+    /// Returns an error if the block or phi node does not exist, or if a use
+    /// `source` cannot take still reads the phi, which then stays with every
+    /// other use rewritten.
     pub fn simplify_phi_to_copy(
         &mut self,
         block_idx: usize,
@@ -436,8 +489,13 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             return Err(Error::new(format!("missing phi B{block_idx}:P{phi_idx}")));
         }
 
-        if self.ssa.simplify_phi_to_copy(block_idx, phi_idx, source) {
-            self.mark_changed(SsaEditScope::InstructionsOnly);
+        // Changed either way: the phi's uses its source can take are
+        // rewritten before the phi is judged removable, and a phi some use
+        // still reads stays with the others rewritten, which the session's
+        // repair has to see.
+        let removed = self.ssa.simplify_phi_to_copy(block_idx, phi_idx, source);
+        self.mark_changed(SsaEditScope::InstructionsOnly);
+        if removed {
             Ok(())
         } else {
             Err(Error::new(format!(

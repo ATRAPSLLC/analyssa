@@ -40,7 +40,7 @@ pub struct EntrySite<'a, T: Target> {
 }
 
 /// What control entering a block meets of code a write changed
-/// ([`ExecutionHost::entered_code_change`](crate::analysis::execution::ExecutionHost::entered_code_change)).
+/// ([`ExecutionHost::entered_code_change`](crate::analysis::execution::CodeRelifter::entered_code_change)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnteredCode {
     /// Nothing it runs on the way changed.
@@ -67,6 +67,12 @@ pub struct ContinuationBinding {
     /// How `from` fills the register `into` enters with, where it is
     /// narrower.
     pub widened: Option<Widening>,
+    /// Where in the register `from` fills the view `into` enters with
+    /// begins, in bits past its lowest: `0` for the register itself or its
+    /// low bits, and for a view of a group the view's offset in the group
+    /// (AAPCS-VFP's `s1`, bits 32 to 63 of `q0`). A view past the low bits
+    /// is a lane of the register's value, one of as many lanes as fit it.
+    pub bit_offset: u32,
 }
 
 /// A value the code before a continuation holds in SSA that belongs in the

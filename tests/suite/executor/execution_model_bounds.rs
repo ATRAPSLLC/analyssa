@@ -7,18 +7,17 @@ use analyssa::{
     analysis::{
         context::AnalysisContext,
         execution::{
-            ByteBound, CallModel, ExecutionHost, LibraryModel, StaticExecution, StaticFacts,
-            UseBound, Value,
+            ByteBound, CallModel, CallResolver, CodeRelifter, Completion, LibraryModel,
+            MemoryRefusal, ProcessEnvironment, StaticExecution, StaticFacts, UseBound, Value,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         CallData, Callee, SsaDefSpec, SsaFunction, SsaFunctionBuilder,
         ops::{AccessMode, CallEffects, CallLocation, PointeeExtent, SsaOp},
         value::ConstValue,
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// Binary object and immediately adjacent known bytes.
@@ -33,37 +32,11 @@ const DESTINATION: u64 = 0x2000;
 const METHOD: u32 = 5;
 
 /// Exposes the binary source and an initially unknown writable destination.
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-
-    fn region(&self, at: u64) -> Option<ImageRegion> {
-        [
-            (SOURCE, Mutability::ReadOnly),
-            (DESTINATION, Mutability::Writable),
-        ]
-        .into_iter()
-        .find_map(|(start, mutability)| {
-            let end = start.checked_add(u64::try_from(BYTES.len()).ok()?)?;
-            (start..end).contains(&at).then_some(ImageRegion {
-                start,
-                end,
-                mutability,
-            })
-        })
-    }
-
-    fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
-        let start = usize::try_from(at.checked_sub(SOURCE)?).ok()?;
-        BYTES.get(start..start.checked_add(len)?)
-    }
+fn source_and_destination() -> BytesImage {
+    BytesImage::new()
+        .with_span(SOURCE, BYTES, Mutability::ReadOnly)
+        .with_unread_span(DESTINATION, BYTES.len() as u64, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 /// Counts implementation selection queries and can offer both a body and model.
@@ -88,7 +61,7 @@ impl Host {
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         if *method != METHOD {
             return None;
@@ -114,10 +87,18 @@ impl ExecutionHost<MockTarget> for Host {
     }
 
     fn method_at(&self, address: u64) -> Option<u32> {
-        self.dispatches.set(self.dispatches.get().saturating_add(1));
+        // Resolving the call's target asks for its pointer; asking whether an
+        // argument the call is handed names code is another question.
+        if address == 0x6000 {
+            self.dispatches.set(self.dispatches.get().saturating_add(1));
+        }
         (address == 0x6000).then_some(METHOD)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Describes one call without attaching an invented effect contract.
 struct Case {
@@ -146,6 +127,13 @@ impl Default for Case {
 
 /// Builds and runs a real model call, preserving the source instruction position.
 fn execute(case: Case, host: &Host) -> Result<(StaticFacts<MockTarget>, usize), Box<dyn Error>> {
+    let (facts, site) = run_case(case, host)?;
+    assert!(facts.is_complete(), "{:?}", facts.completion());
+    Ok((facts, site))
+}
+
+/// Runs the case's program, however it ends.
+fn run_case(case: Case, host: &Host) -> Result<(StaticFacts<MockTarget>, usize), Box<dyn Error>> {
     let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
     let site = if case.seed_destination { 6 } else { 4 };
     builder.in_block(0, |block| {
@@ -198,10 +186,12 @@ fn execute(case: Case, host: &Host) -> Result<(StaticFacts<MockTarget>, usize), 
     let body = builder.finish()?;
     let mut machine = MACHINE;
     machine.ptr_size = case.pointer_size;
-    let context = AnalysisContext::new(machine).with_image(&Image);
-    let facts = StaticExecution::new(&body, &context).with_host(host).run();
-    assert!(facts.is_complete(), "{:?}", facts.completion());
-    Ok((facts, site))
+    let image = source_and_destination();
+    let context = AnalysisContext::new(machine).with_image(&image);
+    Ok((
+        StaticExecution::new(&body, &context).with_host(host).run(),
+        site,
+    ))
 }
 
 /// Reads one argument's recorded bytes without confusing an omitted observation with empty data.
@@ -255,7 +245,6 @@ fn selected_copy_bounds_binary_source_and_resolves_once() -> Result<(), Box<dyn 
 fn selected_copy_unknown_large_and_malformed_counts() -> Result<(), Box<dyn Error>> {
     for (count, missing_count, expected) in [
         (None, false, Some(BYTES)),
-        (Some(ConstValue::U64(u64::MAX)), false, Some(BYTES)),
         (Some(ConstValue::Float(3.0_f64.into())), false, Some(BYTES)),
         (Some(ConstValue::U64(3)), true, Some(BYTES)),
     ] {
@@ -270,6 +259,23 @@ fn selected_copy_unknown_large_and_malformed_counts() -> Result<(), Box<dyn Erro
         )?;
         assert_eq!(bytes(&facts, site, 1), expected);
     }
+    // A known count of every address writes the read-only source too: the
+    // copy faults there, however far past the buffer limit it runs.
+    let host = Host::new(LibraryModel::Copy);
+    let (facts, _) = run_case(
+        Case {
+            count: Some(ConstValue::U64(u64::MAX)),
+            ..Case::default()
+        },
+        &host,
+    )?;
+    assert_eq!(
+        facts.completion(),
+        Completion::Memory {
+            block: 0,
+            reason: MemoryRefusal::ReadOnlyImage
+        }
+    );
     Ok(())
 }
 
@@ -329,7 +335,10 @@ fn selected_copy_intersects_instruction_use_union() -> Result<(), Box<dyn Error>
         let mut effects = CallEffects::pure().with_access(
             CallLocation::Pointee {
                 arg: 0,
-                extent: PointeeExtent::InArgument(2),
+                extent: PointeeExtent::InArgument {
+                    index: 2,
+                    element_bytes: 1,
+                },
             },
             AccessMode::Write,
         );

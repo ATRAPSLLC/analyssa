@@ -86,37 +86,7 @@ where
     current
 }
 
-/// Resolves a list of `(old, new)` substitutions to a fixed point: every key
-/// maps straight to the end of its chain.
-///
-/// Applying substitutions one at a time is the defect this prevents: given
-/// `(q -> p)` and `(p -> r)`, rewriting `p`'s uses to `r` and then `q`'s to
-/// `p` writes `p` back into use position after its own uses were rewritten -
-/// and `p` is typically a definition the caller is about to delete. Resolved,
-/// both map to `r`, and no right-hand side is still a key.
-///
-/// A key given twice resolves through the pair given last. A cycle, which no
-/// substitution walking toward earlier definitions produces, stops where it
-/// would revisit a key rather than looping.
-///
-/// # Arguments
-///
-/// * `pairs` - `(old, new)` pairs, possibly chained.
-///
-/// # Returns
-///
-/// Each `old` with the end of its chain.
-#[must_use]
-pub fn resolve_chains<K>(pairs: &[(K, K)]) -> BTreeMap<K, K>
-where
-    K: Copy + Ord,
-{
-    let direct: BTreeMap<K, K> = pairs.iter().copied().collect();
-    direct
-        .iter()
-        .map(|(from, to)| (*from, resolve_chain(&direct, *to)))
-        .collect()
-}
+pub use crate::ir::varstore::resolve_chains;
 
 /// Returns the block indices that hold canonical loop structure - preheaders
 /// and latches - which CFG-simplification passes must preserve.
@@ -221,6 +191,25 @@ mod tests {
             resolved.values().all(|value| !resolved.contains_key(value)),
             "no resolved value is itself still a key: {resolved:?}"
         );
+    }
+
+    #[test]
+    fn resolve_chains_leaves_a_cycle_out_and_sends_its_tails_to_its_entry() {
+        // 1 -> 2 -> 1 is a cycle; 3 -> 1 enters it at 1; 4 -> 5 ends at 5;
+        // 6 -> 6 is a cycle of one.
+        let resolved = resolve_chains(&[(1, 2), (2, 1), (3, 1), (4, 5), (6, 6)]);
+        assert_eq!(resolved, BTreeMap::from([(3, 1), (4, 5)]));
+    }
+
+    /// **A long chain resolves in one walk.** A hundred thousand pairs, each
+    /// key's chain the whole rest of the list, all end at the last value; a
+    /// walk of each key's chain afresh is the square of that.
+    #[test]
+    fn resolve_chains_resolves_a_long_chain_once() {
+        let pairs: Vec<(u32, u32)> = (0..100_000).map(|key| (key, key + 1)).collect();
+        let resolved = resolve_chains(&pairs);
+        assert_eq!(resolved.len(), 100_000);
+        assert!(resolved.values().all(|end| *end == 100_000));
     }
 
     #[test]

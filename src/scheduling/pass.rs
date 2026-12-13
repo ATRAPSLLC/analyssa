@@ -14,7 +14,7 @@ use crate::{
     error::{Error, Result},
     events::EventListener,
     host::{DirtySet, SsaStore},
-    ir::function::SsaFunction,
+    ir::{function::SsaFunction, store::Held},
     scheduling::env::PassEnv,
     target::Target,
     world::World,
@@ -164,19 +164,15 @@ impl ModificationScope {
     ///
     /// # Errors
     ///
-    /// Returns an error when an edit session of the pass failed and left its
-    /// edits applied, and when a pass that does not repair its own SSA changed
-    /// the control-flow graph. Either way only the caller's snapshot of the
-    /// function from before the pass is known to be sound.
+    /// Returns an error when a pass that does not repair its own SSA changed
+    /// the control-flow graph: only the caller's snapshot of the function from
+    /// before the pass is known to be sound.
     pub fn settle<T: Target>(
         self,
         ssa: &mut SsaFunction<T>,
         repairs_ssa: bool,
         reported: bool,
     ) -> Result<bool> {
-        if let Some(failure) = ssa.take_edit_failure() {
-            return Err(Error::new(format!("left a failed edit applied: {failure}")));
-        }
         // Taking the flag here is safe: the returned `changed` carries it to
         // the caller, which only needs one of the two to say "changed".
         let changed = ssa.take_edit_dirty() || reported;
@@ -289,6 +285,24 @@ pub trait SsaPass<T: Target, H: SsaPassHost<T>>: Send + Sync {
         method: &T::MethodRef,
         host: &H,
     ) -> Result<bool>;
+
+    /// Run the pass on one method while reusing `held` to keep shared analyses
+    /// (`PointsToOf`, `DefUseOf`, `RangesOf`, `MemorySsaOf`) alive across
+    /// consecutive passes. Defaults to [`Self::run_on_method`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if the pass fails.
+    fn run_on_method_with_held(
+        &self,
+        ssa: &mut SsaFunction<T>,
+        method: &T::MethodRef,
+        host: &H,
+        held: &Held,
+    ) -> Result<bool> {
+        let _ = held;
+        self.run_on_method(ssa, method, host)
+    }
 
     /// Run the pass on the entire program (interprocedural passes).
     ///

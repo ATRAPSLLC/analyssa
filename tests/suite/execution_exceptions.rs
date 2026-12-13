@@ -3,17 +3,15 @@
 //! raises with, and goes on outward; code that cannot raise runs as it would
 //! anywhere.
 
-use std::process;
-
 use analyssa::{
     analysis::{
         context::AnalysisContext,
         execution::{
-            Allocation, AllocatorFamily, CallModel, CallSite, Completion, Conditions, Delivery,
-            ExecutionHost, FindingKind, LibraryModel, ModelCall, ModelControl, Operand,
-            StaticExecution, StaticFacts, Value,
+            Allocation, AllocatorFamily, CallModel, CallResolver, CallSite, CodeRelifter,
+            Completion, Conditions, Delivery, ExecutionHost, FindingKind, LibraryModel, ModelCall,
+            ModelControl, Operand, ProcessEnvironment, StaticExecution, StaticFacts, Value,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         CallInputKey, CallOutput, Callee,
@@ -23,14 +21,8 @@ use analyssa::{
         value::ConstValue,
         variable::SsaVarId,
     },
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
-
-/// Ends the test: a fixture the builder rejects is a broken test.
-fn abort<E, R>(_: E) -> R {
-    process::abort()
-}
 
 fn tmp(ty: MockType) -> SsaDefSpec<MockTarget> {
     SsaDefSpec::tmp(ty)
@@ -57,6 +49,7 @@ fn clause(
         handler_range: handler.and_then(range),
         filter_range: filter.and_then(range),
         selector: None,
+        guards_itself: false,
     }
 }
 
@@ -102,14 +95,14 @@ fn division(divisor: Divisor, protected: bool) -> SsaFunction<MockTarget> {
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let seven = b.const_value(tmp(MockType::I64), ConstValue::I64(7))?;
             b.ret(Some(seven))
         })
-        .unwrap_or_else(abort);
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let mut ssa = builder.finish().expect("the test fixture holds");
     if protected {
         ssa.set_exception_handlers(vec![clause(0, (0, 1), Some((1, 2)), None)]);
     }
@@ -162,15 +155,15 @@ fn phi_at_raise(early: bool) -> SsaFunction<MockTarget> {
             b.ret(Some(second))?;
             Ok((first, second))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     let merged: SsaVarId = builder
         .in_block(1, |b| {
             let merged = b.empty_phi(tmp(MockType::I64))?;
             b.ret(Some(merged))?;
             Ok(merged)
         })
-        .unwrap_or_else(abort);
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let mut ssa = builder.finish().expect("the test fixture holds");
     if let Some(phi) = ssa
         .block_mut(1)
         .and_then(|block| block.phi_mut(0))
@@ -211,7 +204,7 @@ fn landing_pad() -> SsaFunction<MockTarget> {
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::RuntimeValue {
@@ -221,8 +214,8 @@ fn landing_pad() -> SsaFunction<MockTarget> {
             let two = b.const_value(tmp(MockType::I64), ConstValue::I64(2))?;
             b.ret(Some(two))
         })
-        .unwrap_or_else(abort);
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let mut ssa = builder.finish().expect("the test fixture holds");
     ssa.set_exception_handlers(vec![clause(0, (0, 1), Some((1, 2)), None)]);
     ssa
 }
@@ -243,7 +236,7 @@ fn a_call_that_never_returns_raises_into_its_landing_pad() {
 /// and returns, which the call's statement skips.
 struct AuditKnowingCallee(SsaFunction<MockTarget>);
 
-impl ExecutionHost<MockTarget> for AuditKnowingCallee {
+impl CallResolver<MockTarget> for AuditKnowingCallee {
     fn admit_unevaluated_call(&self, _: CallSite<'_, MockTarget>) -> bool {
         false
     }
@@ -253,6 +246,10 @@ impl ExecutionHost<MockTarget> for AuditKnowingCallee {
     }
 }
 
+impl ProcessEnvironment<MockTarget> for AuditKnowingCallee {}
+
+impl CodeRelifter<MockTarget> for AuditKnowingCallee {}
+
 /// **What a call that never returns did is seen where its raise is caught.**
 /// Under an audit, the call [`landing_pad`] states never returns raises into
 /// its own function's landing pad, which runs on whatever the skipped
@@ -260,8 +257,10 @@ impl ExecutionHost<MockTarget> for AuditKnowingCallee {
 #[test]
 fn an_audit_refuses_a_never_returning_call_a_handler_catches() {
     let mut callee = SsaFunctionBuilder::<MockTarget>::new(0, 0);
-    callee.in_block(0, |b| b.ret(None)).unwrap_or_else(abort);
-    let audit = AuditKnowingCallee(callee.finish().unwrap_or_else(abort));
+    callee
+        .in_block(0, |b| b.ret(None))
+        .expect("the test fixture holds");
+    let audit = AuditKnowingCallee(callee.finish().expect("the test fixture holds"));
     let facts = run(&landing_pad(), &audit);
     assert_eq!(facts.completion(), Completion::UnevaluatedEffects);
 }
@@ -269,11 +268,15 @@ fn an_audit_refuses_a_never_returning_call_a_handler_catches() {
 /// Answers every call with one model.
 struct Modelled(&'static LibraryModel);
 
-impl ExecutionHost<MockTarget> for Modelled {
+impl CallResolver<MockTarget> for Modelled {
     fn model(&self, _: &u32) -> Option<&dyn CallModel<MockTarget>> {
         Some(self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Modelled {}
+
+impl CodeRelifter<MockTarget> for Modelled {}
 
 /// **A call that never returns runs its model, which states how it leaves.**
 /// The call [`landing_pad`] states never returns, modelled as `exit` is,
@@ -310,14 +313,14 @@ fn calls_thrower() -> SsaFunction<MockTarget> {
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let nine = b.const_value(tmp(MockType::I64), ConstValue::I64(9))?;
             b.ret(Some(nine))
         })
-        .unwrap_or_else(abort);
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let mut ssa = builder.finish().expect("the test fixture holds");
     ssa.set_exception_handlers(vec![clause(0, (0, 1), Some((1, 2)), None)]);
     ssa
 }
@@ -325,11 +328,15 @@ fn calls_thrower() -> SsaFunction<MockTarget> {
 /// Knows the thrower's body.
 struct Thrower(SsaFunction<MockTarget>);
 
-impl ExecutionHost<MockTarget> for Thrower {
+impl CallResolver<MockTarget> for Thrower {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == THROWER).then_some(&self.0)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Thrower {}
+
+impl CodeRelifter<MockTarget> for Thrower {}
 
 /// **A raise unwinds the activations that do not handle it.** The callee
 /// divides by zero with no handler of its own; the raise leaves it and is
@@ -353,14 +360,14 @@ fn unknown_load(protected: bool) -> SsaFunction<MockTarget> {
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let two = b.const_value(tmp(MockType::I64), ConstValue::I64(2))?;
             b.ret(Some(two))
         })
-        .unwrap_or_else(abort);
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let mut ssa = builder.finish().expect("the test fixture holds");
     if protected {
         ssa.set_exception_handlers(vec![clause(0, (0, 1), Some((1, 2)), None)]);
     }
@@ -383,36 +390,11 @@ fn an_access_through_an_unknown_address_may_fault_into_its_handler() {
 
 /// Image read-only from `0x1000` to `0x1010` and writable for the sixteen
 /// bytes below it, its numbers its addresses.
-struct Protected;
-
-impl ImageData for Protected {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        [
-            (0x0ff0, 0x1000, Mutability::Writable),
-            (0x1000, 0x1010, Mutability::ReadOnly),
-        ]
-        .into_iter()
-        .find(|(start, end, _)| (*start..*end).contains(&address))
-        .map(|(start, end, mutability)| ImageRegion {
-            start,
-            end,
-            mutability,
-        })
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        const BYTES: [u8; 0x20] = [0; 0x20];
-        let start = usize::try_from(address.checked_sub(0x0ff0)?).ok()?;
-        BYTES.get(start..start.checked_add(len)?)
-    }
+fn protected_image() -> BytesImage {
+    BytesImage::new()
+        .with_span(0x0ff0, [0; 0x10], Mutability::Writable)
+        .with_span(0x1000, [0; 0x10], Mutability::ReadOnly)
+        .with_number_offset(0)
 }
 
 /// How a store reaches the image.
@@ -439,7 +421,7 @@ fn image_store(store: Store, branched: bool, protected: bool) -> SsaFunction<Moc
                 b.jump(1)
             }
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let (Store::Byte(at) | Store::Fill(at)) = store;
@@ -461,16 +443,16 @@ fn image_store(store: Store, branched: bool, protected: bool) -> SsaFunction<Moc
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     for (block, value) in [(2, 3), (3, 2)] {
         builder
             .in_block(block, |b| {
                 let value = b.const_value(tmp(MockType::I64), ConstValue::I64(value))?;
                 b.ret(Some(value))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
     }
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+    let mut ssa = builder.finish().expect("the test fixture holds");
     if protected {
         ssa.set_exception_handlers(vec![clause(0, (1, 2), Some((3, 4)), None)]);
     }
@@ -488,7 +470,8 @@ fn image_store(store: Store, branched: bool, protected: bool) -> SsaFunction<Moc
 /// writable storage fault nowhere, find nothing and return one.
 #[test]
 fn a_store_into_read_only_image_faults_its_path() {
-    let context = AnalysisContext::new(MACHINE).with_image(&Protected);
+    let image = protected_image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     for (store, branched, protected, expected, found) in [
         (Store::Byte(0x1000), false, false, None, Some((0x1000, 1))),
         (Store::Byte(0x1000), true, false, Some(3), Some((0x1000, 1))),
@@ -534,11 +517,15 @@ fn a_store_into_read_only_image_faults_its_path() {
 /// A host that refuses effects the execution leaves unevaluated.
 struct Audit;
 
-impl ExecutionHost<MockTarget> for Audit {
+impl CallResolver<MockTarget> for Audit {
     fn admit_unevaluated_call(&self, _: CallSite<'_, MockTarget>) -> bool {
         false
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Audit {}
+
+impl CodeRelifter<MockTarget> for Audit {}
 
 /// **A handler that runs elsewhere is followed only where the function
 /// resumes after it.** A catch funclet runs outside the function and the
@@ -582,16 +569,16 @@ fn a_raise_enters_a_filter_s_handler_never_its_filter() {
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     for (block, value) in [(1, 7), (2, 99)] {
         builder
             .in_block(block, |b| {
                 let held = b.const_value(tmp(MockType::I64), ConstValue::I64(value))?;
                 b.ret(Some(held))
             })
-            .unwrap_or_else(abort);
+            .expect("the test fixture holds");
     }
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+    let mut ssa = builder.finish().expect("the test fixture holds");
     ssa.set_exception_handlers(vec![clause(1, (0, 1), Some((1, 2)), Some((2, 3)))]);
     let facts = run(&ssa, &());
     assert!(facts.is_complete(), "{:?}", facts.completion());
@@ -601,31 +588,15 @@ fn a_raise_enters_a_filter_s_handler_never_its_filter() {
 /// An image whose integers are module addresses as they stand, serving no
 /// bytes: the coordinates a thrown `type_info` and a clause's caught type
 /// are compared in.
-struct Coordinates;
-
-impl ImageData for Coordinates {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-
-    fn region(&self, _: u64) -> Option<ImageRegion> {
-        None
-    }
-
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-        None
-    }
+fn coordinates() -> BytesImage {
+    BytesImage::new().with_number_offset(0)
 }
 
 /// The family of the exceptions [`Runtime`] allocates.
 const EXCEPTIONS: AllocatorFamily = AllocatorFamily(30);
 
 /// The module address of the `type_info` the throw names.
-const THROWN_TYPE: u32 = 0x4028;
+const THROWN_TYPE: u64 = 0x4028;
 
 /// `__cxa_allocate_exception(size)`.
 static ALLOCATE_EXCEPTION: LibraryModel = LibraryModel::Allocate(Allocation {
@@ -637,6 +608,7 @@ static ALLOCATE_EXCEPTION: LibraryModel = LibraryModel::Allocate(Allocation {
     flags: None,
     delivery: Delivery::ReturnedOrEnds,
     requires: Conditions::NONE,
+    fails_unless: Conditions::NONE,
     pages: None,
     protection: None,
     heap: None,
@@ -655,7 +627,7 @@ static END_CATCH: LibraryModel = LibraryModel::EndCatch { family: EXCEPTIONS };
 /// The C++ runtime as [`throws`] calls it: methods 20 to 23.
 struct Runtime;
 
-impl ExecutionHost<MockTarget> for Runtime {
+impl CallResolver<MockTarget> for Runtime {
     fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
         match method {
             20 => Some(&ALLOCATE_EXCEPTION),
@@ -667,10 +639,14 @@ impl ExecutionHost<MockTarget> for Runtime {
     }
 }
 
+impl ProcessEnvironment<MockTarget> for Runtime {}
+
+impl CodeRelifter<MockTarget> for Runtime {}
+
 /// A clause protecting block 0 whose landing pad is block 1 and whose
 /// runtime hands it `selector`: a catch of the type at `caught` (zero for
 /// every type), or a cleanup (`flags` 3).
-fn itanium(flags: u32, caught: u32, selector: Option<i64>) -> SsaExceptionHandler<MockTarget> {
+fn itanium(flags: u32, caught: u64, selector: Option<i64>) -> SsaExceptionHandler<MockTarget> {
     SsaExceptionHandler {
         class_token_or_filter: caught,
         selector,
@@ -695,8 +671,10 @@ fn throws(
             let object = b.call(tmp(MockType::Ptr), Callee::Direct(20), vec![size])?;
             let one = b.const_value(tmp(MockType::I32), ConstValue::I32(1))?;
             b.store_indirect(object, one, MockType::I32)?;
-            let type_info =
-                b.const_value(tmp(MockType::I64), ConstValue::I64(i64::from(THROWN_TYPE)))?;
+            let type_info = b.const_value(
+                tmp(MockType::I64),
+                ConstValue::I64(THROWN_TYPE.cast_signed()),
+            )?;
             let destructor = b.const_value(tmp(MockType::I64), ConstValue::I64(destructor))?;
             // A catalog states `__cxa_throw` never returns, as its
             // declaration does.
@@ -712,7 +690,7 @@ fn throws(
             let zero = b.const_value(tmp(MockType::I64), ConstValue::I64(0))?;
             b.ret(Some(zero))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(1, |b| {
             let exception = b.emit_def(tmp(MockType::Ptr), |dest| SsaOp::RuntimeValue {
@@ -728,7 +706,7 @@ fn throws(
             let chosen = b.ceq(tmp(MockType::Bool), selector, filter)?;
             b.branch(chosen, 2, 3)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(2, |b| {
             let none = b.const_value(tmp(MockType::Ptr), ConstValue::I64(0))?;
@@ -738,14 +716,14 @@ fn throws(
             let minus = b.const_value(tmp(MockType::I64), ConstValue::I64(-1))?;
             b.ret(Some(minus))
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     builder
         .in_block(3, |b| {
             let two = b.const_value(tmp(MockType::I64), ConstValue::I64(2))?;
             b.ret(Some(two))
         })
-        .unwrap_or_else(abort);
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let mut ssa = builder.finish().expect("the test fixture holds");
     ssa.set_exception_handlers(clauses);
     ssa
 }
@@ -753,7 +731,7 @@ fn throws(
 /// Runs `ssa` against the C++ runtime's models, its integers module
 /// addresses.
 fn run_thrown(ssa: &SsaFunction<MockTarget>) -> StaticFacts<MockTarget> {
-    let image = Coordinates;
+    let image = coordinates();
     let context = AnalysisContext::new(MACHINE).with_image(&image);
     StaticExecution::new(ssa, &context)
         .with_host(&Runtime)
@@ -803,12 +781,13 @@ fn a_cleanup_takes_an_exception_no_catch_takes_for_certain() {
 
 /// **Finishing with an exception that has a destructor runs program code.**
 /// `__cxa_end_catch` destroys the caught exception with the destructor its
-/// throw named: a null one frees the object and the run completes; a known
-/// non-null one is code the model cannot run, so the run does not complete.
+/// throw named: a null one frees the object; a known non-null one is code the
+/// model does not run, so the call is one the run does not follow, which may
+/// write anything, and the run goes on past it.
 #[test]
 fn finishing_with_an_exception_runs_its_destructor() {
     let destroyed = run_thrown(&throws(0x9000, vec![itanium(0, THROWN_TYPE, Some(1))]));
-    assert!(!destroyed.is_complete(), "{:?}", destroyed.completion());
+    assert!(destroyed.is_complete(), "{:?}", destroyed.completion());
 }
 
 /// **A throw's model accounts for the destructor it is handed.** The throw
@@ -849,18 +828,19 @@ fn unwound_call(method: u32) -> SsaFunction<MockTarget> {
                     }]
                     .into_boxed_slice(),
                 ),
+                callee_defined: false,
             })?;
             let one = b.const_value(tmp(MockType::I64), ConstValue::I64(1))?;
             b.ret(Some(one))?;
             Ok(after)
         })
-        .unwrap_or_else(abort);
+        .expect("the test fixture holds");
     // The handler reads the call's output: what the unwinder leaves in the
     // cell, as a return would.
     builder
         .in_block(1, |b| b.ret(Some(after)))
-        .unwrap_or_else(abort);
-    let mut ssa = builder.finish().unwrap_or_else(abort);
+        .expect("the test fixture holds");
+    let mut ssa = builder.finish().expect("the test fixture holds");
     ssa.set_exception_handlers(vec![clause(0, (0, 1), Some((1, 2)), None)]);
     ssa
 }
@@ -877,7 +857,7 @@ impl CallModel<MockTarget> for Raises {
 /// The thrower's body for [`THROWER`], [`Raises`] for any other method.
 struct Cells(SsaFunction<MockTarget>);
 
-impl ExecutionHost<MockTarget> for Cells {
+impl CallResolver<MockTarget> for Cells {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         (*method == THROWER).then_some(&self.0)
     }
@@ -886,6 +866,10 @@ impl ExecutionHost<MockTarget> for Cells {
         (*method != THROWER).then_some(&Raises)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Cells {}
+
+impl CodeRelifter<MockTarget> for Cells {}
 
 /// **A call that raises leaves its handler what the unwinder restores.** The
 /// handler reads the call's outputs as a return leaves them. An output names

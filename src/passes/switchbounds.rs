@@ -1,4 +1,4 @@
-//! Prunes unreachable switch cases using a proven bound on the dispatch index.
+//! Prunes unreachable switch cases using a proven bound on the dispatch value.
 //!
 //! Jump-table recovery reads the table optimistically: the entry count comes
 //! from a syntactic guard when one is found nearby, and otherwise from however
@@ -8,40 +8,42 @@
 //! This pass removes them, using two facts that only exist together after the
 //! foundational analyses landed:
 //!
-//! - **The index is bounded.** [`crate::passes::ranges`] proves a range for
+//! - **The index is bounded.** [`crate::analysis::ranges`] proves a range for
 //!   the dispatch value, refined by the guards that dominate the dispatch - so
 //!   a `cmp idx, N; ja default` above the table bounds it even though the
 //!   whole-function range for that value is unconstrained.
-//! - **Cases are ordered.** The recovered table keeps its index order, so case
-//!   `i` is `targets[i]` and a bound on `i` names exactly which entries go.
+//! - **Cases are keyed.** Each case names the selector value that takes it
+//!   ([`SwitchCases`]), so a bound on the value names exactly which cases go.
+//!   An index table (a jump table, a CIL `switch`) stays an index table: the
+//!   indices past the upper bound go, and an index below the lower bound
+//!   takes the default instead of leaving the table.
 //!
 //! # Soundness
 //!
-//! Every rewrite only ever *removes* successors, and only those the proven
-//! range excludes. A case is kept whenever anything is uncertain: an
-//! unconverged analysis, an unbounded index, a negative lower bound, or a
-//! bound at or beyond the last case all leave the dispatch untouched. The
-//! default successor is never pruned - it is where an out-of-range index goes.
+//! Every rewrite only ever *removes* successors, and only cases whose key,
+//! read in the selector's window, lies outside the proven range. A case is
+//! kept whenever anything is uncertain: an unconverged analysis or an
+//! unbounded value leaves the dispatch untouched. The default successor is
+//! never pruned - it is where a value matching no key goes.
 //!
 //! No new target is invented: this only narrows what the front end already
 //! recovered.
 
 use crate::{
     Result,
-    analysis::SsaCfg,
-    graph::{RootedGraph, algorithms::compute_dominators},
-    ir::{SsaFunction, SsaOp},
+    analysis::{SsaCfg, decide::IntShape},
+    ir::{SsaEditOptions, SsaFunction, SsaOp, SwitchCases},
     passes::ranges::{GuardedRanges, RangeFacts},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
 
-/// One dispatch to narrow, and the case list it should keep.
+/// One dispatch to narrow, and the cases it should keep.
 struct Prune {
     /// Block whose terminator is the dispatch.
     block: usize,
-    /// Case targets that survive, in table index order.
-    targets: Vec<usize>,
+    /// The cases that survive.
+    cases: SwitchCases,
 }
 
 /// Returns the dispatches whose case list a proven index bound shortens.
@@ -70,52 +72,76 @@ fn plan_prunes<T: Target>(ir: &SsaFunction<T>, facts: &RangeFacts) -> Vec<Prune>
         // The analysis did not reach its fixpoint, so it proved nothing.
         return Vec::new();
     };
-    let dominators = compute_dominators(&cfg, cfg.entry());
+    let dominators = cfg.dominators();
 
     let mut plan = Vec::new();
     for block_idx in 0..ir.block_count() {
         let Some(block) = ir.block(block_idx) else {
             continue;
         };
-        let Some(SsaOp::Switch { value, targets, .. }) = block.control_terminator() else {
+        let Some(SsaOp::Switch {
+            value,
+            cases,
+            default,
+        }) = block.control_terminator()
+        else {
             continue;
         };
         let range = value_ranges.range_at(ir, &dominators, *value, block_idx);
-        // Only the upper bound matters. Pruning the tail of the table is sound
-        // whatever the lower bound is: an index below zero is out of range and
-        // takes the default, exactly as an index past the last case does. A
-        // guard like `ja default` therefore prunes even though the dispatch
-        // value's lower bound is unknown - which is the common shape, since the
-        // index usually arrives as an argument or a load.
-        let Some(high) = range.max() else {
-            continue;
-        };
-        // A wholly negative range reaches no case at all. That is sound to act
-        // on but vanishingly rare and easy to get wrong, so leave it alone.
-        let Ok(last_reachable) = usize::try_from(high) else {
-            continue;
-        };
-        // `high` is inclusive, so cases `0..=high` survive.
-        let keep = last_reachable.saturating_add(1).min(targets.len());
-        if keep >= targets.len() {
+        // A case survives when its key, read as the selector reads it, lies
+        // in the selector's proven range. Either bound prunes on its own: a
+        // guard like `ja default` above a jump table bounds the index from
+        // above even though its lower bound is unknown, which is the common
+        // shape, since the index usually arrives as an argument or a load.
+        let (low, high) = (range.min(), range.max());
+        if low.is_none() && high.is_none() {
             continue;
         }
-        let Some(kept) = targets.get(..keep) else {
-            continue;
+        let shape = IntShape::of_var(ir, *value);
+        let reading = |key: i64| match shape {
+            Some(shape) => shape.read(key),
+            None => key,
         };
-        plan.push(Prune {
-            block: block_idx,
-            targets: kept.to_vec(),
-        });
+        let reachable = |key: i64| {
+            let key = reading(key);
+            low.is_none_or(|low| key >= low) && high.is_none_or(|high| key <= high)
+        };
+        let mut kept = cases.clone();
+        if cases.as_indexed().is_some() {
+            // An index table stays one, as the producers that read it back (a
+            // CIL `switch`, a jump table) need: it ends at the last reachable
+            // index, and an index below the bound takes the default, which
+            // loses no edge the program can take.
+            let last = cases.keys().filter(|key| reachable(*key)).last();
+            kept.retain(|key, _| last.is_some_and(|last| key <= last));
+            let keys: Vec<i64> = kept.keys().collect();
+            for (key, target) in keys.into_iter().zip(kept.targets_mut()) {
+                if !reachable(key) {
+                    *target = *default;
+                }
+            }
+        } else {
+            kept.retain(|key, _| reachable(key));
+        }
+        if kept != *cases {
+            plan.push(Prune {
+                block: block_idx,
+                cases: kept,
+            });
+        }
     }
     plan
 }
 
 /// Rewrites each planned dispatch, pruning the phi operands of the successors
 /// that lose their edge.
-fn apply_prunes<T: Target>(ir: &mut SsaFunction<T>, plan: Vec<Prune>) -> bool {
-    let mut pruned = false;
-    let report = ir.edit(Default::default(), |editor| {
+fn apply_prunes<T: Target>(
+    ir: &mut SsaFunction<T>,
+    env: &PassEnv<'_, T>,
+    plan: Vec<Prune>,
+) -> bool {
+    let outcome = env.edit(ir, SsaEditOptions::new(), |editor| {
+        let mut pruned = false;
         for prune in plan {
             let Some(block) = editor.function().block(prune.block) else {
                 continue;
@@ -125,15 +151,15 @@ fn apply_prunes<T: Target>(ir: &mut SsaFunction<T>, plan: Vec<Prune>) -> bool {
             };
             let folded = SsaOp::Switch {
                 value: *value,
-                targets: prune.targets,
+                cases: prune.cases,
                 default: *default,
             };
             editor.fold_terminator_pruning_phis(prune.block, folded)?;
             pruned = true;
         }
-        Ok(())
+        Ok(pruned)
     });
-    report.is_ok() && pruned
+    env.settle(outcome, "switch cases pruned", false)
 }
 
 /// Pass that prunes switch cases a proven index bound rules out.
@@ -201,7 +227,7 @@ where
         if plan.is_empty() {
             return Ok(false);
         }
-        Ok(apply_prunes(ssa, plan))
+        Ok(apply_prunes(ssa, env, plan))
     }
 }
 
@@ -231,6 +257,15 @@ mod tests {
     /// nothing in the body constrains it and only the guard bounds it, and
     /// only on the path through `b2`.
     fn guarded_dispatch(case_count: usize) -> SsaFunction<MockTarget> {
+        let targets: Vec<usize> = (0..case_count).map(|case| case.saturating_add(3)).collect();
+        dispatch(SwitchCases::dense(targets), true, 2)
+    }
+
+    /// Builds the dispatch of [`guarded_dispatch`] over `cases`, guarded by
+    /// `idx > limit` (`greater`) or `idx < limit`, whose true arm is the
+    /// default. Case bodies are blocks 3 onwards, one per case.
+    fn dispatch(cases: SwitchCases, greater: bool, limit: i32) -> SsaFunction<MockTarget> {
+        let case_count = cases.len();
         let mut ir = SsaFunction::<MockTarget>::with_capacity(0, 0, 8, 16);
         let idx = ir.create_variable(
             VariableOrigin::EntryLiveIn,
@@ -238,7 +273,7 @@ mod tests {
             DefSite::entry(),
             MockType::I32,
         );
-        let limit = ir.create_variable(
+        let limit_var = ir.create_variable(
             VariableOrigin::Local(0),
             0,
             DefSite::instruction(0, 0),
@@ -253,15 +288,25 @@ mod tests {
 
         let mut b0 = SsaBlock::with_capacity(0, 0, 3);
         b0.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
-            dest: limit,
-            value: ConstValue::I32(2),
+            dest: limit_var,
+            value: ConstValue::I32(limit),
         }));
-        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Cgt {
-            dest: condition,
-            left: idx,
-            right: limit,
-            unsigned: false,
-            signaling: false,
+        b0.add_instruction(SsaInstruction::synthetic(if greater {
+            SsaOp::Cgt {
+                dest: condition,
+                left: idx,
+                right: limit_var,
+                unsigned: false,
+                signaling: false,
+            }
+        } else {
+            SsaOp::Clt {
+                dest: condition,
+                left: idx,
+                right: limit_var,
+                unsigned: false,
+                signaling: false,
+            }
         }));
         b0.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
             condition,
@@ -274,12 +319,10 @@ mod tests {
         b1.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
         ir.add_block(b1);
 
-        // Case bodies start at block 3.
-        let targets: Vec<usize> = (0..case_count).map(|case| case.saturating_add(3)).collect();
         let mut b2 = SsaBlock::with_capacity(2, 0, 1);
         b2.add_instruction(SsaInstruction::synthetic(SsaOp::Switch {
             value: idx,
-            targets,
+            cases,
             default: 1,
         }));
         ir.add_block(b2);
@@ -299,7 +342,7 @@ mod tests {
         ir.block(2)
             .and_then(|block| block.control_terminator())
             .and_then(|op| match op {
-                SsaOp::Switch { targets, .. } => Some(targets.clone()),
+                SsaOp::Switch { cases, .. } => Some(cases.targets().collect()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -350,6 +393,59 @@ mod tests {
         ) == Ok(true);
         assert!(!changed, "an unbounded index rules out no case");
         assert_eq!(case_targets(&ir).len(), 6);
+    }
+
+    /// The keys of a keyed table, read as the selector reads them, are pruned
+    /// by either bound: `idx > 2` keeps the negative keys and drops 50, and
+    /// `idx < 0` drops every key below zero.
+    #[test]
+    fn a_proven_bound_prunes_keyed_cases_on_either_side() {
+        let keyed = || {
+            SwitchCases::keyed(vec![(-100, 3), (-1, 4), (0, 5), (2, 6), (50, 7)])
+                .expect("distinct keys")
+        };
+        let env = || PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE));
+        let keys = |ir: &SsaFunction<MockTarget>| {
+            ir.block(2)
+                .and_then(|block| block.control_terminator())
+                .and_then(|op| match op {
+                    SsaOp::Switch { cases, .. } => Some(cases.keys().collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+
+        let mut above = dispatch(keyed(), true, 2);
+        assert_eq!(SwitchBoundsPass.run(&mut above, &env()), Ok(true));
+        assert_eq!(keys(&above), vec![-100, -1, 0, 2]);
+        assert_eq!(above.validate(), Ok(()));
+
+        let mut below = dispatch(keyed(), false, 0);
+        assert_eq!(SwitchBoundsPass.run(&mut below, &env()), Ok(true));
+        assert_eq!(keys(&below), vec![0, 2, 50]);
+        assert_eq!(below.validate(), Ok(()));
+    }
+
+    /// An index table stays an index table under a lower bound: `idx < 2`
+    /// sends indices 0 and 1 to the default, which they reach anyway, rather
+    /// than turning the table into one keyed from 2.
+    #[test]
+    fn a_lower_bound_keeps_an_index_table_indexed() {
+        let mut ir = dispatch(SwitchCases::dense(vec![3, 4, 5, 6]), false, 2);
+        let changed = SwitchBoundsPass.run(
+            &mut ir,
+            &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+        ) == Ok(true);
+        assert!(changed, "the guard bounds the index below");
+        let indexed = ir
+            .block(2)
+            .and_then(|block| block.control_terminator())
+            .and_then(|op| match op {
+                SsaOp::Switch { cases, .. } => cases.as_indexed().map(<[usize]>::to_vec),
+                _ => None,
+            });
+        assert_eq!(indexed, Some(vec![1, 1, 5, 6]));
+        assert_eq!(ir.validate(), Ok(()));
     }
 
     /// A table already matching the proven bound is left alone - the pass only

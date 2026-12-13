@@ -1,15 +1,15 @@
 //! Constrained dispatch retains type selection, receiver shape and semantic inputs.
 
-use std::{
-    cell::{Cell, RefCell},
-    process,
-};
+use std::cell::{Cell, RefCell};
 
 use analyssa::{
     analysis::{
         SsaVerifier, VerifyLevel,
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, ModelCall, StaticExecution, Value},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ModelCall, ProcessEnvironment, StaticExecution,
+            Value,
+        },
     },
     ir::{CallData, CallInputKey, Callee, ConstValue, SsaDefSpec, SsaFunction, SsaFunctionBuilder},
     testing::{MACHINE, MockTarget, MockType},
@@ -66,8 +66,8 @@ fn caller_with_args(
             })?;
             block.ret(Some(result))
         })
-        .unwrap_or_else(|_| process::abort());
-    let body = builder.finish().unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
+    let body = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&body)
             .verify(VerifyLevel::Standard)
@@ -113,7 +113,7 @@ impl Host {
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn dispatch_constrained(
         &self,
         method: &u32,
@@ -132,11 +132,15 @@ impl ExecutionHost<MockTarget> for Host {
             self.virtual_calls
                 .get()
                 .checked_add(1)
-                .unwrap_or_else(|| process::abort()),
+                .expect("the test fixture holds"),
         );
         None
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 impl CallModel<MockTarget> for Host {
     fn call(&self, call: &mut ModelCall<'_, MockTarget>) {
@@ -144,7 +148,7 @@ impl CallModel<MockTarget> for Host {
             self.calls
                 .get()
                 .checked_add(1)
-                .unwrap_or_else(|| process::abort()),
+                .expect("the test fixture holds"),
         );
         assert!(
             call.argument(1).is_none(),
@@ -154,11 +158,11 @@ impl CallModel<MockTarget> for Host {
         let hidden = call
             .implicit_input(INPUT)
             .and_then(Value::integer)
-            .unwrap_or_else(|| process::abort());
+            .expect("the test fixture holds");
         call.return_value(Value::Const(ConstValue::I64(
             ordinary
                 .checked_add(hidden)
-                .unwrap_or_else(|| process::abort()),
+                .expect("the test fixture holds"),
         )));
     }
 }

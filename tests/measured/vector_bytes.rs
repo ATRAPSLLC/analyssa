@@ -1,38 +1,67 @@
 //! Allocation and shape limits for ordinary and layout-typed byte decoding.
 
-use std::{iter, process};
+use std::iter;
 
 use analyssa::{
     PointerSize, Target,
     ir::{ConstValue, FloatFormat, exception::HandlerKind, lanes::MAX_VECTOR_BITS},
-    target::{Endianness, TypeLayout, VectorLaneKind, VectorShape},
+    target::{
+        Endianness, TargetManaged, TargetSymbols, TargetTypes, TargetVectors, TypeLayout,
+        VectorLaneKind, VectorShape,
+    },
 };
 
-use crate::measuring::{assert_bounded, assert_within, measured};
+use crate::measuring::{Allocations, assert_bounded, assert_within, measured};
 
 /// A flat host declaration whose vector dimensions are supplied by each fixture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ByteTarget;
 
-impl Target for ByteTarget {
+impl TargetTypes for ByteTarget {
     type TypeRef = ();
-    type MethodRef = ();
-    type FieldRef = ();
-    type SigRef = ();
-    type SymbolRef = ();
-    type ExceptionKind = ();
-    type Type = VectorShape;
-    type OriginalInstruction = ();
-    type LocalSignature = ();
-    type VariableFacts = ();
-    type InstructionFacts = ();
-    type FunctionFacts = ();
-    type Capability = ();
 
+    type MethodRef = ();
+
+    type FieldRef = ();
+
+    type SigRef = ();
+
+    type SymbolRef = ();
+
+    type ExceptionKind = ();
+
+    type Type = VectorShape;
+
+    type OriginalInstruction = ();
+
+    type LocalSignature = ();
+
+    type VariableFacts = ();
+
+    type InstructionFacts = ();
+
+    type FunctionFacts = ();
+
+    type Capability = ();
+}
+
+impl TargetVectors for ByteTarget {
+    fn vector_shape(ty: &VectorShape) -> Option<VectorShape> {
+        Some(*ty)
+    }
+}
+
+impl TargetManaged for ByteTarget {}
+
+impl TargetSymbols for ByteTarget {}
+
+impl Target for ByteTarget {
     fn ptr_bytes(&self) -> u32 {
         8
     }
+
     fn synthetic_instruction() {}
+
     fn unknown_type() -> VectorShape {
         VectorShape {
             lane_count: 0,
@@ -41,38 +70,49 @@ impl Target for ByteTarget {
             total_bits: 0,
         }
     }
+
     fn is_integer(_: &VectorShape) -> bool {
         false
     }
+
     fn is_floating(_: &VectorShape) -> bool {
         false
     }
+
     fn is_signed(_: &VectorShape) -> bool {
         false
     }
+
     fn is_pointer(_: &VectorShape) -> bool {
         false
     }
+
     fn is_reference(_: &VectorShape) -> bool {
         false
     }
+
     fn is_unknown(ty: &VectorShape) -> bool {
         ty.total_bits == 0
     }
+
     fn bit_width(ty: &VectorShape) -> Option<u32> {
         Some(ty.total_bits)
     }
-    fn vector_shape(ty: &VectorShape) -> Option<VectorShape> {
-        Some(*ty)
-    }
+
     fn instruction_mnemonic(_: &()) -> &'static str {
         "test"
     }
+
     fn instruction_rva(_: &()) -> u64 {
         0
     }
+
     fn handler_kind(_: &()) -> HandlerKind {
         HandlerKind::Catch
+    }
+
+    fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+        false
     }
 }
 
@@ -106,19 +146,16 @@ fn oversized_vector_bytes_refuse_before_allocating() {
                 lane_bits,
                 lanes
                     .checked_mul(lane_bits)
-                    .unwrap_or_else(|| process::abort()),
+                    .expect("the test fixture holds"),
             )
-            .unwrap_or_else(|| process::abort());
+            .expect("the test fixture holds");
             assert!(shape.total_bits > MAX_VECTOR_BITS);
-            let bytes = vec![
-                0x5a;
-                usize::try_from(shape.total_bits / 8)
-                    .unwrap_or_else(|_| process::abort())
-            ];
+            let bytes =
+                vec![0x5a; usize::try_from(shape.total_bits / 8).expect("the test fixture holds")];
             let layout = TypeLayout::of::<ByteTarget>(&shape, PointerSize::Bit64);
             for order in [Endianness::Little, Endianness::Big] {
                 for projected in [false, true] {
-                    let (result, largest) = measured(|| {
+                    let (result, Allocations { largest, .. }) = measured(|| {
                         if projected {
                             ConstValue::<ByteTarget>::from_layout_bytes(&bytes, layout, order)
                         } else {
@@ -145,7 +182,7 @@ fn maximum_vector_bytes_preserve_lane_values() {
     }) {
         let maximum = MAX_VECTOR_BITS
             .checked_div(lane_bits)
-            .unwrap_or_else(|| process::abort());
+            .expect("the test fixture holds");
         let lanes = (1..=maximum)
             .rev()
             .find(|count| {
@@ -153,12 +190,12 @@ fn maximum_vector_bytes_preserve_lane_values() {
                     .checked_mul(lane_bits)
                     .is_some_and(|bits| bits % 8 == 0)
             })
-            .unwrap_or_else(|| process::abort());
+            .expect("the test fixture holds");
         let total_bits = lanes
             .checked_mul(lane_bits)
-            .unwrap_or_else(|| process::abort());
-        let shape = VectorShape::new(lanes, kind, lane_bits, total_bits)
-            .unwrap_or_else(|| process::abort());
+            .expect("the test fixture holds");
+        let shape =
+            VectorShape::new(lanes, kind, lane_bits, total_bits).expect("the test fixture holds");
         let bytes: Vec<_> = (0..total_bits / 8)
             .map(|i| i.wrapping_mul(37).wrapping_add(11) as u8)
             .collect();
@@ -170,10 +207,10 @@ fn maximum_vector_bytes_preserve_lane_values() {
                 } else {
                     ConstValue::<ByteTarget>::from_typed_bytes(&bytes, &shape, order)
                 }
-                .unwrap_or_else(|| process::abort());
+                .expect("the test fixture holds");
                 let vector = result
                     .as_lanes(PointerSize::Bit64)
-                    .unwrap_or_else(|| process::abort());
+                    .expect("the test fixture holds");
                 assert_eq!(vector.lanes(), lanes);
                 assert_eq!(vector.lane_bits(), lane_bits);
                 for lane in 0..lanes {
@@ -182,7 +219,7 @@ fn maximum_vector_bytes_preserve_lane_values() {
                             let bit = lane.wrapping_mul(lane_bits).wrapping_add(part);
                             let byte = bytes
                                 .get((bit / 8) as usize)
-                                .unwrap_or_else(|| process::abort());
+                                .expect("the test fixture holds");
                             raw | u128::from(byte.wrapping_shr(bit % 8) & 1).wrapping_shl(part)
                         })
                     } else {
@@ -190,7 +227,7 @@ fn maximum_vector_bytes_preserve_lane_values() {
                         let start = (lane as usize).wrapping_mul(width);
                         bytes
                             .get(start..start.wrapping_add(width))
-                            .unwrap_or_else(|| process::abort())
+                            .expect("the test fixture holds")
                             .iter()
                             .enumerate()
                             .fold(0u128, |raw, (index, byte)| {
@@ -232,11 +269,11 @@ fn malformed_vector_bytes_are_refused_without_allocation() {
             lane_kind: kind,
         };
         let bytes = [0x5au8; 4];
-        let bytes = bytes.get(..len).unwrap_or_else(|| process::abort());
+        let bytes = bytes.get(..len).expect("the test fixture holds");
         let layout = TypeLayout::of::<ByteTarget>(&shape, PointerSize::Bit64);
         for order in [Endianness::Little, Endianness::Big] {
             for projected in [false, true] {
-                let (result, largest) = measured(|| {
+                let (result, Allocations { largest, .. }) = measured(|| {
                     if projected {
                         ConstValue::<ByteTarget>::from_layout_bytes(bytes, layout, order)
                     } else {

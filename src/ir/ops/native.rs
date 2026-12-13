@@ -19,7 +19,11 @@ use crate::{
     encoder::{ContentWriter, Emit},
     ir::{
         content::ContentSink,
-        ops::kinds::{AtomicRmwOp, CmpKind},
+        integer::IntegerBits,
+        ops::{
+            SsaOp,
+            kinds::{AtomicRmwOp, CmpKind},
+        },
         variable::SsaVarId,
     },
     target::Target,
@@ -532,6 +536,37 @@ impl FlagCondition {
             Self::ParityEven | Self::ParityOdd => FlagsMask::PARITY,
         }
     }
+
+    /// Whether this condition holds where the bit it tests
+    /// ([`Self::required_flags`]) is set: `Carry`, `Zero`, `Overflow`,
+    /// `Negative` and `ParityEven` do, their complements hold where it is
+    /// clear.
+    #[must_use]
+    pub const fn holds_when_set(self) -> bool {
+        matches!(
+            self,
+            Self::Carry | Self::Zero | Self::Overflow | Self::Negative | Self::ParityEven
+        )
+    }
+
+    /// Whether this condition holds of `word`, a flags value in
+    /// [`FlagsMask`]'s layout, by the bit it tests: `None` where the word's
+    /// known bits leave that bit open.
+    ///
+    /// A flags value is such a word wherever the code composes one of flag
+    /// bits ([`SsaOp::MergeFlags`], [`SsaOp::InsertFlag`]); the bit it tests
+    /// is the fact, whatever produced the bits beside it.
+    #[must_use]
+    pub fn holds_in_word(self, word: IntegerBits) -> Option<bool> {
+        let bit = u128::from(self.required_flags().bits());
+        if word.ones() & bit != 0 {
+            Some(self.holds_when_set())
+        } else if word.zeros() & bit != 0 {
+            Some(!self.holds_when_set())
+        } else {
+            None
+        }
+    }
 }
 
 impl fmt::Display for FlagCondition {
@@ -732,6 +767,159 @@ impl BinaryOpKind {
             Self::Div | Self::Rem | Self::Shr | Self::Clt | Self::Cgt
         )
     }
+
+    /// Returns whether an operation of this kind can write flags alongside
+    /// its value ([`Self::op`]).
+    #[must_use]
+    pub const fn has_flags_form(self) -> bool {
+        !matches!(
+            self,
+            Self::Ceq | Self::Clt | Self::Cgt | Self::Rol | Self::Ror
+        )
+    }
+
+    /// Returns the operation of this kind writing `dest` from `left` and
+    /// `right`, with `flags` its flags output where the kind has a
+    /// flags-producing form ([`Self::has_flags_form`]); a kind without one
+    /// writes no flags.
+    ///
+    /// The one table from a kind to its operation, so a kind added is added
+    /// here once.
+    ///
+    /// # Arguments
+    ///
+    /// * `dest` - The value written.
+    /// * `left` - The left operand; the value shifted or rotated.
+    /// * `right` - The right operand; the amount shifted or rotated.
+    /// * `unsigned` - For a kind whose signedness matters, whether it is
+    ///   unsigned.
+    /// * `flags` - The flags written alongside, if any.
+    #[must_use]
+    pub fn op<T: Target>(
+        self,
+        dest: SsaVarId,
+        left: SsaVarId,
+        right: SsaVarId,
+        unsigned: bool,
+        flags: Option<SsaVarId>,
+    ) -> SsaOp<T> {
+        match self {
+            Self::Add => SsaOp::Add {
+                dest,
+                left,
+                right,
+                flags,
+            },
+            Self::AddOvf => SsaOp::AddOvf {
+                dest,
+                left,
+                right,
+                unsigned,
+                flags,
+            },
+            Self::Sub => SsaOp::Sub {
+                dest,
+                left,
+                right,
+                flags,
+            },
+            Self::SubOvf => SsaOp::SubOvf {
+                dest,
+                left,
+                right,
+                unsigned,
+                flags,
+            },
+            Self::Mul => SsaOp::Mul {
+                dest,
+                left,
+                right,
+                flags,
+            },
+            Self::MulOvf => SsaOp::MulOvf {
+                dest,
+                left,
+                right,
+                unsigned,
+                flags,
+            },
+            Self::Div => SsaOp::Div {
+                dest,
+                left,
+                right,
+                unsigned,
+                flags,
+            },
+            Self::Rem => SsaOp::Rem {
+                dest,
+                left,
+                right,
+                unsigned,
+                flags,
+            },
+            Self::And => SsaOp::And {
+                dest,
+                left,
+                right,
+                flags,
+            },
+            Self::Or => SsaOp::Or {
+                dest,
+                left,
+                right,
+                flags,
+            },
+            Self::Xor => SsaOp::Xor {
+                dest,
+                left,
+                right,
+                flags,
+            },
+            Self::Shl => SsaOp::Shl {
+                dest,
+                value: left,
+                amount: right,
+                flags,
+            },
+            Self::Shr => SsaOp::Shr {
+                dest,
+                value: left,
+                amount: right,
+                unsigned,
+                flags,
+            },
+            Self::Ceq => SsaOp::Ceq {
+                dest,
+                left,
+                right,
+                signaling: false,
+            },
+            Self::Clt => SsaOp::Clt {
+                dest,
+                left,
+                right,
+                unsigned,
+                signaling: false,
+            },
+            Self::Cgt => SsaOp::Cgt {
+                dest,
+                left,
+                right,
+                unsigned,
+                signaling: false,
+            },
+            Self::Rol => SsaOp::Rol {
+                dest,
+                value: left,
+                amount: right,
+            },
+            Self::Ror => SsaOp::Ror {
+                dest,
+                value: left,
+                amount: right,
+            },
+        }
+    }
 }
 
 /// Information about a binary operation extracted from an `SsaOp`.
@@ -894,6 +1082,55 @@ impl fmt::Display for UnaryOpKind {
     }
 }
 
+impl UnaryOpKind {
+    /// Returns whether an operation of this kind can write flags alongside
+    /// its value ([`Self::op`]).
+    #[must_use]
+    pub const fn has_flags_form(self) -> bool {
+        matches!(self, Self::Neg | Self::Not)
+    }
+
+    /// Returns the operation of this kind writing `dest` from `operand`, with
+    /// `flags` its flags output where the kind has a flags-producing form
+    /// ([`Self::has_flags_form`]); a kind without one writes no flags.
+    ///
+    /// The one table from a kind to its operation, so a kind added is added
+    /// here once.
+    ///
+    /// # Arguments
+    ///
+    /// * `dest` - The value written.
+    /// * `operand` - The value read.
+    /// * `flags` - The flags written alongside, if any.
+    #[must_use]
+    pub fn op<T: Target>(
+        self,
+        dest: SsaVarId,
+        operand: SsaVarId,
+        flags: Option<SsaVarId>,
+    ) -> SsaOp<T> {
+        match self {
+            Self::Neg => SsaOp::Neg {
+                dest,
+                operand,
+                flags,
+            },
+            Self::Not => SsaOp::Not {
+                dest,
+                operand,
+                flags,
+            },
+            Self::Ckfinite => SsaOp::Ckfinite { dest, operand },
+            Self::BSwap => SsaOp::BSwap { dest, src: operand },
+            Self::BRev => SsaOp::BRev { dest, src: operand },
+            Self::BitScanForward => SsaOp::BitScanForward { dest, src: operand },
+            Self::BitScanReverse => SsaOp::BitScanReverse { dest, src: operand },
+            Self::Popcount => SsaOp::Popcount { dest, src: operand },
+            Self::Parity => SsaOp::Parity { dest, src: operand },
+        }
+    }
+}
+
 /// Information about a unary operation extracted from an `SsaOp`.
 ///
 /// This provides a uniform view of unary operations for optimization passes,
@@ -995,6 +1232,139 @@ impl<T: Target> Emit<T> for FlagCondition {
                 Emit::emit(&9u16, writer)?;
                 Ok(())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BinaryOpKind, UnaryOpKind};
+    use crate::{ir::variable::SsaVarId, testing::MockTarget};
+
+    /// Every binary kind ([`listed_binary`] keeps the list whole).
+    const BINARY: [BinaryOpKind; 18] = [
+        BinaryOpKind::Add,
+        BinaryOpKind::AddOvf,
+        BinaryOpKind::Sub,
+        BinaryOpKind::SubOvf,
+        BinaryOpKind::Mul,
+        BinaryOpKind::MulOvf,
+        BinaryOpKind::Div,
+        BinaryOpKind::Rem,
+        BinaryOpKind::And,
+        BinaryOpKind::Or,
+        BinaryOpKind::Xor,
+        BinaryOpKind::Shl,
+        BinaryOpKind::Shr,
+        BinaryOpKind::Ceq,
+        BinaryOpKind::Clt,
+        BinaryOpKind::Cgt,
+        BinaryOpKind::Rol,
+        BinaryOpKind::Ror,
+    ];
+
+    /// Every unary kind ([`listed_unary`] keeps the list whole).
+    const UNARY: [UnaryOpKind; 9] = [
+        UnaryOpKind::Neg,
+        UnaryOpKind::Not,
+        UnaryOpKind::Ckfinite,
+        UnaryOpKind::BSwap,
+        UnaryOpKind::BRev,
+        UnaryOpKind::BitScanForward,
+        UnaryOpKind::BitScanReverse,
+        UnaryOpKind::Popcount,
+        UnaryOpKind::Parity,
+    ];
+
+    /// Whether `kind` is one [`BINARY`] lists: the match names every kind,
+    /// so a kind added fails to compile here until it is listed in both.
+    const fn listed_binary(kind: BinaryOpKind) -> bool {
+        match kind {
+            BinaryOpKind::Add
+            | BinaryOpKind::AddOvf
+            | BinaryOpKind::Sub
+            | BinaryOpKind::SubOvf
+            | BinaryOpKind::Mul
+            | BinaryOpKind::MulOvf
+            | BinaryOpKind::Div
+            | BinaryOpKind::Rem
+            | BinaryOpKind::And
+            | BinaryOpKind::Or
+            | BinaryOpKind::Xor
+            | BinaryOpKind::Shl
+            | BinaryOpKind::Shr
+            | BinaryOpKind::Ceq
+            | BinaryOpKind::Clt
+            | BinaryOpKind::Cgt
+            | BinaryOpKind::Rol
+            | BinaryOpKind::Ror => true,
+        }
+    }
+
+    /// Whether `kind` is one [`UNARY`] lists, as [`listed_binary`] is.
+    const fn listed_unary(kind: UnaryOpKind) -> bool {
+        match kind {
+            UnaryOpKind::Neg
+            | UnaryOpKind::Not
+            | UnaryOpKind::Ckfinite
+            | UnaryOpKind::BSwap
+            | UnaryOpKind::BRev
+            | UnaryOpKind::BitScanForward
+            | UnaryOpKind::BitScanReverse
+            | UnaryOpKind::Popcount
+            | UnaryOpKind::Parity => true,
+        }
+    }
+
+    /// **Each binary kind builds an operation of its own kind, writing flags
+    /// exactly where it has a flags-producing form.**
+    #[test]
+    fn each_binary_kind_builds_its_own_operation() {
+        let (dest, left, right, flags) = (
+            SsaVarId::from_index(1),
+            SsaVarId::from_index(2),
+            SsaVarId::from_index(3),
+            SsaVarId::from_index(4),
+        );
+        for kind in BINARY {
+            assert!(listed_binary(kind));
+            let plain = kind.op::<MockTarget>(dest, left, right, true, None);
+            let info = plain.as_binary_op();
+            assert_eq!(info.map(|info| info.kind), Some(kind), "{kind}");
+            assert_eq!(plain.flags_dest(), None, "{kind} without flags");
+            let flagged = kind.op::<MockTarget>(dest, left, right, true, Some(flags));
+            assert_eq!(
+                flagged.flags_dest(),
+                kind.has_flags_form().then_some(flags),
+                "{kind} with flags"
+            );
+        }
+    }
+
+    /// **Each unary kind builds an operation of its own kind, writing flags
+    /// exactly where it has a flags-producing form.**
+    #[test]
+    fn each_unary_kind_builds_its_own_operation() {
+        let (dest, operand, flags) = (
+            SsaVarId::from_index(1),
+            SsaVarId::from_index(2),
+            SsaVarId::from_index(3),
+        );
+        for kind in UNARY {
+            assert!(listed_unary(kind));
+            let plain = kind.op::<MockTarget>(dest, operand, None);
+            assert_eq!(
+                plain.as_unary_op().map(|info| info.kind),
+                Some(kind),
+                "{kind}"
+            );
+            assert_eq!(plain.flags_dest(), None, "{kind} without flags");
+            let flagged = kind.op::<MockTarget>(dest, operand, Some(flags));
+            assert_eq!(
+                flagged.flags_dest(),
+                kind.has_flags_form().then_some(flags),
+                "{kind} with flags"
+            );
         }
     }
 }

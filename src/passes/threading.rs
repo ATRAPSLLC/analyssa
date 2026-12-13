@@ -5,14 +5,14 @@
 //!
 //! For each block ending in a conditional transfer:
 //!
-//! 1. **Evaluate predecessor**: use [`SsaEvaluator`] to compute concrete
+//! 1. **Evaluate predecessor**: use [`ConcreteStepper`] to compute concrete
 //!    values for all variables at the end of the predecessor block.
-//! 2. **Resolve phis**: set the evaluator's predecessor context so phi
+//! 2. **Resolve phis**: set the stepper's predecessor context so phi
 //!    nodes in the branch block are resolved to the value coming from that
 //!    specific predecessor.
 //! 3. **Evaluate condition**: if the condition variable resolves to a
-//!    concrete constant (via [`SsaEvaluator::get_concrete`] or
-//!    [`SsaEvaluator::resolve_with_trace`]), the branch target is known.
+//!    concrete constant (via [`ConcreteStepper::get_concrete`] or
+//!    [`ConcreteStepper::resolve_with_trace`]), the branch target is known.
 //! 4. **Redirect**: retarget the predecessor's arm (or arms) naming the
 //!    branch block to the proven target, bypassing the branch. Only those
 //!    arms change: a predecessor ending in a `Branch`, `BranchCmp`,
@@ -34,57 +34,41 @@
 //! one case, and the dispatcher falls away with the loop it invented.
 
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    iter,
+    rc::Rc,
     sync::Arc,
 };
 
 use crate::{
-    Result,
+    Error, Result,
     analysis::{
+        budget::{Budget, Exhaustion},
         cfg::SsaCfg,
         congruence::Congruence,
         consts::Machine,
+        decide::taken_target_known,
         defuse::DefUseIndex,
-        evaluator::SsaEvaluator,
-        loops::{LoopForest, detect_loops},
+        guarded::GuardRefinement,
+        loops::{Cycles, LoopForest, detect_loops},
         range::ValueRange,
+        ranges::ValueRanges,
+        stepper::ConcreteStepper,
     },
     events::EventKind,
-    graph::{NodeId, RootedGraph, algorithms::compute_dominators},
+    facts::Derivation,
+    graph::NodeId,
     ir::{
-        function::{
-            SsaEditOptions, SsaEditor, SsaFunction, SsaRollbackPolicy, StorageSlots, ValueUpdate,
-        },
-        ops::SsaOp,
+        function::{SsaEditOptions, SsaEditor, SsaFunction, StorageSlots, ValueUpdate},
+        ops::{SsaOp, kinds::OperandRole},
         phi::{PhiNode, PhiOperand},
         value::ConstValue,
-        variable::SsaVarId,
+        variable::{DefSite, SsaVarId, UseSite},
     },
-    passes::{decide::taken_target_known, guarded::GuardRefinement, ranges::ValueRanges},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
-
-/// Whether an edge from `source` into `branch` leaves a loop `branch` lies
-/// past: one `source` is in and `branch` is not.
-///
-/// A test there is the one the source writes after its loop, which a `break`
-/// out of the loop reaches: `expmeta`'s `if (metaflag == 0)` after the loop
-/// that sets `metaflag = 1` on two of its ways out. Threading the break past
-/// the test makes the test's arm a join of the break and the test, with a
-/// `goto` into it, and [`crate::passes::unthread`] sends the break back
-/// through the test, every round. [`JumpThreadingPass`] keeps such a reroute only where the
-/// path dispatches, testing its state against several cases on the way, or
-/// where every way into the test is rerouted past it too: then the test runs
-/// no more, as a flattener's dispatcher whose last state leaves its loop for
-/// the one case past it.
-fn leaves_past(loops: &LoopForest, source: usize, branch: usize) -> bool {
-    let (source, branch) = (NodeId::new(source), NodeId::new(branch));
-    loops
-        .loops()
-        .iter()
-        .any(|looped| looped.contains(source) && !looped.contains(branch))
-}
 
 /// The heads of the loops an edge from `source` to `target` would enter
 /// elsewhere than at their heads: each one `target` is in, `source` is not,
@@ -100,6 +84,11 @@ fn leaves_past(loops: &LoopForest, source: usize, branch: usize) -> bool {
 /// a loop too, entered at the case its first state names, which threading it
 /// is for, and it tests its state against several cases on the way where a
 /// loop's own head tests one condition.
+///
+/// Asked of natural loops, where whether an edge leaves a loop is asked of
+/// cycles ([`Cycles::leaves_past`]): an edge into a loop nested in another
+/// from elsewhere in the outer one enters the inner loop past its head while
+/// staying on the outer cycle, and only the nest sees it.
 fn loops_entered_aside(loops: &LoopForest, source: usize, target: usize) -> Vec<usize> {
     let (source, target) = (NodeId::new(source), NodeId::new(target));
     loops
@@ -112,71 +101,75 @@ fn loops_entered_aside(loops: &LoopForest, source: usize, target: usize) -> Vec<
         .collect()
 }
 
-/// Whether one of `tests`, the conditional transfers a reroute bypasses, tests
-/// a dispatcher's state: a value of the loop `head` heads that every back edge
-/// sets to a constant - a phi at the head whose operands from inside the loop
-/// are each a constant, or a phi of constants.
+/// One step of computing again, at a reroute's source, what the bypassed
+/// path computes ([`Recompute`]), in the order the path runs.
+enum RecomputeStep<T: Target> {
+    /// A path phi, which on the rerouted edge is the operand arriving from the
+    /// block before it: the source for the path's first block.
+    Phi {
+        /// The phi's result.
+        result: SsaVarId,
+        /// Its operand on this edge.
+        operand: SsaVarId,
+    },
+    /// A computation of the path, done again over the values this edge
+    /// carries: the instruction, by block and position, and its operation.
+    Compute {
+        /// Where the path computes it, as `(block, index)`.
+        at: (usize, usize),
+        /// Its operation.
+        op: SsaOp<T>,
+    },
+}
+
+/// What a reroute computes again at its source: every pure computation of the
+/// bypassed path, over the values the rerouted edge carries, and which of them
+/// the region the reroute reaches reads.
 ///
-/// A flattened dispatcher's state is the next case's number, a constant on
-/// each edge back to it (`ob_flattened` sets 1 on both, merged before its back
-/// edge); a loop's own test reads what the body computed (`path_clean_up`'s
-/// flag is whether the byte just read was a slash).
-fn tests_a_state<T: Target>(
-    ssa: &SsaFunction<T>,
-    loops: &LoopForest,
-    head: usize,
-    tests: &[&SsaOp<T>],
-) -> bool {
-    let Some(looped) = loops.loop_for_header(NodeId::new(head)) else {
-        return false;
-    };
-    let constant = |var: SsaVarId| {
-        let mut pending = vec![var];
-        let mut seen = BTreeSet::new();
-        while let Some(var) = pending.pop() {
-            if !seen.insert(var) {
-                continue;
+/// A flattened dispatcher's head converts the state and also computes what a
+/// case reads past it - RV64's `(i < n)` that the loop's test takes on to the
+/// next block. Bypassed, the head no longer computes it on that edge, so the
+/// source computes it instead, and the reconstruction joins the two
+/// definitions where the edges meet.
+struct Recompute<T: Target> {
+    /// The path's phis and computations, in the order the path runs.
+    steps: Vec<RecomputeStep<T>>,
+    /// The computed values a block the reroute reaches reads past the path.
+    read_off: Vec<SsaVarId>,
+}
+
+impl<T: Target> Recompute<T> {
+    /// `op` over the values a rerouted edge carries: each operand it reads
+    /// that `on_edge` names is replaced by what it names, all at once, so a
+    /// value one operand is replaced by is never replaced again where it is
+    /// itself named.
+    fn carried(op: &SsaOp<T>, on_edge: &BTreeMap<SsaVarId, SsaVarId>) -> SsaOp<T> {
+        let mut copy = op.clone();
+        copy.visit_operands_mut(|role, operand| {
+            if role == OperandRole::Use
+                && let Some(carried) = on_edge.get(operand)
+            {
+                *operand = *carried;
             }
-            match ssa.get_definition(var) {
-                Some(SsaOp::Const { .. }) => {}
-                _ => match ssa.find_phi_defining(var) {
-                    Some((_, phi)) => pending.extend(phi.operands().iter().map(PhiOperand::value)),
-                    None => return false,
-                },
-            }
-        }
-        true
-    };
-    let state = |var: SsaVarId| {
-        ssa.block(head)
-            .and_then(|block| block.find_phi_defining(var))
-            .is_some_and(|phi| {
-                phi.operands()
-                    .iter()
-                    .filter(|operand| looped.contains(NodeId::new(operand.predecessor())))
-                    .all(|operand| constant(operand.value()))
-            })
-    };
-    tests.iter().any(|op| match op {
-        SsaOp::BranchCmp { left, right, .. } => state(*left) || state(*right),
-        SsaOp::Switch { value, .. } => state(*value),
-        SsaOp::Branch { condition, .. } => state(*condition),
-        _ => false,
-    })
+        });
+        copy
+    }
 }
 
 /// One predecessor's reroute past one path.
-struct Reroute {
+struct Reroute<T: Target> {
     /// The last block on the bypassed path, whose edge into the target is the
     /// one the new edge is modelled on.
     last: usize,
     /// The block the predecessor is sent to instead.
     target: usize,
-    /// For every value the path carried out of it, the blocks that define the
-    /// variable it names - what the reconstruction places its phis from.
-    repairs: Vec<(SsaVarId, Definitions)>,
+    /// Every value the path carried out of it, and what the variable it names
+    /// is - what the reconstruction places its phis from.
+    repairs: Vec<Repair>,
     /// The blocks the reroute bypasses, in walk order.
     path: Vec<usize>,
+    /// What the source computes again of what the path computes.
+    recompute: Recompute<T>,
 }
 
 /// Test whether a path can be bypassed without losing a value something reads.
@@ -185,17 +178,18 @@ struct Reroute {
 /// edge none of the path's blocks runs. The skip is sound when nothing the
 /// rerouted execution goes on to reach needs what they would have produced.
 ///
-/// "Goes on to reach" is [`reached_without_path`]: the blocks the new edge can
+/// "Goes on to reach" is [`reaches_without_path`]: the blocks the new edge can
 /// reach without entering the path again. A use *inside* that region is a read
 /// the path no longer answers; a use anywhere else is reached only by going
 /// back through the path, which still computes it, so it is not at risk.
 ///
 /// Within that region the two kinds of definition are judged differently:
 ///
-/// * A value the path **computes** may not be read there at all: on the
-///   rerouted edge nothing defines it, and a join where one arm computed it
-///   and the other did not has no value to give the other arm.
-/// * A **phi result** may, on the terms [`escaping_phis`] states: a phi is not
+/// * A value the path **computes** is computed again at the source, over the
+///   values the rerouted edge carries ([`Recompute`]): on that edge nothing on
+///   the path defines it, and the reconstruction joins the source's
+///   definition with the path's where the edges meet.
+/// * A **phi result** may, on the terms [`Analysis::repairs`] states: a phi is not
 ///   work the path does but the name a variable carries on this edge, and the
 ///   reroute answers for it by reconstructing that value at the target.
 ///
@@ -215,21 +209,23 @@ struct Reroute {
 ///
 /// # Returns
 ///
-/// The values the reroute must reconstruct at the target, or `None` when the
-/// predecessor may not be rerouted past this path at all.
+/// The values the reroute must reconstruct at the target, with what the
+/// source computes again of the path, or `None` when the predecessor may not
+/// be rerouted past this path at all.
 fn is_safe_to_bypass_path<T: Target>(
     analysis: &Analysis<'_, T>,
     source: usize,
     path: &[usize],
     target: usize,
-) -> Option<Vec<(SsaVarId, Definitions)>> {
-    let (ssa, cfg, defuse) = (analysis.ssa, analysis.cfg, analysis.defuse);
+) -> Option<(Vec<Repair>, Recompute<T>)> {
+    let (ssa, cfg) = (analysis.ssa, analysis.cfg);
     let on_path: BTreeSet<usize> = path.iter().copied().collect();
     if on_path.contains(&target) {
         return None;
     }
-    let past = reached_without_path(cfg, target, &on_path);
     let mut computed = BTreeSet::new();
+    let mut steps = Vec::new();
+    let mut arriving = source;
 
     for &block_idx in path {
         let block = ssa.block(block_idx)?;
@@ -237,72 +233,110 @@ fn is_safe_to_bypass_path<T: Target>(
         if !block.control_terminator().is_some_and(is_path_link) {
             return None;
         }
+        for phi in block.phi_nodes() {
+            if let Some(operand) = phi.operand_from(arriving) {
+                steps.push(RecomputeStep::Phi {
+                    result: phi.result(),
+                    operand: operand.value(),
+                });
+            }
+        }
         for (instr_idx, instr) in block.instructions().iter().enumerate() {
             if instr_idx == terminator_idx {
                 continue;
             }
-            if !instr.op().is_pure() || analysis.slots.written_by(ssa, instr.op()) {
+            if !instr.op().is_pure()
+                || instr.op().may_throw()
+                || analysis.slots.written_by(ssa, instr.op())
+            {
                 return None;
             }
             computed.extend(instr.defs());
+            steps.push(RecomputeStep::Compute {
+                at: (block_idx, instr_idx),
+                op: instr.op().clone(),
+            });
         }
+        arriving = block_idx;
     }
 
-    let repairs = escaping_phis(ssa, source, path, defuse)?;
-    if computed.is_empty() {
-        return Some(repairs);
-    }
+    let repairs = analysis.repairs(source, path, &on_path, &computed)?;
 
-    // Querying the prebuilt def-use index touches only each def's own use sites
-    // rather than rescanning the function per candidate path.
-    for local in &computed {
-        if let Some(uses) = defuse.uses_of(*local) {
-            for use_site in uses {
-                if past.contains(&use_site.block()) {
-                    return None;
-                }
-            }
-        }
-    }
+    // A value the path computes and a block the reroute reaches reads past
+    // the path is computed again at the source. A read on the path itself is
+    // answered as before, so the region the reroute changes is walked only
+    // for a value read off it, and only as far as the first such read.
+    let read_off_path: Vec<SsaVarId> = computed
+        .iter()
+        .copied()
+        .filter(|local| {
+            let readers = analysis.readers(*local);
+            read_off(&readers, &on_path)
+                && reaches_without_path(cfg, target, &on_path, |block| readers.contains(&block))
+        })
+        .collect();
+    let recompute = Recompute {
+        steps: if read_off_path.is_empty() {
+            Vec::new()
+        } else {
+            steps
+        },
+        read_off: read_off_path,
+    };
 
-    Some(repairs)
+    Some((repairs, recompute))
 }
 
-/// The blocks a rerouted edge reaches without entering the bypassed path.
+/// Whether a value read in the blocks `readers` is read anywhere off the
+/// path `on_path`: in more of them than the path holds.
+fn read_off(readers: &BTreeSet<usize>, on_path: &BTreeSet<usize>) -> bool {
+    readers.len()
+        > on_path
+            .iter()
+            .filter(|block| readers.contains(block))
+            .count()
+}
+
+/// Whether a rerouted edge reaches a block `wanted` asks about without
+/// entering the bypassed path.
 ///
-/// This is the region the reroute changes: control arrives at `target` without
-/// the path having run, and every block it can go on to reach from there - as
-/// long as it does not re-enter the path - sees that absence. A block outside
-/// the region is reachable only back through the path, which still computes
-/// what it computes, so a read there is answered as it always was.
+/// The blocks the edge reaches that way are the region the reroute changes:
+/// control arrives at `target` without the path having run, and every block it
+/// can go on to reach from there - as long as it does not re-enter the path -
+/// sees that absence. A block outside the region is reachable only back
+/// through the path, which still computes what it computes, so a read there is
+/// answered as it always was.
 ///
 /// Walking the region is what lets the safety test speak about *reads the
 /// reroute breaks* rather than *reads outside the path*, which are not the same
 /// set: a lowered dispatcher's chain defines a value in its head and reads it in
-/// every link, and every one of those links sits behind the head.
-///
-/// With an empty `on_path` this is plain reachability from `target`, which is
-/// how the pass asks which predecessors are edges the program can take.
+/// every link, and every one of those links sits behind the head. The walk
+/// stops at the first block `wanted` asks about.
 ///
 /// # Arguments
 ///
 /// * `cfg` - The function's CFG.
 /// * `target` - The block the reroute sends the predecessor to.
 /// * `on_path` - The bypassed blocks, which the walk stops at.
-fn reached_without_path<T: Target>(
+/// * `wanted` - Whether a block is one asked about.
+fn reaches_without_path<T: Target>(
     cfg: &SsaCfg<T>,
     target: usize,
     on_path: &BTreeSet<usize>,
-) -> BTreeSet<usize> {
+    wanted: impl Fn(usize) -> bool,
+) -> bool {
     let mut reached = BTreeSet::new();
     let mut pending = vec![target];
     while let Some(block) = pending.pop() {
         if on_path.contains(&block) || !reached.insert(block) {
             continue;
         }
+        if wanted(block) {
+            return true;
+        }
         pending.extend(cfg.block_successors(block).iter().copied());
     }
-    reached
+    false
 }
 
 /// The function and everything computed once for a run of this pass.
@@ -323,6 +357,250 @@ struct Analysis<'a, T: Target> {
     /// The slots the function reads as storage, whose writes a bypassed path
     /// may not skip.
     slots: StorageSlots,
+    /// How many links a path is followed through ([`Budget::ThreadPathLinks`]).
+    links: usize,
+    /// Whether a path ran to [`Self::links`] with its next link still to
+    /// decide, reported once the pass has walked every path.
+    capped: Cell<bool>,
+    /// Each value [`Self::is_constant`] answered.
+    constants: RefCell<BTreeMap<SsaVarId, bool>>,
+    /// Each value [`Self::readers`] answered.
+    readers: RefCell<BTreeMap<SsaVarId, Rc<BTreeSet<usize>>>>,
+    /// Each phi [`Self::expansion`] answered, `None` where an operand names a
+    /// phi it cannot find.
+    expansions: RefCell<BTreeMap<SsaVarId, Option<Rc<Expansion>>>>,
+}
+
+impl<T: Target> Analysis<'_, T> {
+    /// Whether one of `tests`, the conditional transfers a reroute bypasses, tests
+    /// a dispatcher's state: a value of the loop `head` heads that every back edge
+    /// sets to a constant - a phi at the head whose operands from inside the loop
+    /// are each a constant, or a phi of constants.
+    ///
+    /// A flattened dispatcher's state is the next case's number, a constant on
+    /// each edge back to it (`ob_flattened` sets 1 on both, merged before its back
+    /// edge); a loop's own test reads what the body computed (`path_clean_up`'s
+    /// flag is whether the byte just read was a slash).
+    fn tests_a_state(&self, loops: &LoopForest, head: usize, tests: &[&SsaOp<T>]) -> bool {
+        let ssa = self.ssa;
+        let Some(looped) = loops.loop_for_header(NodeId::new(head)) else {
+            return false;
+        };
+        let state = |var: SsaVarId| {
+            ssa.block(head)
+                .and_then(|block| block.find_phi_defining(var))
+                .is_some_and(|phi| {
+                    phi.operands()
+                        .iter()
+                        .filter(|operand| looped.contains(NodeId::new(operand.predecessor())))
+                        .all(|operand| self.is_constant(operand.value()))
+                })
+        };
+        tests.iter().any(|op| match op {
+            SsaOp::BranchCmp { left, right, .. } => state(*left) || state(*right),
+            SsaOp::Switch { value, .. } => state(*value),
+            SsaOp::Branch { condition, .. } => state(*condition),
+            _ => false,
+        })
+    }
+
+    /// Whether every definition `var` stands for is a constant: a constant
+    /// itself, or a phi whose operands are, through any phi among them.
+    ///
+    /// A property of the unmutated function, asked again for every reroute
+    /// entering a loop beside the path, so the answer for each value asked is
+    /// kept.
+    fn is_constant(&self, var: SsaVarId) -> bool {
+        if let Some(known) = self.constants.borrow().get(&var) {
+            return *known;
+        }
+        let ssa = self.ssa;
+        let mut pending = vec![var];
+        let mut seen = BTreeSet::new();
+        let mut constant = true;
+        while let Some(var) = pending.pop() {
+            if !seen.insert(var) {
+                continue;
+            }
+            match ssa.get_definition(var) {
+                Some(SsaOp::Const { .. }) => {}
+                _ => match ssa.find_phi_defining(var) {
+                    Some((_, phi)) => pending.extend(phi.operands().iter().map(PhiOperand::value)),
+                    None => {
+                        constant = false;
+                        break;
+                    }
+                },
+            }
+        }
+        self.constants.borrow_mut().insert(var, constant);
+        constant
+    }
+
+    /// Returns the blocks that read `var` in the unmutated function.
+    fn readers(&self, var: SsaVarId) -> Rc<BTreeSet<usize>> {
+        if let Some(readers) = self.readers.borrow().get(&var) {
+            return Rc::clone(readers);
+        }
+        let readers: Rc<BTreeSet<usize>> = Rc::new(
+            self.defuse
+                .uses_of(var)
+                .into_iter()
+                .flatten()
+                .map(UseSite::block)
+                .collect(),
+        );
+        self.readers.borrow_mut().insert(var, Rc::clone(&readers));
+        readers
+    }
+
+    /// Returns every definition the phi `result` stands for, or `None` where
+    /// an operand names a phi the function does not hold.
+    fn expansion(&self, result: SsaVarId) -> Option<Rc<Expansion>> {
+        if let Some(known) = self.expansions.borrow().get(&result) {
+            return known.clone();
+        }
+        let (ssa, defuse) = (self.ssa, self.defuse);
+        // The def-use index finds each phi from its result.
+        let phi_defining = |var: SsaVarId| {
+            defuse
+                .def_site(var)
+                .filter(DefSite::is_phi)
+                .and_then(|site| ssa.block(site.block())?.find_phi_defining(var))
+        };
+        let mut by_predecessor: BTreeMap<usize, BTreeSet<SsaVarId>> = BTreeMap::new();
+        let mut pending = vec![result];
+        let mut expanded: BTreeSet<SsaVarId> = BTreeSet::new();
+        let mut found = true;
+        'expand: while let Some(phi) = pending.pop() {
+            if !expanded.insert(phi) {
+                continue;
+            }
+            let Some(node) = phi_defining(phi) else {
+                found = false;
+                break 'expand;
+            };
+            for operand in node.operands() {
+                if defuse.is_phi_def(operand.value()) {
+                    pending.push(operand.value());
+                } else {
+                    by_predecessor
+                        .entry(operand.predecessor())
+                        .or_default()
+                        .insert(operand.value());
+                }
+            }
+        }
+        let expansion = found.then(|| {
+            Rc::new(Expansion {
+                operands: by_predecessor.values().flatten().copied().collect(),
+                conflicting: by_predecessor
+                    .iter()
+                    .filter(|(_, operands)| operands.len() > 1)
+                    .map(|(block, _)| *block)
+                    .collect(),
+                by_predecessor,
+            })
+        });
+        self.expansions
+            .borrow_mut()
+            .insert(result, expansion.clone());
+        expansion
+    }
+
+    /// The values a bypassed path carries out of it, and what each is.
+    ///
+    /// A phi on the path is not work the path does; it is the name a variable
+    /// carries on this edge. Rerouting past it costs nothing when nothing off
+    /// the path reads the result - and when something does, the reroute has to
+    /// say what the variable is ([`Expansion`]).
+    ///
+    /// Read anywhere off the path, not only in the region *this* reroute
+    /// reaches. A session threads several edges, and the blocks one reroute
+    /// still arrives at through the path may be cut off by the next: a
+    /// dispatcher's cases keep its phis alive one at a time until the last
+    /// edge goes. Naming the value for every reroute that could orphan it
+    /// costs a phi the trivial-phi cleanup takes out again; missing one costs
+    /// the value.
+    ///
+    /// **Where the value stands, not where it was named.** An operand
+    /// arriving from a block on the bypassed path is what the rerouted edge
+    /// carries, and that block will not run on it - nor, once every edge into
+    /// it is rerouted, at all. The value is the reroute's own: nothing on the
+    /// path computes it, so it is already available where the edge now
+    /// leaves. Kept at the bypassed block, the definition vanished with it,
+    /// and the reconstruction reached past it to an earlier one - a
+    /// dispatcher's stream local read as the `null` it held before the case
+    /// that assigned it.
+    ///
+    /// A path phi whose expansion reaches a value the path **computes** is
+    /// refused: that value is not produced on the rerouted edge, so no
+    /// definition can be stated for it. So is one whose definitions disagree
+    /// on what a block holds.
+    ///
+    /// A path costs its own blocks and phis, not the function's: each phi's
+    /// expansion and each value's readers are found once for the pass.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` - The predecessor being rerouted.
+    /// * `path` - The blocks the reroute bypasses, in walk order.
+    /// * `on_path` - The same blocks, as a set.
+    /// * `computed` - The values the path's instructions compute.
+    ///
+    /// # Returns
+    ///
+    /// One repair per phi result read off the path, or `None` when one of
+    /// them cannot be stated.
+    fn repairs(
+        &self,
+        source: usize,
+        path: &[usize],
+        on_path: &BTreeSet<usize>,
+        computed: &BTreeSet<SsaVarId>,
+    ) -> Option<Vec<Repair>> {
+        let mut path_phis: BTreeSet<SsaVarId> = BTreeSet::new();
+        for &block_idx in path {
+            let block = self.ssa.block(block_idx)?;
+            path_phis.extend(block.phi_nodes().iter().map(PhiNode::result));
+        }
+        let mut repairs = Vec::new();
+        for result in path_phis {
+            if !read_off(&self.readers(result), on_path) {
+                continue;
+            }
+            let expansion = self.expansion(result)?;
+            if expansion.by_predecessor.is_empty()
+                || computed
+                    .iter()
+                    .any(|value| expansion.operands.contains(value))
+            {
+                return None;
+            }
+            // A block off the path holds one value: two operands arriving
+            // from it disagree on what it is. One on the path is the
+            // source's, which every such operand, and any from the source
+            // itself, has to agree on.
+            if read_off(&expansion.conflicting, on_path) {
+                return None;
+            }
+            let mut at_source: BTreeSet<SsaVarId> = BTreeSet::new();
+            for block in on_path.iter().chain(iter::once(&source)) {
+                if let Some(operands) = expansion.by_predecessor.get(block) {
+                    at_source.extend(operands.iter().copied());
+                }
+            }
+            if at_source.len() > 1 {
+                return None;
+            }
+            repairs.push(Repair {
+                value: result,
+                expansion,
+                at_source: at_source.first().copied(),
+            });
+        }
+        Some(repairs)
+    }
 }
 
 /// What the walk knows about a value's *range* on the path it is following.
@@ -424,150 +702,98 @@ impl PathFacts<'_> {
     }
 }
 
-/// For one value the path carries out of it, the blocks that define the
-/// variable it names.
-type Definitions = Vec<(usize, SsaVarId)>;
-
 /// What a walk of one threadable path found: the blocks it bypasses, the block
 /// it ends at, and the values the reroute has to reconstruct there.
-type ThreadedPath = (Vec<usize>, usize, Vec<(SsaVarId, Definitions)>);
+type ThreadedPath<T> = (Vec<usize>, usize, Vec<Repair>, Recompute<T>);
 
-/// The values a bypassed path carries out of it, and where each is really
-/// defined.
+/// Every definition a phi stands for, whatever the reroute: the operands its
+/// expansion through phis lands on, by the block each arrives from.
 ///
-/// A phi on the path is not work the path does; it is the name a variable
-/// carries on this edge. Rerouting past it costs nothing when nothing beyond
-/// the path reads the result - and when something does, the reroute has to say
-/// what the variable is, without the path's phis to say it.
+/// **A phi is a name, not a definition.** Expanding one through its operands,
+/// and through any operand that is itself a phi, lands on the blocks that
+/// actually assign the variable: a dispatcher's cases, and the entry. That set
+/// is what a [`ValueUpdate`] states, and it is what the reconstruction places
+/// the new phis from. An operand that names the phi being expanded is the loop
+/// carrying its own value and contributes no definition - which is exactly why
+/// an edge-by-edge answer cannot state this: the value on the back edge *is*
+/// the phi that has not been placed yet.
 ///
-/// **The phis on the path are names, not definitions.** Expanding one through
-/// its operands, and through any operand that is itself a path phi, lands on
-/// the blocks that actually assign the variable: a dispatcher's cases, and the
-/// entry. That set is what a [`ValueUpdate`] states, and it is what the
-/// reconstruction places the new phis from. An operand that names the phi being
-/// expanded is the loop carrying its own value and contributes no definition -
-/// which is exactly why an edge-by-edge answer cannot state this: the value on
-/// the back edge *is* the phi that has not been placed yet.
-///
-/// A path phi whose expansion reaches a value the path **computes** is refused:
-/// that value is not produced on the rerouted edge, so no definition can be
-/// stated for it.
-///
-/// # Arguments
-///
-/// * `ssa` - The SSA function being threaded.
-/// * `source` - The predecessor being rerouted.
-/// * `path` - The blocks the reroute bypasses, in walk order.
-/// * `defuse` - Prebuilt def-use index over the unmutated function.
-///
-/// # Returns
-///
-/// One entry per phi result read off the path, with the blocks that define the
-/// variable it names, or `None` when one of them cannot be stated.
-fn escaping_phis<T: Target>(
-    ssa: &SsaFunction<T>,
-    source: usize,
-    path: &[usize],
-    defuse: &DefUseIndex<T>,
-) -> Option<Vec<(SsaVarId, Definitions)>> {
-    let on_path: BTreeSet<usize> = path.iter().copied().collect();
-    // Every phi in the function, not only the ones on the path. A phi is a
-    // name wherever it stands, and expanding one that sits *off* the path is
-    // what keeps the answer true after the reroute: a dispatcher's merge block
-    // is off the path of the reroute that enters it, and it stops existing once
-    // the last case stops routing through it. Naming its result as a definition
-    // would pin the variable to a value that is about to go.
-    let mut phis: BTreeMap<SsaVarId, Vec<(usize, SsaVarId)>> = BTreeMap::new();
-    for (_, block) in ssa.iter_blocks() {
-        for phi in block.phi_nodes() {
-            phis.insert(
-                phi.result(),
-                phi.operands()
-                    .iter()
-                    .map(|operand| (operand.predecessor(), operand.value()))
-                    .collect(),
-            );
-        }
-    }
-    let mut path_phis: BTreeSet<SsaVarId> = BTreeSet::new();
-    let mut computed: BTreeSet<SsaVarId> = BTreeSet::new();
-    for &block_idx in path {
-        let block = ssa.block(block_idx)?;
-        path_phis.extend(block.phi_nodes().iter().map(PhiNode::result));
-        for instr in block.instructions() {
-            computed.extend(instr.defs());
-        }
-    }
-
-    let mut updates = Vec::new();
-    for result in &path_phis {
-        // Read anywhere off the path, not only in the region *this* reroute
-        // reaches. A session threads several edges, and the blocks one reroute
-        // still arrives at through the path may be cut off by the next: a
-        // dispatcher's cases keep its phis alive one at a time until the last
-        // edge goes. Naming the value for every reroute that could orphan it
-        // costs a phi the trivial-phi cleanup takes out again; missing one
-        // costs the value.
-        let escapes = defuse.uses_of(*result).is_some_and(|uses| {
-            uses.iter()
-                .any(|use_site| !on_path.contains(&use_site.block()))
-        });
-        if !escapes {
-            continue;
-        }
-        let mut definitions: BTreeMap<usize, SsaVarId> = BTreeMap::new();
-        let mut pending = vec![*result];
-        let mut expanded: BTreeSet<SsaVarId> = BTreeSet::new();
-        while let Some(phi) = pending.pop() {
-            if !expanded.insert(phi) {
-                continue;
-            }
-            for (predecessor, operand) in phis.get(&phi)? {
-                if phis.contains_key(operand) {
-                    pending.push(*operand);
-                    continue;
-                }
-                if computed.contains(operand) {
-                    return None;
-                }
-                // **Where the value stands, not where it was named.** An
-                // operand arriving from a block on the bypassed path is what
-                // the rerouted edge carries, and that block will not run on
-                // it - nor, once every edge into it is rerouted, at all. The
-                // value is the reroute's own: nothing on the path computes it,
-                // so it is already available where the edge now leaves. Kept
-                // at the bypassed block, the definition vanished with it, and
-                // the reconstruction reached past it to an earlier one - a
-                // dispatcher's stream local read as the `null` it held before
-                // the case that assigned it.
-                let at = if on_path.contains(predecessor) {
-                    source
-                } else {
-                    *predecessor
-                };
-                match definitions.get(&at) {
-                    Some(existing) if existing != operand => return None,
-                    Some(_) => {}
-                    None => {
-                        definitions.insert(at, *operand);
-                    }
-                }
-            }
-        }
-        if definitions.is_empty() {
-            return None;
-        }
-        updates.push((*result, definitions.into_iter().collect()));
-    }
-    Some(updates)
+/// Every phi is expanded, not only the ones on a path. Expanding one that sits
+/// *off* the path is what keeps the answer true after the reroute: a
+/// dispatcher's merge block is off the path of the reroute that enters it, and
+/// it stops existing once the last case stops routing through it. Naming its
+/// result as a definition would pin the variable to a value that is about to
+/// go.
+struct Expansion {
+    /// The operands arriving from each block.
+    by_predecessor: BTreeMap<usize, BTreeSet<SsaVarId>>,
+    /// Every operand.
+    operands: BTreeSet<SsaVarId>,
+    /// The blocks two different operands arrive from.
+    conflicting: BTreeSet<usize>,
 }
 
-/// How far a threaded path is followed before giving up.
-///
-/// A lowered dispatcher is a chain of comparisons, one per case, so the bound
-/// is the number of cases a flattener plausibly emits rather than a limit on
-/// anything the walk costs - each hop is one evaluation.
-const MAX_THREAD_PATH: usize = 32;
+/// A value one reroute carries out of the path it bypasses: what the
+/// variable it names is, without the path's phis to say it.
+struct Repair {
+    /// The phi result read past the path.
+    value: SsaVarId,
+    /// Every definition it stands for.
+    expansion: Rc<Expansion>,
+    /// What the rerouted edge carries, where an operand arrives from a block
+    /// the reroute bypasses: the reroute's source holds it.
+    at_source: Option<SsaVarId>,
+}
+
+/// What every reroute carrying one value says of it, gathered for the one
+/// reconstruction at the end of the session.
+struct Carried {
+    /// Every definition the value stands for.
+    expansion: Rc<Expansion>,
+    /// The reroutes carrying it.
+    reroutes: usize,
+    /// For each block, how many of them bypass it.
+    bypassed: BTreeMap<usize, usize>,
+    /// What each reroute's source holds of it, in the order the reroutes were
+    /// applied.
+    at_sources: Vec<(usize, SsaVarId)>,
+}
+
+impl Carried {
+    /// Adds one reroute from `source` past `path` carrying `repair`.
+    fn add(&mut self, source: usize, path: &[usize], repair: &Repair) {
+        self.reroutes = self.reroutes.saturating_add(1);
+        let bypassed: BTreeSet<usize> = path.iter().copied().collect();
+        for block in bypassed {
+            if self.expansion.by_predecessor.contains_key(&block) {
+                let count = self.bypassed.entry(block).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
+        if let Some(value) = repair.at_source {
+            self.at_sources.push((source, value));
+        }
+    }
+
+    /// Returns the blocks that define the value on some rerouted edge: each
+    /// operand's block some reroute does not bypass, and each reroute's source
+    /// for the operands arriving from blocks it does.
+    fn definitions(&self) -> Vec<(usize, SsaVarId)> {
+        let mut definitions: BTreeMap<usize, SsaVarId> = BTreeMap::new();
+        for (block, operands) in &self.expansion.by_predecessor {
+            let bypassed = self.bypassed.get(block).copied().unwrap_or(0);
+            if bypassed < self.reroutes
+                && let Some(operand) = operands.first()
+            {
+                definitions.insert(*block, *operand);
+            }
+        }
+        for (source, value) in &self.at_sources {
+            definitions.insert(*source, *value);
+        }
+        definitions.into_iter().collect()
+    }
+}
 
 /// Walks the chain of conditional transfers a constant predecessor decides, and
 /// returns the blocks it passes through with the block it ends at.
@@ -580,7 +806,10 @@ const MAX_THREAD_PATH: usize = 32;
 /// `state = 2`" back into "jump to the code `case 2` names".
 ///
 /// Stops at the first block the walk cannot continue through - the case body,
-/// which is where the path is going. A block that carries phi nodes is *not* a
+/// which is where the path is going - or after [`Budget::ThreadPathLinks`]
+/// links, recorded in [`Analysis::capped`]: a lowered dispatcher is a chain of
+/// comparisons, one per case, so the bound is the cases a flattener plausibly
+/// emits, and a longer chain is followed on in the next round. A block that carries phi nodes is *not* a
 /// stop: the walk knows which edge it arrives on, because it is the block the
 /// walk just left, so the phis resolve to the values this path carries. That is
 /// what lets a path cross the merge block a flattener's back edges come
@@ -608,7 +837,7 @@ fn thread_path<T: Target>(
     pred_block: usize,
     first: usize,
     terminator: &SsaOp<T>,
-) -> Option<ThreadedPath> {
+) -> Option<ThreadedPath<T>> {
     let Analysis {
         ssa,
         ranges,
@@ -623,7 +852,7 @@ fn thread_path<T: Target>(
     // blocks' values in scope. Building a fresh evaluator per hop, as deciding
     // a single block does, leaves them out and the walk stops at the first
     // link.
-    let mut eval = SsaEvaluator::new(ssa, machine);
+    let mut eval = ConcreteStepper::new(ssa, machine);
     eval.evaluate_block(pred_block);
 
     let mut facts = PathFacts {
@@ -657,7 +886,13 @@ fn thread_path<T: Target>(
     let mut decides = vec![is_conditional_transfer(terminator)];
     let mut block_idx = first;
     let mut link = terminator.clone();
-    for _ in 0..MAX_THREAD_PATH {
+    let mut links = 0usize;
+    loop {
+        if links == analysis.links {
+            analysis.capped.set(true);
+            break;
+        }
+        links = links.saturating_add(1);
         eval.evaluate_block(block_idx);
         let Some(target) = next_on_path(&link, ssa, &mut eval, &facts) else {
             break;
@@ -713,8 +948,10 @@ fn thread_path<T: Target>(
         {
             continue;
         }
-        if let Some(repairs) = is_safe_to_bypass_path(analysis, pred_block, prefix, target) {
-            return Some((prefix.to_vec(), target, repairs));
+        if let Some((repairs, recompute)) =
+            is_safe_to_bypass_path(analysis, pred_block, prefix, target)
+        {
+            return Some((prefix.to_vec(), target, repairs, recompute));
         }
     }
     None
@@ -764,7 +1001,7 @@ fn alias_phis<T: Target>(
 fn next_on_path<T: Target>(
     link: &SsaOp<T>,
     ssa: &SsaFunction<T>,
-    eval: &mut SsaEvaluator<'_, T>,
+    eval: &mut ConcreteStepper<'_, T>,
     facts: &PathFacts<'_>,
 ) -> Option<usize> {
     if let SsaOp::Jump { target } = link {
@@ -776,7 +1013,7 @@ fn next_on_path<T: Target>(
         // [`PathFacts`].
         eval.get_concrete(var)
             .and_then(ConstValue::as_i64)
-            .or_else(|| eval.resolve_with_trace(var, 10).and_then(|e| e.as_i64()))
+            .or_else(|| eval.resolve_with_trace(var).and_then(|v| v.as_i64()))
             .map(|value| (ValueRange::constant(value), Congruence::exact(value)))
             .or_else(|| facts.known(var))
     })
@@ -858,8 +1095,9 @@ fn is_conditional_transfer<T: Target>(op: &SsaOp<T>) -> bool {
 fn apply_threading<T>(
     editor: &mut SsaEditor<T>,
     pred_block: usize,
-    reroutes: &BTreeMap<usize, Reroute>,
-    carried_edges: &mut BTreeMap<SsaVarId, BTreeMap<usize, SsaVarId>>,
+    reroutes: &BTreeMap<usize, Reroute<T>>,
+    carried: &mut BTreeMap<SsaVarId, Carried>,
+    recomputed: &mut BTreeMap<SsaVarId, Vec<(usize, SsaVarId)>>,
     env: &PassEnv<'_, T>,
 ) -> bool
 where
@@ -874,13 +1112,7 @@ where
         return false;
     };
 
-    let mut phi_operands =
-        accepted_phi_operands(editor.function(), pred_block, &original, reroutes);
-    phi_operands.retain(|(branch_block, _, new_target, _)| {
-        editor
-            .function()
-            .retarget_respects_regions(pred_block, *branch_block, *new_target)
-    });
+    let phi_operands = accepted_phi_operands(editor.function(), pred_block, &original, reroutes);
     let accepted: BTreeMap<usize, usize> = phi_operands
         .iter()
         .map(|(branch_block, _last, new_target, _)| (*branch_block, *new_target))
@@ -915,10 +1147,8 @@ where
             reroute(true_target);
             reroute(false_target);
         }
-        SsaOp::Switch {
-            targets, default, ..
-        } => {
-            targets.iter_mut().for_each(reroute);
+        SsaOp::Switch { cases, default, .. } => {
+            cases.targets_mut().for_each(reroute);
             reroute(default);
         }
         _ => return false,
@@ -934,19 +1164,33 @@ where
     editor.retarget_passed(pred_block, |edge| {
         Some(accepted.get(&edge).copied().unwrap_or(edge))
     });
+    // What the source computes again of each bypassed path, before its
+    // terminator, over the values its rerouted edge carries; reported with
+    // the repairs, for the one reconstruction.
+    for (branch_block, ..) in &phi_operands {
+        if let Some(reroute) = reroutes.get(branch_block)
+            && !reroute.recompute.read_off.is_empty()
+            && recompute_at(editor, pred_block, &reroute.recompute, recomputed).is_err()
+        {
+            return false;
+        }
+    }
     // The edges this rewrite adds, and what each carries for the values the
     // bypassed path was producing. Reported rather than acted on: the session's
     // single reconstruction at the end sees every new edge at once.
     for (branch_block, _, new_target, _) in &phi_operands {
-        for (value, definitions) in reroutes
-            .get(branch_block)
-            .into_iter()
-            .flat_map(|reroute| reroute.repairs.iter())
-        {
-            carried_edges
-                .entry(*value)
-                .or_default()
-                .extend(definitions.iter().copied());
+        if let Some(reroute) = reroutes.get(branch_block) {
+            for repair in &reroute.repairs {
+                carried
+                    .entry(repair.value)
+                    .or_insert_with(|| Carried {
+                        expansion: Rc::clone(&repair.expansion),
+                        reroutes: 0,
+                        bypassed: BTreeMap::new(),
+                        at_sources: Vec::new(),
+                    })
+                    .add(pred_block, &reroute.path, repair);
+            }
         }
         // The bypassed blocks still run on the rerouted edge; none of them
         // computes anything it needs.
@@ -979,15 +1223,91 @@ where
     true
 }
 
-/// The reroutes of `pred_block` whose phi operands can be stated, as
-/// `(branch_block, new_target, needs_operand)`.
+/// Computes again at the end of `source`, before its terminator, what a
+/// bypassed path computes ([`Recompute`]), each computation over the values
+/// the rerouted edge carries: a path phi is its operand on that edge, a value
+/// the path computed is its copy here. Records, for each value a block the
+/// reroute reaches reads past the path, the copy `source` defines.
 ///
-/// A reroute is kept when every phi in its new target either has no operand
-/// for `pred_block` yet (`needs_operand`: the value on the bypassed block's
-/// edge is added for it) or already carries that same value for it. One that
-/// would give an edge two values is dropped, and so is one whose arm the
-/// original terminator does not have. Two reroutes into one target are
-/// checked against each other the same way, since they become one edge.
+/// Each copy is a duplicate of the path's instruction
+/// ([`SsaEditor::duplicate_instruction`]): the same host instruction, which
+/// the function records it was copied from. A host that judges an
+/// instruction by the code it was decoded from - code a program rewrote
+/// before running it - judges the copy as it judges the original.
+///
+/// # Errors
+///
+/// Returns an error if a copy cannot be inserted.
+fn recompute_at<T: Target>(
+    editor: &mut SsaEditor<T>,
+    source: usize,
+    recompute: &Recompute<T>,
+    recomputed: &mut BTreeMap<SsaVarId, Vec<(usize, SsaVarId)>>,
+) -> Result<()> {
+    let mut on_edge: BTreeMap<SsaVarId, SsaVarId> = BTreeMap::new();
+    for step in &recompute.steps {
+        match step {
+            RecomputeStep::Phi { result, operand } => {
+                let value = on_edge.get(operand).copied().unwrap_or(*operand);
+                on_edge.insert(*result, value);
+            }
+            RecomputeStep::Compute { at, op } => {
+                let mut copy = Recompute::carried(op, &on_edge);
+                for defined in op.defs() {
+                    let Some((origin, ty)) = editor
+                        .function()
+                        .variable(defined)
+                        .map(|variable| (variable.origin(), variable.var_type().clone()))
+                    else {
+                        return Err(Error::new(format!("{defined} has no type")));
+                    };
+                    let at = editor
+                        .function()
+                        .block(source)
+                        .map_or(0, |block| block.instructions().len());
+                    // The value the bypassed path produced, rebuilt on the
+                    // rerouted edge: what the host knows of it is true here.
+                    let rebuilt = editor.derive_variable(
+                        defined,
+                        origin,
+                        0,
+                        DefSite::instruction(source, at),
+                        ty,
+                        Derivation::Reconstruction,
+                    );
+                    copy.replace_def(defined, rebuilt);
+                    on_edge.insert(defined, rebuilt);
+                }
+                let before_terminator = editor
+                    .function()
+                    .block(source)
+                    .map_or(0, |block| block.instructions().len().saturating_sub(1));
+                editor.duplicate_instruction(*at, (source, before_terminator))?;
+                editor.replace_instruction_op(source, before_terminator, copy)?;
+            }
+        }
+    }
+    for value in &recompute.read_off {
+        if let Some(copy) = on_edge.get(value) {
+            recomputed.entry(*value).or_default().push((source, *copy));
+        }
+    }
+    Ok(())
+}
+
+/// The reroutes of `pred_block` its rewrite applies, as
+/// `(branch_block, last_on_path, new_target, needs_operand)`: the one
+/// statement of which reroutes are applied, read by the planning (the
+/// loop-entry rule judges these) and by the rewrite.
+///
+/// A reroute is kept when its edge respects the protected regions
+/// ([`SsaFunction::retarget_respects_regions`]) and every phi in its new
+/// target either has no operand for `pred_block` yet (`needs_operand`: the
+/// value on the bypassed block's edge is added for it) or already carries
+/// that same value for it. One that would give an edge two values is
+/// dropped, and so is one whose arm the original terminator does not have.
+/// Two reroutes into one target are checked against each other the same
+/// way, since they become one edge.
 ///
 /// # Arguments
 ///
@@ -999,14 +1319,16 @@ fn accepted_phi_operands<T: Target>(
     ssa: &SsaFunction<T>,
     pred_block: usize,
     original: &SsaOp<T>,
-    reroutes: &BTreeMap<usize, Reroute>,
+    reroutes: &BTreeMap<usize, Reroute<T>>,
 ) -> Vec<(usize, usize, usize, bool)> {
     // Per (target, phi index), the value this predecessor's edge will carry.
     let mut planned: BTreeMap<(usize, usize), SsaVarId> = BTreeMap::new();
     let mut accepted = Vec::new();
     for (&branch_block, reroute) in reroutes {
         let (last_on_path, new_target) = (reroute.last, reroute.target);
-        if !original.has_successor(branch_block) {
+        if !original.has_successor(branch_block)
+            || !ssa.retarget_respects_regions(pred_block, branch_block, new_target)
+        {
             continue;
         }
         let Some(target) = ssa.block(new_target) else {
@@ -1097,7 +1419,7 @@ where
     /// Run jump threading on `ssa`.
     ///
     /// For each predecessor of each branch block, evaluates the path from the
-    /// predecessor through the branch using [`SsaEvaluator`] and redirects
+    /// predecessor through the branch using [`ConcreteStepper`] and redirects
     /// the predecessor's terminator when the condition is provably constant.
     ///
     /// # Arguments
@@ -1126,8 +1448,9 @@ where
         let cfg = SsaCfg::from_ssa(ssa);
         // One def-use index for the whole collection phase (ssa is not mutated until
         // the edit below), so the per-branch safety check is O(local defs) instead
-        // of an O(N) full-function rescan.
-        let defuse = DefUseIndex::build(ssa);
+        // of an O(N) full-function rescan: the one the passes before this one left
+        // true.
+        let defuse = env.def_use(ssa);
         let analysis = Analysis {
             ssa,
             cfg: &cfg,
@@ -1135,13 +1458,18 @@ where
             ranges,
             machine,
             slots: ssa.storage_slots(),
+            links: env.context().budget().limit(Budget::ThreadPathLinks),
+            capped: Cell::new(false),
+            constants: RefCell::new(BTreeMap::new()),
+            readers: RefCell::new(BTreeMap::new()),
+            expansions: RefCell::new(BTreeMap::new()),
         };
 
         // Collect threading opportunities first to avoid borrow conflicts: per
         // predecessor, which branch block each of its arms is rerouted past and
         // where to. Keyed by predecessor so that one predecessor with arms into two
         // threadable blocks gets one rewrite covering both.
-        let mut threadings: BTreeMap<usize, BTreeMap<usize, Reroute>> = BTreeMap::new();
+        let mut threadings: BTreeMap<usize, BTreeMap<usize, Reroute<T>>> = BTreeMap::new();
         // The reroutes past a test that asks one thing, each with the block whose
         // every way in must be rerouted too for it to stay: `(predecessor, branch
         // block, head)`. One that enters a loop past its head names the head; one
@@ -1152,10 +1480,13 @@ where
         // one costs an evaluation and, worse, a reroute of it reports the function
         // changed - so the pass-group transaction rebuilds, verifies and re-runs
         // the group for a rewrite of code that never executes.
-        let reachable = reached_without_path(&cfg, 0, &BTreeSet::new());
+        // The dominator tree knows which blocks the entry reaches.
+        let dominators = cfg.dominators();
+        let reachable = |block: usize| dominators.is_reachable(NodeId::new(block));
         // The loops as they stand, which no reroute may enter anywhere but at
         // their heads.
-        let loops = detect_loops(&cfg, &compute_dominators(&cfg, cfg.entry()));
+        let loops = detect_loops(&cfg, &dominators);
+        let cycles = Cycles::of(&cfg);
 
         for (block_idx, block) in ssa.iter_blocks() {
             // Every conditional transfer, not only `Branch`. A dispatcher that a
@@ -1177,7 +1508,7 @@ where
             }
 
             for pred_idx in cfg.block_predecessors(block_idx) {
-                if !reachable.contains(pred_idx) {
+                if !reachable(*pred_idx) {
                     continue;
                 }
                 // `block_predecessors` lists a predecessor once per edge; one
@@ -1189,7 +1520,7 @@ where
                 // The path is walked before it is judged: how far this
                 // predecessor's constants carry decides which blocks are being
                 // skipped, and the safety question is about all of them together.
-                let Some((path, target, repairs)) =
+                let Some((path, target, repairs, recompute)) =
                     thread_path(&analysis, *pred_idx, block_idx, &terminator)
                 else {
                     continue;
@@ -1207,12 +1538,26 @@ where
                     .collect::<Vec<_>>();
                 let chained =
                     tests.len() > 1 || tests.iter().any(|op| matches!(op, SsaOp::Switch { .. }));
-                if !chained && leaves_past(&loops, *pred_idx, block_idx) {
+                // A reroute out of a loop past the test after it
+                // ([`Cycles::leaves_past`], asked as duplicate merging asks
+                // it of an edge it finds) skips the test the source writes
+                // after its loop, which a `break` out of the loop reaches:
+                // `expmeta`'s `if (metaflag == 0)` after the loop that sets
+                // `metaflag = 1` on two of its ways out. Threaded, the test's
+                // arm is a join of the break and the test, with a `goto` into
+                // it, and [`crate::passes::unthread`] sends the break back
+                // through the test, every round. It is kept only where the
+                // path dispatches, testing its state against several cases
+                // on the way, or where every way into the test is rerouted
+                // past it too: then the test runs no more, as a flattener's
+                // dispatcher whose last state leaves its loop for the one
+                // case past it.
+                if !chained && cycles.leaves_past(*pred_idx, target, block_idx) {
                     entering.push((*pred_idx, block_idx, block_idx));
                 }
                 if !chained {
                     for head in loops_entered_aside(&loops, *pred_idx, target) {
-                        if !tests_a_state(ssa, &loops, head, &tests) {
+                        if !analysis.tests_a_state(&loops, head, &tests) {
                             entering.push((*pred_idx, block_idx, head));
                         }
                     }
@@ -1225,15 +1570,46 @@ where
                         target,
                         repairs,
                         path,
+                        recompute,
                     },
                 );
             }
+        }
+        // A path cut at its cap rerouted the prefix it proved; the links past
+        // it wait for the next round, which a bounded pipeline may not run.
+        if analysis.capped.get() {
+            let limit = analysis.links;
+            env.exhausted(Exhaustion {
+                budget: Budget::ThreadPathLinks,
+                limit,
+                demand: limit.saturating_add(1),
+            });
+        }
+
+        // Only the reroutes each predecessor's rewrite will apply
+        // ([`accepted_phi_operands`]): the rule below asks whether every edge
+        // into a head goes elsewhere, and a proposal the rewrite then drops
+        // would leave its edge into the head while the others enter past it.
+        for (pred_block, reroutes) in &mut threadings {
+            let Some(original) = ssa
+                .block(*pred_block)
+                .and_then(|block| block.control_terminator())
+            else {
+                reroutes.clear();
+                continue;
+            };
+            let applied: BTreeSet<usize> =
+                accepted_phi_operands(ssa, *pred_block, original, reroutes)
+                    .into_iter()
+                    .map(|(branch_block, ..)| branch_block)
+                    .collect();
+            reroutes.retain(|branch_block, _| applied.contains(branch_block));
         }
 
         // A reroute into a loop past a head that tests one condition leaves the
         // head entered from elsewhere unless every edge into the head goes
         // elsewhere too: then the head runs no more and its loop is gone. So with
-        // the test after a loop that a way out skips ([`leaves_past`]).
+        // the test after a loop that a way out skips ([`Cycles::leaves_past`]).
         loop {
             let refused: Vec<(usize, usize)> = entering
                 .iter()
@@ -1244,7 +1620,7 @@ where
                 })
                 .filter(|(_, _, head)| {
                     cfg.block_predecessors(*head).iter().any(|into| {
-                        reachable.contains(into)
+                        reachable(*into)
                             && !threadings
                                 .get(into)
                                 .is_some_and(|reroutes| reroutes.contains_key(head))
@@ -1270,53 +1646,68 @@ where
         // Verified, and rolled back when the verification fails. Threading a path
         // through a merge block leaves values the path defined to be read after it,
         // and the reconstruction below places the phis that carry them - a repair
-        // this pass should not assume succeeded. The clone this policy costs is
-        // paid only when there is something to thread, which the check above
-        // establishes.
-        let result = ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                let mut carried_edges: BTreeMap<SsaVarId, BTreeMap<usize, SsaVarId>> =
-                    BTreeMap::new();
-                for (pred_block, reroutes) in &threadings {
-                    if !reroutes.is_empty()
-                        && apply_threading(editor, *pred_block, reroutes, &mut carried_edges, env)
-                    {
-                        changed = true;
-                    }
+        // this pass should not assume succeeded.
+        let result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+            let mut carried: BTreeMap<SsaVarId, Carried> = BTreeMap::new();
+            let mut recomputed: BTreeMap<SsaVarId, Vec<(usize, SsaVarId)>> = BTreeMap::new();
+            for (pred_block, reroutes) in &threadings {
+                if !reroutes.is_empty()
+                    && apply_threading(
+                        editor,
+                        *pred_block,
+                        reroutes,
+                        &mut carried,
+                        &mut recomputed,
+                        env,
+                    )
+                {
+                    changed = true;
                 }
-                // One reconstruction, over the graph every reroute has finished
-                // rewriting. A value several rerouted edges carry is named once,
-                // with all of them: reconstructing per predecessor would have the
-                // second reroute re-deriving a value the first had already
-                // replaced.
-                let updates: Vec<ValueUpdate> = carried_edges
-                    .into_iter()
-                    .map(|(value, definitions)| ValueUpdate {
-                        value,
-                        definitions: definitions.into_iter().collect(),
-                    })
-                    .collect();
-                if !updates.is_empty() {
-                    editor.reconstruct_values(&updates)?;
-                }
-                // Every value the reroutes carried is reconstructed above, and
-                // their phi operands were set as each reroute was applied. The
-                // full rebuild would recompute every use from its rename group,
-                // which on optimised SSA reads a group's own versions where a phi
-                // carried another's - replacing the reconstruction with a wrong
-                // value. The verification this session runs rejects a repair that
-                // left anything out.
-                editor.declare_repaired();
-                Ok(())
-            },
-        );
-        if result.is_err() {
-            // `SsaRollbackPolicy::OnFailure` restored the pre-edit function, so
-            // nothing of this rewrite survives and "unchanged" is the truth. The
-            // pass group needs no further rollback of its own.
+            }
+            // One reconstruction, over the graph every reroute has finished
+            // rewriting. A value several rerouted edges carry is named once,
+            // with all of them: reconstructing per predecessor would have the
+            // second reroute re-deriving a value the first had already
+            // replaced.
+            // A value a source computed again is defined there and where the
+            // path still computes it, which [`ValueUpdate`] counts as its own.
+            let updates: Vec<ValueUpdate> = carried
+                .iter()
+                .map(|(value, carried)| ValueUpdate {
+                    value: *value,
+                    definitions: carried.definitions(),
+                })
+                .chain(
+                    recomputed
+                        .into_iter()
+                        .map(|(value, definitions)| ValueUpdate { value, definitions }),
+                )
+                .collect();
+            if !updates.is_empty() {
+                editor.reconstruct_values(&updates)?;
+            }
+            // Every value the reroutes carried is reconstructed above, and
+            // their phi operands were set as each reroute was applied. The
+            // full rebuild would recompute every use from its rename group,
+            // which on optimised SSA reads a group's own versions where a phi
+            // carried another's - replacing the reconstruction with a wrong
+            // value. The verification this session runs rejects a repair that
+            // left anything out.
+            editor.declare_repaired();
+            Ok(())
+        });
+        if let Err(error) = result {
+            // The refused session restored the pre-edit function, so nothing of
+            // this rewrite survives and "unchanged" is the truth,
+            // recorded so that a threading the verifier refuses on every run
+            // does not read as one that finds nothing to thread.
+            env.declined(
+                format_args!(
+                    "threading the edges of {:?}",
+                    threadings.keys().collect::<Vec<_>>()
+                ),
+                &error,
+            );
             return Ok(false);
         }
         Ok(changed)
@@ -1329,9 +1720,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        analysis::context::AnalysisContext,
-        events::EventLog,
+        analysis::{budget::WorkBudget, context::AnalysisContext},
+        events::{EventKind, EventLog},
         ir::{
+            SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
@@ -1358,6 +1750,133 @@ mod tests {
             DefSite::instruction(block, instr),
             MockType::I32,
         )
+    }
+
+    /// **A loop keeps one entry when a region refuses some of its reroutes.**
+    /// `B0` branches to `P1` (`B1`) and `P2` (`B2`); both enter the loop head
+    /// `H` (`B3`) with `k = 1`, and its latch `L` (`B5`) goes back only where
+    /// the value it hands `k` is 1 (a test, not a constant: the head is a
+    /// loop's, no dispatcher's), so `H`'s test of `k` is decided on every edge
+    /// into it and each could go straight to the body `T` (`B4`). A protected range holds `P2`, `H` and `T` and starts at
+    /// `P2`: `P2` may move its edge onto `T`, `P1` and `L`, outside it, may not
+    /// enter it past its start. Applying only `P2`'s reroute would enter the
+    /// loop at `T` from `P2` while `P1` still enters at `H`: two entries to one
+    /// cycle, the shape the loop-entry rule exists to prevent. The rule has to
+    /// judge the reroutes that will be applied, so `P2`'s is refused too.
+    #[test]
+    fn a_loop_keeps_one_entry_when_a_region_refuses_some_reroutes() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 4);
+        let entry_value = |ssa: &mut SsaFunction<MockTarget>| {
+            ssa.create_variable(
+                VariableOrigin::EntryLiveIn,
+                0,
+                DefSite::entry(),
+                MockType::Bool,
+            )
+        };
+        let choose = entry_value(&mut ssa);
+        let read = ssa.create_variable(
+            VariableOrigin::EntryLiveIn,
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let one_p1 = local_at(&mut ssa, 0, 1, 0);
+        let one_p2 = local_at(&mut ssa, 0, 2, 0);
+        let one_l = local_at(&mut ssa, 0, 5, 0);
+        let k = ssa.create_variable(VariableOrigin::Local(0), 1, DefSite::phi(3), MockType::I32);
+        let one_h = local_at(&mut ssa, 1, 3, 0);
+
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(instr(SsaOp::Branch {
+            condition: choose,
+            true_target: 1,
+            false_target: 2,
+        }));
+        ssa.add_block(b0);
+        for (index, one) in [(1usize, one_p1), (2, one_p2)] {
+            let mut block = SsaBlock::new(index);
+            block.add_instruction(instr(SsaOp::Const {
+                dest: one,
+                value: ConstValue::I32(1),
+            }));
+            block.add_instruction(instr(SsaOp::Jump { target: 3 }));
+            ssa.add_block(block);
+        }
+        let mut head = SsaBlock::new(3);
+        let mut phi = PhiNode::new(k, VariableOrigin::Local(0));
+        phi.add_operand(PhiOperand::new(one_p1, 1));
+        phi.add_operand(PhiOperand::new(one_p2, 2));
+        phi.add_operand(PhiOperand::new(read, 5));
+        head.add_phi(phi);
+        head.add_instruction(instr(SsaOp::Const {
+            dest: one_h,
+            value: ConstValue::I32(1),
+        }));
+        head.add_instruction(instr(SsaOp::BranchCmp {
+            left: k,
+            right: one_h,
+            cmp: CmpKind::Eq,
+            unsigned: false,
+            true_target: 4,
+            false_target: 6,
+        }));
+        ssa.add_block(head);
+        let mut body = SsaBlock::new(4);
+        body.add_instruction(instr(SsaOp::Jump { target: 5 }));
+        ssa.add_block(body);
+        let mut latch = SsaBlock::new(5);
+        latch.add_instruction(instr(SsaOp::Const {
+            dest: one_l,
+            value: ConstValue::I32(1),
+        }));
+        latch.add_instruction(instr(SsaOp::BranchCmp {
+            left: read,
+            right: one_l,
+            cmp: CmpKind::Eq,
+            unsigned: false,
+            true_target: 3,
+            false_target: 6,
+        }));
+        ssa.add_block(latch);
+        let mut exit = SsaBlock::new(6);
+        exit.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(exit);
+        let mut handler = SsaBlock::new(7);
+        handler.add_instruction(instr(SsaOp::returns(None)));
+        ssa.add_block(handler);
+        ssa.set_exception_handlers(vec![SsaExceptionHandler {
+            flags: 0,
+            try_offset: 0,
+            try_length: 0,
+            handler_offset: 0,
+            handler_length: 0,
+            class_token_or_filter: 0,
+            protected_range: BlockRange::new(2, 5),
+            handler_range: BlockRange::new(7, 8),
+            filter_range: None,
+            selector: None,
+            guards_itself: false,
+        }]);
+        ssa.recompute_uses();
+
+        let method = 0u32;
+        let log = EventLog::new();
+        let env = PassEnv::new(&method, &log, AnalysisContext::new(MACHINE));
+        let _ = JumpThreadingPass.run(&mut ssa, &env);
+
+        let targets = |block: usize| {
+            ssa.block(block)
+                .and_then(|block| block.control_terminator())
+                .map(SsaOp::successors)
+                .unwrap_or_default()
+        };
+        let enters_body = targets(2).contains(&4);
+        let head_entered_from_outside = targets(1).contains(&3) || targets(0).contains(&3);
+        assert!(
+            !(enters_body && head_entered_from_outside),
+            "the loop is entered at its head and at its body:\n{ssa}"
+        );
     }
 
     /// **A branch the edge into it has already decided is threaded past.** A
@@ -1466,6 +1985,153 @@ mod tests {
         );
     }
 
+    /// **A path that computes a value the target reads is bypassed, the value
+    /// computed again at the source.** A dispatcher's head tests its state and
+    /// also computes what the case reads past it, `x = a + a`: the entry's
+    /// state `1` decides the test, so the entry goes straight to the case,
+    /// computing `x` itself, and the case reads whichever definition reached
+    /// it. The control: a computation that may trap (`a / a`) is not done
+    /// again where the program did not do it, and the entry keeps its edge.
+    #[test]
+    fn a_path_computing_what_its_target_reads_is_bypassed_and_recomputed() {
+        let entry_after = |trapping: bool| {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 6);
+            let a = ssa.create_variable(
+                VariableOrigin::EntryLiveIn,
+                0,
+                DefSite::entry(),
+                MockType::I32,
+            );
+            let entered = local_at(&mut ssa, 0, 0, 0);
+            let state = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
+            let x = local_at(&mut ssa, 1, 1, 0);
+            let one = local_at(&mut ssa, 2, 1, 1);
+            let looped = local_at(&mut ssa, 3, 3, 0);
+            let mut entry = SsaBlock::new(0);
+            entry.add_instruction(instr(SsaOp::Const {
+                dest: entered,
+                value: ConstValue::I32(1),
+            }));
+            entry.add_instruction(instr(SsaOp::Jump { target: 1 }));
+            ssa.add_block(entry);
+            let mut head = SsaBlock::new(1);
+            let mut phi = PhiNode::new(state, VariableOrigin::Phi);
+            phi.add_operand(PhiOperand::new(entered, 0));
+            phi.add_operand(PhiOperand::new(looped, 3));
+            head.add_phi(phi);
+            head.add_instruction(instr(if trapping {
+                SsaOp::Div {
+                    dest: x,
+                    left: a,
+                    right: a,
+                    unsigned: false,
+                    flags: None,
+                }
+            } else {
+                SsaOp::Add {
+                    dest: x,
+                    left: a,
+                    right: a,
+                    flags: None,
+                }
+            }));
+            head.add_instruction(instr(SsaOp::Const {
+                dest: one,
+                value: ConstValue::I32(1),
+            }));
+            head.add_instruction(instr(SsaOp::BranchCmp {
+                left: state,
+                right: one,
+                cmp: CmpKind::Eq,
+                unsigned: false,
+                true_target: 2,
+                false_target: 4,
+            }));
+            ssa.add_block(head);
+            let mut case = SsaBlock::new(2);
+            case.add_instruction(instr(SsaOp::returns(Some(x))));
+            ssa.add_block(case);
+            let mut back = SsaBlock::new(3);
+            back.add_instruction(instr(SsaOp::Const {
+                dest: looped,
+                value: ConstValue::I32(0),
+            }));
+            back.add_instruction(instr(SsaOp::Jump { target: 1 }));
+            ssa.add_block(back);
+            let mut other = SsaBlock::new(4);
+            other.add_instruction(instr(SsaOp::Jump { target: 3 }));
+            ssa.add_block(other);
+            ssa.recompute_uses();
+            threaded(ssa)
+        };
+        let blocks = entry_after(false);
+        assert!(
+            matches!(blocks.first(), Some(Some(SsaOp::Jump { target: 2 }))),
+            "the entry goes straight to the case: {blocks:?}"
+        );
+        let blocks = entry_after(true);
+        assert!(
+            matches!(blocks.first(), Some(Some(SsaOp::Jump { target: 1 }))),
+            "control: a trapping computation keeps the entry's edge: {blocks:?}"
+        );
+    }
+
+    /// **A computation done again on a rerouted edge reads every operand as
+    /// the edge carries it, all at once.** Where the edge carries `a` as `b`
+    /// and `b` as `c` - a path phi whose operand on the edge is another path
+    /// phi's result - `a + b` is `b + c`: replaced one after the other, `a`
+    /// would become `b` and then `c` with the real `b`, `c + c`.
+    #[test]
+    fn a_recomputed_operation_reads_its_operands_as_the_edge_carries_them_at_once() {
+        let (a, b, c, dest) = (
+            SsaVarId::from_index(1),
+            SsaVarId::from_index(2),
+            SsaVarId::from_index(3),
+            SsaVarId::from_index(4),
+        );
+        let on_edge = BTreeMap::from([(a, b), (b, c)]);
+        let carried = Recompute::<MockTarget>::carried(
+            &SsaOp::Add {
+                dest,
+                left: a,
+                right: b,
+                flags: None,
+            },
+            &on_edge,
+        );
+        assert_eq!(
+            carried,
+            SsaOp::Add {
+                dest,
+                left: b,
+                right: c,
+                flags: None,
+            }
+        );
+        // The control: replacing one operand after the other reads `b` twice
+        // as `c`.
+        let mut sequential = SsaOp::<MockTarget>::Add {
+            dest,
+            left: a,
+            right: b,
+            flags: None,
+        };
+        for used in [a, b] {
+            if let Some(carried) = on_edge.get(&used) {
+                sequential.replace_uses(used, *carried);
+            }
+        }
+        assert_eq!(
+            sequential,
+            SsaOp::Add {
+                dest,
+                left: c,
+                right: c,
+                flags: None,
+            }
+        );
+    }
+
     /// A `Switch` on a state that is constant on the incoming edge is threaded
     /// to its case.
     ///
@@ -1495,7 +2161,7 @@ mod tests {
         b1.add_phi(phi);
         b1.add_instruction(instr(SsaOp::Switch {
             value: state,
-            targets: vec![2, 3, 4],
+            cases: SwitchCases::dense(vec![2, 3, 4]),
             default: 5,
         }));
         ssa.add_block(b1);
@@ -1563,7 +2229,7 @@ mod tests {
             }));
             b1.add_instruction(instr(SsaOp::Switch {
                 value: state,
-                targets: vec![2, 3, 4],
+                cases: SwitchCases::dense(vec![2, 3, 4]),
                 default: 5,
             }));
             ssa.add_block(b1);
@@ -1627,7 +2293,7 @@ mod tests {
         b1.add_phi(phi);
         b1.add_instruction(instr(SsaOp::Switch {
             value: state,
-            targets: vec![2, 3, 4],
+            cases: SwitchCases::dense(vec![2, 3, 4]),
             default: 5,
         }));
         b1.provenance_mut().carry(0x20);
@@ -1684,7 +2350,7 @@ mod tests {
         b1.add_phi(phi);
         b1.add_instruction(instr(SsaOp::Switch {
             value: state,
-            targets: vec![2, 3],
+            cases: SwitchCases::dense(vec![2, 3]),
             default: 3,
         }));
         ssa.add_block(b1);
@@ -1712,6 +2378,7 @@ mod tests {
             handler_range: BlockRange::new(PROTECTED_END, PROTECTED_END + 1),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1731,17 +2398,10 @@ mod tests {
 
     /// A lowered dispatcher is a chain, and the whole chain is one decision.
     ///
-    /// A compiler lowers a `switch` on a state into a run of comparisons, one
-    /// per case, so "the dispatcher" is several blocks rather than one. Every
-    /// link tests the same value, so a predecessor that fixes it decides all of
-    /// them at once, and threading has to follow the chain to the case rather
-    /// than stop at its first link.
-    ///
-    /// The links here hold a comparison each, which the old "inert block" rule
-    /// also refused: they are pure and nothing outside reads what they compute,
-    /// which is the condition that replaced it.
-    #[test]
-    fn a_chain_of_comparisons_is_threaded_the_whole_way_to_its_case() {
+    /// `b0` fixes a state at 2 and enters a chain of three comparisons of
+    /// it, `b1..b3` testing 0, 1 and 2; `b4` is the default and `b5..b7` the
+    /// cases.
+    fn comparison_chain() -> SsaFunction<MockTarget> {
         let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 2);
         let two = local_at(&mut ssa, 0, 0, 0);
         let state = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
@@ -1787,6 +2447,21 @@ mod tests {
         }
         ssa.recompute_uses();
 
+        ssa
+    }
+
+    /// A compiler lowers a `switch` on a state into a run of comparisons, one
+    /// per case, so "the dispatcher" is several blocks rather than one. Every
+    /// link tests the same value, so a predecessor that fixes it decides all of
+    /// them at once, and threading has to follow the chain to the case rather
+    /// than stop at its first link.
+    ///
+    /// The links here hold a comparison each, which the old "inert block" rule
+    /// also refused: they are pure and nothing outside reads what they compute,
+    /// which is the condition that replaced it.
+    #[test]
+    fn a_chain_of_comparisons_is_threaded_the_whole_way_to_its_case() {
+        let mut ssa = comparison_chain();
         let log: EventLog<MockTarget> = EventLog::new();
         let method = 0u32;
         run_mock_pass_boundary(&mut ssa, "dispatcher chain", |ssa| {
@@ -1801,6 +2476,28 @@ mod tests {
             "state 2 is decided by the third link, so the edge goes straight to \
              its case rather than into the chain, got {entry:?}"
         );
+        assert_eq!(log.count_kind(EventKind::BudgetExhausted), 0);
+    }
+
+    /// **A path cut at its link budget says so.** Allowed one link, the walk
+    /// stops with the next still to decide: what it proved is rerouted, the
+    /// entry no longer goes straight to the case, and the budget is
+    /// reported, so a pipeline that runs no further round is not taken to
+    /// have threaded the whole chain.
+    #[test]
+    fn a_path_cut_at_its_link_budget_is_reported() {
+        let mut ssa = comparison_chain();
+        let log: EventLog<MockTarget> = EventLog::new();
+        let method = 0u32;
+        let env = PassEnv::new(&method, &log, AnalysisContext::new(MACHINE))
+            .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ThreadPathLinks, 1));
+        assert!(JumpThreadingPass.run(&mut ssa, &env).is_ok());
+        let entry = ssa.block(0).and_then(SsaBlock::control_terminator);
+        assert!(
+            !matches!(entry, Some(SsaOp::Jump { target: 7 })),
+            "one link does not reach the case, got {entry:?}"
+        );
+        assert_eq!(log.count_kind(EventKind::BudgetExhausted), 1);
     }
 
     /// **A state the edge pins to one value decides what is computed from
@@ -2059,7 +2756,7 @@ mod tests {
 
     /// Runs `ssa` from its entry and returns the value it returns.
     fn returned(ssa: &SsaFunction<MockTarget>) -> Option<ConstValue<MockTarget>> {
-        let mut evaluator = SsaEvaluator::new(ssa, MACHINE);
+        let mut evaluator = ConcreteStepper::new(ssa, MACHINE);
         let trace = evaluator.execute_from_entry(1_000);
         let last = trace.last_block()?;
         match ssa.block(last)?.control_terminator()? {
@@ -2707,7 +3404,7 @@ mod tests {
                 )
                 .is_ok()
         );
-        assert!(ssa.take_edit_failure().is_none());
+        assert!(!log.has(EventKind::EditDeclined));
         let returned = ssa
             .block(4)
             .and_then(|block| block.instructions().last())

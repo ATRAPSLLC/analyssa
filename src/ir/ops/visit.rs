@@ -6,33 +6,46 @@
 //! same operands, in the same order, with the same [`OperandRole`]: the shared
 //! walk feeds def-use index construction while the mutable one performs
 //! renaming, so a divergence corrupts SSA silently rather than failing loudly.
-//! The `visit_operands_mut_agrees_with_visit_operands` test pins that
-//! invariant across every variant.
+//! Both are expansions of one walk (`operand_walk!`), each arm written once;
+//! only [`SsaOp::FloatRaise`]'s arm is written for each, since the mutable
+//! walk also keeps the nested definitions the raise's own. The
+//! `visit_operands_mut_agrees_with_visit_operands` test checks the two agree
+//! across every variant.
 //!
 //! [`SsaOp::dest`], [`SsaOp::flags_dest`], [`SsaOp::defs`],
 //! [`SsaOp::for_each_use`], [`SsaOp::uses`], [`SsaOp::replace_def`] and
 //! [`SsaOp::replace_uses`] are all expressed over those two walks, so none of
 //! them can disagree with the others about which operands an operation has or
-//! what role each one plays. For the forty-five boxed-payload variants the
-//! walks themselves delegate to one shared operand policy, so their arms carry
-//! no per-variant statement of that policy either.
+//! what role each one plays. For the ten boxed-payload variants the walk
+//! itself delegates to one shared operand policy, so its arms carry no
+//! per-variant statement of that policy either. [`SsaOp::stack_effect`] counts
+//! the same walk.
 
 use std::convert::Infallible;
+
+use smallvec::SmallVec;
 
 use crate::{
     ir::{
         float::{FloatExceptionLayout, FloatExceptions},
         ops::{
-            calls::{CallData, CallInput, Callee},
+            calls::{CallData, CallEffects, CallInput, CallLocation, CallMemory, Callee},
             def::SsaOp,
             kinds::{CompareBlkData, OperandRole},
             operands::KindedOperands,
             vector::VectorShuffleSelector,
         },
+        value::ConstValue,
         variable::SsaVarId,
     },
     target::Target,
 };
+
+/// The variables an SSA operation uses, in payload order with duplicates
+/// kept ([`SsaOp::uses`]): held inline up to four, as nearly every
+/// operation's are, so collecting them allocates only for a wide call or a
+/// vector operation of many operands.
+pub type SsaUses = SmallVec<[SsaVarId; 4]>;
 
 /// Iterator over the variables an SSA operation defines, in the order
 /// [`SsaOp::visit_operands`] reports them.
@@ -127,6 +140,1143 @@ pub struct GoverningUses {
     /// The position of the value the lanes the mask leaves inactive keep,
     /// where the operation merges rather than zeroes them.
     pub passthrough: Option<usize>,
+}
+
+/// Passes the operand at `place` to the walk's callback `f`: a copy of it,
+/// stopping at the callback's error, in the `shared` walk, the place itself in
+/// the `mutable` one.
+macro_rules! visit_operand {
+    (shared, $f:ident, $role:ident, $place:expr) => {
+        $f(OperandRole::$role, $place)?
+    };
+    (mutable, $f:ident, $role:ident, $place:expr) => {
+        $f(OperandRole::$role, &mut $place)
+    };
+}
+
+/// Walks a boxed payload's operands under its own policy
+/// ([`KindedOperands`]), in the
+/// walk's mode.
+macro_rules! visit_payload {
+    (shared, $f:ident, $data:expr) => {
+        $data.try_visit(&mut $f)?
+    };
+    (mutable, $f:ident, $data:expr) => {
+        $data.visit_mut(&mut $f)
+    };
+}
+
+/// Borrows `place` as the walk's mode borrows the operation.
+macro_rules! borrowed {
+    (shared, $place:expr) => {
+        &$place
+    };
+    (mutable, $place:expr) => {
+        &mut $place
+    };
+}
+
+/// The operand walk of [`SsaOp`]: every operand of `op`, definitions first,
+/// with its [`OperandRole`], each passed to `f` in `mode` (`shared` or
+/// `mutable`; [`visit_operand!`]). [`SsaOp::try_visit_operands`] and
+/// [`SsaOp::visit_operands_mut`] are its two expansions, so they visit the
+/// same operands, in the same order, with the same roles, by construction.
+///
+/// `raise` is the arm of [`SsaOp::FloatRaise`], the one variant whose two
+/// walks differ in what they do beyond visiting: the mutable one keeps every
+/// nested definition the raise's own. `uses` says whether the operands read
+/// after the arms - a run-time format, then the environment's rounding mode -
+/// are visited.
+macro_rules! operand_walk {
+    ($mode:ident, $f:ident, $op:expr, $uses:expr, { $($raise:tt)* }) => {
+        match $op {
+            $($raise)*
+
+            Self::VectorSlice {
+                dest,
+                vector,
+                offset,
+                length,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *vector);
+                visit_operand!($mode, $f, Use, *offset);
+                visit_operand!($mode, $f, Use, *length);
+            }
+            Self::VectorInsertSlice {
+                dest,
+                vector,
+                offset,
+                value,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *vector);
+                visit_operand!($mode, $f, Use, *offset);
+                visit_operand!($mode, $f, Use, *value);
+            }
+            Self::VectorConcat {
+                dest, left, right, ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+            }
+            Self::PtrAdd {
+                dest, base, index, ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *base);
+                if let Some(index) = index {
+                    visit_operand!($mode, $f, Use, *index);
+                }
+            }
+            Self::Const { dest, .. }
+            | Self::AllocObj { dest, .. }
+            | Self::LoadStaticField { dest, .. }
+            | Self::LoadStaticFieldAddr { dest, .. }
+            | Self::SizeOf { dest, .. }
+            | Self::LoadToken { dest, .. }
+            | Self::ArgList { dest }
+            | Self::LoadFunctionPtr { dest, .. }
+            | Self::LoadArg { dest, .. }
+            | Self::LoadLocal { dest, .. }
+            | Self::LoadArgAddr { dest, .. }
+            | Self::LoadLocalAddr { dest, .. }
+            | Self::RuntimeValue { dest, .. } => visit_operand!($mode, $f, Def, *dest),
+
+            Self::MergeFlags {
+                dest, base, update, ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *base);
+                visit_operand!($mode, $f, Use, *update);
+            }
+
+            Self::InsertFlag {
+                dest, base, bit, ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *base);
+                visit_operand!($mode, $f, Use, *bit);
+            }
+
+            Self::CallClobber { outputs, .. } => {
+                for output in outputs {
+                    visit_operand!($mode, $f, Def, *output);
+                }
+            }
+
+            Self::Add {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::AddOvf {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::Sub {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::SubOvf {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::Mul {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::MulOvf {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::Div {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::Rem {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::And {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::Or {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            }
+            | Self::Xor {
+                dest,
+                left,
+                right,
+                flags,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                if let Some(flags_v) = flags {
+                    visit_operand!($mode, $f, FlagsDef, *flags_v);
+                }
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+            }
+
+            Self::Neg {
+                dest,
+                operand,
+                flags,
+                ..
+            }
+            | Self::Not {
+                dest,
+                operand,
+                flags,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                if let Some(flags_v) = flags {
+                    visit_operand!($mode, $f, FlagsDef, *flags_v);
+                }
+                visit_operand!($mode, $f, Use, *operand);
+            }
+
+            Self::Shl {
+                dest,
+                value,
+                amount,
+                flags,
+                ..
+            }
+            | Self::Shr {
+                dest,
+                value,
+                amount,
+                flags,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                if let Some(flags_v) = flags {
+                    visit_operand!($mode, $f, FlagsDef, *flags_v);
+                }
+                visit_operand!($mode, $f, Use, *value);
+                visit_operand!($mode, $f, Use, *amount);
+            }
+
+            Self::Rol {
+                dest,
+                value,
+                amount,
+                ..
+            }
+            | Self::Ror {
+                dest,
+                value,
+                amount,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *value);
+                visit_operand!($mode, $f, Use, *amount);
+            }
+
+            Self::WideMul {
+                low,
+                high,
+                left,
+                right,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *low);
+                visit_operand!($mode, $f, Def, *high);
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+            }
+
+            Self::WideDiv {
+                quotient,
+                remainder,
+                high,
+                low,
+                divisor,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *quotient);
+                visit_operand!($mode, $f, Def, *remainder);
+                visit_operand!($mode, $f, Use, *high);
+                visit_operand!($mode, $f, Use, *low);
+                visit_operand!($mode, $f, Use, *divisor);
+            }
+
+            Self::Ceq {
+                dest, left, right, ..
+            }
+            | Self::Clt {
+                dest, left, right, ..
+            }
+            | Self::Cgt {
+                dest, left, right, ..
+            }
+            | Self::BoolAnd {
+                dest, left, right, ..
+            }
+            | Self::BoolOr {
+                dest, left, right, ..
+            }
+            | Self::BoolXor {
+                dest, left, right, ..
+            }
+            | Self::VectorBinary {
+                dest, left, right, ..
+            }
+            | Self::VectorCompare {
+                dest, left, right, ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+            }
+
+            Self::FloatCompareFlags {
+                flags, left, right, ..
+            } => {
+                visit_operand!($mode, $f, FlagsDef, *flags);
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+            }
+
+            Self::BranchCmp { left, right, .. } => {
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+            }
+
+            Self::BoolNot { dest, value, .. }
+            | Self::Copy {
+                dest, src: value, ..
+            }
+            | Self::IntConv {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::IntToPtr {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::PtrToInt {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::IntToFloat {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::FloatToInt {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::FloatConv {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::Bitcast {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::Ckfinite {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::FpClassify {
+                dest,
+                operand: value,
+                ..
+            }
+            | Self::BSwap {
+                dest, src: value, ..
+            }
+            | Self::BRev {
+                dest, src: value, ..
+            }
+            | Self::BitScanForward {
+                dest, src: value, ..
+            }
+            | Self::BitScanReverse {
+                dest, src: value, ..
+            }
+            | Self::Popcount {
+                dest, src: value, ..
+            }
+            | Self::Parity {
+                dest, src: value, ..
+            }
+            | Self::LoadField {
+                dest,
+                object: value,
+                ..
+            }
+            | Self::LoadFieldAddr {
+                dest,
+                object: value,
+                ..
+            }
+            | Self::ArrayLength {
+                dest, array: value, ..
+            }
+            | Self::LoadIndirect {
+                dest, addr: value, ..
+            }
+            | Self::ArgNext {
+                dest, list: value, ..
+            }
+            | Self::AtomicLoad {
+                dest, addr: value, ..
+            }
+            | Self::VectorUnary { dest, value, .. }
+            | Self::VectorSplat { dest, value, .. }
+            | Self::VectorCast { dest, value, .. }
+            | Self::VectorReinterpret { dest, value, .. }
+            | Self::VectorLoad {
+                dest, addr: value, ..
+            }
+            | Self::VectorBroadcastLoad {
+                dest, addr: value, ..
+            }
+            | Self::VectorExtract {
+                dest,
+                vector: value,
+                ..
+            }
+            | Self::VectorBitmask { dest, value, .. }
+            | Self::NewArr {
+                dest,
+                length: value,
+                ..
+            }
+            | Self::Box { dest, value, .. }
+            | Self::LoadVirtFunctionPtr {
+                dest,
+                object: value,
+                ..
+            }
+            | Self::LocalAlloc {
+                dest, size: value, ..
+            }
+            | Self::CastClass {
+                dest,
+                object: value,
+                ..
+            }
+            | Self::IsInst {
+                dest,
+                object: value,
+                ..
+            }
+            | Self::Unbox {
+                dest,
+                object: value,
+                ..
+            }
+            | Self::UnboxAny {
+                dest,
+                object: value,
+                ..
+            }
+            | Self::LoadObj {
+                dest,
+                src_addr: value,
+                ..
+            }
+            | Self::MakeTypedRef {
+                dest,
+                address: value,
+                ..
+            }
+            | Self::TypedRefValue {
+                dest,
+                typed_ref: value,
+                ..
+            }
+            | Self::TypedRefType {
+                dest,
+                typed_ref: value,
+            }
+            | Self::ReadFlags {
+                dest, flags: value, ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *value);
+            }
+
+            Self::Branch {
+                condition: value, ..
+            }
+            | Self::Switch { value, .. }
+            | Self::StoreStaticField { value, .. }
+            | Self::Pop { value }
+            | Self::Throw { exception: value }
+            | Self::ArrayFill { array: value, .. }
+            | Self::MonitorEnter { object: value }
+            | Self::MonitorExit { object: value }
+            | Self::EndFilter { result: value }
+            | Self::InitObj {
+                dest_addr: value, ..
+            }
+            | Self::BranchFlags { flags: value, .. } => visit_operand!($mode, $f, Use, *value),
+
+            Self::IndirectBranch { target, state, .. } => {
+                visit_operand!($mode, $f, Use, *target);
+                for input in state {
+                    visit_operand!($mode, $f, Use, input.value);
+                }
+            }
+
+            Self::LoadElement {
+                dest,
+                array: a,
+                index: b,
+                ..
+            }
+            | Self::LoadElementAddr {
+                dest,
+                array: a,
+                index: b,
+                ..
+            }
+            | Self::AtomicExchange {
+                dest,
+                addr: a,
+                value: b,
+                ..
+            }
+            | Self::AtomicLockRmw {
+                dest,
+                addr: a,
+                value: b,
+                ..
+            }
+            | Self::AtomicStoreConditional {
+                status: dest,
+                addr: a,
+                value: b,
+                ..
+            }
+            | Self::VectorInsert {
+                dest,
+                vector: a,
+                value: b,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *a);
+                visit_operand!($mode, $f, Use, *b);
+            }
+
+            Self::StoreField {
+                object: a,
+                value: b,
+                ..
+            }
+            | Self::StoreIndirect {
+                addr: a, value: b, ..
+            }
+            | Self::AtomicStore {
+                addr: a, value: b, ..
+            }
+            | Self::VectorStore {
+                addr: a, value: b, ..
+            }
+            | Self::CopyObj {
+                dest_addr: a,
+                src_addr: b,
+                ..
+            }
+            | Self::StoreObj {
+                dest_addr: a,
+                value: b,
+                ..
+            } => {
+                visit_operand!($mode, $f, Use, *a);
+                visit_operand!($mode, $f, Use, *b);
+            }
+
+            Self::Select {
+                dest,
+                condition: a,
+                true_val: b,
+                false_val: c,
+                ..
+            }
+            | Self::VectorTernary {
+                dest,
+                first: a,
+                second: b,
+                third: c,
+                ..
+            }
+            | Self::AtomicPairStoreConditional {
+                status: dest,
+                addr: a,
+                first_value: b,
+                second_value: c,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *a);
+                visit_operand!($mode, $f, Use, *b);
+                visit_operand!($mode, $f, Use, *c);
+            }
+
+            Self::StoreElement {
+                array: a,
+                index: b,
+                value: c,
+                ..
+            }
+            | Self::VectorMaskedStore {
+                addr: a,
+                value: b,
+                mask: c,
+                ..
+            }
+            | Self::VectorPackStore {
+                addr: a,
+                value: b,
+                mask: c,
+                ..
+            }
+            | Self::MoveBlk {
+                dest_addr: a,
+                src_addr: b,
+                size: c,
+                ..
+            } => {
+                visit_operand!($mode, $f, Use, *a);
+                visit_operand!($mode, $f, Use, *b);
+                visit_operand!($mode, $f, Use, *c);
+            }
+
+            // A block operation that walks as a direction flag says reads the
+            // flag last.
+            Self::InitBlk {
+                dest_addr: a,
+                value: b,
+                size: c,
+                backward,
+                ..
+            }
+            | Self::CopyBlk {
+                dest_addr: a,
+                src_addr: b,
+                size: c,
+                backward,
+                ..
+            } => {
+                visit_operand!($mode, $f, Use, *a);
+                visit_operand!($mode, $f, Use, *b);
+                visit_operand!($mode, $f, Use, *c);
+                if let Some(flag) = backward {
+                    visit_operand!($mode, $f, Use, *flag);
+                }
+            }
+
+            Self::ArgStep {
+                dest, next, list, ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Def, *next);
+                visit_operand!($mode, $f, Use, *list);
+            }
+
+            Self::VectorScatter {
+                base: a,
+                indices: b,
+                value: c,
+                mask: d,
+                ..
+            } => {
+                visit_operand!($mode, $f, Use, *a);
+                visit_operand!($mode, $f, Use, *b);
+                visit_operand!($mode, $f, Use, *c);
+                visit_operand!($mode, $f, Use, *d);
+            }
+
+            Self::AtomicCmpXchg {
+                old,
+                success,
+                addr,
+                expected,
+                desired,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *old);
+                if let Some(success_v) = success {
+                    visit_operand!($mode, $f, Def, *success_v);
+                }
+                visit_operand!($mode, $f, Use, *addr);
+                visit_operand!($mode, $f, Use, *expected);
+                visit_operand!($mode, $f, Use, *desired);
+            }
+
+            Self::AtomicPairLoad {
+                first,
+                second,
+                addr,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *first);
+                visit_operand!($mode, $f, Def, *second);
+                visit_operand!($mode, $f, Use, *addr);
+            }
+
+            Self::AtomicCondRmw {
+                old,
+                addr,
+                compare,
+                value,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *old);
+                visit_operand!($mode, $f, Use, *addr);
+                visit_operand!($mode, $f, Use, *compare);
+                visit_operand!($mode, $f, Use, *value);
+            }
+
+            Self::AtomicPairRmw {
+                old_first,
+                old_second,
+                addr,
+                value_first,
+                value_second,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *old_first);
+                visit_operand!($mode, $f, Def, *old_second);
+                visit_operand!($mode, $f, Use, *addr);
+                visit_operand!($mode, $f, Use, *value_first);
+                visit_operand!($mode, $f, Use, *value_second);
+            }
+
+            Self::AtomicCheckedRmw {
+                old,
+                status,
+                addr,
+                compare,
+                value,
+                rcw_mask,
+                rcws_mask,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *old);
+                visit_operand!($mode, $f, Def, *status);
+                visit_operand!($mode, $f, Use, *addr);
+                if let Some(compare) = compare {
+                    visit_operand!($mode, $f, Use, *compare);
+                }
+                visit_operand!($mode, $f, Use, *value);
+                visit_operand!($mode, $f, Use, *rcw_mask);
+                if let Some(rcws_mask) = rcws_mask {
+                    visit_operand!($mode, $f, Use, *rcws_mask);
+                }
+            }
+
+            Self::AtomicPairCmpXchg {
+                old_first,
+                old_second,
+                addr,
+                expected_first,
+                expected_second,
+                desired_first,
+                desired_second,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *old_first);
+                visit_operand!($mode, $f, Def, *old_second);
+                visit_operand!($mode, $f, Use, *addr);
+                visit_operand!($mode, $f, Use, *expected_first);
+                visit_operand!($mode, $f, Use, *expected_second);
+                visit_operand!($mode, $f, Use, *desired_first);
+                visit_operand!($mode, $f, Use, *desired_second);
+            }
+
+            Self::VectorPredicatedUnary {
+                dest,
+                value,
+                mask,
+                passthrough,
+                ..
+            }
+            | Self::VectorMaskedLoad {
+                dest,
+                addr: value,
+                mask,
+                passthrough,
+                ..
+            }
+            | Self::VectorPack {
+                dest,
+                value,
+                mask,
+                passthrough,
+                ..
+            }
+            | Self::VectorPackLoad {
+                dest,
+                addr: value,
+                mask,
+                passthrough,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *value);
+                visit_operand!($mode, $f, Use, *mask);
+                if let Some(passthrough_v) = passthrough {
+                    visit_operand!($mode, $f, Use, *passthrough_v);
+                }
+            }
+
+            Self::VectorPredicatedBinary {
+                dest,
+                left,
+                right,
+                mask,
+                passthrough,
+                ..
+            }
+            | Self::VectorGather {
+                dest,
+                base: left,
+                indices: right,
+                mask,
+                passthrough,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+                visit_operand!($mode, $f, Use, *mask);
+                if let Some(passthrough_v) = passthrough {
+                    visit_operand!($mode, $f, Use, *passthrough_v);
+                }
+            }
+
+            Self::VectorPredicatedTernary {
+                dest,
+                first,
+                second,
+                third,
+                mask,
+                passthrough,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *first);
+                visit_operand!($mode, $f, Use, *second);
+                visit_operand!($mode, $f, Use, *third);
+                visit_operand!($mode, $f, Use, *mask);
+                if let Some(passthrough_v) = passthrough {
+                    visit_operand!($mode, $f, Use, *passthrough_v);
+                }
+            }
+
+            Self::VectorFaultingLoad {
+                dest,
+                fault,
+                addr,
+                mask,
+                passthrough,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                if let Some(fault_v) = fault {
+                    visit_operand!($mode, $f, Def, *fault_v);
+                }
+                visit_operand!($mode, $f, Use, *addr);
+                if let Some(mask_v) = mask {
+                    visit_operand!($mode, $f, Use, *mask_v);
+                }
+                if let Some(passthrough_v) = passthrough {
+                    visit_operand!($mode, $f, Use, *passthrough_v);
+                }
+            }
+
+            Self::VectorSegmentLoad {
+                dests, base, mask, ..
+            } => {
+                for item in dests {
+                    visit_operand!($mode, $f, Def, *item);
+                }
+                visit_operand!($mode, $f, Use, *base);
+                if let Some(mask_v) = mask {
+                    visit_operand!($mode, $f, Use, *mask_v);
+                }
+            }
+
+            Self::VectorSegmentStore {
+                base, values, mask, ..
+            } => {
+                visit_operand!($mode, $f, Use, *base);
+                for item in values {
+                    visit_operand!($mode, $f, Use, *item);
+                }
+                if let Some(mask_v) = mask {
+                    visit_operand!($mode, $f, Use, *mask_v);
+                }
+            }
+
+            Self::VectorShuffle {
+                dest,
+                left,
+                right,
+                selector,
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                visit_operand!($mode, $f, Use, *left);
+                if let Some(right_v) = right {
+                    visit_operand!($mode, $f, Use, *right_v);
+                }
+                if let VectorShuffleSelector::Index(index) = selector {
+                    visit_operand!($mode, $f, Use, *index);
+                }
+            }
+
+            Self::VectorReduce {
+                dest,
+                value,
+                initial,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *dest);
+                // The initial value first, as it combines first.
+                if let Some(initial) = initial {
+                    visit_operand!($mode, $f, Use, *initial);
+                }
+                visit_operand!($mode, $f, Use, *value);
+            }
+
+            Self::SystemOp(data) => visit_payload!($mode, $f, data),
+            Self::Compute(data) => visit_payload!($mode, $f, data),
+            Self::Contract(data) => visit_payload!($mode, $f, data),
+            Self::VectorPredicateWhile(data) => visit_payload!($mode, $f, data),
+            Self::VectorExtendInLane(data) => visit_payload!($mode, $f, data),
+            Self::VectorElementCount(data) => visit_payload!($mode, $f, data),
+            Self::VectorStructLoadReplicate(data) => visit_payload!($mode, $f, data),
+            Self::VectorSveCompute(data) => visit_payload!($mode, $f, data),
+            Self::CompareBlk(data) => {
+                let CompareBlkData {
+                    remaining,
+                    left_next,
+                    right_next,
+                    flags,
+                    left,
+                    right,
+                    count,
+                    flags_in,
+                    backward,
+                    ..
+                } = borrowed!($mode, **data);
+                visit_operand!($mode, $f, Def, *remaining);
+                visit_operand!($mode, $f, Def, *left_next);
+                visit_operand!($mode, $f, Def, *right_next);
+                visit_operand!($mode, $f, Def, *flags);
+                visit_operand!($mode, $f, Use, *left);
+                visit_operand!($mode, $f, Use, *right);
+                visit_operand!($mode, $f, Use, *count);
+                if let Some(flags_in) = flags_in {
+                    visit_operand!($mode, $f, Use, *flags_in);
+                }
+                if let Some(flag) = backward {
+                    visit_operand!($mode, $f, Use, *flag);
+                }
+            }
+            Self::ScanBlk {
+                remaining,
+                next,
+                flags,
+                address,
+                value,
+                count,
+                flags_in,
+                backward,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *remaining);
+                visit_operand!($mode, $f, Def, *next);
+                visit_operand!($mode, $f, Def, *flags);
+                visit_operand!($mode, $f, Use, *address);
+                visit_operand!($mode, $f, Use, *value);
+                visit_operand!($mode, $f, Use, *count);
+                if let Some(flags_in) = flags_in {
+                    visit_operand!($mode, $f, Use, *flags_in);
+                }
+                if let Some(flag) = backward {
+                    visit_operand!($mode, $f, Use, *flag);
+                }
+            }
+            Self::LoadBlk {
+                value,
+                next,
+                address,
+                count,
+                value_in,
+                backward,
+                ..
+            } => {
+                visit_operand!($mode, $f, Def, *value);
+                visit_operand!($mode, $f, Def, *next);
+                visit_operand!($mode, $f, Use, *address);
+                visit_operand!($mode, $f, Use, *count);
+                if let Some(value_in) = value_in {
+                    visit_operand!($mode, $f, Use, *value_in);
+                }
+                if let Some(flag) = backward {
+                    visit_operand!($mode, $f, Use, *flag);
+                }
+            }
+            Self::FloatFunction(data) => visit_payload!($mode, $f, data),
+            Self::FpuControl(data) => visit_payload!($mode, $f, data),
+
+            Self::NewObj { dest, args, .. } => {
+                visit_operand!($mode, $f, Def, *dest);
+                for item in args {
+                    visit_operand!($mode, $f, Use, *item);
+                }
+            }
+
+            // The result and the values returned beside it, then an indirect
+            // call's function pointer, then the ordinary arguments, implicit
+            // inputs, then staged stack values.
+            Self::Call(call) => {
+                let CallData {
+                    dest,
+                    callee,
+                    args,
+                    staged,
+
+                    implicit_inputs,
+                    results,
+                    ..
+                } = borrowed!($mode, **call);
+                if let Some(dest_v) = dest {
+                    visit_operand!($mode, $f, Def, *dest_v);
+                }
+                for result in results {
+                    visit_operand!($mode, $f, Def, result.value);
+                }
+                if let Callee::Indirect { fptr, .. } = callee {
+                    visit_operand!($mode, $f, Use, *fptr);
+                }
+                for item in args {
+                    visit_operand!($mode, $f, Use, *item);
+                }
+                for input in implicit_inputs {
+                    visit_operand!($mode, $f, Use, input.value);
+                }
+                for item in staged {
+                    visit_operand!($mode, $f, Use, item.value);
+                }
+            }
+
+            Self::Return {
+                value,
+                state,
+                results,
+                transfer,
+            } => {
+                if let Some(value_v) = value {
+                    visit_operand!($mode, $f, Use, *value_v);
+                }
+                for held in state {
+                    visit_operand!($mode, $f, Use, *held);
+                }
+                for result in results {
+                    visit_operand!($mode, $f, Use, result.value);
+                }
+                if let Some(transfer) = transfer {
+                    if let Some(target) = borrowed!($mode, transfer.target) {
+                        visit_operand!($mode, $f, Use, *target);
+                    }
+                    if let Some(stack) = borrowed!($mode, transfer.stack) {
+                        visit_operand!($mode, $f, Use, *stack);
+                    }
+                    for input in borrowed!($mode, transfer.handover) {
+                        visit_operand!($mode, $f, Use, input.value);
+                    }
+                }
+            }
+
+            Self::Jump { .. }
+            | Self::Rethrow
+            | Self::EndFinally
+            | Self::Leave { .. }
+            | Self::Nop
+            | Self::Break(_)
+            | Self::Fence { .. }
+            | Self::InterruptReturn
+            | Self::Unreachable => {}
+        }
+        // The environment's rounding mode an operation rounds by is read
+        // after its other operands, a run-time format just before it, so a
+        // lowered row can leave the mode out by position.
+        if $uses {
+            if let Some(Some(format)) = operand_walk!(@format $mode, $op) {
+                visit_operand!($mode, $f, Use, *format);
+            }
+            if let Some(Some(environment)) = operand_walk!(@environment $mode, $op) {
+                visit_operand!($mode, $f, Use, *environment);
+            }
+        }
+    };
+    (@format shared, $op:expr) => {
+        Some($op.format_source().as_ref())
+    };
+    (@format mutable, $op:expr) => {
+        $op.format_source_mut()
+    };
+    (@environment shared, $op:expr) => {
+        Some($op.environment().as_ref())
+    };
+    (@environment mutable, $op:expr) => {
+        $op.environment_mut()
+    };
 }
 
 impl<T: Target> SsaOp<T> {
@@ -320,6 +1470,16 @@ impl<T: Target> SsaOp<T> {
         }
     }
 
+    /// Whether this operation sets flags something reads, `read` saying which
+    /// values are.
+    ///
+    /// A rewrite that builds its replacement without flags may take an
+    /// operation whose flags nothing reads: a lifter emits flags for nearly
+    /// every arithmetic instruction while only a few feed a branch.
+    pub fn sets_read_flags(&self, read: impl Fn(SsaVarId) -> bool) -> bool {
+        self.flags_dest().is_some_and(read)
+    }
+
     /// Returns the flags destination if this operation defines flags.
     pub fn flags_dest(&self) -> Option<SsaVarId> {
         self.try_visit_operands(|role, var| match role {
@@ -329,6 +1489,37 @@ impl<T: Target> SsaOp<T> {
         })
         .err()
         .flatten()
+    }
+
+    /// Removes the flags this operation defines beside its value, returning
+    /// the variable that held them; `None` where it defines none beside its
+    /// value.
+    ///
+    /// The operation computes the same value without them: the flags are an
+    /// output the lift states for whatever may read the status the
+    /// instruction leaves, and once nothing does, they are no part of what
+    /// the operation does. An operation whose only output is its flags
+    /// ([`Self::FloatCompareFlags`]) keeps them: without them it defines
+    /// nothing, and goes as a whole once nothing reads them.
+    pub fn drop_flags(&mut self) -> Option<SsaVarId> {
+        match self {
+            Self::Add { flags, .. }
+            | Self::AddOvf { flags, .. }
+            | Self::Sub { flags, .. }
+            | Self::SubOvf { flags, .. }
+            | Self::Mul { flags, .. }
+            | Self::MulOvf { flags, .. }
+            | Self::Div { flags, .. }
+            | Self::Rem { flags, .. }
+            | Self::Neg { flags, .. }
+            | Self::And { flags, .. }
+            | Self::Or { flags, .. }
+            | Self::Xor { flags, .. }
+            | Self::Not { flags, .. }
+            | Self::Shl { flags, .. }
+            | Self::Shr { flags, .. } => flags.take(),
+            _ => None,
+        }
     }
 
     /// This operation with its two operands exchanged, where exchanging them
@@ -519,1083 +1710,14 @@ impl<T: Target> SsaOp<T> {
     where
         F: FnMut(OperandRole, SsaVarId) -> Result<(), E>,
     {
-        match self {
+        operand_walk!(shared, f, self, !DEFINITIONS_ONLY, {
             Self::FloatRaise { dest, .. } => {
                 f(OperandRole::Def, *dest)?;
                 if !DEFINITIONS_ONLY {
                     self.try_visit_raised_uses(&mut f)?;
                 }
             }
-            Self::VectorSlice {
-                dest,
-                vector,
-                offset,
-                length,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *vector)?;
-                f(OperandRole::Use, *offset)?;
-                f(OperandRole::Use, *length)?;
-            }
-            Self::VectorInsertSlice {
-                dest,
-                vector,
-                offset,
-                value,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *vector)?;
-                f(OperandRole::Use, *offset)?;
-                f(OperandRole::Use, *value)?;
-            }
-            Self::VectorConcat {
-                dest, left, right, ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-            }
-            Self::PtrAdd {
-                dest, base, index, ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *base)?;
-                if let Some(index) = index {
-                    f(OperandRole::Use, *index)?;
-                }
-            }
-            Self::Const { dest, .. }
-            | Self::LoadStaticField { dest, .. }
-            | Self::LoadStaticFieldAddr { dest, .. }
-            | Self::SizeOf { dest, .. }
-            | Self::LoadToken { dest, .. }
-            | Self::ArgList { dest }
-            | Self::LoadFunctionPtr { dest, .. }
-            | Self::LoadArg { dest, .. }
-            | Self::LoadLocal { dest, .. }
-            | Self::LoadArgAddr { dest, .. }
-            | Self::LoadLocalAddr { dest, .. }
-            | Self::RuntimeValue { dest, .. } => f(OperandRole::Def, *dest)?,
-
-            Self::MergeFlags {
-                dest, base, update, ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *base)?;
-                f(OperandRole::Use, *update)?;
-            }
-
-            Self::InsertFlag {
-                dest, base, bit, ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *base)?;
-                f(OperandRole::Use, *bit)?;
-            }
-
-            Self::CallClobber { outputs, .. } => {
-                for output in outputs {
-                    f(OperandRole::Def, *output)?;
-                }
-            }
-
-            Self::Add {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::AddOvf {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Sub {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::SubOvf {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Mul {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::MulOvf {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Div {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Rem {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::And {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Or {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Xor {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                if let Some(flags_v) = flags {
-                    f(OperandRole::FlagsDef, *flags_v)?;
-                }
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-            }
-
-            Self::Neg {
-                dest,
-                operand,
-                flags,
-                ..
-            }
-            | Self::Not {
-                dest,
-                operand,
-                flags,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                if let Some(flags_v) = flags {
-                    f(OperandRole::FlagsDef, *flags_v)?;
-                }
-                f(OperandRole::Use, *operand)?;
-            }
-
-            Self::Shl {
-                dest,
-                value,
-                amount,
-                flags,
-                ..
-            }
-            | Self::Shr {
-                dest,
-                value,
-                amount,
-                flags,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                if let Some(flags_v) = flags {
-                    f(OperandRole::FlagsDef, *flags_v)?;
-                }
-                f(OperandRole::Use, *value)?;
-                f(OperandRole::Use, *amount)?;
-            }
-
-            Self::Rol {
-                dest,
-                value,
-                amount,
-                ..
-            }
-            | Self::Ror {
-                dest,
-                value,
-                amount,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *value)?;
-                f(OperandRole::Use, *amount)?;
-            }
-
-            Self::WideMul {
-                low,
-                high,
-                left,
-                right,
-                ..
-            } => {
-                f(OperandRole::Def, *low)?;
-                f(OperandRole::Def, *high)?;
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-            }
-
-            Self::WideDiv {
-                quotient,
-                remainder,
-                high,
-                low,
-                divisor,
-                ..
-            } => {
-                f(OperandRole::Def, *quotient)?;
-                f(OperandRole::Def, *remainder)?;
-                f(OperandRole::Use, *high)?;
-                f(OperandRole::Use, *low)?;
-                f(OperandRole::Use, *divisor)?;
-            }
-
-            Self::Ceq {
-                dest, left, right, ..
-            }
-            | Self::Clt {
-                dest, left, right, ..
-            }
-            | Self::Cgt {
-                dest, left, right, ..
-            }
-            | Self::BoolAnd {
-                dest, left, right, ..
-            }
-            | Self::BoolOr {
-                dest, left, right, ..
-            }
-            | Self::BoolXor {
-                dest, left, right, ..
-            }
-            | Self::VectorBinary {
-                dest, left, right, ..
-            }
-            | Self::VectorCompare {
-                dest, left, right, ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-            }
-
-            Self::FloatCompareFlags {
-                flags, left, right, ..
-            } => {
-                f(OperandRole::FlagsDef, *flags)?;
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-            }
-
-            Self::BranchCmp { left, right, .. } => {
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-            }
-
-            Self::BoolNot { dest, value, .. }
-            | Self::Copy {
-                dest, src: value, ..
-            }
-            | Self::IntConv {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::IntToPtr {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::PtrToInt {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::IntToFloat {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::FloatToInt {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::FloatConv {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::Bitcast {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::Ckfinite {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::FpClassify {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::BSwap {
-                dest, src: value, ..
-            }
-            | Self::BRev {
-                dest, src: value, ..
-            }
-            | Self::BitScanForward {
-                dest, src: value, ..
-            }
-            | Self::BitScanReverse {
-                dest, src: value, ..
-            }
-            | Self::Popcount {
-                dest, src: value, ..
-            }
-            | Self::Parity {
-                dest, src: value, ..
-            }
-            | Self::LoadField {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::LoadFieldAddr {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::ArrayLength {
-                dest, array: value, ..
-            }
-            | Self::LoadIndirect {
-                dest, addr: value, ..
-            }
-            | Self::ArgNext {
-                dest, list: value, ..
-            }
-            | Self::AtomicLoad {
-                dest, addr: value, ..
-            }
-            | Self::VectorUnary { dest, value, .. }
-            | Self::VectorSplat { dest, value, .. }
-            | Self::VectorCast { dest, value, .. }
-            | Self::VectorReinterpret { dest, value, .. }
-            | Self::VectorLoad {
-                dest, addr: value, ..
-            }
-            | Self::VectorBroadcastLoad {
-                dest, addr: value, ..
-            }
-            | Self::VectorExtract {
-                dest,
-                vector: value,
-                ..
-            }
-            | Self::VectorBitmask { dest, value, .. }
-            | Self::NewArr {
-                dest,
-                length: value,
-                ..
-            }
-            | Self::Box { dest, value, .. }
-            | Self::LoadVirtFunctionPtr {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::LocalAlloc {
-                dest, size: value, ..
-            }
-            | Self::CastClass {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::IsInst {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::Unbox {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::UnboxAny {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::LoadObj {
-                dest,
-                src_addr: value,
-                ..
-            }
-            | Self::MakeTypedRef {
-                dest,
-                address: value,
-                ..
-            }
-            | Self::TypedRefValue {
-                dest,
-                typed_ref: value,
-                ..
-            }
-            | Self::TypedRefType {
-                dest,
-                typed_ref: value,
-            }
-            | Self::ReadFlags {
-                dest, flags: value, ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *value)?;
-            }
-
-            Self::Branch {
-                condition: value, ..
-            }
-            | Self::Switch { value, .. }
-            | Self::StoreStaticField { value, .. }
-            | Self::Pop { value }
-            | Self::Throw { exception: value }
-            | Self::EndFilter { result: value }
-            | Self::InitObj {
-                dest_addr: value, ..
-            }
-            | Self::BranchFlags { flags: value, .. } => f(OperandRole::Use, *value)?,
-
-            Self::IndirectBranch { target, state, .. } => {
-                f(OperandRole::Use, *target)?;
-                for input in state.iter() {
-                    f(OperandRole::Use, input.value)?;
-                }
-            }
-
-            Self::LoadElement {
-                dest,
-                array: a,
-                index: b,
-                ..
-            }
-            | Self::LoadElementAddr {
-                dest,
-                array: a,
-                index: b,
-                ..
-            }
-            | Self::AtomicExchange {
-                dest,
-                addr: a,
-                value: b,
-                ..
-            }
-            | Self::AtomicLockRmw {
-                dest,
-                addr: a,
-                value: b,
-                ..
-            }
-            | Self::AtomicStoreConditional {
-                status: dest,
-                addr: a,
-                value: b,
-                ..
-            }
-            | Self::VectorInsert {
-                dest,
-                vector: a,
-                value: b,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *a)?;
-                f(OperandRole::Use, *b)?;
-            }
-
-            Self::StoreField {
-                object: a,
-                value: b,
-                ..
-            }
-            | Self::StoreIndirect {
-                addr: a, value: b, ..
-            }
-            | Self::AtomicStore {
-                addr: a, value: b, ..
-            }
-            | Self::VectorStore {
-                addr: a, value: b, ..
-            }
-            | Self::CopyObj {
-                dest_addr: a,
-                src_addr: b,
-                ..
-            }
-            | Self::StoreObj {
-                dest_addr: a,
-                value: b,
-                ..
-            } => {
-                f(OperandRole::Use, *a)?;
-                f(OperandRole::Use, *b)?;
-            }
-
-            Self::Select {
-                dest,
-                condition: a,
-                true_val: b,
-                false_val: c,
-                ..
-            }
-            | Self::VectorTernary {
-                dest,
-                first: a,
-                second: b,
-                third: c,
-                ..
-            }
-            | Self::AtomicPairStoreConditional {
-                status: dest,
-                addr: a,
-                first_value: b,
-                second_value: c,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *a)?;
-                f(OperandRole::Use, *b)?;
-                f(OperandRole::Use, *c)?;
-            }
-
-            Self::StoreElement {
-                array: a,
-                index: b,
-                value: c,
-                ..
-            }
-            | Self::VectorMaskedStore {
-                addr: a,
-                value: b,
-                mask: c,
-                ..
-            }
-            | Self::VectorPackStore {
-                addr: a,
-                value: b,
-                mask: c,
-                ..
-            }
-            | Self::MoveBlk {
-                dest_addr: a,
-                src_addr: b,
-                size: c,
-                ..
-            } => {
-                f(OperandRole::Use, *a)?;
-                f(OperandRole::Use, *b)?;
-                f(OperandRole::Use, *c)?;
-            }
-
-            // A block operation that walks as a direction flag says reads the
-            // flag last.
-            Self::InitBlk {
-                dest_addr: a,
-                value: b,
-                size: c,
-                backward,
-                ..
-            }
-            | Self::CopyBlk {
-                dest_addr: a,
-                src_addr: b,
-                size: c,
-                backward,
-                ..
-            } => {
-                f(OperandRole::Use, *a)?;
-                f(OperandRole::Use, *b)?;
-                f(OperandRole::Use, *c)?;
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, *flag)?;
-                }
-            }
-
-            Self::ArgStep {
-                dest, next, list, ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Def, *next)?;
-                f(OperandRole::Use, *list)?;
-            }
-
-            Self::VectorScatter {
-                base: a,
-                indices: b,
-                value: c,
-                mask: d,
-                ..
-            } => {
-                f(OperandRole::Use, *a)?;
-                f(OperandRole::Use, *b)?;
-                f(OperandRole::Use, *c)?;
-                f(OperandRole::Use, *d)?;
-            }
-
-            Self::AtomicCmpXchg {
-                old,
-                success,
-                addr,
-                expected,
-                desired,
-                ..
-            } => {
-                f(OperandRole::Def, *old)?;
-                if let Some(success_v) = success {
-                    f(OperandRole::Def, *success_v)?;
-                }
-                f(OperandRole::Use, *addr)?;
-                f(OperandRole::Use, *expected)?;
-                f(OperandRole::Use, *desired)?;
-            }
-
-            Self::AtomicPairLoad {
-                first,
-                second,
-                addr,
-                ..
-            } => {
-                f(OperandRole::Def, *first)?;
-                f(OperandRole::Def, *second)?;
-                f(OperandRole::Use, *addr)?;
-            }
-
-            Self::AtomicCondRmw {
-                old,
-                addr,
-                compare,
-                value,
-                ..
-            } => {
-                f(OperandRole::Def, *old)?;
-                f(OperandRole::Use, *addr)?;
-                f(OperandRole::Use, *compare)?;
-                f(OperandRole::Use, *value)?;
-            }
-
-            Self::AtomicPairRmw {
-                old_first,
-                old_second,
-                addr,
-                value_first,
-                value_second,
-                ..
-            } => {
-                f(OperandRole::Def, *old_first)?;
-                f(OperandRole::Def, *old_second)?;
-                f(OperandRole::Use, *addr)?;
-                f(OperandRole::Use, *value_first)?;
-                f(OperandRole::Use, *value_second)?;
-            }
-
-            Self::AtomicCheckedRmw {
-                old,
-                status,
-                addr,
-                compare,
-                value,
-                rcw_mask,
-                rcws_mask,
-                ..
-            } => {
-                f(OperandRole::Def, *old)?;
-                f(OperandRole::Def, *status)?;
-                f(OperandRole::Use, *addr)?;
-                if let Some(compare) = compare {
-                    f(OperandRole::Use, *compare)?;
-                }
-                f(OperandRole::Use, *value)?;
-                f(OperandRole::Use, *rcw_mask)?;
-                if let Some(rcws_mask) = rcws_mask {
-                    f(OperandRole::Use, *rcws_mask)?;
-                }
-            }
-
-            Self::AtomicPairCmpXchg {
-                old_first,
-                old_second,
-                addr,
-                expected_first,
-                expected_second,
-                desired_first,
-                desired_second,
-                ..
-            } => {
-                f(OperandRole::Def, *old_first)?;
-                f(OperandRole::Def, *old_second)?;
-                f(OperandRole::Use, *addr)?;
-                f(OperandRole::Use, *expected_first)?;
-                f(OperandRole::Use, *expected_second)?;
-                f(OperandRole::Use, *desired_first)?;
-                f(OperandRole::Use, *desired_second)?;
-            }
-
-            Self::VectorPredicatedUnary {
-                dest,
-                value,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorMaskedLoad {
-                dest,
-                addr: value,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorPack {
-                dest,
-                value,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorPackLoad {
-                dest,
-                addr: value,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *value)?;
-                f(OperandRole::Use, *mask)?;
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, *passthrough_v)?;
-                }
-            }
-
-            Self::VectorPredicatedBinary {
-                dest,
-                left,
-                right,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorGather {
-                dest,
-                base: left,
-                indices: right,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-                f(OperandRole::Use, *mask)?;
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, *passthrough_v)?;
-                }
-            }
-
-            Self::VectorPredicatedTernary {
-                dest,
-                first,
-                second,
-                third,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *first)?;
-                f(OperandRole::Use, *second)?;
-                f(OperandRole::Use, *third)?;
-                f(OperandRole::Use, *mask)?;
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, *passthrough_v)?;
-                }
-            }
-
-            Self::VectorFaultingLoad {
-                dest,
-                fault,
-                addr,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                if let Some(fault_v) = fault {
-                    f(OperandRole::Def, *fault_v)?;
-                }
-                f(OperandRole::Use, *addr)?;
-                if let Some(mask_v) = mask {
-                    f(OperandRole::Use, *mask_v)?;
-                }
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, *passthrough_v)?;
-                }
-            }
-
-            Self::VectorSegmentLoad {
-                dests, base, mask, ..
-            } => {
-                for item in dests {
-                    f(OperandRole::Def, *item)?;
-                }
-                f(OperandRole::Use, *base)?;
-                if let Some(mask_v) = mask {
-                    f(OperandRole::Use, *mask_v)?;
-                }
-            }
-
-            Self::VectorSegmentStore {
-                base, values, mask, ..
-            } => {
-                f(OperandRole::Use, *base)?;
-                for item in values {
-                    f(OperandRole::Use, *item)?;
-                }
-                if let Some(mask_v) = mask {
-                    f(OperandRole::Use, *mask_v)?;
-                }
-            }
-
-            Self::VectorShuffle {
-                dest,
-                left,
-                right,
-                selector,
-            } => {
-                f(OperandRole::Def, *dest)?;
-                f(OperandRole::Use, *left)?;
-                if let Some(right_v) = right {
-                    f(OperandRole::Use, *right_v)?;
-                }
-                if let VectorShuffleSelector::Index(index) = selector {
-                    f(OperandRole::Use, *index)?;
-                }
-            }
-
-            Self::VectorReduce {
-                dest,
-                value,
-                initial,
-                ..
-            } => {
-                f(OperandRole::Def, *dest)?;
-                // The initial value first, as it combines first.
-                if let Some(initial) = initial {
-                    f(OperandRole::Use, *initial)?;
-                }
-                f(OperandRole::Use, *value)?;
-            }
-
-            Self::SystemOp(data) => data.try_visit(&mut f)?,
-            Self::Compute(data) => data.try_visit(&mut f)?,
-            Self::Contract(data) => data.try_visit(&mut f)?,
-            Self::VectorPredicateWhile(data) => data.try_visit(&mut f)?,
-            Self::VectorExtendInLane(data) => data.try_visit(&mut f)?,
-            Self::VectorElementCount(data) => data.try_visit(&mut f)?,
-            Self::VectorStructLoadReplicate(data) => data.try_visit(&mut f)?,
-            Self::VectorSveCompute(data) => data.try_visit(&mut f)?,
-            Self::CompareBlk(data) => {
-                let CompareBlkData {
-                    remaining,
-                    left_next,
-                    right_next,
-                    flags,
-                    left,
-                    right,
-                    count,
-                    flags_in,
-                    backward,
-                    ..
-                } = data.as_ref();
-                f(OperandRole::Def, *remaining)?;
-                f(OperandRole::Def, *left_next)?;
-                f(OperandRole::Def, *right_next)?;
-                f(OperandRole::Def, *flags)?;
-                f(OperandRole::Use, *left)?;
-                f(OperandRole::Use, *right)?;
-                f(OperandRole::Use, *count)?;
-                if let Some(flags_in) = flags_in {
-                    f(OperandRole::Use, *flags_in)?;
-                }
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, *flag)?;
-                }
-            }
-            Self::ScanBlk {
-                remaining,
-                next,
-                flags,
-                address,
-                value,
-                count,
-                flags_in,
-                backward,
-                ..
-            } => {
-                f(OperandRole::Def, *remaining)?;
-                f(OperandRole::Def, *next)?;
-                f(OperandRole::Def, *flags)?;
-                f(OperandRole::Use, *address)?;
-                f(OperandRole::Use, *value)?;
-                f(OperandRole::Use, *count)?;
-                if let Some(flags_in) = flags_in {
-                    f(OperandRole::Use, *flags_in)?;
-                }
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, *flag)?;
-                }
-            }
-            Self::LoadBlk {
-                value,
-                next,
-                address,
-                count,
-                value_in,
-                backward,
-                ..
-            } => {
-                f(OperandRole::Def, *value)?;
-                f(OperandRole::Def, *next)?;
-                f(OperandRole::Use, *address)?;
-                f(OperandRole::Use, *count)?;
-                if let Some(value_in) = value_in {
-                    f(OperandRole::Use, *value_in)?;
-                }
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, *flag)?;
-                }
-            }
-            Self::FloatFunction(data) => data.try_visit(&mut f)?,
-            Self::FpuControl(data) => data.try_visit(&mut f)?,
-
-            Self::NewObj { dest, args, .. } => {
-                f(OperandRole::Def, *dest)?;
-                for item in args {
-                    f(OperandRole::Use, *item)?;
-                }
-            }
-
-            // The result and the values returned beside it, then an indirect
-            // call's function pointer, then the ordinary arguments, implicit
-            // inputs, then staged stack values.
-            Self::Call(call) => {
-                let CallData {
-                    dest,
-                    callee,
-                    args,
-                    staged,
-
-                    implicit_inputs,
-                    results,
-                    ..
-                } = &**call;
-                if let Some(dest_v) = dest {
-                    f(OperandRole::Def, *dest_v)?;
-                }
-                for result in results {
-                    f(OperandRole::Def, result.value)?;
-                }
-                if let Callee::Indirect { fptr, .. } = callee {
-                    f(OperandRole::Use, *fptr)?;
-                }
-                for item in args {
-                    f(OperandRole::Use, *item)?;
-                }
-                for input in implicit_inputs {
-                    f(OperandRole::Use, input.value)?;
-                }
-                for item in staged {
-                    f(OperandRole::Use, item.value)?;
-                }
-            }
-
-            Self::Return {
-                value,
-                state,
-                results,
-                transfer,
-            } => {
-                if let Some(value_v) = value {
-                    f(OperandRole::Use, *value_v)?;
-                }
-                for held in state {
-                    f(OperandRole::Use, *held)?;
-                }
-                for result in results {
-                    f(OperandRole::Use, result.value)?;
-                }
-                if let Some(transfer) = transfer {
-                    if let Some(target) = transfer.target {
-                        f(OperandRole::Use, target)?;
-                    }
-                    for input in &transfer.handover {
-                        f(OperandRole::Use, input.value)?;
-                    }
-                }
-            }
-
-            Self::Phi { dest, operands } => {
-                f(OperandRole::Def, *dest)?;
-                for (_, item) in operands {
-                    f(OperandRole::Use, *item)?;
-                }
-            }
-
-            Self::Jump { .. }
-            | Self::Rethrow
-            | Self::EndFinally
-            | Self::Leave { .. }
-            | Self::Nop
-            | Self::Break(_)
-            | Self::Fence { .. }
-            | Self::InterruptReturn
-            | Self::Unreachable => {}
-        }
-        // The environment's rounding mode an operation rounds by is read
-        // after its other operands, a run-time format just before it, so a
-        // lowered row can leave the mode out by position.
-        if !DEFINITIONS_ONLY && let Some(format) = self.format_source() {
-            f(OperandRole::Use, format)?;
-        }
-        if !DEFINITIONS_ONLY && let Some(environment) = self.environment() {
-            f(OperandRole::Use, environment)?;
-        }
+        });
         Ok(())
     }
 
@@ -1609,7 +1731,7 @@ impl<T: Target> SsaOp<T> {
     where
         F: FnMut(OperandRole, &mut SsaVarId),
     {
-        match self {
+        operand_walk!(mutable, f, self, true, {
             // The operation's definitions follow the raise's, so that they
             // stay its destination however it is renamed.
             Self::FloatRaise {
@@ -1651,1075 +1773,7 @@ impl<T: Target> SsaOp<T> {
                     f(OperandRole::Use, lanes);
                 }
             }
-            Self::VectorSlice {
-                dest,
-                vector,
-                offset,
-                length,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, vector);
-                f(OperandRole::Use, offset);
-                f(OperandRole::Use, length);
-            }
-            Self::VectorInsertSlice {
-                dest,
-                vector,
-                offset,
-                value,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, vector);
-                f(OperandRole::Use, offset);
-                f(OperandRole::Use, value);
-            }
-            Self::VectorConcat {
-                dest, left, right, ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-            }
-            Self::PtrAdd {
-                dest, base, index, ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, base);
-                if let Some(index) = index {
-                    f(OperandRole::Use, index);
-                }
-            }
-            Self::Const { dest, .. }
-            | Self::LoadStaticField { dest, .. }
-            | Self::LoadStaticFieldAddr { dest, .. }
-            | Self::SizeOf { dest, .. }
-            | Self::LoadToken { dest, .. }
-            | Self::ArgList { dest }
-            | Self::LoadFunctionPtr { dest, .. }
-            | Self::LoadArg { dest, .. }
-            | Self::LoadLocal { dest, .. }
-            | Self::LoadArgAddr { dest, .. }
-            | Self::LoadLocalAddr { dest, .. }
-            | Self::RuntimeValue { dest, .. } => f(OperandRole::Def, dest),
-
-            Self::MergeFlags {
-                dest, base, update, ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, base);
-                f(OperandRole::Use, update);
-            }
-
-            Self::InsertFlag {
-                dest, base, bit, ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, base);
-                f(OperandRole::Use, bit);
-            }
-
-            Self::CallClobber { outputs, .. } => {
-                for output in outputs {
-                    f(OperandRole::Def, output);
-                }
-            }
-
-            Self::Add {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::AddOvf {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Sub {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::SubOvf {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Mul {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::MulOvf {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Div {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Rem {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::And {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Or {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            }
-            | Self::Xor {
-                dest,
-                left,
-                right,
-                flags,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                if let Some(flags_v) = flags {
-                    f(OperandRole::FlagsDef, flags_v);
-                }
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-            }
-
-            Self::Neg {
-                dest,
-                operand,
-                flags,
-                ..
-            }
-            | Self::Not {
-                dest,
-                operand,
-                flags,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                if let Some(flags_v) = flags {
-                    f(OperandRole::FlagsDef, flags_v);
-                }
-                f(OperandRole::Use, operand);
-            }
-
-            Self::Shl {
-                dest,
-                value,
-                amount,
-                flags,
-                ..
-            }
-            | Self::Shr {
-                dest,
-                value,
-                amount,
-                flags,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                if let Some(flags_v) = flags {
-                    f(OperandRole::FlagsDef, flags_v);
-                }
-                f(OperandRole::Use, value);
-                f(OperandRole::Use, amount);
-            }
-
-            Self::Rol {
-                dest,
-                value,
-                amount,
-                ..
-            }
-            | Self::Ror {
-                dest,
-                value,
-                amount,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, value);
-                f(OperandRole::Use, amount);
-            }
-
-            Self::WideMul {
-                low,
-                high,
-                left,
-                right,
-                ..
-            } => {
-                f(OperandRole::Def, low);
-                f(OperandRole::Def, high);
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-            }
-
-            Self::WideDiv {
-                quotient,
-                remainder,
-                high,
-                low,
-                divisor,
-                ..
-            } => {
-                f(OperandRole::Def, quotient);
-                f(OperandRole::Def, remainder);
-                f(OperandRole::Use, high);
-                f(OperandRole::Use, low);
-                f(OperandRole::Use, divisor);
-            }
-
-            Self::Ceq {
-                dest, left, right, ..
-            }
-            | Self::Clt {
-                dest, left, right, ..
-            }
-            | Self::Cgt {
-                dest, left, right, ..
-            }
-            | Self::BoolAnd {
-                dest, left, right, ..
-            }
-            | Self::BoolOr {
-                dest, left, right, ..
-            }
-            | Self::BoolXor {
-                dest, left, right, ..
-            }
-            | Self::VectorBinary {
-                dest, left, right, ..
-            }
-            | Self::VectorCompare {
-                dest, left, right, ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-            }
-
-            Self::FloatCompareFlags {
-                flags, left, right, ..
-            } => {
-                f(OperandRole::FlagsDef, flags);
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-            }
-
-            Self::BranchCmp { left, right, .. } => {
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-            }
-
-            Self::BoolNot { dest, value, .. }
-            | Self::Copy {
-                dest, src: value, ..
-            }
-            | Self::IntConv {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::IntToPtr {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::PtrToInt {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::IntToFloat {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::FloatToInt {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::FloatConv {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::Bitcast {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::Ckfinite {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::FpClassify {
-                dest,
-                operand: value,
-                ..
-            }
-            | Self::BSwap {
-                dest, src: value, ..
-            }
-            | Self::BRev {
-                dest, src: value, ..
-            }
-            | Self::BitScanForward {
-                dest, src: value, ..
-            }
-            | Self::BitScanReverse {
-                dest, src: value, ..
-            }
-            | Self::Popcount {
-                dest, src: value, ..
-            }
-            | Self::Parity {
-                dest, src: value, ..
-            }
-            | Self::LoadField {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::LoadFieldAddr {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::ArrayLength {
-                dest, array: value, ..
-            }
-            | Self::LoadIndirect {
-                dest, addr: value, ..
-            }
-            | Self::ArgNext {
-                dest, list: value, ..
-            }
-            | Self::AtomicLoad {
-                dest, addr: value, ..
-            }
-            | Self::VectorUnary { dest, value, .. }
-            | Self::VectorSplat { dest, value, .. }
-            | Self::VectorCast { dest, value, .. }
-            | Self::VectorReinterpret { dest, value, .. }
-            | Self::VectorLoad {
-                dest, addr: value, ..
-            }
-            | Self::VectorBroadcastLoad {
-                dest, addr: value, ..
-            }
-            | Self::VectorExtract {
-                dest,
-                vector: value,
-                ..
-            }
-            | Self::VectorBitmask { dest, value, .. }
-            | Self::NewArr {
-                dest,
-                length: value,
-                ..
-            }
-            | Self::Box { dest, value, .. }
-            | Self::LoadVirtFunctionPtr {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::LocalAlloc {
-                dest, size: value, ..
-            }
-            | Self::CastClass {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::IsInst {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::Unbox {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::UnboxAny {
-                dest,
-                object: value,
-                ..
-            }
-            | Self::LoadObj {
-                dest,
-                src_addr: value,
-                ..
-            }
-            | Self::MakeTypedRef {
-                dest,
-                address: value,
-                ..
-            }
-            | Self::TypedRefValue {
-                dest,
-                typed_ref: value,
-                ..
-            }
-            | Self::TypedRefType {
-                dest,
-                typed_ref: value,
-            }
-            | Self::ReadFlags {
-                dest, flags: value, ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, value);
-            }
-
-            Self::Branch {
-                condition: value, ..
-            }
-            | Self::Switch { value, .. }
-            | Self::StoreStaticField { value, .. }
-            | Self::Pop { value }
-            | Self::Throw { exception: value }
-            | Self::EndFilter { result: value }
-            | Self::InitObj {
-                dest_addr: value, ..
-            }
-            | Self::BranchFlags { flags: value, .. } => f(OperandRole::Use, value),
-
-            Self::IndirectBranch { target, state, .. } => {
-                f(OperandRole::Use, target);
-                for input in state.iter_mut() {
-                    f(OperandRole::Use, &mut input.value);
-                }
-            }
-
-            Self::LoadElement {
-                dest,
-                array: a,
-                index: b,
-                ..
-            }
-            | Self::LoadElementAddr {
-                dest,
-                array: a,
-                index: b,
-                ..
-            }
-            | Self::AtomicExchange {
-                dest,
-                addr: a,
-                value: b,
-                ..
-            }
-            | Self::AtomicLockRmw {
-                dest,
-                addr: a,
-                value: b,
-                ..
-            }
-            | Self::AtomicStoreConditional {
-                status: dest,
-                addr: a,
-                value: b,
-                ..
-            }
-            | Self::VectorInsert {
-                dest,
-                vector: a,
-                value: b,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, a);
-                f(OperandRole::Use, b);
-            }
-
-            Self::StoreField {
-                object: a,
-                value: b,
-                ..
-            }
-            | Self::StoreIndirect {
-                addr: a, value: b, ..
-            }
-            | Self::AtomicStore {
-                addr: a, value: b, ..
-            }
-            | Self::VectorStore {
-                addr: a, value: b, ..
-            }
-            | Self::CopyObj {
-                dest_addr: a,
-                src_addr: b,
-                ..
-            }
-            | Self::StoreObj {
-                dest_addr: a,
-                value: b,
-                ..
-            } => {
-                f(OperandRole::Use, a);
-                f(OperandRole::Use, b);
-            }
-
-            Self::Select {
-                dest,
-                condition: a,
-                true_val: b,
-                false_val: c,
-                ..
-            }
-            | Self::VectorTernary {
-                dest,
-                first: a,
-                second: b,
-                third: c,
-                ..
-            }
-            | Self::AtomicPairStoreConditional {
-                status: dest,
-                addr: a,
-                first_value: b,
-                second_value: c,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, a);
-                f(OperandRole::Use, b);
-                f(OperandRole::Use, c);
-            }
-
-            Self::StoreElement {
-                array: a,
-                index: b,
-                value: c,
-                ..
-            }
-            | Self::VectorMaskedStore {
-                addr: a,
-                value: b,
-                mask: c,
-                ..
-            }
-            | Self::VectorPackStore {
-                addr: a,
-                value: b,
-                mask: c,
-                ..
-            }
-            | Self::MoveBlk {
-                dest_addr: a,
-                src_addr: b,
-                size: c,
-                ..
-            } => {
-                f(OperandRole::Use, a);
-                f(OperandRole::Use, b);
-                f(OperandRole::Use, c);
-            }
-
-            Self::InitBlk {
-                dest_addr: a,
-                value: b,
-                size: c,
-                backward,
-                ..
-            }
-            | Self::CopyBlk {
-                dest_addr: a,
-                src_addr: b,
-                size: c,
-                backward,
-                ..
-            } => {
-                f(OperandRole::Use, a);
-                f(OperandRole::Use, b);
-                f(OperandRole::Use, c);
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, flag);
-                }
-            }
-
-            Self::ArgStep {
-                dest, next, list, ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Def, next);
-                f(OperandRole::Use, list);
-            }
-
-            Self::VectorScatter {
-                base: a,
-                indices: b,
-                value: c,
-                mask: d,
-                ..
-            } => {
-                f(OperandRole::Use, a);
-                f(OperandRole::Use, b);
-                f(OperandRole::Use, c);
-                f(OperandRole::Use, d);
-            }
-
-            Self::AtomicCmpXchg {
-                old,
-                success,
-                addr,
-                expected,
-                desired,
-                ..
-            } => {
-                f(OperandRole::Def, old);
-                if let Some(success_v) = success {
-                    f(OperandRole::Def, success_v);
-                }
-                f(OperandRole::Use, addr);
-                f(OperandRole::Use, expected);
-                f(OperandRole::Use, desired);
-            }
-
-            Self::AtomicPairLoad {
-                first,
-                second,
-                addr,
-                ..
-            } => {
-                f(OperandRole::Def, first);
-                f(OperandRole::Def, second);
-                f(OperandRole::Use, addr);
-            }
-
-            Self::AtomicCondRmw {
-                old,
-                addr,
-                compare,
-                value,
-                ..
-            } => {
-                f(OperandRole::Def, old);
-                f(OperandRole::Use, addr);
-                f(OperandRole::Use, compare);
-                f(OperandRole::Use, value);
-            }
-
-            Self::AtomicPairRmw {
-                old_first,
-                old_second,
-                addr,
-                value_first,
-                value_second,
-                ..
-            } => {
-                f(OperandRole::Def, old_first);
-                f(OperandRole::Def, old_second);
-                f(OperandRole::Use, addr);
-                f(OperandRole::Use, value_first);
-                f(OperandRole::Use, value_second);
-            }
-
-            Self::AtomicCheckedRmw {
-                old,
-                status,
-                addr,
-                compare,
-                value,
-                rcw_mask,
-                rcws_mask,
-                ..
-            } => {
-                f(OperandRole::Def, old);
-                f(OperandRole::Def, status);
-                f(OperandRole::Use, addr);
-                if let Some(compare) = compare {
-                    f(OperandRole::Use, compare);
-                }
-                f(OperandRole::Use, value);
-                f(OperandRole::Use, rcw_mask);
-                if let Some(rcws_mask) = rcws_mask {
-                    f(OperandRole::Use, rcws_mask);
-                }
-            }
-
-            Self::AtomicPairCmpXchg {
-                old_first,
-                old_second,
-                addr,
-                expected_first,
-                expected_second,
-                desired_first,
-                desired_second,
-                ..
-            } => {
-                f(OperandRole::Def, old_first);
-                f(OperandRole::Def, old_second);
-                f(OperandRole::Use, addr);
-                f(OperandRole::Use, expected_first);
-                f(OperandRole::Use, expected_second);
-                f(OperandRole::Use, desired_first);
-                f(OperandRole::Use, desired_second);
-            }
-
-            Self::VectorPredicatedUnary {
-                dest,
-                value,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorMaskedLoad {
-                dest,
-                addr: value,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorPack {
-                dest,
-                value,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorPackLoad {
-                dest,
-                addr: value,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, value);
-                f(OperandRole::Use, mask);
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, passthrough_v);
-                }
-            }
-
-            Self::VectorPredicatedBinary {
-                dest,
-                left,
-                right,
-                mask,
-                passthrough,
-                ..
-            }
-            | Self::VectorGather {
-                dest,
-                base: left,
-                indices: right,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-                f(OperandRole::Use, mask);
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, passthrough_v);
-                }
-            }
-
-            Self::VectorPredicatedTernary {
-                dest,
-                first,
-                second,
-                third,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, first);
-                f(OperandRole::Use, second);
-                f(OperandRole::Use, third);
-                f(OperandRole::Use, mask);
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, passthrough_v);
-                }
-            }
-
-            Self::VectorFaultingLoad {
-                dest,
-                fault,
-                addr,
-                mask,
-                passthrough,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                if let Some(fault_v) = fault {
-                    f(OperandRole::Def, fault_v);
-                }
-                f(OperandRole::Use, addr);
-                if let Some(mask_v) = mask {
-                    f(OperandRole::Use, mask_v);
-                }
-                if let Some(passthrough_v) = passthrough {
-                    f(OperandRole::Use, passthrough_v);
-                }
-            }
-
-            Self::VectorSegmentLoad {
-                dests, base, mask, ..
-            } => {
-                for item in dests {
-                    f(OperandRole::Def, item);
-                }
-                f(OperandRole::Use, base);
-                if let Some(mask_v) = mask {
-                    f(OperandRole::Use, mask_v);
-                }
-            }
-
-            Self::VectorSegmentStore {
-                base, values, mask, ..
-            } => {
-                f(OperandRole::Use, base);
-                for item in values {
-                    f(OperandRole::Use, item);
-                }
-                if let Some(mask_v) = mask {
-                    f(OperandRole::Use, mask_v);
-                }
-            }
-
-            Self::VectorShuffle {
-                dest,
-                left,
-                right,
-                selector,
-            } => {
-                f(OperandRole::Def, dest);
-                f(OperandRole::Use, left);
-                if let Some(right_v) = right {
-                    f(OperandRole::Use, right_v);
-                }
-                if let VectorShuffleSelector::Index(index) = selector {
-                    f(OperandRole::Use, index);
-                }
-            }
-
-            Self::VectorReduce {
-                dest,
-                value,
-                initial,
-                ..
-            } => {
-                f(OperandRole::Def, dest);
-                // The initial value first, as it combines first.
-                if let Some(initial) = initial {
-                    f(OperandRole::Use, initial);
-                }
-                f(OperandRole::Use, value);
-            }
-
-            Self::SystemOp(data) => data.visit_mut(&mut f),
-            Self::Compute(data) => data.visit_mut(&mut f),
-            Self::Contract(data) => data.visit_mut(&mut f),
-            Self::VectorPredicateWhile(data) => data.visit_mut(&mut f),
-            Self::VectorExtendInLane(data) => data.visit_mut(&mut f),
-            Self::VectorElementCount(data) => data.visit_mut(&mut f),
-            Self::VectorStructLoadReplicate(data) => data.visit_mut(&mut f),
-            Self::VectorSveCompute(data) => data.visit_mut(&mut f),
-            Self::CompareBlk(data) => {
-                let CompareBlkData {
-                    remaining,
-                    left_next,
-                    right_next,
-                    flags,
-                    left,
-                    right,
-                    count,
-                    flags_in,
-                    backward,
-                    ..
-                } = data.as_mut();
-                f(OperandRole::Def, remaining);
-                f(OperandRole::Def, left_next);
-                f(OperandRole::Def, right_next);
-                f(OperandRole::Def, flags);
-                f(OperandRole::Use, left);
-                f(OperandRole::Use, right);
-                f(OperandRole::Use, count);
-                if let Some(flags_in) = flags_in {
-                    f(OperandRole::Use, flags_in);
-                }
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, flag);
-                }
-            }
-            Self::ScanBlk {
-                remaining,
-                next,
-                flags,
-                address,
-                value,
-                count,
-                flags_in,
-                backward,
-                ..
-            } => {
-                f(OperandRole::Def, remaining);
-                f(OperandRole::Def, next);
-                f(OperandRole::Def, flags);
-                f(OperandRole::Use, address);
-                f(OperandRole::Use, value);
-                f(OperandRole::Use, count);
-                if let Some(flags_in) = flags_in {
-                    f(OperandRole::Use, flags_in);
-                }
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, flag);
-                }
-            }
-            Self::LoadBlk {
-                value,
-                next,
-                address,
-                count,
-                value_in,
-                backward,
-                ..
-            } => {
-                f(OperandRole::Def, value);
-                f(OperandRole::Def, next);
-                f(OperandRole::Use, address);
-                f(OperandRole::Use, count);
-                if let Some(value_in) = value_in {
-                    f(OperandRole::Use, value_in);
-                }
-                if let Some(flag) = backward {
-                    f(OperandRole::Use, flag);
-                }
-            }
-            Self::FloatFunction(data) => data.visit_mut(&mut f),
-            Self::FpuControl(data) => data.visit_mut(&mut f),
-
-            Self::NewObj { dest, args, .. } => {
-                f(OperandRole::Def, dest);
-                for item in args {
-                    f(OperandRole::Use, item);
-                }
-            }
-
-            // The result and the values returned beside it, then an indirect
-            // call's function pointer, then the ordinary arguments, implicit
-            // inputs, then staged stack values.
-            Self::Call(call) => {
-                let CallData {
-                    dest,
-                    callee,
-                    args,
-                    staged,
-
-                    implicit_inputs,
-                    results,
-                    ..
-                } = &mut **call;
-                if let Some(dest_v) = dest {
-                    f(OperandRole::Def, dest_v);
-                }
-                for result in results {
-                    f(OperandRole::Def, &mut result.value);
-                }
-                if let Callee::Indirect { fptr, .. } = callee {
-                    f(OperandRole::Use, fptr);
-                }
-                for item in args {
-                    f(OperandRole::Use, item);
-                }
-                for input in implicit_inputs {
-                    f(OperandRole::Use, &mut input.value);
-                }
-                for item in staged {
-                    f(OperandRole::Use, &mut item.value);
-                }
-            }
-
-            Self::Return {
-                value,
-                state,
-                results,
-                transfer,
-            } => {
-                if let Some(value_v) = value {
-                    f(OperandRole::Use, value_v);
-                }
-                for held in state {
-                    f(OperandRole::Use, held);
-                }
-                for result in results {
-                    f(OperandRole::Use, &mut result.value);
-                }
-                if let Some(transfer) = transfer {
-                    if let Some(target) = &mut transfer.target {
-                        f(OperandRole::Use, target);
-                    }
-                    for input in &mut transfer.handover {
-                        f(OperandRole::Use, &mut input.value);
-                    }
-                }
-            }
-
-            Self::Phi { dest, operands } => {
-                f(OperandRole::Def, dest);
-                for (_, item) in operands {
-                    f(OperandRole::Use, item);
-                }
-            }
-
-            Self::Jump { .. }
-            | Self::Rethrow
-            | Self::EndFinally
-            | Self::Leave { .. }
-            | Self::Nop
-            | Self::Break(_)
-            | Self::Fence { .. }
-            | Self::InterruptReturn
-            | Self::Unreachable => {}
-        }
-        if let Self::VectorCast {
-            format: Some(format),
-            ..
-        } = self
-        {
-            f(OperandRole::Use, format);
-        }
-        if let Some(Some(environment)) = self.environment_mut() {
-            f(OperandRole::Use, environment);
-        }
+        });
     }
 
     /// Calls `f` for every variable used by this operation.
@@ -2795,10 +1849,11 @@ impl<T: Target> SsaOp<T> {
         }
     }
 
-    /// Returns all variables used by this operation.
+    /// Returns all variables used by this operation, in payload order with
+    /// duplicates kept ([`SsaUses`]).
     #[must_use]
-    pub fn uses(&self) -> Vec<SsaVarId> {
-        let mut uses = Vec::new();
+    pub fn uses(&self) -> SsaUses {
+        let mut uses = SsaUses::new();
         self.for_each_use(|var| uses.push(var));
         uses
     }
@@ -2926,6 +1981,487 @@ impl<T: Target> SsaOp<T> {
         count
     }
 
+    /// Calls `visit` for every type this operation states: a conversion's
+    /// target, an access's value type, an element's, a vector's, an atomic
+    /// pair's two, a variadic step's.
+    ///
+    /// Exhaustive over the variants, as [`Self::visit_operands_mut`] is: a
+    /// variant added later states whether it holds a type before it compiles,
+    /// so a rewrite of every type a function names (a host restating one
+    /// inferred record as another) misses none.
+    pub fn visit_types_mut(&mut self, mut visit: impl FnMut(&mut T::Type)) {
+        match self {
+            Self::IntConv { target, .. } => {
+                visit(target);
+            }
+            Self::IntToPtr { target, .. } => {
+                visit(target);
+            }
+            Self::PtrToInt { target, .. } => {
+                visit(target);
+            }
+            Self::IntToFloat { target, .. } => {
+                visit(target);
+            }
+            Self::FloatToInt { target, .. } => {
+                visit(target);
+            }
+            Self::FloatConv { target, .. } => {
+                visit(target);
+            }
+            Self::Bitcast { target, .. } => {
+                visit(target);
+            }
+            Self::PtrAdd { result_type, .. } => {
+                visit(result_type);
+            }
+            Self::VectorLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorMaskedLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorMaskedStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorBroadcastLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorGather { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorFaultingLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorSegmentLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorScatter { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorSegmentStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorSplat { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorCast { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorReinterpret { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorPack { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorPackLoad { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::VectorPackStore { vector_type, .. } => {
+                visit(vector_type);
+            }
+            Self::LoadElement { elem_type, .. } => {
+                visit(elem_type);
+            }
+            Self::StoreElement { elem_type, .. } => {
+                visit(elem_type);
+            }
+            Self::LoadIndirect { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::StoreIndirect { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::ArgNext { ty, .. } => {
+                visit(ty);
+            }
+            Self::ArgStep { ty, .. } => {
+                visit(ty);
+            }
+            Self::AtomicLoad { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::AtomicStore { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::AtomicStoreConditional { value_type, .. } => {
+                visit(value_type);
+            }
+            Self::AtomicPairLoad {
+                first_type,
+                second_type,
+                ..
+            } => {
+                visit(first_type);
+                visit(second_type);
+            }
+            Self::AtomicPairStoreConditional {
+                first_type,
+                second_type,
+                ..
+            } => {
+                visit(first_type);
+                visit(second_type);
+            }
+            Self::VectorSlice { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorInsertSlice { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::VectorConcat { target_type, .. } => {
+                visit(target_type);
+            }
+            Self::Const { .. }
+            | Self::Add { .. }
+            | Self::AddOvf { .. }
+            | Self::Sub { .. }
+            | Self::SubOvf { .. }
+            | Self::Mul { .. }
+            | Self::MulOvf { .. }
+            | Self::WideMul { .. }
+            | Self::Div { .. }
+            | Self::Rem { .. }
+            | Self::FloatCompareFlags { .. }
+            | Self::FloatRaise { .. }
+            | Self::WideDiv { .. }
+            | Self::Neg { .. }
+            | Self::And { .. }
+            | Self::Or { .. }
+            | Self::Xor { .. }
+            | Self::Not { .. }
+            | Self::Shl { .. }
+            | Self::Shr { .. }
+            | Self::Rol { .. }
+            | Self::Ror { .. }
+            | Self::BSwap { .. }
+            | Self::BRev { .. }
+            | Self::BitScanForward { .. }
+            | Self::BitScanReverse { .. }
+            | Self::Popcount { .. }
+            | Self::Parity { .. }
+            | Self::Ceq { .. }
+            | Self::Clt { .. }
+            | Self::Cgt { .. }
+            | Self::BoolAnd { .. }
+            | Self::BoolOr { .. }
+            | Self::BoolXor { .. }
+            | Self::BoolNot { .. }
+            | Self::Select { .. }
+            | Self::ReadFlags { .. }
+            | Self::MergeFlags { .. }
+            | Self::InsertFlag { .. }
+            | Self::VectorUnary { .. }
+            | Self::VectorBinary { .. }
+            | Self::VectorTernary { .. }
+            | Self::VectorPredicatedUnary { .. }
+            | Self::VectorPredicatedBinary { .. }
+            | Self::VectorPredicatedTernary { .. }
+            | Self::VectorCompare { .. }
+            | Self::VectorExtract { .. }
+            | Self::VectorInsert { .. }
+            | Self::VectorShuffle { .. }
+            | Self::VectorReduce { .. }
+            | Self::VectorBitmask { .. }
+            | Self::Jump { .. }
+            | Self::Branch { .. }
+            | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
+            | Self::Switch { .. }
+            | Self::IndirectBranch { .. }
+            | Self::Return { .. }
+            | Self::LoadField { .. }
+            | Self::StoreField { .. }
+            | Self::LoadStaticField { .. }
+            | Self::StoreStaticField { .. }
+            | Self::LoadFieldAddr { .. }
+            | Self::LoadStaticFieldAddr { .. }
+            | Self::LoadElementAddr { .. }
+            | Self::ArrayLength { .. }
+            | Self::NewObj { .. }
+            | Self::NewArr { .. }
+            | Self::AllocObj { .. }
+            | Self::ArrayFill { .. }
+            | Self::MonitorEnter { .. }
+            | Self::MonitorExit { .. }
+            | Self::CastClass { .. }
+            | Self::IsInst { .. }
+            | Self::Box { .. }
+            | Self::Unbox { .. }
+            | Self::UnboxAny { .. }
+            | Self::SizeOf { .. }
+            | Self::LoadToken { .. }
+            | Self::ArgList { .. }
+            | Self::MakeTypedRef { .. }
+            | Self::TypedRefValue { .. }
+            | Self::TypedRefType { .. }
+            | Self::Call(..)
+            | Self::LoadFunctionPtr { .. }
+            | Self::LoadVirtFunctionPtr { .. }
+            | Self::LoadArg { .. }
+            | Self::LoadLocal { .. }
+            | Self::LoadArgAddr { .. }
+            | Self::LoadLocalAddr { .. }
+            | Self::Copy { .. }
+            | Self::Pop { .. }
+            | Self::Throw { .. }
+            | Self::Rethrow
+            | Self::EndFinally
+            | Self::EndFilter { .. }
+            | Self::RuntimeValue { .. }
+            | Self::InterruptReturn
+            | Self::Unreachable
+            | Self::Leave { .. }
+            | Self::InitBlk { .. }
+            | Self::MoveBlk { .. }
+            | Self::CopyBlk { .. }
+            | Self::Fence { .. }
+            | Self::SystemOp(..)
+            | Self::Contract(..)
+            | Self::VectorPredicateWhile(..)
+            | Self::VectorExtendInLane(..)
+            | Self::VectorElementCount(..)
+            | Self::VectorStructLoadReplicate(..)
+            | Self::VectorSveCompute(..)
+            | Self::CompareBlk(..)
+            | Self::ScanBlk { .. }
+            | Self::LoadBlk { .. }
+            | Self::CallClobber { .. }
+            | Self::AtomicExchange { .. }
+            | Self::AtomicLockRmw { .. }
+            | Self::AtomicCondRmw { .. }
+            | Self::AtomicCmpXchg { .. }
+            | Self::AtomicPairCmpXchg { .. }
+            | Self::AtomicPairRmw { .. }
+            | Self::AtomicCheckedRmw { .. }
+            | Self::InitObj { .. }
+            | Self::CopyObj { .. }
+            | Self::LoadObj { .. }
+            | Self::StoreObj { .. }
+            | Self::Nop
+            | Self::Break(..)
+            | Self::Ckfinite { .. }
+            | Self::FpClassify { .. }
+            | Self::FloatFunction(..)
+            | Self::FpuControl(..)
+            | Self::LocalAlloc { .. }
+            | Self::Compute(..) => {}
+        }
+    }
+
+    /// Calls `visit` for every field reference this operation holds: a field
+    /// access's, a field handle constant's, and a call's stated access to a
+    /// field.
+    ///
+    /// Exhaustive over the variants, as [`Self::visit_types_mut`] is.
+    pub fn visit_fields_mut(&mut self, mut visit: impl FnMut(&mut T::FieldRef)) {
+        match self {
+            Self::Const { value, .. } => {
+                if let ConstValue::FieldHandle(field) = value {
+                    visit(field);
+                }
+            }
+            Self::LoadField { field, .. } => {
+                visit(field);
+            }
+            Self::StoreField { field, .. } => {
+                visit(field);
+            }
+            Self::LoadStaticField { field, .. } => {
+                visit(field);
+            }
+            Self::StoreStaticField { field, .. } => {
+                visit(field);
+            }
+            Self::LoadFieldAddr { field, .. } => {
+                visit(field);
+            }
+            Self::LoadStaticFieldAddr { field, .. } => {
+                visit(field);
+            }
+            Self::Call(call) => {
+                if let Some(CallEffects {
+                    memory: CallMemory::Only(accesses),
+                    ..
+                }) = &mut call.effects
+                {
+                    for access in accesses {
+                        if let CallLocation::Field(field) = &mut access.location {
+                            visit(field);
+                        }
+                    }
+                }
+            }
+            Self::Add { .. }
+            | Self::AddOvf { .. }
+            | Self::Sub { .. }
+            | Self::SubOvf { .. }
+            | Self::Mul { .. }
+            | Self::MulOvf { .. }
+            | Self::WideMul { .. }
+            | Self::Div { .. }
+            | Self::Rem { .. }
+            | Self::FloatCompareFlags { .. }
+            | Self::FloatRaise { .. }
+            | Self::WideDiv { .. }
+            | Self::Neg { .. }
+            | Self::And { .. }
+            | Self::Or { .. }
+            | Self::Xor { .. }
+            | Self::Not { .. }
+            | Self::Shl { .. }
+            | Self::Shr { .. }
+            | Self::Rol { .. }
+            | Self::Ror { .. }
+            | Self::BSwap { .. }
+            | Self::BRev { .. }
+            | Self::BitScanForward { .. }
+            | Self::BitScanReverse { .. }
+            | Self::Popcount { .. }
+            | Self::Parity { .. }
+            | Self::Ceq { .. }
+            | Self::Clt { .. }
+            | Self::Cgt { .. }
+            | Self::BoolAnd { .. }
+            | Self::BoolOr { .. }
+            | Self::BoolXor { .. }
+            | Self::BoolNot { .. }
+            | Self::IntConv { .. }
+            | Self::IntToPtr { .. }
+            | Self::PtrToInt { .. }
+            | Self::IntToFloat { .. }
+            | Self::FloatToInt { .. }
+            | Self::FloatConv { .. }
+            | Self::Bitcast { .. }
+            | Self::PtrAdd { .. }
+            | Self::Select { .. }
+            | Self::ReadFlags { .. }
+            | Self::MergeFlags { .. }
+            | Self::InsertFlag { .. }
+            | Self::VectorUnary { .. }
+            | Self::VectorBinary { .. }
+            | Self::VectorTernary { .. }
+            | Self::VectorPredicatedUnary { .. }
+            | Self::VectorPredicatedBinary { .. }
+            | Self::VectorPredicatedTernary { .. }
+            | Self::VectorCompare { .. }
+            | Self::VectorLoad { .. }
+            | Self::VectorStore { .. }
+            | Self::VectorMaskedLoad { .. }
+            | Self::VectorMaskedStore { .. }
+            | Self::VectorBroadcastLoad { .. }
+            | Self::VectorGather { .. }
+            | Self::VectorFaultingLoad { .. }
+            | Self::VectorSegmentLoad { .. }
+            | Self::VectorScatter { .. }
+            | Self::VectorSegmentStore { .. }
+            | Self::VectorExtract { .. }
+            | Self::VectorInsert { .. }
+            | Self::VectorSplat { .. }
+            | Self::VectorShuffle { .. }
+            | Self::VectorCast { .. }
+            | Self::VectorReinterpret { .. }
+            | Self::VectorPack { .. }
+            | Self::VectorPackLoad { .. }
+            | Self::VectorPackStore { .. }
+            | Self::VectorReduce { .. }
+            | Self::VectorBitmask { .. }
+            | Self::Jump { .. }
+            | Self::Branch { .. }
+            | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
+            | Self::Switch { .. }
+            | Self::IndirectBranch { .. }
+            | Self::Return { .. }
+            | Self::LoadElement { .. }
+            | Self::StoreElement { .. }
+            | Self::LoadElementAddr { .. }
+            | Self::ArrayLength { .. }
+            | Self::LoadIndirect { .. }
+            | Self::StoreIndirect { .. }
+            | Self::NewObj { .. }
+            | Self::NewArr { .. }
+            | Self::AllocObj { .. }
+            | Self::ArrayFill { .. }
+            | Self::MonitorEnter { .. }
+            | Self::MonitorExit { .. }
+            | Self::CastClass { .. }
+            | Self::IsInst { .. }
+            | Self::Box { .. }
+            | Self::Unbox { .. }
+            | Self::UnboxAny { .. }
+            | Self::SizeOf { .. }
+            | Self::LoadToken { .. }
+            | Self::ArgList { .. }
+            | Self::ArgNext { .. }
+            | Self::ArgStep { .. }
+            | Self::MakeTypedRef { .. }
+            | Self::TypedRefValue { .. }
+            | Self::TypedRefType { .. }
+            | Self::LoadFunctionPtr { .. }
+            | Self::LoadVirtFunctionPtr { .. }
+            | Self::LoadArg { .. }
+            | Self::LoadLocal { .. }
+            | Self::LoadArgAddr { .. }
+            | Self::LoadLocalAddr { .. }
+            | Self::Copy { .. }
+            | Self::Pop { .. }
+            | Self::Throw { .. }
+            | Self::Rethrow
+            | Self::EndFinally
+            | Self::EndFilter { .. }
+            | Self::RuntimeValue { .. }
+            | Self::InterruptReturn
+            | Self::Unreachable
+            | Self::Leave { .. }
+            | Self::InitBlk { .. }
+            | Self::MoveBlk { .. }
+            | Self::CopyBlk { .. }
+            | Self::Fence { .. }
+            | Self::SystemOp(..)
+            | Self::Contract(..)
+            | Self::VectorPredicateWhile(..)
+            | Self::VectorExtendInLane(..)
+            | Self::VectorElementCount(..)
+            | Self::VectorStructLoadReplicate(..)
+            | Self::VectorSveCompute(..)
+            | Self::CompareBlk(..)
+            | Self::ScanBlk { .. }
+            | Self::LoadBlk { .. }
+            | Self::CallClobber { .. }
+            | Self::AtomicLoad { .. }
+            | Self::AtomicStore { .. }
+            | Self::AtomicStoreConditional { .. }
+            | Self::AtomicPairLoad { .. }
+            | Self::AtomicPairStoreConditional { .. }
+            | Self::AtomicExchange { .. }
+            | Self::AtomicLockRmw { .. }
+            | Self::AtomicCondRmw { .. }
+            | Self::AtomicCmpXchg { .. }
+            | Self::AtomicPairCmpXchg { .. }
+            | Self::AtomicPairRmw { .. }
+            | Self::AtomicCheckedRmw { .. }
+            | Self::InitObj { .. }
+            | Self::CopyObj { .. }
+            | Self::LoadObj { .. }
+            | Self::StoreObj { .. }
+            | Self::Nop
+            | Self::Break(..)
+            | Self::Ckfinite { .. }
+            | Self::FpClassify { .. }
+            | Self::FloatFunction(..)
+            | Self::FpuControl(..)
+            | Self::LocalAlloc { .. }
+            | Self::VectorSlice { .. }
+            | Self::VectorInsertSlice { .. }
+            | Self::VectorConcat { .. }
+            | Self::Compute(..) => {}
+        }
+    }
+
     /// Creates a clone of this operation with all variable IDs remapped.
     ///
     /// This is used for block duplication where all variable references
@@ -2964,11 +2500,93 @@ mod tests {
     use super::*;
     use crate::{
         ir::ops::{
-            AccessQualifiers, VectorBinaryKind, VectorElement, VectorFaultMode, VectorMaskMode,
-            VectorPackKind, VectorSegmentLayout, VectorTernaryKind, VectorUnaryKind,
+            AccessMode, AccessQualifiers, AtomicAccessWidth, AtomicOrdering, VectorBinaryKind,
+            VectorElement, VectorFaultMode, VectorMaskMode, VectorPackKind, VectorSegmentLayout,
+            VectorTernaryKind, VectorUnaryKind,
         },
         testing::{MockTarget, MockType},
     };
+
+    /// **Every type and field an operation states is visited.** A host
+    /// restating one inferred record as another rewrites each type a function
+    /// names and each field reference: an access's value type, both of an
+    /// atomic pair's, a field access's reference, a field handle constant's,
+    /// and a call's stated access to a field. An operation stating neither is
+    /// visited for nothing.
+    #[test]
+    fn every_type_and_field_an_operation_states_is_visited() {
+        let var = SsaVarId::from_index;
+        let types = |mut op: SsaOp<MockTarget>| {
+            let mut seen = Vec::new();
+            op.visit_types_mut(|ty| {
+                seen.push(*ty);
+                *ty = MockType::I64;
+            });
+            let mut rewritten = Vec::new();
+            op.visit_types_mut(|ty| rewritten.push(*ty));
+            (seen, rewritten)
+        };
+        let fields = |mut op: SsaOp<MockTarget>| {
+            let mut seen = Vec::new();
+            op.visit_fields_mut(|field| {
+                seen.push(*field);
+                *field += 100;
+            });
+            let mut rewritten = Vec::new();
+            op.visit_fields_mut(|field| rewritten.push(*field));
+            (seen, rewritten)
+        };
+        let load = SsaOp::LoadIndirect {
+            dest: var(0),
+            addr: var(1),
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        };
+        assert_eq!(types(load), (vec![MockType::I32], vec![MockType::I64]));
+        let pair = SsaOp::AtomicPairLoad {
+            first: var(0),
+            second: var(1),
+            addr: var(2),
+            first_type: MockType::I32,
+            second_type: MockType::I16,
+            ordering: AtomicOrdering::SeqCst,
+            width: AtomicAccessWidth::Bits64,
+            access: AccessQualifiers::FLAT,
+        };
+        assert_eq!(
+            types(pair),
+            (
+                vec![MockType::I32, MockType::I16],
+                vec![MockType::I64, MockType::I64]
+            )
+        );
+        let field = SsaOp::LoadField {
+            dest: var(0),
+            object: var(1),
+            field: 7,
+            access: AccessQualifiers::FLAT,
+        };
+        assert_eq!(fields(field), (vec![7], vec![107]));
+        let handle = SsaOp::Const {
+            dest: var(0),
+            value: ConstValue::FieldHandle(8),
+        };
+        assert_eq!(fields(handle), (vec![8], vec![108]));
+        let call = SsaOp::Call(Box::new(
+            CallData::new(None, Callee::Direct(1), Vec::new()).with_effects(
+                CallEffects::pure().with_access(CallLocation::Field(9), AccessMode::Read),
+            ),
+        ));
+        assert_eq!(fields(call), (vec![9], vec![109]));
+        let add = SsaOp::Add {
+            dest: var(0),
+            left: var(1),
+            right: var(2),
+            flags: None,
+        };
+        assert_eq!(types(add.clone()), (Vec::new(), Vec::new()));
+        assert_eq!(fields(add), (Vec::new(), Vec::new()));
+    }
 
     /// The operands name the operation's width only when they agree on it.
     ///

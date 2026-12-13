@@ -27,20 +27,16 @@ use std::{
 };
 
 use crate::{
-    BitSet,
-    analysis::{
-        cfg::SsaCfg,
-        phis::{PhiPlacementConfig, place_pruned_phis},
-    },
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominance_frontiers, compute_dominators},
-    },
+    interrupt::Probe,
     ir::{
-        function::SsaFunction,
+        function::{
+            SsaFunction,
+            reaching::{Asked, Graph, Operand, Scope, Visitor},
+        },
+        phi::{PhiEdge, PhiNode},
         variable::{DefSite, SsaVarId, VariableOrigin},
+        varstore::resolve_chains,
     },
-    passes::utils::resolve_chains,
     target::Target,
 };
 
@@ -399,11 +395,18 @@ impl<T: Target> SsaFunction<T> {
     /// Places the phis, answers every read that crosses a block boundary, and
     /// gives each location one value on entry.
     ///
-    /// The algorithm is Cytron's over the reported writes: phis at the iterated
-    /// dominance frontier of each group's writing blocks, then one walk of the
-    /// dominator tree carrying what each group holds, answering each block's
-    /// outside reads from what reaches it and filling each phi from what its
-    /// predecessors hold on exit.
+    /// The algorithm is Cytron's over the reported writes, the construction
+    /// every SSA construction of the crate shares: phis at the iterated
+    /// dominance frontier of each group's writing blocks, unpruned, and at each
+    /// handler entry a block that throws to it writes the group in; then one
+    /// walk of the dominator forest carrying what each group holds, answering
+    /// each block's outside reads from what reaches it. A phi takes what each
+    /// predecessor holds on exit, and from each block that throws to it what
+    /// the block was entered with and every value it writes.
+    ///
+    /// Def sites and use lists are left for the caller to refresh, as
+    /// [`Self::finish_construction`] does: a front end finishes the function
+    /// once, after construction.
     ///
     /// A location is entered with one value however many paths read it before
     /// writing it. The first read no definition reaches becomes that value, and
@@ -453,14 +456,10 @@ impl<T: Target> SsaFunction<T> {
         } else {
             blocks
         };
-        let block_count = self.block_count();
-        let mut def_blocks: BTreeMap<u32, BitSet> = BTreeMap::new();
+        let mut def_blocks: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
         for (block_idx, boundary) in blocks.iter().enumerate() {
             for (group, _) in &boundary.writes {
-                def_blocks
-                    .entry(*group)
-                    .or_insert_with(|| BitSet::new(block_count))
-                    .insert(block_idx);
+                def_blocks.entry(*group).or_default().insert(block_idx);
             }
         }
         if def_blocks.is_empty() && blocks.iter().all(|boundary| boundary.reads.is_empty()) {
@@ -470,47 +469,31 @@ impl<T: Target> SsaFunction<T> {
             };
         }
 
-        let BoundaryCfg {
-            dom_tree,
-            frontiers,
-            predecessors,
-            throwing,
-        } = self.boundary_cfg();
-        let live_in: BTreeMap<u32, BitSet> = BTreeMap::new();
-        let group_filter = |_| true;
-        let group_to_origin = |_| VariableOrigin::Phi;
-        let placements = place_pruned_phis(
-            self.blocks_mut(),
-            PhiPlacementConfig {
-                defs: &def_blocks,
-                live_in: &live_in,
-                dominance_frontiers: &frontiers,
-                reachable: None,
-                group_filter: &group_filter,
-                group_to_origin: &group_to_origin,
-                leave_target_fn: None,
-            },
-        );
+        let graph = Graph::of(self);
+        // Nothing interrupts a construction with no probe.
+        let placements = graph
+            .place(&def_blocks, None, Probe::none())
+            .unwrap_or_default();
         let phi_results = self.allocate_boundary_phis(&placements);
-
-        let mut entry = EntryValues::default();
-        let walk = boundary_walk(blocks, &dom_tree, block_count, &phi_results, &mut entry);
-        self.fill_boundary_phis(
-            &phi_results,
-            &predecessors,
-            &walk.exit_values,
-            &mut entry,
-            &entry_type,
-        );
-        self.fill_exceptional_boundary_operands(
-            &phi_results,
-            &throwing,
+        let mut visitor = Boundaries {
             blocks,
-            &walk,
+            phis: &phi_results,
+            entry: EntryValues::default(),
+            replacements: Vec::new(),
+        };
+        let walked = graph.walk(&placements, &Asked::default(), &mut visitor);
+        let Boundaries {
+            mut entry,
+            replacements,
+            ..
+        } = visitor;
+        self.fill_boundary_phis(
+            &placements,
+            &phi_results,
+            walked.phis,
             &mut entry,
             &entry_type,
         );
-        let replacements = walk.replacements;
         let replacements = resolve_chains(&replacements);
         self.apply_boundary_replacements(&replacements);
 
@@ -525,97 +508,8 @@ impl<T: Target> SsaFunction<T> {
         }
     }
 
-    /// The dominator tree, dominance frontiers, per-block predecessors and
-    /// throwing blocks construction reads.
-    ///
-    /// Dominance runs over every edge, a throw's to its handler included: a
-    /// handler is reached from every block that may throw to it, and its phis
-    /// are placed for what those blocks define. A phi's operands are another
-    /// matter. A predecessor whose terminator transfers here supplies what it
-    /// holds on exit; a block that throws here supplies what it may hold at
-    /// any point it runs ([`Self::fill_exceptional_boundary_operands`]). One
-    /// block can be both - a finally a runtime enters by a jump as well as by
-    /// a throw - and supplies both.
-    fn boundary_cfg(&self) -> BoundaryCfg {
-        let cfg = SsaCfg::from_ssa(self);
-        let dom_tree = compute_dominators(&cfg, NodeId::new(0));
-        let frontiers = compute_dominance_frontiers(&cfg, &dom_tree);
-        let predecessors = (0..self.block_count())
-            .map(|block_idx| {
-                let mut preds = cfg.terminator_predecessors(block_idx).to_vec();
-                preds.dedup();
-                preds
-            })
-            .collect();
-        let throwing = (0..self.block_count())
-            .map(|block_idx| cfg.exceptional_predecessors(block_idx).to_vec())
-            .collect();
-        BoundaryCfg {
-            dom_tree,
-            frontiers,
-            predecessors,
-            throwing,
-        }
-    }
-
-    /// Gives each handler phi an exceptional operand for every value its
-    /// group may hold in each block that throws to the handler: what the
-    /// block was entered with, and each value it writes. A throw can happen
-    /// anywhere in the block, so the handler merges over its program points
-    /// rather than over an edge's exit.
-    fn fill_exceptional_boundary_operands(
-        &mut self,
-        phi_results: &BTreeMap<(usize, u32), SsaVarId>,
-        throwing: &[Vec<usize>],
-        blocks: &[BlockBoundary],
-        walk: &BoundaryWalk,
-        entry: &mut EntryValues,
-        entry_type: &impl Fn(u32) -> T::Type,
-    ) {
-        for ((block_idx, group), result) in phi_results {
-            let Some(sources) = throwing
-                .get(*block_idx)
-                .filter(|sources| !sources.is_empty())
-            else {
-                continue;
-            };
-            let mut operands: Vec<(usize, SsaVarId)> = Vec::new();
-            for source in sources {
-                let on_entry = match walk
-                    .entry_values
-                    .get(*source)
-                    .and_then(|state| state.get(group))
-                {
-                    Some(value) => *value,
-                    None => entry.arriving(self, *group, entry_type),
-                };
-                operands.push((*source, on_entry));
-                let written = blocks
-                    .get(*source)
-                    .into_iter()
-                    .flat_map(|boundary| boundary.writes.iter())
-                    .filter(|(written, _)| written == group)
-                    .map(|(_, value)| (*source, *value));
-                operands.extend(written);
-            }
-            if let Some(block) = self.block_mut(*block_idx)
-                && let Some(phi) = block
-                    .phi_nodes_mut()
-                    .iter_mut()
-                    .find(|phi| phi.result() == *result)
-            {
-                // Every throwing block owes one, the phi's own value
-                // included: a block a resumption entry dominates throws back
-                // to it holding what the entry merged.
-                for (source, value) in operands {
-                    phi.add_exceptional_operand(source, value);
-                }
-            }
-        }
-    }
-
-    /// Gives every placed phi a fresh result, returning them by
-    /// `(block, group)`.
+    /// Gives every placed phi a fresh result and adds it to its block,
+    /// returning the results by `(block, group)`.
     fn allocate_boundary_phis(
         &mut self,
         placements: &[(usize, u32)],
@@ -628,68 +522,60 @@ impl<T: Target> SsaFunction<T> {
                 DefSite::phi(*block_idx),
                 T::unknown_type(),
             );
-            if let Some(block) = self.block_mut(*block_idx)
-                && let Some(phi) = block
-                    .phi_nodes_mut()
-                    .iter_mut()
-                    .find(|phi| phi.result() == SsaVarId::PLACEHOLDER)
-            {
-                phi.set_result(result);
+            if let Some(block) = self.block_mut(*block_idx) {
+                block.add_phi(PhiNode::new(result, VariableOrigin::Phi));
             }
             results.insert((*block_idx, *group), result);
         }
         results
     }
 
-    /// Fills each phi from what its predecessors hold on exit, and from the
-    /// group's entry value along a path that never wrote it.
+    /// Fills each placed phi with the operands the walk stated, a group's
+    /// value on entry to the function where nothing reaches: a path that never
+    /// wrote the group carries the value the function was entered with, which
+    /// is defined at the entry and so reaches every predecessor.
     fn fill_boundary_phis(
         &mut self,
+        placements: &[(usize, u32)],
         phi_results: &BTreeMap<(usize, u32), SsaVarId>,
-        predecessors: &[Vec<usize>],
-        exit_values: &[BTreeMap<u32, SsaVarId>],
+        operands: Vec<Vec<Operand<SsaVarId>>>,
         entry: &mut EntryValues,
         entry_type: &impl Fn(u32) -> T::Type,
     ) {
-        for ((block_idx, group), result) in phi_results {
-            let Some(preds) = predecessors.get(*block_idx) else {
+        for (&(block_idx, group), operands) in placements.iter().zip(operands) {
+            let Some(result) = phi_results.get(&(block_idx, group)).copied() else {
                 continue;
             };
-            let mut operands: Vec<(usize, SsaVarId)> = Vec::with_capacity(preds.len());
-            let mut unreached: Vec<usize> = Vec::new();
-            for pred in preds {
-                match exit_values.get(*pred).and_then(|state| state.get(group)) {
-                    Some(value) => operands.push((*pred, *value)),
-                    None => unreached.push(*pred),
-                }
-            }
-            // A path that never wrote the group carries the value the function
-            // was entered with, which is defined at the entry and so reaches
-            // every predecessor. The phi's own result would be a
-            // self-reference no predecessor is dominated by.
-            if !unreached.is_empty() {
-                let arriving = entry.arriving(self, *group, entry_type);
-                operands.extend(unreached.into_iter().map(|pred| (pred, arriving)));
-            }
-            if let Some(block) = self.block_mut(*block_idx)
-                && let Some(phi) = block
-                    .phi_nodes_mut()
-                    .iter_mut()
-                    .find(|phi| phi.result() == *result)
+            let operands: Vec<(usize, PhiEdge, SsaVarId)> = operands
+                .into_iter()
+                .map(|(pred, edge, value)| {
+                    let value = value.unwrap_or_else(|| entry.arriving(self, group, entry_type));
+                    (pred, edge, value)
+                })
+                .collect();
+            if let Some(block) = self.block_mut(block_idx)
+                && let Some(phi) = block.find_phi_defining_mut(result)
             {
-                for (pred, value) in operands {
-                    phi.set_operand(pred, value);
+                for (pred, edge, value) in operands {
+                    match edge {
+                        PhiEdge::Normal => phi.set_operand(pred, value),
+                        PhiEdge::Exceptional => {
+                            phi.add_exceptional_operand(pred, value);
+                        }
+                    }
                 }
             }
         }
     }
 
     /// Rewrites every use of a placeholder to its answer, in instructions and
-    /// phi operands alike.
+    /// phi operands alike, and retires the placeholders: each stands for no
+    /// value any more ([`Self::is_retired`]).
     fn apply_boundary_replacements(&mut self, replacements: &BTreeMap<SsaVarId, SsaVarId>) {
         if replacements.is_empty() {
             return;
         }
+        self.retire(replacements.keys().copied());
         for block in self.blocks_mut() {
             for phi in block.phi_nodes_mut() {
                 let updates: Vec<(usize, SsaVarId)> = phi
@@ -735,30 +621,48 @@ impl<T: Target> SsaFunction<T> {
     }
 }
 
-/// What each group holds when each block exits, by block.
-type ExitValues = Vec<BTreeMap<u32, SsaVarId>>;
-
-/// The graph facts construction reads ([`SsaFunction::boundary_cfg`]).
-struct BoundaryCfg {
-    /// Dominance over every edge, a throw's included.
-    dom_tree: DominatorTree,
-    /// Each block's dominance frontier.
-    frontiers: Vec<BitSet>,
-    /// Each block's predecessors whose terminator transfers to it, once each.
-    predecessors: Vec<Vec<usize>>,
-    /// Each handler's blocks that may throw to it.
-    throwing: Vec<Vec<usize>>,
-}
-
-/// What the dominator-tree walk established ([`boundary_walk`]).
-struct BoundaryWalk {
-    /// What each group holds when each block is entered: its phis, and the
-    /// values that reach it from its dominator or from the function's entry.
-    entry_values: ExitValues,
-    /// What each group holds when each block exits.
-    exit_values: ExitValues,
+/// The walk's side of construction from block boundaries: each block's
+/// outside reads, answered from what reaches them, and its writes.
+struct Boundaries<'b> {
+    /// Each block's boundary.
+    blocks: &'b [BlockBoundary],
+    /// The result of each placed phi, by `(block, group)`.
+    phis: &'b BTreeMap<(usize, u32), SsaVarId>,
+    /// The value each group arrives as.
+    entry: EntryValues,
     /// The answer each outside read was given.
     replacements: Vec<(SsaVarId, SsaVarId)>,
+}
+
+impl Visitor for Boundaries<'_> {
+    type Value = SsaVarId;
+
+    fn phi(&mut self, block: usize, key: u32) -> SsaVarId {
+        self.phis
+            .get(&(block, key))
+            .copied()
+            .unwrap_or(SsaVarId::PLACEHOLDER)
+    }
+
+    fn block(&mut self, block: usize, scope: &mut Scope<SsaVarId>) {
+        let Some(boundary) = self.blocks.get(block) else {
+            return;
+        };
+        for (group, placeholder) in &boundary.reads {
+            // Nothing reaches the read: it sees the value the function was
+            // entered with, which every other read nothing reaches sees too.
+            let reaching = match scope.reaching(*group) {
+                Some(reaching) => reaching,
+                None => scope.arrive(*group, self.entry.answer(*group, *placeholder)),
+            };
+            if reaching != *placeholder {
+                self.replacements.push((*placeholder, reaching));
+            }
+        }
+        for (group, value) in &boundary.writes {
+            scope.define(*group, *value);
+        }
+    }
 }
 
 /// The one value each group holds on entry to the function.
@@ -805,89 +709,6 @@ impl EntryValues {
     }
 }
 
-/// Walks the dominator tree carrying what each group holds, returning each
-/// block's exit values and the answer each outside read was given.
-///
-/// Per block: what its immediate dominator held on exit, then its own phis,
-/// then its outside reads answered from that - or from the group's entry value
-/// where nothing reaches - then its writes in order.
-fn boundary_walk(
-    blocks: &[BlockBoundary],
-    dom_tree: &DominatorTree,
-    block_count: usize,
-    phi_results: &BTreeMap<(usize, u32), SsaVarId>,
-    entry: &mut EntryValues,
-) -> BoundaryWalk {
-    let mut phis_by_block: Vec<Vec<(u32, SsaVarId)>> = vec![Vec::new(); block_count];
-    for ((block_idx, group), result) in phi_results {
-        if let Some(bucket) = phis_by_block.get_mut(*block_idx) {
-            bucket.push((*group, *result));
-        }
-    }
-    let mut entry_values: ExitValues = vec![BTreeMap::new(); block_count];
-    let mut exit_values: ExitValues = vec![BTreeMap::new(); block_count];
-    let mut replacements: Vec<(SsaVarId, SsaVarId)> = Vec::new();
-    let mut stack: Vec<NodeId> = vec![NodeId::new(0)];
-    while let Some(node) = stack.pop() {
-        let block_idx = node.index();
-        let mut current = if block_idx == 0 {
-            BTreeMap::new()
-        } else {
-            dom_tree
-                .immediate_dominator(node)
-                .and_then(|idom| exit_values.get(idom.index()).cloned())
-                .unwrap_or_default()
-        };
-        if let Some(bucket) = phis_by_block.get(block_idx) {
-            for (group, result) in bucket {
-                current.insert(*group, *result);
-            }
-        }
-        if let Some(boundary) = blocks.get(block_idx) {
-            for (group, placeholder) in &boundary.reads {
-                match current.get(group).copied() {
-                    Some(reaching) if reaching != *placeholder => {
-                        replacements.push((*placeholder, reaching));
-                    }
-                    Some(_) => {}
-                    // Nothing reaches the read: it sees the value the function
-                    // was entered with, which is also what this block holds
-                    // for the group from here, or a successor's phi finds no
-                    // operand for the edge.
-                    None => {
-                        let arriving = entry.answer(*group, *placeholder);
-                        if arriving != *placeholder {
-                            replacements.push((*placeholder, arriving));
-                        }
-                        current.insert(*group, arriving);
-                    }
-                }
-            }
-            // Every outside read was answered by what the block was entered
-            // with, so this is the block's state before its first write.
-            if let Some(slot) = entry_values.get_mut(block_idx) {
-                *slot = current.clone();
-            }
-            for (group, value) in &boundary.writes {
-                current.insert(*group, *value);
-            }
-        } else if let Some(slot) = entry_values.get_mut(block_idx) {
-            *slot = current.clone();
-        }
-        if let Some(slot) = exit_values.get_mut(block_idx) {
-            *slot = current;
-        }
-        for child in dom_tree.children(node) {
-            stack.push(*child);
-        }
-    }
-    BoundaryWalk {
-        entry_values,
-        exit_values,
-        replacements,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{BlockBoundary, BoundaryRecorder};
@@ -897,7 +718,7 @@ mod tests {
             function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
             instruction::SsaInstruction,
             ops::SsaOp,
-            variable::{DefSite, SsaVarId, VariableOrigin},
+            variable::{DefSite, SsaVarId, SsaVariable, VariableOrigin},
         },
         testing::{MockTarget, MockType},
     };
@@ -956,6 +777,101 @@ mod tests {
         assert!(answer == Some(left) || answer == Some(right));
         assert!(constructed.minted_entry_values.is_empty());
         assert!(constructed.phis.is_empty(), "nothing writes the group");
+    }
+
+    /// **A read construction answers away is no entry value.** Of two sibling
+    /// reads of one group the one answered by the other is retired: nothing
+    /// names it, and it stands for no value the caller supplies. Compaction
+    /// removes it and keeps the entry value, where an unread entry-defined
+    /// read used to survive as an orphan entry value. The control: a retired
+    /// read something still reads is kept, and stays retired under its new id;
+    /// a value made after the reads, moved onto an id a removed one held, is
+    /// not retired.
+    #[test]
+    fn a_read_answered_away_is_retired_and_compacted() {
+        for still_read in [false, true] {
+            let mut ssa = diamond();
+            let left = read(&mut ssa);
+            let right = read(&mut ssa);
+            let mut blocks = vec![BlockBoundary::default(); 4];
+            blocks[1].reads.push((0, left));
+            blocks[2].reads.push((0, right));
+            // A value made after both reads, which compaction moves onto an
+            // id a removed read held.
+            let tail = ssa.create_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::instruction(3, 0),
+                MockType::I32,
+            );
+            if let Some(block) = ssa.block_mut(3) {
+                block.instructions_mut().insert(
+                    0,
+                    SsaInstruction::synthetic(SsaOp::Copy {
+                        dest: tail,
+                        src: left,
+                    }),
+                );
+                block
+                    .instructions_mut()
+                    .insert(1, SsaInstruction::synthetic(SsaOp::returns(Some(tail))));
+            }
+
+            let constructed = ssa.construct_at_boundaries(&blocks, |_| MockType::I32);
+
+            let (&answered, &answer) = constructed
+                .replacements
+                .iter()
+                .next()
+                .expect("one read answers the other");
+            assert!(ssa.is_retired(answered), "still read {still_read}");
+            assert!(!ssa.is_retired(answer), "still read {still_read}");
+            if still_read {
+                // A use no replacement rewrote, as a missed one would be.
+                if let Some(block) = ssa.block_mut(1) {
+                    block.instructions_mut().insert(
+                        0,
+                        SsaInstruction::synthetic(SsaOp::Copy {
+                            dest: answer,
+                            src: answered,
+                        }),
+                    );
+                }
+            }
+            ssa.recompute_uses();
+            let before = ssa.variables().len();
+            ssa.repair_ssa();
+            let kept = ssa
+                .variables()
+                .iter()
+                .filter(|variable| variable.origin() == VariableOrigin::EntryLiveIn)
+                .count();
+            assert_eq!(
+                kept,
+                if still_read { 2 } else { 1 },
+                "still read {still_read}: entry values kept"
+            );
+            assert_eq!(
+                ssa.variables().len(),
+                before - usize::from(!still_read),
+                "still read {still_read}"
+            );
+            let retired: Vec<VariableOrigin> = ssa
+                .variables()
+                .iter()
+                .filter(|variable| ssa.is_retired(variable.id()))
+                .map(SsaVariable::origin)
+                .collect();
+            assert_eq!(
+                retired,
+                if still_read {
+                    vec![VariableOrigin::EntryLiveIn]
+                } else {
+                    Vec::new()
+                },
+                "still read {still_read}: retired after compaction"
+            );
+        }
     }
 
     /// A join whose operand on one path no write reaches takes the entry value a
@@ -1022,6 +938,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         let resumed = read(&mut ssa);
         let written = read(&mut ssa);
@@ -1047,6 +964,72 @@ mod tests {
             "the later block before its write and after"
         );
         assert_eq!(from(1), vec![phi.result()], "the block's own merge");
+    }
+
+    /// **A handler one block throws to merges what that block held at each
+    /// point.** `B0` is protected and writes the group before jumping to
+    /// `B2`; `B1` is its handler and reads the group. A throw before the
+    /// write brings the value the function was entered with, one after it the
+    /// written value, so the handler reads a merge of both. `B0` dominates
+    /// `B1`, so no dominance frontier places that merge.
+    #[test]
+    fn a_handler_merges_what_its_only_throwing_block_held() {
+        let spec = || SsaDefSpec::<MockTarget>::tmp(MockType::I32);
+        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        builder.ensure_block(2);
+        builder
+            .in_block(0, |block| {
+                let _ = block.const_i32(spec(), 1)?;
+                block.jump(2)
+            })
+            .expect("B0 builds");
+        for block_idx in [1, 2] {
+            builder
+                .in_block(block_idx, |block| block.ret(None))
+                .expect("the block builds");
+        }
+        let mut ssa = builder.finish().expect("the function is well-formed");
+        ssa.set_exception_handlers(vec![SsaExceptionHandler {
+            flags: 0,
+            try_offset: 0,
+            try_length: 0,
+            handler_offset: 0,
+            handler_length: 0,
+            class_token_or_filter: 0,
+            protected_range: BlockRange::new(0, 1),
+            handler_range: BlockRange::new(1, 2),
+            filter_range: None,
+            selector: None,
+            guards_itself: false,
+        }]);
+        let written = read(&mut ssa);
+        let caught = read(&mut ssa);
+        let mut blocks = vec![BlockBoundary::default(); 3];
+        blocks[0].writes.push((0, written));
+        blocks[1].reads.push((0, caught));
+
+        let constructed = ssa.construct_at_boundaries(&blocks, |_| MockType::I32);
+
+        let phi = ssa
+            .block(1)
+            .and_then(|block| block.phi_nodes().first())
+            .expect("the handler merges the group");
+        let from_throw: Vec<SsaVarId> = phi
+            .exceptional_operands()
+            .filter(|operand| operand.predecessor() == 0)
+            .map(|operand| operand.value())
+            .collect();
+        let entered = constructed
+            .minted_entry_values
+            .first()
+            .map(|(_, value)| *value)
+            .expect("the group's value on entry is minted");
+        assert_eq!(
+            from_throw,
+            vec![entered, written],
+            "before the write and after"
+        );
+        assert_eq!(constructed.replacements.get(&caught), Some(&phi.result()));
     }
 
     /// `B0: v = read(g); v' = f(v); branch B0 | B1`, `B1: return`: the entry

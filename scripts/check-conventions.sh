@@ -144,7 +144,7 @@ report crate-paths \
 # helpers skip the def-site and use-index maintenance the editor performs.
 report editor-boundary \
     "SSA passes must mutate through SsaFunction::edit/SsaEditor only" \
-    "$(find src/passes -maxdepth 1 -type f -name '*.rs' | LC_ALL=C sort | xargs awk '
+    "$(find src/passes -type f -name '*.rs' | LC_ALL=C sort | xargs awk '
         BEGIN {
             n = split("ssa.replace_uses_checked( ssa.propagate_copies( ssa.nop_copy_defining( " \
                       "ssa.replace_instruction_op( ssa.remove_instruction( ssa.repair_ssa( " \
@@ -306,7 +306,9 @@ readonly DEF_SITE_ALLOWED="\
 src/ir/function/queries.rs|recorded_definition|the guarded lookup itself: it confirms op.defs() contains the variable before returning
 src/ir/function/editor.rs|replace_uses_checked|dereferences a use site, not a definition site, and re-checks uses_var before trusting it
 src/ir/function/editor.rs|can_replace_instruction_use_with_dominators|reads the def site's block and index for ordering and dominance only; the instruction it fetches is the use
-src/ir/function/rebuild.rs|verify|prints the def site in an undefined-use message without dereferencing it; the instruction it fetches is the reader at the reported use site"
+src/ir/function/rebuild.rs|verify|prints the def site in an undefined-use message without dereferencing it; the instruction it fetches is the reader at the reported use site
+src/passes/residual.rs|propagate_constant_uses|fetches the instruction only through recorded_definition's guarded result; the def site it reads otherwise is a phi's, for its block alone
+src/passes/residual.rs|use_propagations|fetches the instruction only through recorded_definition's guarded result; the def site it reads otherwise is a phi's, for its block alone"
 
 # Every entry names a live function and carries a real reason, so the list
 # cannot outlive the code it excused and quietly widen.
@@ -334,7 +336,7 @@ def_site_bodies="$(rust_sources src | xargs awk '
             name = line; sub(/^.*fn /, "", name); sub(/[(<].*$/, "", name)
         }
         if (index($0, ".def_site()")) defsite = 1
-        if (index($0, ".instruction(")) instr = 1
+        if (index($0, ".instruction(") || index($0, ".instructions().get(") || index($0, ".instructions_mut().get(")) instr = 1
     }
     END { flush() }
 ')"

@@ -155,10 +155,11 @@ impl<'a, T: Target> TypeLayouts<'a, T> {
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::Cell,
         hash::{Hash, Hasher},
-        rc::Rc,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
     };
 
     use super::*;
@@ -167,8 +168,8 @@ mod tests {
             Machine, SsaVerifier, VerifyLevel,
             context::AnalysisContext,
             execution::{
-                Address, Completion, ExecutionHost, ExtentSource, ObjectExtents, ObjectKind,
-                StaticExecution, StorageObject, Value,
+                Address, CallResolver, CodeRelifter, Completion, ExtentSource, ObjectExtents,
+                ObjectKind, ProcessEnvironment, StaticExecution, StorageObject, Value,
             },
         },
         ir::{
@@ -178,28 +179,30 @@ mod tests {
             ops::CmpKind,
             value::ConstValue,
         },
-        target::{BooleanStorage, Endianness},
+        target::{
+            BooleanStorage, Endianness, TargetManaged, TargetSymbols, TargetTypes, TargetVectors,
+        },
         testing::{MockTarget, MockType},
     };
 
     #[derive(Debug, Default)]
     struct Probes {
-        inspected: Cell<usize>,
-        forbid_raw: Cell<bool>,
+        inspected: AtomicUsize,
+        forbid_raw: AtomicBool,
         /// The target states no layout for any type.
-        declined: Cell<bool>,
+        declined: AtomicBool,
     }
 
     #[derive(Debug)]
     struct ProbedType {
         kind: MockType,
-        probes: Rc<Probes>,
+        probes: Arc<Probes>,
     }
 
     impl ProbedType {
         fn raw(&self) {
             assert!(
-                !self.probes.forbid_raw.get(),
+                !self.probes.forbid_raw.load(Ordering::Relaxed),
                 "unrestricted type metadata access"
             );
         }
@@ -209,7 +212,7 @@ mod tests {
             self.raw();
             Self {
                 kind: self.kind,
-                probes: Rc::clone(&self.probes),
+                probes: Arc::clone(&self.probes),
             }
         }
     }
@@ -231,86 +234,128 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct ProbedTarget;
 
-    impl Target for ProbedTarget {
+    impl TargetTypes for ProbedTarget {
         type TypeRef = u32;
+
         type MethodRef = u32;
+
         type FieldRef = u32;
+
         type SigRef = u32;
+
         type SymbolRef = u32;
+
         type ExceptionKind = ();
+
         type Type = ProbedType;
+
         type OriginalInstruction = ();
+
         type LocalSignature = ();
+
         type VariableFacts = ();
+
         type InstructionFacts = ();
+
         type FunctionFacts = ();
+
         type Capability = ();
+    }
+
+    impl TargetVectors for ProbedTarget {}
+
+    impl TargetManaged for ProbedTarget {}
+
+    impl TargetSymbols for ProbedTarget {}
+
+    impl Target for ProbedTarget {
         fn ptr_bytes(&self) -> u32 {
             8
         }
+
         fn synthetic_instruction() {}
+
         fn unknown_type() -> ProbedType {
             ProbedType {
                 kind: MockType::Unknown,
-                probes: Rc::default(),
+                probes: Arc::default(),
             }
         }
+
         fn instruction_mnemonic(_: &()) -> &'static str {
             "fixture"
         }
+
         fn instruction_rva(_: &()) -> u64 {
             0
         }
+
         fn handler_kind(_: &()) -> HandlerKind {
             HandlerKind::Catch
         }
+
+        fn static_access_runs_initializer(_: &Self::FieldRef) -> bool {
+            false
+        }
+
         fn is_boolean(ty: &ProbedType) -> bool {
             ty.raw();
             MockTarget::is_boolean(&ty.kind)
         }
+
         fn boolean_storage(ty: &ProbedType) -> Option<BooleanStorage> {
             ty.raw();
             MockTarget::boolean_storage(&ty.kind)
         }
+
         fn is_integer(ty: &ProbedType) -> bool {
             ty.raw();
             MockTarget::is_integer(&ty.kind)
         }
+
         fn is_floating(ty: &ProbedType) -> bool {
             ty.raw();
             MockTarget::is_floating(&ty.kind)
         }
+
         fn is_signed(ty: &ProbedType) -> bool {
             ty.raw();
             MockTarget::is_signed(&ty.kind)
         }
+
         fn is_pointer(ty: &ProbedType) -> bool {
             ty.raw();
             MockTarget::is_pointer(&ty.kind)
         }
+
         fn is_reference(ty: &ProbedType) -> bool {
             ty.raw();
             MockTarget::is_reference(&ty.kind)
         }
+
         fn is_unknown(ty: &ProbedType) -> bool {
             ty.raw();
             MockTarget::is_unknown(&ty.kind)
         }
+
         fn bit_width(ty: &ProbedType) -> Option<u32> {
             ty.raw();
             MockTarget::bit_width(&ty.kind)
         }
+
         fn float_format(ty: &ProbedType) -> Option<FloatFormat> {
             ty.raw();
             MockTarget::float_format(&ty.kind)
         }
+
         fn type_layout(ty: &ProbedType, ptr_size: PointerSize) -> Option<TypeLayout> {
-            ty.probes.inspected.set(ty.probes.inspected.get() + 1);
-            (!ty.probes.declined.get()).then(|| TypeLayout::of::<MockTarget>(&ty.kind, ptr_size))
+            ty.probes.inspected.fetch_add(1, Ordering::Relaxed);
+            (!ty.probes.declined.load(Ordering::Relaxed))
+                .then(|| TypeLayout::of::<MockTarget>(&ty.kind, ptr_size))
         }
     }
 
-    fn fixture(kind: MockType, probes: &Rc<Probes>) -> (SsaFunction<ProbedTarget>, SsaVarId) {
+    fn fixture(kind: MockType, probes: &Arc<Probes>) -> (SsaFunction<ProbedTarget>, SsaVarId) {
         let mut builder = SsaFunctionBuilder::<ProbedTarget>::new(1, 0);
         let mut variable = None;
         builder
@@ -323,7 +368,7 @@ mod tests {
                 let v = block.const_value(
                     SsaDefSpec::tmp(ProbedType {
                         kind,
-                        probes: Rc::clone(probes),
+                        probes: Arc::clone(probes),
                     }),
                     value,
                 )?;
@@ -339,26 +384,26 @@ mod tests {
     /// Cache creation is lazy, and repeated reads never re-enter host type inspection.
     #[test]
     fn variable_layout_cache_is_lazy_and_reuses_its_layouts() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let (ssa, variable) = fixture(MockType::I32, &probes);
-        probes.forbid_raw.set(true);
+        probes.forbid_raw.store(true, Ordering::Relaxed);
 
         let layouts = TypeLayouts::of_body(SourceBody::Borrowed(&ssa), PointerSize::Bit64);
-        assert_eq!(probes.inspected.get(), 0);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 0);
         for _ in 0..128 {
             assert_eq!(layouts.get(variable).unwrap().bit_width(), Some(32));
         }
-        assert_eq!(probes.inspected.get(), 1);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 1);
     }
 
     /// Equal local variable ids do not share type facts across bodies or machine widths.
     #[test]
     fn variable_layout_cache_preserves_body_and_machine_scope() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let (first, a) = fixture(MockType::I32, &probes);
         let (second, b) = fixture(MockType::U64, &probes);
         let (pointers, p) = fixture(MockType::Ptr, &probes);
-        probes.forbid_raw.set(true);
+        probes.forbid_raw.store(true, Ordering::Relaxed);
 
         let left = TypeLayouts::of_body(SourceBody::Borrowed(&first), PointerSize::Bit64);
         let right = TypeLayouts::of_body(SourceBody::Borrowed(&second), PointerSize::Bit64);
@@ -377,15 +422,15 @@ mod tests {
                 width.bits()
             );
         }
-        assert_eq!(probes.inspected.get(), 4);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 4);
     }
 
     /// A verified function executes without raw type getters, clones, equality or hashing.
     #[test]
     fn execution_variable_queries_use_only_projected_layouts() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let (ssa, _) = fixture(MockType::I32, &probes);
-        probes.forbid_raw.set(true);
+        probes.forbid_raw.store(true, Ordering::Relaxed);
         let machine = Machine::new(PointerSize::Bit64, None, Default::default());
         let context = AnalysisContext::new(machine);
         let facts = StaticExecution::new(&ssa, &context).run();
@@ -394,30 +439,30 @@ mod tests {
             facts.returned().and_then(Value::constant),
             Some(&ConstValue::I32(1))
         );
-        assert_eq!(probes.inspected.get(), 1);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 1);
     }
 
     /// A type the target states no layout for stops the execution instead of
     /// running it with a guessed width.
     #[test]
     fn a_type_without_a_layout_stops_the_execution() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let (ssa, _) = fixture(MockType::I32, &probes);
-        probes.declined.set(true);
+        probes.declined.store(true, Ordering::Relaxed);
         let machine = Machine::new(PointerSize::Bit64, None, Default::default());
         let context = AnalysisContext::new(machine);
         let facts = StaticExecution::new(&ssa, &context).run();
         assert_eq!(facts.completion(), Completion::UnsupportedType);
-        assert!(probes.inspected.get() > 0);
+        assert!(probes.inspected.load(Ordering::Relaxed) > 0);
     }
 
     /// Floating branch comparisons use cached type facts rather than raw metadata.
     #[test]
     fn execution_branch_queries_use_only_projected_layouts() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let ty = |kind| ProbedType {
             kind,
-            probes: Rc::clone(&probes),
+            probes: Arc::clone(&probes),
         };
         let mut builder = SsaFunctionBuilder::<ProbedTarget>::new(1, 0);
         builder
@@ -444,7 +489,7 @@ mod tests {
         }
         let ssa = builder.finish().unwrap();
         assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
-        probes.forbid_raw.set(true);
+        probes.forbid_raw.store(true, Ordering::Relaxed);
         let machine = Machine::new(PointerSize::Bit64, None, Default::default());
         let context = AnalysisContext::new(machine);
         let facts = StaticExecution::new(&ssa, &context).run();
@@ -453,13 +498,13 @@ mod tests {
             facts.returned().and_then(Value::constant),
             Some(&ConstValue::I32(1))
         );
-        assert_eq!(probes.inspected.get(), 3);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 3);
     }
 
-    fn target_fixture(probes: &Rc<Probes>) -> SsaFunction<ProbedTarget> {
+    fn target_fixture(probes: &Arc<Probes>) -> SsaFunction<ProbedTarget> {
         let ty = |kind| ProbedType {
             kind,
-            probes: Rc::clone(probes),
+            probes: Arc::clone(probes),
         };
         let mut builder = SsaFunctionBuilder::<ProbedTarget>::new(1, 0);
         builder
@@ -486,27 +531,27 @@ mod tests {
     /// Target caches inspect only requested fields and keep distinct instruction positions.
     #[test]
     fn operation_layout_cache_is_lazy_and_preserves_instruction_scope() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let ssa = target_fixture(&probes);
-        probes.forbid_raw.set(true);
+        probes.forbid_raw.store(true, Ordering::Relaxed);
 
         let cache = TypeLayouts::of_body(SourceBody::Borrowed(&ssa), PointerSize::Bit64);
-        assert_eq!(probes.inspected.get(), 0);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 0);
         assert!(cache.operation(0, 0).is_none());
-        assert_eq!(probes.inspected.get(), 0);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 0);
         for _ in 0..128 {
             assert_eq!(cache.operation(0, 1).unwrap().bit_width(), Some(64));
             assert_eq!(cache.operation(0, 2).unwrap().bit_width(), Some(32));
         }
-        assert_eq!(probes.inspected.get(), 2);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 2);
     }
 
     /// Shared kernels consume the scoped operation query without any raw host access.
     #[test]
     fn execution_kernel_targets_use_only_projected_layouts() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let ssa = target_fixture(&probes);
-        probes.forbid_raw.set(true);
+        probes.forbid_raw.store(true, Ordering::Relaxed);
         let context =
             AnalysisContext::new(Machine::new(PointerSize::Bit64, None, Default::default()));
         let facts = StaticExecution::new(&ssa, &context).run();
@@ -515,7 +560,7 @@ mod tests {
             facts.returned().and_then(Value::constant),
             Some(&ConstValue::U32(7))
         );
-        assert_eq!(probes.inspected.get(), 5);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 5);
     }
 
     /// Memory footprints, proofs and transfers share one target inspection per instruction.
@@ -526,10 +571,10 @@ mod tests {
             (MockType::Bool, ConstValue::True),
             (MockType::Bool, ConstValue::False),
         ] {
-            let probes = Rc::new(Probes::default());
+            let probes = Arc::new(Probes::default());
             let ty = |kind| ProbedType {
                 kind,
-                probes: Rc::clone(&probes),
+                probes: Arc::clone(&probes),
             };
             let mut builder = SsaFunctionBuilder::<ProbedTarget>::new(1, 0);
             builder
@@ -546,7 +591,7 @@ mod tests {
                 .unwrap();
             let ssa = builder.finish().unwrap();
             assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
-            probes.forbid_raw.set(true);
+            probes.forbid_raw.store(true, Ordering::Relaxed);
             let context = AnalysisContext::new(Machine::new(
                 PointerSize::Bit64,
                 Some(Endianness::Little),
@@ -555,7 +600,7 @@ mod tests {
             // With objects stated, every access is judged against the object
             // its pointer was formed into, from the same cached layouts.
             for stated in [false, true] {
-                let inspected = probes.inspected.get();
+                let inspected = probes.inspected.load(Ordering::Relaxed);
                 let execution = StaticExecution::new(&ssa, &context);
                 let facts = if stated {
                     execution.with_host(&ObjectAt).run()
@@ -566,7 +611,11 @@ mod tests {
                 assert_eq!(facts.returned().and_then(Value::constant), Some(&initial));
                 // Each run projects the four layouts it uses into its own
                 // cache, and inspects no other type.
-                assert_eq!(probes.inspected.get() - inspected, 4, "{stated}");
+                assert_eq!(
+                    probes.inspected.load(Ordering::Relaxed) - inspected,
+                    4,
+                    "{stated}"
+                );
             }
         }
     }
@@ -587,7 +636,9 @@ mod tests {
         }
     }
 
-    impl ExecutionHost<ProbedTarget> for ObjectAt {
+    impl CallResolver<ProbedTarget> for ObjectAt {}
+
+    impl ProcessEnvironment<ProbedTarget> for ObjectAt {
         fn object_extents(
             &self,
             _root: &SsaFunction<ProbedTarget>,
@@ -597,13 +648,15 @@ mod tests {
         }
     }
 
+    impl CodeRelifter<ProbedTarget> for ObjectAt {}
+
     /// Cached Boolean classification reaches numeric conversion without raw metadata access.
     #[test]
     fn cached_boolean_operands_keep_positive_conversion_semantics() {
-        let probes = Rc::new(Probes::default());
+        let probes = Arc::new(Probes::default());
         let ty = |kind| ProbedType {
             kind,
-            probes: Rc::clone(&probes),
+            probes: Arc::clone(&probes),
         };
         let mut builder = SsaFunctionBuilder::<ProbedTarget>::new(1, 0);
         builder
@@ -623,7 +676,7 @@ mod tests {
             .unwrap();
         let ssa = builder.finish().unwrap();
         assert!(SsaVerifier::new(&ssa).verify(VerifyLevel::Full).is_empty());
-        probes.forbid_raw.set(true);
+        probes.forbid_raw.store(true, Ordering::Relaxed);
         let context =
             AnalysisContext::new(Machine::new(PointerSize::Bit64, None, Default::default()));
         let facts = StaticExecution::new(&ssa, &context).run();
@@ -632,6 +685,6 @@ mod tests {
             facts.returned().and_then(Value::constant),
             Some(&ConstValue::I64(1))
         );
-        assert_eq!(probes.inspected.get(), 3);
+        assert_eq!(probes.inspected.load(Ordering::Relaxed), 3);
     }
 }

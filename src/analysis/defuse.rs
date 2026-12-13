@@ -330,8 +330,8 @@ impl<T: Target> DefUseIndex<T> {
                 if let Some(slot) = definitions.get_mut(dest.index()) {
                     *slot = Some(DefSite::phi(block_index));
                 }
-                phi_defs.insert_checked(dest.index());
-                active_defs.insert_checked(dest.index());
+                phi_defs.insert(dest.index());
+                active_defs.insert(dest.index());
                 if let Some(slot) = defs_in_block.get_mut(block_index) {
                     slot.push(dest);
                 }
@@ -341,7 +341,7 @@ impl<T: Target> DefUseIndex<T> {
                     if let Some(slot) = definitions.get_mut(dest.index()) {
                         *slot = Some(DefSite::instruction(block_index, instruction_index));
                     }
-                    active_defs.insert_checked(dest.index());
+                    active_defs.insert(dest.index());
                     if let Some(slot) = defs_in_block.get_mut(block_index) {
                         slot.push(dest);
                     }
@@ -352,7 +352,7 @@ impl<T: Target> DefUseIndex<T> {
         for variable in ssa.variables() {
             let index = variable.id().index();
             if index < uses.node_count() && uses.row(index).is_empty() {
-                unused_vars.insert_checked(index);
+                unused_vars.insert(index);
             }
         }
         Self {
@@ -543,6 +543,9 @@ impl<T: Target> DefUseIndex<T> {
 
     /// Returns all use sites for a variable.
     ///
+    /// The sites are in the order the function holds them: block by block,
+    /// each block's phi operands before its instructions, each in turn.
+    ///
     /// # Arguments
     ///
     /// * `var` - The variable ID to look up.
@@ -553,6 +556,33 @@ impl<T: Target> DefUseIndex<T> {
     #[must_use]
     pub fn uses_of(&self, var: SsaVarId) -> Option<&[UseSite]> {
         self.uses_slice(var.index())
+    }
+
+    /// Returns the last instruction of `block` that reads `var`.
+    ///
+    /// A phi operand is not counted: it is read on its incoming edge, not in
+    /// the block that holds it. The uses are searched in their order
+    /// ([`Self::uses_of`]), not walked.
+    ///
+    /// # Arguments
+    ///
+    /// * `var` - The variable read.
+    /// * `block` - The block it is read in.
+    ///
+    /// # Returns
+    ///
+    /// The instruction's index in the block, or `None` where no instruction
+    /// there reads `var`.
+    #[must_use]
+    pub fn last_read_in_block(&self, var: SsaVarId, block: usize) -> Option<usize> {
+        let uses = self.uses_slice(var.index()).unwrap_or_default();
+        let end = uses.partition_point(|site| {
+            (site.block(), !site.is_phi_operand(), site.index()) <= (block, true, usize::MAX)
+        });
+        end.checked_sub(1)
+            .and_then(|last| uses.get(last))
+            .filter(|site| site.block() == block && !site.is_phi_operand())
+            .map(UseSite::index)
     }
 
     /// Returns the number of uses for a variable.
@@ -626,7 +656,7 @@ impl<T: Target> DefUseIndex<T> {
     /// but are not evidence that a removed definition still produces a value.
     pub fn active_def_site(&self, var: SsaVarId) -> Option<DefSite> {
         self.active_defs
-            .contains_checked(var.index())
+            .contains(var.index())
             .then(|| self.def_site(var))
             .flatten()
     }
@@ -822,10 +852,55 @@ mod tests {
             value::ConstValue,
             variable::{DefSite, SsaVarId, SsaVariable, UseSite, VariableOrigin},
         },
-        testing::{MockTarget, MockType},
+        testing::{self, MockTarget, MockType},
     };
 
     type SsaType = MockType;
+
+    /// **A value's last read in a block is the last instruction there that
+    /// reads it, phi operands aside.** Over a loop, whose header's phi reads
+    /// the entry's and the body's values on their edges, and a chain of
+    /// diamonds, every value's answer in every block agrees with reading the
+    /// block's instructions one by one.
+    #[test]
+    fn a_values_last_read_in_a_block_is_its_last_reading_instruction() {
+        for ssa in [
+            testing::loop_counter_fixture(),
+            testing::diamond_chain_fixture(4),
+        ] {
+            let index = DefUseIndex::build(&ssa);
+            let mut phi_only = 0usize;
+            for value in (0..ssa.var_id_bound()).map(SsaVarId::from_index) {
+                for (at, block) in ssa.blocks().iter().enumerate() {
+                    let scanned = block
+                        .instructions()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, instruction)| {
+                            let mut reads = false;
+                            instruction.op().for_each_use(|used| reads |= used == value);
+                            reads
+                        })
+                        .map(|(position, _)| position)
+                        .next_back();
+                    assert_eq!(
+                        index.last_read_in_block(value, at),
+                        scanned,
+                        "{value} in block {at}"
+                    );
+                    let read_by_phi = block.phi_nodes().iter().any(|phi| {
+                        phi.operands()
+                            .iter()
+                            .any(|operand| operand.value() == value)
+                    });
+                    if read_by_phi && scanned.is_none() {
+                        phi_only = phi_only.saturating_add(1);
+                    }
+                }
+            }
+            assert!(phi_only > 0, "some value is read in a block by a phi alone");
+        }
+    }
 
     /// Helper to create test SSA and return variable IDs for assertions
     fn make_test_ssa() -> (SsaFunction<MockTarget>, SsaVarId, SsaVarId) {

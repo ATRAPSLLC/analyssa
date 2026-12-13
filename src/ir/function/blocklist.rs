@@ -7,10 +7,10 @@
 //! scanned the whole function to return nothing, and an analysis that decodes
 //! an address back to such a root asks once per memory access.
 //!
-//! [`BlockList`] answers "does any instruction define this variable" from a set
-//! built by one pass over the instructions and kept until the blocks are next
-//! borrowed mutably. Every write to a block goes through that borrow, so the set
-//! cannot be stale when it is read.
+//! [`BlockList`] answers where an instruction defines a variable from a table
+//! built by one pass over the instructions ([`InstructionDefSites`]) and kept
+//! until the blocks are next borrowed mutably. Every write to a block goes
+//! through that borrow, so the table cannot be stale when it is read.
 //!
 //! [`SsaFunction::get_definition`]: crate::ir::function::SsaFunction::get_definition
 
@@ -24,20 +24,23 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    ir::{block::SsaBlock, variable::SsaVarId, varstore::VarSet},
+    ir::{
+        block::SsaBlock, ops::OperandRole, stamps::Reclaim, variable::SsaVarId, varstore::VarMap,
+    },
     target::Target,
 };
 
 /// The blocks of an [`SsaFunction`](crate::ir::function::SsaFunction), indexed by block id.
 ///
 /// Reads like a `Vec<SsaBlock<T>>`. Any mutable borrow of it goes through
-/// [`DerefMut`] and forgets what [`Self::defines_variable`] has learned, so the
+/// [`DerefMut`] and forgets what [`Self::defined_at`] has learned, so the
 /// answer always describes the blocks as they stand.
 pub struct BlockList<T: Target> {
     /// The blocks.
     blocks: Vec<SsaBlock<T>>,
-    /// The variables some instruction defines, once a question has needed it.
-    instruction_defined: OnceLock<VarSet>,
+    /// Where each variable an instruction defines is first defined, once a
+    /// question has needed it.
+    instruction_defined: OnceLock<InstructionDefSites>,
 }
 
 impl<T: Target> BlockList<T> {
@@ -59,43 +62,24 @@ impl<T: Target> BlockList<T> {
         }
     }
 
-    /// Releases the spare capacity of the list and of every block in it.
+    /// Returns where an instruction first defines `var`, as `(block,
+    /// instruction)`: what a variable's recorded definition site says when it
+    /// is current, and the truth when it is not.
     ///
-    /// The blocks are unchanged, so what [`Self::defines_variable`] has learned
-    /// still holds and is kept.
-    pub fn shrink_to_fit(&mut self) {
-        self.blocks.shrink_to_fit();
-        for block in &mut self.blocks {
-            block.shrink_to_fit();
-        }
-    }
-
-    /// Whether some instruction defines `var`.
+    /// The first question after the blocks last changed costs one pass over
+    /// every instruction ([`InstructionDefSites::of`]); the rest cost a load.
     ///
-    /// Phi results are not instruction definitions, and neither is
-    /// [`SsaVarId::PLACEHOLDER`], which is not a variable. The first question
-    /// after the blocks last changed costs one pass over every instruction; the
-    /// rest cost a bit test.
+    /// # Arguments
     ///
-    /// `bound` is the function's
-    /// [`var_id_bound`](crate::ir::function::SsaFunction::var_id_bound): the set holds the ids
-    /// below it as bits and any other id as one entry, so a definition of a
-    /// far id costs no more than a definition of any other. It changes no
-    /// answer, only what the set costs.
-    pub fn defines_variable(&self, var: SsaVarId, bound: usize) -> bool {
+    /// * `var` - The variable asked about.
+    /// * `bound` - The function's
+    ///   [`var_id_bound`](crate::ir::function::SsaFunction::var_id_bound),
+    ///   the ids the table holds densely.
+    #[must_use]
+    pub fn defined_at(&self, var: SsaVarId, bound: usize) -> Option<(usize, usize)> {
         self.instruction_defined
-            .get_or_init(|| {
-                let mut defined = VarSet::new(bound);
-                for block in &self.blocks {
-                    for instruction in block.instructions() {
-                        for def in instruction.op().defs() {
-                            defined.insert(def);
-                        }
-                    }
-                }
-                defined
-            })
-            .contains(var)
+            .get_or_init(|| InstructionDefSites::of(&self.blocks, bound))
+            .get(var)
     }
 }
 
@@ -120,15 +104,21 @@ impl<T: Target> DerefMut for BlockList<T> {
     }
 }
 
+/// Releases the spare capacity of the list and of every block in it. The
+/// blocks are unchanged, so what [`BlockList::defined_at`] has learned still
+/// holds and is kept.
+impl<T: Target> Reclaim for BlockList<T> {
+    fn reclaim(&mut self) {
+        self.blocks.shrink_to_fit();
+        for block in &mut self.blocks {
+            block.shrink_to_fit();
+        }
+    }
+}
+
 impl<T: Target> Clone for BlockList<T> {
     fn clone(&self) -> Self {
         Self::from_blocks(self.blocks.clone())
-    }
-
-    /// Reuses the existing allocations, as [`Vec::clone_from`] does.
-    fn clone_from(&mut self, source: &Self) {
-        self.blocks.clone_from(&source.blocks);
-        self.instruction_defined = OnceLock::new();
     }
 }
 
@@ -155,6 +145,50 @@ where
 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Vec::deserialize(deserializer).map(Self::from_blocks)
+    }
+}
+
+/// Where each instruction-defined variable's first definition stands, built in
+/// a single linear pass.
+///
+/// One scan here gives constant-time lookups where a scan of the function per
+/// query would be `O(blocks × instructions)`. The table is indexed by
+/// variable id, so a lookup is a load rather than a tree descent. Its dense
+/// part follows the count it is made for; an id the instructions name past it
+/// costs one map entry, so a definition of a huge id does not size the table.
+///
+/// Block and instruction indices are positional (matching enumeration over
+/// the blocks), and the first definition wins for any variable defined more
+/// than once. [`SsaVarId::PLACEHOLDER`] is not a variable and has no entry.
+pub struct InstructionDefSites {
+    /// The `(block, instruction)` of each variable's first definition.
+    sites: VarMap<(usize, usize)>,
+}
+
+impl InstructionDefSites {
+    /// Scans `blocks` for their instruction definitions, the ids below
+    /// `bound` held densely: the function's
+    /// [`var_id_bound`](crate::ir::function::SsaFunction::var_id_bound).
+    #[must_use]
+    pub fn of<T: Target>(blocks: &[SsaBlock<T>], bound: usize) -> Self {
+        let mut sites = VarMap::new(bound);
+        for (block_idx, block) in blocks.iter().enumerate() {
+            for (instr_idx, instr) in block.instructions().iter().enumerate() {
+                instr.op().visit_operands(|role, var| {
+                    if matches!(role, OperandRole::Use) {
+                        return;
+                    }
+                    sites.or_insert(var, (block_idx, instr_idx));
+                });
+            }
+        }
+        Self { sites }
+    }
+
+    /// Returns where `var` is first defined by an instruction, if anywhere.
+    #[must_use]
+    pub fn get(&self, var: SsaVarId) -> Option<(usize, usize)> {
+        self.sites.get(var).copied()
     }
 }
 
@@ -188,10 +222,12 @@ mod tests {
         let mut blocks = BlockList::<MockTarget>::new();
         blocks.push(defining(defined));
 
-        assert!(blocks.defines_variable(defined, BOUND));
-        assert!(!blocks.defines_variable(SsaVarId::from_index(2), BOUND));
+        assert_eq!(blocks.defined_at(defined, BOUND), Some((0, 0)));
+        assert!(blocks.defined_at(SsaVarId::from_index(2), BOUND).is_none());
         assert!(
-            !blocks.defines_variable(SsaVarId::from_index(1_000), BOUND),
+            blocks
+                .defined_at(SsaVarId::from_index(1_000), BOUND)
+                .is_none(),
             "an id past every definition is not defined"
         );
     }
@@ -202,20 +238,20 @@ mod tests {
         let second = SsaVarId::from_index(2);
         let mut blocks = BlockList::<MockTarget>::new();
         blocks.push(defining(first));
-        assert!(!blocks.defines_variable(second, BOUND));
+        assert!(blocks.defined_at(second, BOUND).is_none());
 
         blocks.push(defining(second));
-        assert!(blocks.defines_variable(second, BOUND), "pushed block");
+        assert!(blocks.defined_at(second, BOUND).is_some(), "pushed block");
 
         blocks.clear();
-        assert!(!blocks.defines_variable(first, BOUND), "cleared");
+        assert!(blocks.defined_at(first, BOUND).is_none(), "cleared");
 
         blocks.push(defining(first));
         for block in blocks.iter_mut() {
             block.instructions_mut().clear();
         }
         assert!(
-            !blocks.defines_variable(first, BOUND),
+            blocks.defined_at(first, BOUND).is_none(),
             "emptied through iter_mut"
         );
     }
@@ -225,15 +261,15 @@ mod tests {
         let defined = SsaVarId::from_index(1);
         let mut blocks = BlockList::<MockTarget>::new();
         blocks.push(defining(defined));
-        assert!(blocks.defines_variable(defined, BOUND));
+        assert!(blocks.defined_at(defined, BOUND).is_some());
 
         let mut copy = blocks.clone();
         copy.clear();
-        assert!(!copy.defines_variable(defined, BOUND));
-        assert!(blocks.defines_variable(defined, BOUND));
+        assert!(copy.defined_at(defined, BOUND).is_none());
+        assert!(blocks.defined_at(defined, BOUND).is_some());
 
         copy.clone_from(&blocks);
-        assert!(copy.defines_variable(defined, BOUND));
+        assert!(copy.defined_at(defined, BOUND).is_some());
     }
 
     #[test]
@@ -243,11 +279,18 @@ mod tests {
         blocks.push(defining(far));
         blocks.push(defining(SsaVarId::PLACEHOLDER));
 
-        assert!(blocks.defines_variable(far, BOUND), "a far id is defined");
         assert!(
-            !blocks.defines_variable(SsaVarId::PLACEHOLDER, BOUND),
+            blocks.defined_at(far, BOUND).is_some(),
+            "a far id is defined"
+        );
+        assert!(
+            blocks.defined_at(SsaVarId::PLACEHOLDER, BOUND).is_none(),
             "the placeholder is not a variable"
         );
-        assert!(!blocks.defines_variable(SsaVarId::from_index(3_000_000_001), BOUND));
+        assert!(
+            blocks
+                .defined_at(SsaVarId::from_index(3_000_000_001), BOUND)
+                .is_none()
+        );
     }
 }

@@ -8,102 +8,24 @@
 //! a pointer is judged as any write is, so a buffer that held code changes
 //! that code: `read(fd, buf, n)` into code is how a program loads code.
 
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
-
-use crate::{analysis::execution::ModelCall, target::Target};
-
-/// A call's arguments by position, as a set: bit `n` is argument `n`.
-/// Arguments past the sixty-fourth are never members.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct ArgumentSet(u64);
-
-impl ArgumentSet {
-    /// No argument.
-    pub const EMPTY: Self = Self(0);
-
-    /// The set with `argument` added; past the sixty-fourth, the set as it is.
-    #[must_use]
-    pub const fn with(self, argument: u8) -> Self {
-        if argument < 64 {
-            Self(self.0 | 1 << argument)
-        } else {
-            self
-        }
-    }
-
-    /// Whether `argument` is a member.
-    #[must_use]
-    pub const fn contains(self, argument: usize) -> bool {
-        argument < 64 && self.0 & 1 << argument != 0
-    }
-
-    /// The members as bits: bit `n` set where argument `n` is one.
-    #[must_use]
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-
-    /// Whether no argument is a member.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-impl FromIterator<u8> for ArgumentSet {
-    fn from_iter<I: IntoIterator<Item = u8>>(arguments: I) -> Self {
-        arguments.into_iter().fold(Self::EMPTY, Self::with)
-    }
-}
-
-/// What a routine that writes data but no code may write
-/// ([`LibraryModel::WritesData`](crate::analysis::execution::LibraryModel::WritesData)),
-/// by its arguments. An argument no field names is a pointer it may write
-/// through, which is what an argument it declares nothing of may be.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct DataWrites {
-    /// The arguments it writes nothing through: pointers to what it only
-    /// reads (`fprintf`'s format, `stat`'s path), and every argument that is
-    /// no pointer (`getcwd`'s size).
-    pub read_only: ArgumentSet,
-    /// The pointers it declares to objects of a type that holds no code
-    /// (`FILE *`, `struct stat *`): one whose value nobody knows points at
-    /// data the program let escape, where any other unknown pointer may
-    /// reach anything.
-    pub typed: ArgumentSet,
-    /// The argument holding its `printf` format, where it takes one. The
-    /// arguments after it are written through only where the format names
-    /// a `%n` conversion, or where nobody knows the format.
-    pub format: Option<u8>,
-    /// The argument holding the `va_list` the format's arguments come
-    /// through (`vfprintf`), where they do not follow it. What a `%n` writes
-    /// through such an argument nobody can place, so a format that may name
-    /// one is a write that may reach anything.
-    pub list: Option<u8>,
-    /// The functions it is handed that it keeps without calling (`signal`'s
-    /// handler): what becomes of each is that it is stored, so the call runs
-    /// as this model ([`LibraryModel::accounts_for_callback`]), and nothing
-    /// is written through it.
-    ///
-    /// [`LibraryModel::accounts_for_callback`]: crate::analysis::execution::LibraryModel::accounts_for_callback
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub kept: ArgumentSet,
-}
+pub use crate::model::{ArgumentSet, DataWrites};
+use crate::{
+    analysis::execution::{ModelCall, StringUnit},
+    target::Target,
+};
 
 impl DataWrites {
     /// Forgets what the routine may have written: through each argument it
-    /// may write through ([`ModelCall::forget_through`]), and the data the
-    /// program let escape ([`ModelCall::forget_escaped_data`]). It may end
-    /// the lifetime of what it reaches, as `fclose` ends its stream's
-    /// buffers. Its result is unknown.
+    /// may write through ([`ModelCall::forget_through`]), and, unless it is
+    /// [confined](Self::confined), the data the program let escape
+    /// ([`ModelCall::forget_escaped_data`]) - where it may also end the
+    /// lifetime of what it reaches, as `fclose` ends its stream's buffers. Its
+    /// result is unknown.
     pub fn write<T: Target>(self, call: &mut ModelCall<'_, T>) {
         let variadic_written = self.format.is_none_or(|format| {
             let limit = call.access.string_limit();
             call.pointer(usize::from(format))
-                .and_then(|pointer| call.read_string(pointer, limit))
+                .and_then(|pointer| call.read_string(pointer, StringUnit::Byte, limit))
                 .is_none_or(|format| printf_writes(&format))
         });
         if variadic_written && self.format.is_some() && self.list.is_some() {
@@ -121,8 +43,10 @@ impl DataWrites {
             }
             call.forget_through(index, self.typed.contains(index));
         }
-        call.invalidate_lifetimes();
-        call.forget_escaped_data();
+        if !self.confined {
+            call.invalidate_lifetimes();
+            call.forget_escaped_data();
+        }
     }
 }
 

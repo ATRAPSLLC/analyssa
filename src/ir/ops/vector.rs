@@ -4,7 +4,7 @@
 //! Split from [`crate::ir::ops::kinds`] because the vector surface is large enough to
 //! read on its own and is consulted as a unit when adding lane semantics.
 
-use std::{cmp::Ordering, fmt};
+use std::{cmp::Ordering, fmt, iter};
 
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 #[cfg(feature = "serde")]
@@ -76,12 +76,11 @@ pub enum FloatDotRule {
     /// pair's first, each sum rounded to nearest even, with denormal inputs
     /// and outputs flushed to zero whatever MXCSR states.
     Sequential,
-    /// Arm `bfdot` (A64 and SVE) and A32 `vdot.bf16`: the two products summed,
-    /// and the sum added to the accumulator (the pseudocode's `BFDotAdd`),
-    /// each addition rounded as the floating-point control register's `EBF`
-    /// bit selects: clear, to odd with denormals flushed and FPCR's own
-    /// controls ignored; set (FEAT_EBF16), as FPCR's rounding mode and
-    /// denormal controls state.
+    /// Arm `bfdot` (A64 and SVE): the two products summed, and the sum added
+    /// to the accumulator (the pseudocode's `BFDotAdd`), each addition
+    /// rounded as the floating-point control register's `EBF` bit selects:
+    /// clear, as [`Self::RoundToOdd`] rounds; set (FEAT_EBF16), as FPCR's
+    /// rounding mode and denormal controls state.
     Fpcr,
     /// Arm `fdot` of half-precision pairs (SVE2.1, SME2): the products
     /// summed with one rounding and that sum added to the accumulator with
@@ -103,6 +102,13 @@ pub enum FloatDotRule {
     /// is flushed, a NaN result is the default NaN, and no exception is
     /// raised. FPMR is the contraction's last input.
     Fp8,
+    /// Arm's standard bfloat16 arithmetic (A32 `vdot.bf16`, `BFMulH` and
+    /// `FPAdd_BF16` under the standard FPCR): each product and each sum
+    /// rounded to odd, a value below the least normal single read and
+    /// written as zero, a NaN the default NaN, whatever the program's
+    /// floating-point controls; the two products summed, then the sum added
+    /// to the accumulator.
+    RoundToOdd,
 }
 
 /// What a contraction computes ([`SsaOp::Contract`]): products of lanes
@@ -423,12 +429,13 @@ impl Contraction {
     /// Whether the contraction may raise float exceptions: one that computes
     /// floats, but for x86's bfloat16 dot product and AMX's tile products,
     /// which neither consult nor update MXCSR, and Arm's FP8 arithmetic of
-    /// every shape, which raises nothing ([`FloatDotRule::Fp8`]).
+    /// every shape and its standard bfloat16 arithmetic, which raise nothing
+    /// ([`FloatDotRule::Fp8`], [`FloatDotRule::RoundToOdd`]).
     #[must_use]
     pub const fn raises_float_exceptions(self) -> bool {
         match self {
             Self::FloatDot {
-                rule: FloatDotRule::Sequential | FloatDotRule::Fp8,
+                rule: FloatDotRule::Sequential | FloatDotRule::Fp8 | FloatDotRule::RoundToOdd,
                 ..
             }
             | Self::Matrix(MatrixShape {
@@ -2040,6 +2047,15 @@ impl VectorUnaryKind {
         matches!(self, Self::Not | Self::Identity)
     }
 
+    /// Whether a lane of the result reads other lanes of the operand: the
+    /// horizontal sum, and conflict detection, which compares each lane with
+    /// the ones before it. Every other unary operation computes each lane of
+    /// its own lane alone, as every binary and ternary one does.
+    #[must_use]
+    pub const fn crosses_lanes(self) -> bool {
+        matches!(self, Self::HorizontalAdd | Self::Conflict)
+    }
+
     /// Whether the operation's result on integer lanes depends on reading them
     /// signed or unsigned ([`VectorElement::signed`]): the sign, which an
     /// unsigned lane never has negative (VB6's `Sgn` of a `Byte`).
@@ -2127,7 +2143,9 @@ pub enum VectorBinaryKind {
     /// [states](VectorElement::signed).
     Avg = 13,
     /// Lane-wise absolute difference `|a - b|` of signed or unsigned lanes as
-    /// the element [states](VectorElement::signed).
+    /// the element [states](VectorElement::signed); of float lanes the
+    /// rounded difference with its sign cleared (AArch64 `fabd`, ARM
+    /// `vabd.f32`).
     AbsDiff = 14,
     /// Lane-wise saturating addition, clamped to the lanes' signed or
     /// unsigned range as the element [states](VectorElement::signed).
@@ -2150,7 +2168,11 @@ pub enum VectorBinaryKind {
     /// Lane-wise apply-sign: negate / zero / keep the first operand according to
     /// the sign of the second (x86 `psign*`).
     ApplySign = 24,
-    /// 3DNow! reciprocal Newton-Raphson refinement step 1 (`pfrcpit1`).
+    /// 3DNow! reciprocal Newton-Raphson refinement step 1 (`pfrcpit1`): the
+    /// one's complement of the product rounded to 32 bits and compressed to
+    /// 24, a fixed-point intermediate only [`Self::ReciprocalIter2`] reads
+    /// (AMD 26569, PFRCPIT1). Not [`Self::RecipStepFused`] or
+    /// [`Self::RecipStepStandard`]: no IEEE value.
     ReciprocalIter1 = 25,
     /// 3DNow! reciprocal Newton-Raphson refinement step 2 (`pfrcpit2`).
     ReciprocalIter2 = 26,
@@ -2165,7 +2187,9 @@ pub enum VectorBinaryKind {
     /// float tie, and the number when one operand is a quiet NaN (IEEE
     /// 754-2008 `maxNumMag`).
     MaxMagnitude = 28,
-    /// Lane-wise negated multiply: `-(a * b)` (AArch64 scalar-FP `fnmul`).
+    /// Lane-wise negated multiply: `-(a * b)`, the rounded product with its
+    /// sign flipped, so a directed rounding rounds the product's magnitude
+    /// (ARM `vnmul`, AArch64 scalar-FP `fnmul`).
     MulNegate = 29,
     /// Bitwise OR with complemented second operand: `a | ~b` (NEON `vorn`).
     OrNot = 30,
@@ -2251,6 +2275,28 @@ pub enum VectorBinaryKind {
     /// operands' absolute values, ties and NaNs as [`Self::MinAbs`] treats
     /// them (AArch64 `famax`, `FPAbsMax`).
     MaxAbs = 50,
+    /// AArch64's reciprocal step (`frecps`, Arm's `FPRecipStepFused`):
+    /// `2 - a * b`, fused, rounded once as the program's mode says. The
+    /// first operand is negated before its NaN is processed; an infinity
+    /// times a zero is exactly 2.0, and any other infinity the product's.
+    /// As Arm states it under `FPCR.AH` clear.
+    RecipStepFused = 51,
+    /// AArch64's reciprocal square-root step (`frsqrts`, Arm's
+    /// `FPRSqrtStepFused`): `(3 - a * b) / 2`, fused and halved, rounded
+    /// once; NaNs and infinities as [`Self::RecipStepFused`] treats them, an
+    /// infinity times a zero exactly 1.5.
+    RsqrtStepFused = 52,
+    /// AArch32 Advanced SIMD's reciprocal step (`vrecps`, Arm's
+    /// `FPRecipStep`): `2 - a * b` under the standard FPSCR, whatever the
+    /// program's: the product rounds to nearest, then the difference does,
+    /// subnormal operands and results are zero, and a NaN operand gives the
+    /// default NaN. An infinity times a zero is a product of zero.
+    RecipStepStandard = 53,
+    /// AArch32 Advanced SIMD's reciprocal square-root step (`vrsqrts`, Arm's
+    /// `FPRSqrtStep`): `(3 - a * b) / 2` under the standard FPSCR as
+    /// [`Self::RecipStepStandard`] computes it, the halved difference
+    /// rounding once.
+    RsqrtStepStandard = 54,
 }
 
 impl VectorBinaryKind {
@@ -2317,12 +2363,22 @@ impl VectorBinaryKind {
 
     /// Whether the operation's result on float lanes depends on the rounding
     /// ([`VectorElement::rounding`]): addition, subtraction, multiplication,
-    /// division and the scales by a power of two.
+    /// the negated product, the absolute difference, division and the scales
+    /// by a power of two.
     #[must_use]
     pub const fn reads_rounding(self) -> bool {
         matches!(
             self,
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Scale | Self::ScaleInteger
+            Self::Add
+                | Self::Sub
+                | Self::Mul
+                | Self::MulNegate
+                | Self::AbsDiff
+                | Self::Div
+                | Self::Scale
+                | Self::ScaleInteger
+                | Self::RecipStepFused
+                | Self::RsqrtStepFused
         )
     }
 
@@ -2621,7 +2677,7 @@ impl ControlledKind {
             // A scalar class test sets lane zero's bit and no other.
             None if element.scalar => VectorConst::from_lanes(
                 bits,
-                values.iter().copied().chain(std::iter::repeat_n(
+                values.iter().copied().chain(iter::repeat_n(
                     0,
                     usize::try_from(lanes.checked_sub(1)?).ok()?,
                 )),
@@ -2708,7 +2764,7 @@ impl ControlledKind {
                         0 => (first, second),
                         _ => (first.abs(), second.abs()),
                     };
-                    let first_le = left.compare(right)? != std::cmp::Ordering::Greater;
+                    let first_le = left.compare(right)? != Ordering::Greater;
                     match (control & 1 != 0, first_le) {
                         (false, true) | (true, false) => *a,
                         (false, false) | (true, true) => *b,

@@ -26,12 +26,13 @@
 //!
 //! # Key Algorithms
 //!
-//! - **Dominator computation**: Standard Lengauer-Tarjan algorithm
-//! - **Dominance frontiers**: Iterated frontier computation for phi placement
-//! - **Phi placement**: Pruned SSA - only place phis for live variables
-//! - **Renaming**: DFS traversal of the dominator tree with version stacks
+//! - **Placement and renaming**: the construction every SSA construction of the
+//!   crate shares (`ir::function::reaching`): dominance over every edge as a
+//!   forest rooted at each place control enters the function, pruned phis at
+//!   the iterated dominance frontier and at each handler entry a protected
+//!   block writes the group in, and one walk of the forest with this module's
+//!   [`Renamer`] as the visitor
 //! - **Group joining**: union-find over the groups each phi ties together
-//! - **Exception handler integration**: Local dominator trees for handler roots
 //!
 //! # Design Decisions
 //!
@@ -44,33 +45,32 @@
 //! - **Type preservation**: Variable types are preserved through rebuild via per-variable
 //!   and per-group type registries.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use crate::{
     BitSet, Error, Result,
     analysis::{
         cfg::SsaCfg,
-        exceptions::FunctionRoots,
-        liveness,
-        phis::{PhiPlacementConfig, place_pruned_phis},
+        liveness::GroupAccesses,
         verifier::{SsaVerifier, VerifierError, VerifyLevel},
     },
+    classes::Classes,
     facts::{Derivation, Substitution},
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominance_frontiers, compute_dominators},
-    },
+    interrupt::Probe,
     ir::{
-        block::SsaBlock,
-        function::{AddressTakenSlots, SsaFunction, TrivialPhiOptions, transforms::Cleanup},
+        function::{
+            AddressTakenSlots, SsaFunction, TrivialPhiOptions,
+            blocklist::InstructionDefSites,
+            reaching::{Asked, Graph, Operand, Scope, Visitor},
+            transforms::Cleanup,
+        },
         instruction::SsaInstruction,
-        ops::{OperandRole, SsaOp},
-        phi::{PhiNode, PhiOperand},
+        ops::{SsaOp, SsaUses},
+        phi::{PhiEdge, PhiNode, PhiOperand},
         variable::{DefSite, SsaVarId, VariableOrigin},
         varstore::VarSet,
     },
     target::Target,
-    vartables::VarTable,
 };
 
 /// Immutable context passed through the SSA rename phase.
@@ -94,22 +94,9 @@ struct RenameContext<'a, T: Target> {
     /// Preserves precise type information through rebuild.
     var_types: &'a BTreeMap<SsaVarId, T::Type>,
 
-    /// CFG successor map: block index → list of successor block indices.
-    /// Used by [`Renamer::fill_successor_phi_operands`] to populate phi node
-    /// operands.
-    successor_map: &'a BTreeMap<usize, Vec<usize>>,
-
-    /// The terminator relation, for deciding whether a normal operand is owed.
-    terminator_successor_map: &'a BTreeMap<usize, Vec<usize>>,
-
-    /// Dominator tree child relationships: parent block → list of child blocks.
-    /// The rename phase performs a DFS over this tree structure.
-    dom_children: &'a BTreeMap<usize, Vec<usize>>,
-
-    /// Maps each block index to the ordered list of rename groups for its phi nodes.
-    /// Built from [`place_pruned_phis`] output so rename can associate each phi
-    /// with its group - needed when multiple groups share `Phi` origin.
-    phi_groups: &'a BTreeMap<usize, Vec<u32>>,
+    /// The position among its block's phis of each phi placed, by block and
+    /// group.
+    placed: &'a BTreeMap<(usize, u32), usize>,
 
     /// Number of method arguments (including `this` for instance methods).
     /// Used for computing default group IDs from `VariableOrigin::Argument`.
@@ -119,12 +106,6 @@ struct RenameContext<'a, T: Target> {
     /// group. `None` marks a block where two cleared phis shared a group, so
     /// no single placed phi can stand for either.
     original_phis: &'a BTreeMap<(usize, u32), Option<OriginalPhi>>,
-
-    /// For each block, the handler and filter entries a throw in it can reach.
-    exceptional_successors: BTreeMap<usize, Vec<usize>>,
-
-    /// The handler and filter entry blocks themselves.
-    exceptional_roots: BTreeSet<usize>,
 
     /// The slots whose address the function takes.
     ///
@@ -144,141 +125,40 @@ struct OriginalPhi {
     operands: BTreeMap<usize, SsaVarId>,
 }
 
-/// Where each original variable's renamed definition is in scope.
-///
-/// Renaming by group alone treats every member of a group as a version of one
-/// storage slot and rewrites a use to whichever version is newest. That is only
-/// right while no two members are live at once, and values joined by a phi
-/// often are: in `return i++` the pre-increment value is read after the
-/// increment is defined. A use therefore keeps its own variable - renamed -
-/// wherever that variable's definition dominates it, which is exactly where
-/// this scope holds a binding, and falls back to the group's reaching
-/// definition only where a CFG edit left the definition no longer dominating.
-///
-/// A phi at an exception root is a barrier for its group: a binding made
-/// before the root does not reach the handler, because the throw may have
-/// happened before that definition ran. What the handler sees is the phi,
-/// which merges every value the region may have produced.
-#[derive(Debug, Default)]
-struct Identity {
-    /// Original variable to its renamed versions in scope, innermost last,
-    /// each with the group it was pushed for and its position on that group's
-    /// version stack.
-    active: BTreeMap<SsaVarId, Vec<(SsaVarId, u32, usize)>>,
-    /// Per group, the version-stack positions of exception-root merge values
-    /// in scope.
-    barriers: BTreeMap<u32, Vec<usize>>,
-}
-
-impl Identity {
-    /// Binds `original` to `renamed`, the value just pushed onto `group`'s stack.
-    fn bind(
-        &mut self,
-        original: SsaVarId,
-        renamed: SsaVarId,
-        group: u32,
-        version_stacks: &BTreeMap<u32, Vec<SsaVarId>>,
-        pushed: &mut Pushed,
-    ) {
-        let position = version_stacks
-            .get(&group)
-            .map_or(0, |stack| stack.len().saturating_sub(1));
-        self.active
-            .entry(original)
-            .or_default()
-            .push((renamed, group, position));
-        pushed.originals.push(original);
-    }
-
-    /// Marks the top of `group`'s stack as an exception-root barrier: the phi
-    /// placed at a root, past which an earlier binding does not reach.
-    fn barrier(
-        &mut self,
-        group: u32,
-        version_stacks: &BTreeMap<u32, Vec<SsaVarId>>,
-        pushed: &mut Pushed,
-    ) {
-        let position = version_stacks
-            .get(&group)
-            .map_or(0, |stack| stack.len().saturating_sub(1));
-        self.barriers.entry(group).or_default().push(position);
-        pushed.barriers.push(group);
-    }
-
-    /// The renamed value `original` names here, if its definition is in scope.
-    fn resolve(&self, original: SsaVarId) -> Option<SsaVarId> {
-        let &(renamed, group, position) = self.active.get(&original)?.last()?;
-        let barrier = self.barriers.get(&group).and_then(|b| b.last()).copied();
-        barrier.is_none_or(|b| position > b).then_some(renamed)
-    }
-
-    /// Leaves the scope a block opened.
-    fn exit(&mut self, pushed: &Pushed) {
-        for original in &pushed.originals {
-            if let Some(stack) = self.active.get_mut(original) {
-                stack.pop();
-            }
-        }
-        for group in &pushed.barriers {
-            if let Some(stack) = self.barriers.get_mut(group) {
-                stack.pop();
-            }
-        }
-    }
-}
-
 /// The mutable state of one rename walk.
 #[derive(Debug, Default)]
 struct RenameState {
-    /// Per group, the reaching definitions in scope, innermost last.
-    version_stacks: BTreeMap<u32, Vec<SsaVarId>>,
     /// Per group, the next version number to hand out.
     next_version: BTreeMap<u32, u32>,
+    /// Per group, what it holds on entry to the function: an argument's or a
+    /// local's version 0, or a stand-in ([`Self::entry_placeholders`]).
+    seeds: BTreeMap<u32, SsaVarId>,
+    /// The result each placed phi was given, by block and group.
+    minted: BTreeMap<(usize, u32), SsaVarId>,
     /// Original variable to the variable renaming replaced it with.
     rename_map: BTreeMap<SsaVarId, SsaVarId>,
     /// Result of each cleared phi to the result of the phi placed for it.
     ///
     /// Kept apart from `rename_map`, whose leftover entries rewrite uses
-    /// unconditionally: a use of a cleared phi's result is renamed through
-    /// [`Identity`] where the placed phi dominates it and through the group
-    /// elsewhere. This map only tells the variable record where the value went.
+    /// unconditionally: a use of a cleared phi's result is renamed through the
+    /// name it is bound to where the placed phi dominates it
+    /// ([`Scope::resolve`]) and through the group elsewhere. This map only
+    /// tells the variable record where the value went.
     replaced_phis: BTreeMap<SsaVarId, SsaVarId>,
-    /// Where each original variable's renamed definition is in scope.
-    identity: Identity,
     /// Stand-ins minted for a group that has definitions but nothing the
     /// function is entered holding.
     ///
     /// A group's version 0 is the value it holds before its first definition
     /// runs. An argument or a local has one; a stack temporary does not - the
     /// evaluation stack is empty at entry - so the rename mints a variable that
-    /// nothing defines, purely so the version stack is never empty while the
-    /// walk is in progress.
+    /// nothing defines, purely so every group holds something while the walk
+    /// is in progress.
     ///
     /// Recorded because such a value must never become a *use*. It stands for
     /// "nothing has been assigned yet", and a phi operand naming it is a read
     /// of a value that was never produced - which the verifier reports, and
     /// rightly.
     entry_placeholders: BTreeSet<SsaVarId>,
-}
-
-/// What one block pushed during renaming, undone when its dominator subtree is
-/// left.
-#[derive(Debug, Default)]
-struct Pushed {
-    /// Versions pushed per group.
-    versions: BTreeMap<u32, usize>,
-    /// Original variables bound in [`Identity`].
-    originals: Vec<SsaVarId>,
-    /// Groups given an exception-root barrier.
-    barriers: Vec<u32>,
-}
-
-impl Pushed {
-    /// Records one version pushed onto `group`'s stack.
-    fn version(&mut self, group: u32) {
-        let count = self.versions.entry(group).or_insert(0);
-        *count = count.saturating_add(1);
-    }
 }
 
 /// What a whole-function SSA reconstruction did.
@@ -320,10 +200,10 @@ impl RebuildReport {
 /// | Field Group | Phases | Contents |
 /// |-------------|--------|----------|
 /// | `var_origins`, `group_types`, `group_origins`, `var_types` | 3-6 | Variable origins, types, and orphan assignments |
-/// | `reachable`, `dominance_frontiers`, `successor_map`, `dom_children` | 7 | CFG analysis results |
+/// | `reachable`, `graph` | 7 | CFG analysis results |
 /// | `defs` | 8 | Definition sites per rename group |
 /// | `live_in` | 9 | Liveness information for phi pruning |
-/// | `phi_groups` | 11 | Per-block phi group ordering |
+/// | `placements`, `placed` | 11 | The phis placed, and where each sits in its block |
 pub struct SsaRebuilder<'a, T: Target> {
     /// Mutable reference to the SSA function being rebuilt.
     ssa: &'a mut SsaFunction<T>,
@@ -344,25 +224,13 @@ pub struct SsaRebuilder<'a, T: Target> {
     var_types: BTreeMap<SsaVarId, T::Type>,
 
     // ── Phase 6: CFG analysis ──
-    /// The blocks control can reach ([`FunctionRoots::live_blocks`]).
+    /// The blocks control can reach
+    /// ([`FunctionRoots::live_blocks`](crate::analysis::exceptions::FunctionRoots::live_blocks)).
     reachable: BitSet,
 
-    /// Dominance frontiers for each block, used for phi placement.
-    dominance_frontiers: Vec<BitSet>,
-
-    /// CFG successor map: block index → list of successors.
-    successor_map: BTreeMap<usize, Vec<usize>>,
-    /// The terminator relation of the same graph, for the questions a normal
-    /// phi operand asks.
-    terminator_successor_map: BTreeMap<usize, Vec<usize>>,
-
-    /// Dominator tree: parent block → list of dominated children.
-    ///
-    /// A forest when some live block is unreachable from the entry: one tree
-    /// per root in [`Self::forest_roots`], over disjoint blocks.
-    dom_children: BTreeMap<usize, Vec<usize>>,
-    /// The root of each tree in [`Self::dom_children`], the entry block first.
-    forest_roots: Vec<usize>,
+    /// The graph facts placement and renaming read ([`Graph::of`]), once
+    /// [`Self::compute_cfg`] ran.
+    graph: Option<Graph>,
 
     // ── Phase 7: Definition sites ──
     /// Definition blocks for each rename group (group ID → set of block indices).
@@ -372,12 +240,15 @@ pub struct SsaRebuilder<'a, T: Target> {
     ungrouped_definitions: usize,
 
     // ── Phase 8: Liveness ──
-    /// Live-in sets for each rename group (group ID → bitset of blocks).
-    live_in: BTreeMap<u32, BitSet>,
+    /// The blocks each rename group is live into.
+    live_in: BTreeMap<u32, BTreeSet<usize>>,
 
     // ── Phase 10: Phi placement ──
-    /// Per-block phi group ordering: block index → ordered list of rename groups.
-    phi_groups: BTreeMap<usize, Vec<u32>>,
+    /// The phis placed, as `(block, group)` in placement order.
+    placements: Vec<(usize, u32)>,
+    /// The position among its block's phis of each phi placed, by block and
+    /// group: placed phis follow the ones [`Self::clear_all_phis`] kept.
+    placed: BTreeMap<(usize, u32), usize>,
 
     /// Next auto-incrementing group ID for orphan variables and split groups.
     next_group: u32,
@@ -408,7 +279,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
     ///
     /// A rebuilder ready to run [`Self::rebuild`].
     pub fn new(ssa: &'a mut SsaFunction<T>) -> Self {
-        let next_group = (ssa.num_args as u32).saturating_add(ssa.num_locals as u32);
+        let next_group = (ssa.num_args.held() as u32).saturating_add(ssa.num_locals.held() as u32);
         let block_count = ssa.blocks.len();
         Self {
             ssa,
@@ -417,15 +288,12 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
             group_origins: BTreeMap::new(),
             var_types: BTreeMap::new(),
             reachable: BitSet::new(block_count),
-            dominance_frontiers: Vec::new(),
-            successor_map: BTreeMap::new(),
-            terminator_successor_map: BTreeMap::new(),
-            dom_children: BTreeMap::new(),
-            forest_roots: Vec::new(),
+            graph: None,
             defs: BTreeMap::new(),
             ungrouped_definitions: 0,
             live_in: BTreeMap::new(),
-            phi_groups: BTreeMap::new(),
+            placements: Vec::new(),
+            placed: BTreeMap::new(),
             next_group,
             original_phis: BTreeMap::new(),
         }
@@ -491,7 +359,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         self.ssa.compact_variables(); // Phase 14
         self.remove_orphan_pops(); // Phase 15
         self.ssa.reindex_variables(); // Phase 16
-        self.repair_same_block_future_uses()?; // Phase 16b
+        self.ssa.repair_same_block_future_uses()?; // Phase 16b
         // reindex can cause stale phi operand refs to collide with new IDs
         self.ssa.demote_runtime_entry_phis(); // Phase 16c
         self.eliminate_trivial_phis(); // Phase 17
@@ -501,7 +369,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         // without this the orphans would survive to `verify()` as
         // `OrphanVariable` errors.
         self.ssa.compact_variables(); // Phase 17a
-        self.repair_same_block_future_uses()?; // Phase 17b
+        self.ssa.repair_same_block_future_uses()?; // Phase 17b
         self.ssa.shrink_num_locals(); // Phase 18
         // The phases above renumber variables and rebuild phis without touching
         // the use index, so it no longer describes the function. Restore it
@@ -539,6 +407,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                     | VerifierError::DuplicatePhiOperand { block, .. }
                     | VerifierError::MissingPhiOperand { block, .. }
                     | VerifierError::ExtraPhiOperand { block, .. }
+                    | VerifierError::PhiWidthMismatch { block, .. }
                     | VerifierError::MissingTerminator { block }
                     | VerifierError::PhiWithoutPredecessors { block, .. }
                     | VerifierError::TerminatorNotLast { block, .. }
@@ -558,6 +427,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                     | VerifierError::ExceptionalOperandFromAnotherGroup { block, .. }
                     | VerifierError::MisplacedRuntimeValue { block, .. } => Some(*block),
                     VerifierError::DominanceViolation { use_block, .. } => Some(*use_block),
+                    VerifierError::MisplacedDefinitionSite { actual, .. } => Some(actual.block()),
                     VerifierError::DuplicateDefinition { .. }
                     | VerifierError::UnregisteredVariable { .. }
                     // The rebuild restores the use index just above, so a
@@ -606,9 +476,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                 // Keep errors for reachable blocks (or block-independent
                 // errors). A block index past the set names no block at all,
                 // which is never cosmetic, so it is kept rather than filtered.
-                block.is_none_or(|b| {
-                    b >= self.ssa.blocks.len() || self.reachable.contains_checked(b)
-                })
+                block.is_none_or(|b| b >= self.ssa.blocks.len() || self.reachable.contains(b))
             })
             .collect();
 
@@ -672,7 +540,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
     /// reachable use.
     fn pre_clean_unreachable(&mut self) {
         let cfg = SsaCfg::from_ssa(self.ssa);
-        let reachable = FunctionRoots::of(self.ssa).live_blocks(&cfg);
+        let reachable = cfg.roots().live_blocks(&cfg);
         let reachable_preds: Vec<BTreeSet<usize>> = (0..self.ssa.blocks.len())
             .map(|block_idx| {
                 cfg.block_predecessors(block_idx)
@@ -719,7 +587,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                 // An operand naming a block that is not reachable describes a
                 // path that cannot be taken. An out-of-range block index is by
                 // definition unreachable, so the checked read answers it too.
-                phi.retain_operands(|operand| reachable.contains_checked(operand.predecessor()));
+                phi.retain_operands(|operand| reachable.contains(operand.predecessor()));
             }
 
             // Inline trivial phis (0 or 1 unique operand value)
@@ -816,7 +684,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         // Prefer Local/Argument origins over Phi - a group can hold Local-origin
         // and Phi-origin variables together, and it must retain the Local origin
         // so the codegen allocates a CIL local slot instead of a stack temporary.
-        for var in &self.ssa.variables {
+        for var in self.ssa.variables.iter() {
             let group = self.ssa.rename_group(var.id());
             if group != u32::MAX {
                 self.group_origins
@@ -836,10 +704,10 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         }
 
         // Also register arg/local groups
-        let num_args = self.ssa.num_args;
+        let num_args = self.ssa.num_args.held();
         let slots = (0..num_args)
             .map(|i| VariableOrigin::Argument(i as u16))
-            .chain((0..self.ssa.num_locals).map(|i| VariableOrigin::Local(i as u16)));
+            .chain((0..self.ssa.num_locals.held()).map(|i| VariableOrigin::Local(i as u16)));
         for origin in slots {
             if let Some(group) = origin.canonical_rename_group(num_args) {
                 self.group_origins.entry(group).or_insert(origin);
@@ -848,7 +716,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
 
         // Track the best type for each group (prefer non-unknown types)
         // and per-variable types
-        for var in &self.ssa.variables {
+        for var in self.ssa.variables.iter() {
             let var_type = var.var_type();
             if !T::is_unknown(var_type) {
                 let group = self.ssa.rename_group(var.id());
@@ -886,7 +754,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                     SsaOp::LoadLocal { dest, local_index } => {
                         let dest_group = self.ssa.rename_group(*dest);
                         if dest_group != u32::MAX && !self.group_types.contains_key(&dest_group) {
-                            let local_group = local_group(self.ssa.num_args, *local_index);
+                            let local_group = local_group(self.ssa.num_args.held(), *local_index);
                             if let Some(local_type) = self.group_types.get(&local_group).cloned() {
                                 self.group_types.insert(dest_group, local_type);
                             }
@@ -961,7 +829,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
     /// move at all. Such a merge needs a copy on each edge to become
     /// reconstructible, which is a decision for whoever is rewriting the graph.
     fn unify_phi_groups(&mut self) {
-        let num_args = self.ssa.num_args;
+        let num_args = self.ssa.num_args.held();
 
         // The groups a phi ties together, one entry per phi.
         let mut ties: Vec<Vec<u32>> = Vec::new();
@@ -987,19 +855,19 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
 
         // Which groups name a storage location, and so cannot be relabeled.
         let mut anchored: BTreeSet<u32> = BTreeSet::new();
-        for var in &self.ssa.variables {
+        for var in self.ssa.variables.iter() {
             if let Some(group) = var.origin().canonical_rename_group(num_args) {
                 anchored.insert(group);
             }
         }
 
-        // Union-find over groups, joining each phi's set onto one representative.
-        let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
-        for tie in &ties {
-            for group in tie {
-                parent.entry(*group).or_insert(*group);
-            }
-        }
+        // Union-find over groups, joining each phi's set onto one
+        // representative: the groups the ties name, by their place in order.
+        let mut groups: Vec<u32> = ties.iter().flatten().copied().collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let place = |group: u32| groups.binary_search(&group).ok();
+        let mut classes = Classes::new(groups.len());
         for tie in ties {
             // Two distinct slots in one merge is the case that needs copies.
             if tie.iter().filter(|group| anchored.contains(group)).count() > 1 {
@@ -1015,8 +883,10 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
             if representative == u32::MAX {
                 continue;
             }
-            for group in tie {
-                union_groups(&mut parent, representative, group);
+            if let Some(kept) = place(representative) {
+                for group in tie.iter().filter_map(|&group| place(group)) {
+                    classes.union(kept, group);
+                }
             }
         }
 
@@ -1026,7 +896,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
             .iter()
             .filter_map(|var| {
                 let group = self.ssa.rename_group(var.id());
-                let root = find_group(&parent, group)?;
+                let root = groups.get(classes.find(place(group)?)).copied()?;
                 (root != group).then_some((var.id(), root))
             })
             .collect();
@@ -1044,18 +914,19 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
     /// A phi whose result has no group yet takes the group its origin names (an
     /// argument or local slot) before propagating. Renaming versions only grouped
     /// variables, so a loop phi left ungrouped would never see its back-edge
-    /// value pushed onto a version stack, and the fill would replace that operand
-    /// with the slot's entry value - a loop that forgets its own iterations.
+    /// value become its group's reaching definition, and the fill would replace
+    /// that operand with the slot's entry value - a loop that forgets its own
+    /// iterations.
     fn assign_orphan_origins(&mut self) {
         self.unify_phi_groups();
 
         // First pass: propagate PHI origins/groups to ALL operands.
         // This ensures that phi operands use the same origin as the phi during rename,
-        // so they end up on the same version stack and properly fill phi operands.
+        // so they are versions of the phi's group and properly fill phi operands.
         // Iterated to a fixpoint, because an operand can itself be a phi result
         // whose own operands only receive a group once it has one; each round
         // either assigns a group to a previously ungrouped variable or stops.
-        let num_args = self.ssa.num_args;
+        let num_args = self.ssa.num_args.held();
         for _ in 0..=self.ssa.variables.len() {
             let mut group_propagations: Vec<(SsaVarId, u32)> = Vec::new();
             for block in self.ssa.blocks.iter() {
@@ -1100,7 +971,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         }
 
         // Second pass: assign Phi origin and unique group IDs to remaining orphan
-        // variables. Orphans must participate in rename (with version stacks) so that
+        // variables. Orphans must participate in rename (as groups) so that
         // their defs and uses get proper new IDs. Each orphan variable gets its own
         // group and unique Local(next_idx) origin.
         // Collect orphan var IDs first to avoid borrow conflicts.
@@ -1174,7 +1045,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         // First pass: compute reachability from the raw SSA
         {
             let cfg = SsaCfg::from_ssa(self.ssa);
-            self.reachable = FunctionRoots::of(self.ssa).live_blocks(&cfg);
+            self.reachable = cfg.roots().live_blocks(&cfg);
         }
 
         // Clear unreachable blocks to remove phantom CFG edges.
@@ -1190,71 +1061,12 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
             }
         }
 
-        // Second pass: rebuild the flow view from the cleaned-up SSA.
-        //
-        // Rooted at the complete relation, not the terminator one: a handler or
-        // filter entry is reachable there wherever its guard is, so the entry's
-        // tree and frontiers cover it. Rooting at the entry block alone would
-        // leave every handler unreachable, and patching that with per-handler
-        // dominator trees merged in after the fact gives contradictory
-        // `dominates` answers for any block reachable from two roots.
-        {
-            let eh = SsaCfg::from_ssa(self.ssa);
-            let block_count = self.ssa.blocks.len();
-            let mut frontiers: Vec<BitSet> = vec![BitSet::new(block_count); block_count];
-            let mut claimed = BitSet::new(block_count);
-            for root in FunctionRoots::of(self.ssa).entries() {
-                if !self.reachable.contains_checked(root) || claimed.contains(root) {
-                    continue;
-                }
-                let dom_tree = compute_dominators(&eh, NodeId::new(root));
-                let tree_frontiers = compute_dominance_frontiers(&eh, &dom_tree);
-                let region: Vec<usize> = self
-                    .reachable
-                    .iter()
-                    .filter(|&block| {
-                        !claimed.contains(block) && dom_tree.is_reachable(NodeId::new(block))
-                    })
-                    .collect();
-                for &block in &region {
-                    claimed.insert(block);
-                }
-                for &block in &region {
-                    self.dom_children.insert(
-                        block,
-                        dom_tree
-                            .children(NodeId::new(block))
-                            .iter()
-                            .map(|n| n.index())
-                            .filter(|&child| child < block_count && self.reachable.contains(child))
-                            .collect(),
-                    );
-                    if let (Some(row), Some(tree_row)) =
-                        (frontiers.get_mut(block), tree_frontiers.get(block))
-                    {
-                        row.union_with(tree_row);
-                    }
-                }
-                self.forest_roots.push(root);
-            }
-            self.dominance_frontiers = frontiers;
-
-            // Successors include the synthesized exceptional edges. Phi
-            // placement prunes on liveness, and terminator-only liveness would
-            // prune a phi the exception-aware frontier legitimately demands.
-            let successor_lists = eh.to_successor_lists();
-            for i in self.reachable.iter() {
-                self.successor_map
-                    .insert(i, successor_lists.get(i).cloned().unwrap_or_default());
-                // The narrow relation too. A normal phi operand names a
-                // transfer a terminator makes, and which transfers those are is
-                // not readable from the terminator alone: a `leave` runs the
-                // finallys of every region it exits before it reaches its own
-                // target.
-                self.terminator_successor_map
-                    .insert(i, eh.terminator_successors(i).to_vec());
-            }
-        }
+        // Second pass: the graph facts of the cleaned-up function. Dominance
+        // runs over the complete relation, not the terminator one, rooted at
+        // every place control enters the function: a handler or filter entry
+        // is reachable there wherever its guard is, so the entry's tree and
+        // frontiers cover it.
+        self.graph = Some(Graph::of(self.ssa));
     }
 
     /// Collects the per-group definition blocks that drive phi placement,
@@ -1272,15 +1084,15 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
     /// are left naming an undefined variable.
     fn collect_defs(&mut self) {
         // Arguments are always defined at entry (block 0) - they have values from the caller.
-        for i in 0..self.ssa.num_args {
+        for i in 0..self.ssa.num_args.held() {
             self.defs
                 .entry(argument_group(i as u16))
                 .or_default()
                 .insert(0);
         }
         // Locals are default-initialized at entry.
-        for i in 0..self.ssa.num_locals {
-            let group = local_group(self.ssa.num_args, i as u16);
+        for i in 0..self.ssa.num_locals.held() {
+            let group = local_group(self.ssa.num_args.held(), i as u16);
             self.defs.entry(group).or_default().insert(0);
         }
 
@@ -1302,7 +1114,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         // is a fixpoint, so a phi can be what justifies the next one.
         for block in self.ssa.blocks.iter() {
             let block_idx = block.id();
-            if !self.reachable.contains_checked(block_idx) {
+            if !self.reachable.contains(block_idx) {
                 continue;
             }
             for phi in block.phi_nodes() {
@@ -1339,12 +1151,10 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
     /// are implicit uses of their slot's group, counted only when the loaded
     /// destination is actually consumed by a non-`Nop` instruction.
     fn collect_uses_and_liveness(&mut self) {
-        let block_count = self.ssa.blocks.len();
-
         // Pre-compute which variables are consumed by non-Nop instructions.
         let mut consumed_vars = VarSet::new(self.ssa.var_id_bound());
         for block in self.ssa.blocks.iter() {
-            if !self.reachable.contains_checked(block.id()) {
+            if !self.reachable.contains(block.id()) {
                 continue;
             }
             for instr in block.instructions() {
@@ -1356,156 +1166,89 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
             }
         }
 
-        let mut use_sites: BTreeMap<u32, BitSet> = BTreeMap::new();
-        for block in self.ssa.blocks.iter() {
-            let block_idx = block.id();
-            if !self.reachable.contains_checked(block_idx) {
-                continue;
-            }
-            // A phi operand is a use, recorded against the **predecessor** it
-            // arrives on: the value must be live at the end of that edge, not at
-            // the head of this block.
-            //
-            // Without this, a group consumed only by phi operands is live-in
-            // nowhere, so `place_pruned_phis` - which places a phi only where the
-            // group is live-in - places none for it. `clear_all_phis` has already
-            // dissolved the original by then, leaving the phi-operand uses naming
-            // a variable nothing defines: `UndefinedUse`. Recording phi results in
-            // `collect_defs` alone does not help, because this liveness gate still
-            // suppresses the placement.
-            for phi in block.phi_nodes() {
-                for operand in phi.operands() {
-                    let group = self.ssa.rename_group(operand.value());
-                    if group == u32::MAX {
-                        continue;
-                    }
-                    let pred = operand.predecessor();
-                    if !self.reachable.contains_checked(pred) {
-                        continue;
-                    }
-                    use_sites
-                        .entry(group)
-                        .or_insert_with(|| BitSet::new(block_count))
-                        .insert(pred);
-                }
-            }
-            for instr in block.instructions() {
-                instr.op().for_each_use(|use_var| {
-                    let group = self.ssa.rename_group(use_var);
-                    if group != u32::MAX {
-                        use_sites
-                            .entry(group)
-                            .or_insert_with(|| BitSet::new(block_count))
-                            .insert(block_idx);
-                    }
-                });
-                // Track implicit uses from LoadLocal/LoadArg
-                match instr.op() {
-                    SsaOp::LoadLocal { dest, local_index } if consumed_vars.contains(*dest) => {
-                        let group = local_group(self.ssa.num_args, *local_index);
-                        use_sites
-                            .entry(group)
-                            .or_insert_with(|| BitSet::new(block_count))
-                            .insert(block_idx);
-                    }
-                    SsaOp::LoadArg { dest, arg_index } if consumed_vars.contains(*dest) => {
-                        let group = argument_group(*arg_index);
-                        use_sites
-                            .entry(group)
-                            .or_insert_with(|| BitSet::new(block_count))
-                            .insert(block_idx);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Build successors list for liveness analysis
-        let successors_list: Vec<Vec<usize>> = (0..block_count)
-            .map(|i| self.successor_map.get(&i).cloned().unwrap_or_default())
-            .collect();
-
-        // The definitions liveness kills on, which are the *instruction* ones
-        // only.
+        // Each group's accesses, block by block in instruction order: a read
+        // before any write of the group in its block is exposed, and makes
+        // the group live there; a read after one reads that write.
         //
+        // A phi operand is a read at the end of the **predecessor** it arrives
+        // on: the value must be live at the end of that edge, not at the head
+        // of this block. Without it a group consumed only by phi operands is
+        // live-in nowhere, so `place_pruned_phis` - which places a phi only
+        // where the group is live-in - places none for it, and
+        // `clear_all_phis` has already dissolved the original.
+        //
+        // The writes liveness kills on are the *instruction* ones only.
         // `self.defs` also counts a phi result as a definition of its group,
         // and placement needs that - Cytron's fixpoint is over the iterated
         // dominance frontier of the definition set, and a phi is what justifies
         // the next one. Liveness must not, because these phis are about to be
         // cleared and re-placed: a phi at a block where a group's only reads
         // are further down would kill the group there, the group would not be
-        // live-in, and the pruned placement would put no phi back. The reads
-        // below then resolve to whatever reached the *old* phi - for a loop,
-        // the value from before it, which is a miscompile rather than a missing
-        // optimization.
-        let mut defs_for_liveness: BTreeMap<u32, BitSet> = BTreeMap::new();
+        // live-in, and the pruned placement would put no phi back.
+        let mut accesses: BTreeMap<u32, GroupAccesses> = BTreeMap::new();
         for block in self.ssa.blocks.iter() {
             let block_idx = block.id();
-            if !self.reachable.contains_checked(block_idx) {
+            if !self.reachable.contains(block_idx) {
                 continue;
             }
+            for phi in block.phi_nodes() {
+                for operand in phi.operands() {
+                    let group = self.ssa.rename_group(operand.value());
+                    let pred = operand.predecessor();
+                    if group == u32::MAX || !self.reachable.contains(pred) {
+                        continue;
+                    }
+                    accesses.entry(group).or_default().live_out.insert(pred);
+                }
+            }
+            let mut written_here: BTreeSet<u32> = BTreeSet::new();
             for instr in block.instructions() {
+                let mut read = |group: u32| {
+                    if group != u32::MAX && !written_here.contains(&group) {
+                        accesses.entry(group).or_default().exposed.insert(block_idx);
+                    }
+                };
+                instr
+                    .op()
+                    .for_each_use(|use_var| read(self.ssa.rename_group(use_var)));
+                // The implicit reads of a load of a local or an argument.
+                match instr.op() {
+                    SsaOp::LoadLocal { dest, local_index } if consumed_vars.contains(*dest) => {
+                        read(local_group(self.ssa.num_args.held(), *local_index));
+                    }
+                    SsaOp::LoadArg { dest, arg_index } if consumed_vars.contains(*dest) => {
+                        read(argument_group(*arg_index));
+                    }
+                    _ => {}
+                }
                 for dest in instr.op().defs() {
                     let group = self.ssa.rename_group(dest);
                     if group != u32::MAX {
-                        defs_for_liveness
-                            .entry(group)
-                            .or_insert_with(|| BitSet::new(block_count))
-                            .insert(block_idx);
+                        written_here.insert(group);
+                        accesses.entry(group).or_default().written.insert(block_idx);
                     }
                 }
             }
         }
 
-        self.live_in = liveness::compute_live_in_blocks(
-            &defs_for_liveness,
-            &use_sites,
-            &successors_list,
-            block_count,
-        );
-
+        // Every defined group a reachable block reads or writes has a set,
+        // empty for one never read: placement takes a missing set for a group whose
+        // liveness is not known, and places its phis everywhere.
+        //
         // A value a handler or filter reads arrives from wherever the throw
         // happened: anywhere in a block that throws to it, before that block's
         // own writes included. So a group live where a handler is entered is
-        // live where each block that throws to it is entered - which the uses
-        // above cannot show, because the handler's phi and its exceptional
-        // operands are only placed after this. Without it a loop that re-enters
-        // a protected region had no phi at its head for a variable the region
-        // assigns: a throw on the second iteration was answered with the
-        // variable's value from before the loop. Repeated until stable, since
-        // a newly live block can itself sit in another handler's region.
-        let roots = FunctionRoots::of(self.ssa);
-        if roots.has_flow_roots() {
-            loop {
-                let mut changed = false;
-                for root in roots.flow_roots() {
-                    let sources = roots.exceptional_predecessors(root.block);
-                    for (group, live_blocks) in &self.live_in {
-                        if !live_blocks.contains_checked(root.block) {
-                            continue;
-                        }
-                        let sites = use_sites
-                            .entry(*group)
-                            .or_insert_with(|| BitSet::new(block_count));
-                        for &source in sources {
-                            if source < block_count && !sites.contains(source) {
-                                sites.insert(source);
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
-                self.live_in = liveness::compute_live_in_blocks(
-                    &defs_for_liveness,
-                    &use_sites,
-                    &successors_list,
-                    block_count,
-                );
-            }
-        }
+        // live where each block that throws to it is entered
+        // ([`Graph::liveness`]). Without it a loop that re-enters a protected
+        // region had no phi at its head for a variable the region assigns: a
+        // throw on the second iteration was answered with the variable's value
+        // from before the loop.
+        let defs = &self.defs;
+        self.live_in = self
+            .graph
+            .as_ref()
+            .map(|graph| graph.liveness(accesses, |group| defs.contains_key(&group)))
+            .unwrap_or_default();
     }
 
     /// Clears the phi nodes this rebuild will re-place, before fresh placement.
@@ -1565,175 +1308,53 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         }
     }
 
-    /// Places phi nodes for every group using iterated dominance frontiers and
-    /// records the per-block group ordering in `phi_groups`.
+    /// Places a phi for every group where [`Graph::place`] says one goes,
+    /// pruned by the liveness [`Self::collect_uses_and_liveness`] found, and
+    /// records where each sits in its block.
     ///
-    /// Delegates the frontier iteration to [`place_pruned_phis`], but first
-    /// filters out groups whose only definition is the entry block: such a group
-    /// has a single reaching value everywhere and never needs a merge, so
-    /// placing a phi for it would only create trivial phis for the finalize
-    /// stage to strip. A `leave_target_fn` is supplied so exception-handler phi
-    /// placement can follow `Leave` edges. The returned `(block, group)`
-    /// placements are accumulated into `phi_groups`, which the rename phase reads
-    /// to associate each phi with its group when several groups share `Phi`
-    /// origin.
+    /// A phi result counts as a definition of its group ([`Self::collect_defs`])
+    /// and a handler or filter entry merges every group a block that throws to
+    /// it writes, so `try { x = 7; } catch { } return x;` reads the merge of
+    /// the try's `x` and the catch's on the path through the catch.
     fn place_phis(&mut self) {
-        // Leave target resolver for exception handler phi placement
-        let leave_target_fn = |block_idx: usize, blocks: &[SsaBlock<T>]| -> Option<usize> {
-            blocks
-                .get(block_idx)
-                .and_then(|block| match block.control_terminator() {
-                    Some(SsaOp::Leave { target }) => Some(*target),
-                    _ => None,
-                })
+        let Some(graph) = self.graph.as_ref() else {
+            return;
         };
-
-        let block_count = self.ssa.blocks.len();
-
-        // Convert defs to BTreeMap<u32, BitSet> and filter to skip single-entry-only groups
-        let mut filtered_defs: BTreeMap<u32, BitSet> = self
-            .defs
-            .iter()
-            .filter(|(_, def_blocks)| !(def_blocks.len() == 1 && def_blocks.contains(&0)))
-            .map(|(k, v)| {
-                let mut bs = BitSet::new(block_count);
-                for &b in v {
-                    bs.insert(b);
-                }
-                (*k, bs)
-            })
-            .collect();
-
-        // A phi at a handler or filter entry defines its group there, exactly as
-        // an assignment would: every block the handler `leave`s to, and every
-        // block in its dominance frontier, merges the handler's value with what
-        // the other paths carry. Decided before the frontier iteration and fed
-        // into it, so those merges are placed by the one iteration. Placed after
-        // it instead, `try { x = 7; } catch { } return x;` read the try's `x` on
-        // the path through the catch.
-        let root_placements = self.exception_root_placements();
-        for (root, group) in &root_placements {
-            filtered_defs
-                .entry(*group)
-                .or_insert_with(|| BitSet::new(block_count))
-                .insert(*root);
-        }
-
-        let group_origins = self.group_origins.clone();
-        let num_args = self.ssa.num_args;
-
-        let placements = place_pruned_phis(
-            &mut self.ssa.blocks,
-            PhiPlacementConfig {
-                defs: &filtered_defs,
-                live_in: &self.live_in,
-                dominance_frontiers: &self.dominance_frontiers,
-                reachable: Some(&self.reachable),
-                group_filter: &|_| true,
-                group_to_origin: &|group| {
-                    group_origins
-                        .get(&group)
-                        .copied()
-                        .unwrap_or(if (group as usize) < num_args {
-                            VariableOrigin::Argument(group as u16)
-                        } else {
-                            VariableOrigin::Phi
-                        })
-                },
-                leave_target_fn: Some(&leave_target_fn),
-            },
-        );
-
-        // Build per-block phi group mapping from placement info
-        for (block_idx, group) in placements {
-            self.phi_groups.entry(block_idx).or_default().push(group);
-        }
-
-        self.place_exception_root_phis(&root_placements);
-    }
-
-    /// Places a phi at each handler and filter entry for every group its
-    /// protected region writes.
-    ///
-    /// Dominance frontiers cannot answer this. A frontier marks where two
-    /// *paths* meet, and a handler whose region is a single block is dominated
-    /// by that block - no frontier - while still merging what the storage held
-    /// on entry to the region with everything the region assigned before the
-    /// throw. The criterion for an exception root is therefore "the region
-    /// writes this storage", and the merge is over program points rather than
-    /// edges, which is what [`PhiEdge::Exceptional`](crate::ir::phi::PhiEdge::Exceptional) operands express.
-    ///
-    /// Pruned the same way as ordinary placement: a group that is not live at
-    /// the root needs no merge there.
-    fn place_exception_root_phis(&mut self, placements: &[(usize, u32)]) {
-        let num_args = self.ssa.num_args;
-        let group_origins = self.group_origins.clone();
-        for (root, group) in placements {
-            // The frontier iteration places a phi at a root its writes reach
-            // through a frontier too; one phi per group and block.
-            let placed = self
-                .phi_groups
-                .get(root)
-                .is_some_and(|groups| groups.contains(group));
-            if placed {
-                continue;
-            }
+        // Nothing interrupts a construction with no probe.
+        let placements = graph
+            .place(&self.defs, Some(&self.live_in), Probe::none())
+            .unwrap_or_default();
+        let num_args = self.ssa.num_args.held();
+        for &(block_idx, group) in &placements {
             let origin =
-                group_origins
-                    .get(group)
+                self.group_origins
+                    .get(&group)
                     .copied()
-                    .unwrap_or(if (*group as usize) < num_args {
-                        VariableOrigin::Argument(*group as u16)
+                    .unwrap_or(if (group as usize) < num_args {
+                        VariableOrigin::Argument(group as u16)
                     } else {
                         VariableOrigin::Phi
                     });
-            if let Some(block) = self.ssa.blocks.get_mut(*root) {
+            if let Some(block) = self.ssa.blocks.get_mut(block_idx) {
+                self.placed
+                    .insert((block_idx, group), block.phi_nodes().len());
                 block.add_phi(PhiNode::new(SsaVarId::PLACEHOLDER, origin));
-                self.phi_groups.entry(*root).or_default().push(*group);
             }
         }
+        self.placements = placements;
     }
 
-    /// The `(root, group)` pairs that need a phi at a handler or filter entry:
-    /// the group is written in a block that throws to the root, and is live
-    /// there.
-    fn exception_root_placements(&self) -> Vec<(usize, u32)> {
-        let roots = FunctionRoots::of(self.ssa);
-        if !roots.has_flow_roots() {
-            return Vec::new();
-        }
-        let mut placements = Vec::new();
-        for root in roots.flow_roots() {
-            let sources = roots.exceptional_predecessors(root.block);
-            if sources.is_empty() {
-                continue;
-            }
-            for (group, def_blocks) in &self.defs {
-                let written_in_region = def_blocks.iter().any(|block| sources.contains(block));
-                let live_here = self
-                    .live_in
-                    .get(group)
-                    .is_none_or(|blocks| blocks.contains_checked(root.block));
-                if written_in_region && live_here {
-                    placements.push((root.block, *group));
-                }
-            }
-        }
-        placements
-    }
-
-    /// Renames every variable into fresh SSA versions by a dominator-tree walk
-    /// with per-group version stacks.
+    /// Renames every variable into fresh SSA versions by one walk of the
+    /// dominator forest ([`Graph::walk`]).
     ///
     /// This is the core Cytron rename. It bundles the precomputed analysis into
     /// an immutable [`RenameContext`], seeds a version-0 reaching definition for
     /// each argument, local, and any other group with definitions, then walks
-    /// the dominator tree via [`Renamer::rename_block_recursive`]. Handler roots not
-    /// reachable through the entry's dominator tree are renamed as additional
-    /// roots so exception bodies are covered.
+    /// with a [`Renamer`] as the visitor and gives each placed phi the operands
+    /// the walk stated ([`Renamer::fill_placed`]).
     ///
     /// Only version-0 variables whose def site is the function entry seed the
-    /// initial stacks; a variable defined at a real
+    /// groups; a variable defined at a real
     /// instruction must not stand in as the entry reaching definition, or the
     /// entry block would reference a value defined only in a later block. After
     /// the walk, [`Renamer::apply_rename_map`] rewrites remaining uses, missing phi
@@ -1741,38 +1362,32 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
     /// phi already carries when the group has none), and `Pop`s left naming
     /// undefined variables are dropped before a trivial-phi pass runs.
     fn rename(&mut self) {
+        let Some(graph) = self.graph.as_ref() else {
+            return;
+        };
         let ctx = RenameContext {
             var_origins: &self.var_origins,
             group_types: &self.group_types,
             var_types: &self.var_types,
-            successor_map: &self.successor_map,
-            terminator_successor_map: &self.terminator_successor_map,
-            dom_children: &self.dom_children,
-            phi_groups: &self.phi_groups,
-            num_args: self.ssa.num_args,
+            placed: &self.placed,
+            num_args: self.ssa.num_args.held(),
             original_phis: &self.original_phis,
             address_taken: self.ssa.address_taken_slots(),
-            exceptional_successors: covering_map(self.ssa),
-            exceptional_roots: FunctionRoots::of(self.ssa)
-                .flow_roots()
-                .iter()
-                .map(|root| root.block)
-                .collect(),
         };
 
-        // Version stacks: for each group, track the current reaching definition
-        let mut version_stacks: BTreeMap<u32, Vec<SsaVarId>> = BTreeMap::new();
+        // What each group holds on entry to the function.
+        let mut seeds: BTreeMap<u32, SsaVarId> = BTreeMap::new();
         let mut next_version: BTreeMap<u32, u32> = BTreeMap::new();
 
-        // Initialize with arguments and locals version 0 from existing variables.
-        // Only use version-0 variables whose def site is the function entry. A
-        // version-0 phi result has no instruction either, but it is defined in
-        // its own block, and the phi placed for it takes over its uses.
-        // Variables with instruction-specific def_sites are actual
-        // definitions in specific blocks and must NOT be used as the initial reaching
-        // definition for the entry block, as that would create use-before-def when the
-        // entry block references a variable defined in a later block.
-        for var in &self.ssa.variables {
+        // Arguments and locals hold their version 0. Only version-0 variables
+        // whose def site is the function entry; a version-0 phi result has no
+        // instruction either, but it is defined in its own block, and the phi
+        // placed for it takes over its uses. Variables with
+        // instruction-specific def sites are actual definitions in specific
+        // blocks and must NOT be used as the value the entry block holds, as
+        // that would create use-before-def when the entry block references a
+        // variable defined only in a later block.
+        for var in self.ssa.variables.iter() {
             let group = self.ssa.rename_group(var.id());
             if group != u32::MAX {
                 match var.origin() {
@@ -1782,15 +1397,15 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                     // is. A machine-code lift names its live-in registers that
                     // way - it has no argument positions to give them until a
                     // convention is recovered - so leaving the origin out means
-                    // every register group arrives at entry with an empty
-                    // version stack and the loop below invents a variable to
-                    // stand in for a value that is already there.
+                    // every register group arrives at entry holding nothing
+                    // and the loop below invents a variable to stand in for a
+                    // value that is already there.
                     VariableOrigin::Argument(_)
                     | VariableOrigin::Local(_)
                     | VariableOrigin::EntryLiveIn
                         if var.version() == 0 && var.def_site() == DefSite::entry() =>
                     {
-                        version_stacks.entry(group).or_default().push(var.id());
+                        seeds.insert(group, var.id());
                         next_version.insert(group, 1);
                     }
                     _ => {}
@@ -1798,13 +1413,13 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
             }
         }
 
-        // Ensure all groups that have definitions get a version 0 entry.
+        // Every group with definitions holds something on entry: without it a
+        // read before the group's first definition would be left naming a
+        // stale variable, which `apply_rename_map` turns into a use before
+        // its definition.
         let mut entry_placeholders: BTreeSet<SsaVarId> = BTreeSet::new();
-        // Without version 0 entries, the rename step will leave stale
-        // references when the version stack is empty (which causes
-        // apply_rename_map to create use-before-def errors).
         for &group in self.defs.keys() {
-            if !version_stacks.contains_key(&group) {
+            if let Entry::Vacant(seed) = seeds.entry(group) {
                 let origin = self
                     .group_origins
                     .get(&group)
@@ -1821,46 +1436,40 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                     .ssa
                     .create_variable(origin, 0, DefSite::entry(), var_type);
                 self.ssa.set_rename_group(id, group);
-                version_stacks.entry(group).or_default().push(id);
+                seed.insert(id);
                 next_version.insert(group, 1);
                 entry_placeholders.insert(id);
             }
         }
 
         let state = RenameState {
-            version_stacks,
             next_version,
+            seeds,
             entry_placeholders,
             ..RenameState::default()
         };
-
-        // Rename each tree of the dominator forest `compute_cfg` built, the
-        // entry's first. The entry's tree covers every block it reaches over
-        // the complete relation, handlers with a live guard included; a later
-        // tree is a live region the entry does not reach, renamed from the
-        // values the function was entered with.
         let mut renamer = Renamer {
             ssa: &mut *self.ssa,
             ctx,
             state,
         };
-        for root in self.forest_roots.clone() {
-            renamer.rename_block_recursive(root);
-        }
+        let walked = graph.walk(&self.placements, &Asked::default(), &mut renamer);
+        renamer.fill_placed(&self.placements, walked.phis);
         let state = renamer.finish();
         let block_count = self.ssa.blocks.len();
 
-        // Fill missing phi operands: if rename didn't provide an operand for a
-        // predecessor (e.g., the predecessor was not visited or the version stack
-        // was empty), fill it with the version 0 entry variable for that origin.
+        // Fill missing phi operands. A placed phi has one for every live
+        // predecessor; a phi in no group, which `clear_all_phis` kept, can lack
+        // one for a predecessor a CFG edit added, and takes the version 0 entry
+        // variable of its group, or a value it already carries.
         //
         // Normal operands only, over the terminator relation. An operand for a
         // throw is not missing merely because the block that could throw was
         // never walked: a block the program cannot reach cannot throw either,
-        // and `fill_exceptional_phi_operands` states the ones that can. Filling
-        // over the complete relation instead would answer a missing exceptional
-        // operand with a normal one, asserting a terminator edge into a handler
-        // that no terminator takes.
+        // and the walk states the ones that can. Filling over the complete
+        // relation instead would answer a missing exceptional operand with a
+        // normal one, asserting a terminator edge into a handler that no
+        // terminator takes.
         {
             // Collect all needed fixups first (to avoid borrow conflicts)
             let fixups: Vec<(usize, usize, usize, SsaVarId)> = {
@@ -1877,7 +1486,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                     if let Some(block) = self.ssa.block(block_idx) {
                         for (phi_idx, phi) in block.phi_nodes().iter().enumerate() {
                             for op in phi.normal_operands() {
-                                existing.insert_checked(op.predecessor());
+                                existing.insert(op.predecessor());
                             }
                             let group = self.ssa.rename_group(phi.result());
                             // The version-0 entry for this phi's group is the
@@ -1895,12 +1504,12 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
                             // choice `expand_phi_predecessor` makes when it
                             // propagates a value onto newly-redirected edges.
                             let filler = state
-                                .version_stacks
+                                .seeds
                                 .get(&group)
-                                .and_then(|stack| stack.first().copied())
+                                .copied()
                                 .or_else(|| phi.operands().first().map(PhiOperand::value));
                             for &pred in &preds {
-                                if !existing.contains_checked(pred)
+                                if !existing.contains(pred)
                                     && let Some(v0) = filler
                                 {
                                     fixes.push((block_idx, phi_idx, pred, v0));
@@ -1930,7 +1539,7 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
         // Final cleanup: Remove Pop instructions that use undefined variables
         {
             let mut defined_vars = VarSet::new(self.ssa.var_id_bound());
-            for v in &self.ssa.variables {
+            for v in self.ssa.variables.iter() {
                 defined_vars.insert(v.id());
             }
             for block in self.ssa.blocks.iter_mut() {
@@ -2000,299 +1609,6 @@ impl<'a, T: Target> SsaRebuilder<'a, T> {
             });
         }
     }
-
-    /// Rewrites instruction operands that reference a definition appearing later
-    /// in the same block, restoring intra-block topological order.
-    ///
-    /// Reindexing and compaction can leave an instruction using a variable whose
-    /// only definition sits below it in the same block - an intra-block
-    /// use-before-def the verifier rejects. Each such use is redirected to the
-    /// nearest prior definition of the same rename group
-    /// (`nearest_prior_def_in_group`); if none precedes it, to an entry-scoped
-    /// value of the group (`entry_replacement_for_group`) whose definition
-    /// dominates the use.
-    ///
-    /// A variable in no rename group has no other version to read, so a use of
-    /// it is left as it is and reported: substituting a value minted at entry
-    /// would produce a function that verifies while reading a value no caller
-    /// supplies.
-    ///
-    /// Definition sites come from a single [`InstructionDefSites`] scan, and
-    /// the sweep reads each instruction's operands in place, so it allocates
-    /// nothing per instruction.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming the uses it could not repair; every other use is
-    /// repaired regardless.
-    pub fn repair_same_block_future_uses(&mut self) -> Result<()> {
-        let mut future_uses: Vec<(usize, usize, SsaVarId)> = Vec::new();
-        let mut repairs: Vec<(usize, usize, SsaVarId, SsaVarId)> = Vec::new();
-        let mut unrepaired: Vec<(usize, usize, SsaVarId)> = Vec::new();
-        let mut entry_replacements: BTreeMap<u32, SsaVarId> = BTreeMap::new();
-        let mut dominators: Option<DominatorTree> = None;
-        let def_sites = InstructionDefSites::of(self.ssa);
-
-        for block_idx in 0..self.ssa.block_count() {
-            let Some(block) = self.ssa.block(block_idx) else {
-                continue;
-            };
-
-            for (instr_idx, instr) in block.instructions().iter().enumerate() {
-                instr.op().for_each_use(|used| {
-                    let Some((def_block, def_instr)) = def_sites.get(used) else {
-                        return;
-                    };
-                    if def_block != block_idx || def_instr < instr_idx {
-                        return;
-                    }
-                    // A variable one instruction reads twice is repaired once.
-                    let already = future_uses
-                        .iter()
-                        .rev()
-                        .take_while(|&&(block, instr, _)| block == block_idx && instr == instr_idx)
-                        .any(|&(_, _, var)| var == used);
-                    if !already {
-                        future_uses.push((block_idx, instr_idx, used));
-                    }
-                });
-            }
-        }
-
-        for (block_idx, instr_idx, used) in future_uses {
-            let replacement = self
-                .nearest_prior_def_in_group(block_idx, instr_idx, used)
-                .or_else(|| {
-                    self.entry_replacement_for_group(
-                        used,
-                        block_idx,
-                        &mut entry_replacements,
-                        &def_sites,
-                        &mut dominators,
-                    )
-                });
-            match replacement {
-                Some(replacement) if replacement != used => {
-                    repairs.push((block_idx, instr_idx, used, replacement));
-                }
-                Some(_) => {}
-                None => unrepaired.push((block_idx, instr_idx, used)),
-            }
-        }
-
-        for (block_idx, instr_idx, old_var, new_var) in repairs {
-            if let Some(block) = self.ssa.block_mut(block_idx)
-                && let Some(instr) = block.instructions_mut().get_mut(instr_idx)
-            {
-                instr.op_mut().replace_uses(old_var, new_var);
-            }
-        }
-
-        if unrepaired.is_empty() {
-            return Ok(());
-        }
-        let sites = unrepaired
-            .iter()
-            .map(|(block, instr, var)| format!("{var} at B{block}:{instr}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Err(Error::new(format!(
-            "no dominating value can stand for a use above its definition: {sites}"
-        )))
-    }
-
-    /// Finds the closest definition of `var`'s rename group that precedes a
-    /// given instruction within the same block.
-    ///
-    /// Used by [`Self::repair_same_block_future_uses`] to redirect a use that
-    /// names a later definition to a value that actually dominates it. The scan
-    /// walks instructions above `instr_idx` in reverse and, within each, checks
-    /// definitions in reverse so the textually nearest reaching definition of
-    /// the group wins. Returns `None` for an ungrouped variable or when no
-    /// prior definition of the group exists in the block.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_idx` - Block containing the use being repaired.
-    /// * `instr_idx` - Position of the using instruction; only definitions
-    ///   strictly before it are considered.
-    /// * `var` - The used variable whose rename group is matched.
-    ///
-    /// # Returns
-    ///
-    /// The nearest prior same-group definition, or `None` if there is none.
-    fn nearest_prior_def_in_group(
-        &self,
-        block_idx: usize,
-        instr_idx: usize,
-        var: SsaVarId,
-    ) -> Option<SsaVarId> {
-        let group = self.ssa.rename_group(var);
-        if group == u32::MAX {
-            return None;
-        }
-        let block = self.ssa.block(block_idx)?;
-        for instr in block.instructions().iter().take(instr_idx).rev() {
-            let defs = instr.defs().collect::<Vec<_>>();
-            for candidate in defs.into_iter().rev() {
-                if self.ssa.rename_group(candidate) == group {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
-    }
-
-    /// Returns a value of `var`'s rename group that no instruction defines and
-    /// whose definition dominates `use_block`, minting an entry live-in if the
-    /// group has none.
-    ///
-    /// The fallback when [`Self::nearest_prior_def_in_group`] finds nothing:
-    /// the used value has no definition that dominates it, so a group member
-    /// defined at a block boundary - the function entry, or a phi - stands in.
-    /// Preference order is: a replacement already chosen for this group
-    /// (cached in `replacements`) that dominates this use, then an existing
-    /// member with no instruction def site whose block dominates `use_block`,
-    /// and only otherwise a new variable (`VariableOrigin::EntryLiveIn`,
-    /// `DefSite::entry()`), the slot's value on entry.
-    ///
-    /// A phi result elsewhere in the function also has no instruction def site,
-    /// but it holds its value only below its block: adopting one that does not
-    /// dominate the use would read a value from a block that has not run.
-    ///
-    /// # Arguments
-    ///
-    /// * `var` - The undefined use whose group (and type) drives the replacement.
-    /// * `use_block` - The block of the use being repaired.
-    /// * `replacements` - Per-group cache of chosen replacements, read and
-    ///   updated so one group yields one entry variable.
-    /// * `def_sites` - Instruction definition sites, used to confirm a candidate
-    ///   is not itself defined at some instruction.
-    /// * `dominators` - The function's dominator tree, built on first need.
-    ///
-    /// # Returns
-    ///
-    /// The replacement variable, or `None` if `var` is in no rename group or is
-    /// not a known variable.
-    fn entry_replacement_for_group(
-        &mut self,
-        var: SsaVarId,
-        use_block: usize,
-        replacements: &mut BTreeMap<u32, SsaVarId>,
-        def_sites: &InstructionDefSites,
-        dominators: &mut Option<DominatorTree>,
-    ) -> Option<SsaVarId> {
-        let group = self.ssa.rename_group(var);
-        if group == u32::MAX {
-            return None;
-        }
-        if let Some(replacement) = replacements.get(&group).copied()
-            && let Some(site) = self.ssa.variable(replacement).map(|v| v.def_site())
-            && self.definition_dominates(site.block(), use_block, dominators)
-        {
-            return Some(replacement);
-        }
-
-        let candidates: Vec<(SsaVarId, usize)> = self
-            .ssa
-            .variables()
-            .iter()
-            .filter(|candidate| {
-                self.ssa.rename_group(candidate.id()) == group
-                    && candidate.def_site().index().is_none()
-                    && def_sites.get(candidate.id()).is_none()
-            })
-            .map(|candidate| (candidate.id(), candidate.def_site().block()))
-            .collect();
-        for (candidate, def_block) in candidates {
-            if self.definition_dominates(def_block, use_block, dominators) {
-                replacements.insert(group, candidate);
-                return Some(candidate);
-            }
-        }
-
-        let source = self.ssa.variable(var)?;
-        let var_type = source.var_type().clone();
-        let replacement = self.ssa.create_variable_derived(
-            var,
-            VariableOrigin::EntryLiveIn,
-            0,
-            DefSite::entry(),
-            var_type,
-            Derivation::EntryValue,
-        );
-        self.ssa.set_rename_group(replacement, group);
-        replacements.insert(group, replacement);
-        Some(replacement)
-    }
-
-    /// Returns whether a value defined at the top of `def_block` is available
-    /// throughout `use_block`.
-    ///
-    /// The entry block and the use's own block need no tree; anything else asks
-    /// the exception-aware dominator tree, built once on first need.
-    fn definition_dominates(
-        &self,
-        def_block: usize,
-        use_block: usize,
-        dominators: &mut Option<DominatorTree>,
-    ) -> bool {
-        if def_block == 0 || def_block == use_block {
-            return true;
-        }
-        let block_count = self.ssa.block_count();
-        if def_block >= block_count || use_block >= block_count {
-            return false;
-        }
-        let tree = dominators
-            .get_or_insert_with(|| compute_dominators(&SsaCfg::from_ssa(self.ssa), NodeId::new(0)));
-        tree.dominates(NodeId::new(def_block), NodeId::new(use_block))
-    }
-}
-
-/// Where each instruction-defined variable's first definition stands, built in
-/// a single linear pass.
-///
-/// One scan here gives constant-time lookups where a scan of the function per
-/// query would be `O(blocks × instructions)`, which would make the
-/// same-block-future-use repair and rename-map application quadratic on large
-/// functions. The table is indexed by variable id, so a lookup is a load rather
-/// than a tree descent. Its dense part follows the function's variable count; an
-/// id the instructions name past it costs one map entry, so a definition of a
-/// huge id does not size the table.
-///
-/// Block and instruction indices are positional (matching enumeration over
-/// `ssa.blocks()`), and the first definition wins for any variable defined
-/// more than once. [`SsaVarId::PLACEHOLDER`] is not a variable and has no
-/// entry.
-struct InstructionDefSites {
-    /// The `(block, instruction)` of each variable's first definition.
-    sites: VarTable<Option<(usize, usize)>>,
-}
-
-impl InstructionDefSites {
-    /// Scans `ssa` for its instruction definitions.
-    fn of<T: Target>(ssa: &SsaFunction<T>) -> Self {
-        let mut sites = VarTable::new(ssa.variables().len());
-        for (block_idx, block) in ssa.blocks().iter().enumerate() {
-            for (instr_idx, instr) in block.instructions().iter().enumerate() {
-                instr.op().visit_operands(|role, var| {
-                    if matches!(role, OperandRole::Use) {
-                        return;
-                    }
-                    if let Some(slot @ None) = sites.entry(var) {
-                        *slot = Some((block_idx, instr_idx));
-                    }
-                });
-            }
-        }
-        Self { sites }
-    }
-
-    /// Returns where `var` is first defined by an instruction, if anywhere.
-    fn get(&self, var: SsaVarId) -> Option<(usize, usize)> {
-        self.sites.get(var).copied().flatten()
-    }
 }
 
 /// The rename group of argument slot `index`.
@@ -2310,45 +1626,8 @@ fn local_group(num_args: usize, index: u16) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-/// The representative of `group`, following the union chain.
-///
-/// # Arguments
-///
-/// * `parent` - The union-find forest over rename groups.
-/// * `group` - The group to resolve.
-fn find_group(parent: &BTreeMap<u32, u32>, group: u32) -> Option<u32> {
-    let mut current = *parent.get(&group)?;
-    for _ in 0..parent.len() {
-        let next = *parent.get(&current)?;
-        if next == current {
-            return Some(current);
-        }
-        current = next;
-    }
-    Some(current)
-}
-
-/// Joins `group` onto `representative`.
-///
-/// # Arguments
-///
-/// * `parent` - The union-find forest over rename groups.
-/// * `representative` - The group that survives the join.
-/// * `group` - The group being joined.
-fn union_groups(parent: &mut BTreeMap<u32, u32>, representative: u32, group: u32) {
-    let (Some(root), Some(other)) = (
-        find_group(parent, representative),
-        find_group(parent, group),
-    ) else {
-        return;
-    };
-    if root != other {
-        parent.insert(other, root);
-    }
-}
-
-/// One rename walk: the function renamed, the analysis it is renamed by, and
-/// the version stacks and maps the walk keeps.
+/// The rename's side of the walk ([`Graph::walk`]): the function renamed, the
+/// analysis it is renamed by, and the renames the walk records.
 struct Renamer<'r, T: Target> {
     /// The function being renamed.
     ssa: &'r mut SsaFunction<T>,
@@ -2367,631 +1646,40 @@ impl<T: Target> Renamer<'_, T> {
         self.state
     }
 
-    /// Renames a block and its dominated subtree with an explicit work stack.
+    /// Gives each placed phi the operands the walk stated.
     ///
-    /// A recursive dominator-tree walk would risk stack overflow on the deep
-    /// trees obfuscated functions produce, so the traversal is reified as a
-    /// work stack of `Enter`/`Exit` actions. Entering a block processes it and
-    /// pushes an `Exit` marker recording how many versions were pushed per
-    /// group; popping that marker pops exactly those versions, which is what
-    /// scopes each group's reaching definition to the dominator subtree. A
-    /// visited bitset guards against cycles in `dom_children`, which can arise
-    /// when exception handlers share blocks outside the main dominator tree.
-    fn rename_block_recursive(&mut self, entry_block_idx: usize) {
-        enum RenameAction {
-            Enter(usize),
-            Exit(Pushed),
-        }
-
-        let mut work_stack = vec![RenameAction::Enter(entry_block_idx)];
-        let mut visited = BitSet::new(self.ssa.blocks.len());
-
-        while let Some(action) = work_stack.pop() {
-            match action {
-                RenameAction::Exit(pushed) => {
-                    self.state.identity.exit(&pushed);
-                    for (group, count) in pushed.versions {
-                        if let Some(stack) = self.state.version_stacks.get_mut(&group) {
-                            for _ in 0..count {
-                                stack.pop();
-                            }
-                        }
-                    }
-                }
-                RenameAction::Enter(block_idx) => {
-                    // Guard against cycles in dom_children (can occur when
-                    // multiple exception handlers share blocks outside the
-                    // main dominator tree).
-                    if !visited.insert(block_idx) {
-                        continue;
-                    }
-
-                    let pushed = self.rename_block_process(block_idx);
-
-                    let children = self
-                        .ctx
-                        .dom_children
-                        .get(&block_idx)
-                        .cloned()
-                        .unwrap_or_default();
-
-                    work_stack.push(RenameAction::Exit(pushed));
-
-                    for child in children.into_iter().rev() {
-                        work_stack.push(RenameAction::Enter(child));
-                    }
-                }
-            }
-        }
-    }
-    /// Renames one block, returning how many versions each group pushed.
-    ///
-    /// Runs the per-block rename steps in the order the algorithm requires:
-    /// rename this block's phi results, rename instruction uses and
-    /// definitions, fill the phi operands of successor blocks with the reaching
-    /// definitions now on top of the version stacks, and fill the phis of every
-    /// handler this block can throw to with the values the block may hold while
-    /// it runs. The returned `pushed_counts` is handed to the caller's `Exit`
-    /// marker so the same number of versions is popped when the subtree is left.
-    ///
-    /// # Returns
-    ///
-    /// Everything pushed while processing this block, for the `Exit` marker to
-    /// undo.
-    fn rename_block_process(&mut self, block_idx: usize) -> Pushed {
-        let mut pushed = Pushed::default();
-
-        self.rename_phis(block_idx, &mut pushed);
-        self.rename_instructions(block_idx, &mut pushed);
-        self.fill_successor_phi_operands(block_idx);
-        self.fill_exceptional_phi_operands(block_idx, &pushed);
-
-        pushed
-    }
-    /// Assigns a fresh SSA version to each phi result in the block and pushes it
-    /// as the group's current reaching definition.
-    ///
-    /// Each phi's group comes from the `phi_groups` mapping built during
-    /// placement; when a phi predates placement (created by rename itself), the
-    /// group is derived from its origin, and `Phi` / `EntryLiveIn` origins - which
-    /// name no argument or local slot - fall back to `u32::MAX`. A new variable
-    /// is minted at the phi's def site with the group's type, the phi's result is
-    /// rewritten to it, the version is pushed onto the group's stack (and counted
-    /// in `pushed_counts` so it is popped on subtree exit), and the old-to-new
-    /// mapping is recorded so downstream uses are rewritten later.
-    fn rename_phis(&mut self, block_idx: usize, pushed: &mut Pushed) {
-        let RenameState {
-            version_stacks,
-            next_version,
-            rename_map,
-            identity,
-            replaced_phis,
-            entry_placeholders: _,
-        } = &mut self.state;
-        // Look up the group for each phi from the phi_groups mapping built during placement.
-        let phi_info: Vec<(u32, VariableOrigin, SsaVarId)> = {
-            let block_phi_groups = self.ctx.phi_groups.get(&block_idx);
-            self.ssa
-                .block(block_idx)
-                .map(|b| {
-                    b.phi_nodes()
-                        .iter()
-                        .enumerate()
-                        .map(|(i, phi)| {
-                            let origin = phi.origin();
-                            let group = block_phi_groups
-                                .and_then(|groups| groups.get(i).copied())
-                                .unwrap_or_else(|| {
-                                    // Fallback: the group an argument or local
-                                    // slot names; a phi or entry live-in names
-                                    // no slot, so there is none to derive.
-                                    origin
-                                        .canonical_rename_group(self.ctx.num_args)
-                                        .unwrap_or(u32::MAX)
-                                });
-                            (group, origin, phi.result())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        for (i, (group, origin, old_result)) in phi_info.iter().enumerate() {
-            let version = *next_version.get(group).unwrap_or(&0);
-            let entry = next_version.entry(*group).or_insert(0);
-            *entry = entry.saturating_add(1);
-
-            // A phi result is a joined value, but not yet: reconstruction
-            // places the phis and fills their operands afterwards, so there is
-            // nothing to join here. `SsaFunction::refresh_phi_facts` performs
-            // the join at the repair boundary, once the operands are in place.
-            //
-            // Unless it is a phi that already existed - one cleared from the
-            // same place, or one this renaming mints a new version of - which
-            // it goes on being, so it starts with what the host knew about it.
-            let original = self
-                .ctx
-                .original_phis
-                .get(&(block_idx, *group))
-                .and_then(Option::as_ref);
-            let standing_for = original
-                .map(|original| original.result)
-                .or_else(|| (!old_result.is_placeholder()).then_some(*old_result))
-                .filter(|parent| self.ssa.variable(*parent).is_some());
-            // The group's type where the group is an argument or local slot,
-            // every version of which has the slot's type; otherwise the type
-            // of the phi this one goes on being. A stack depth holds unrelated
-            // values, and its group "type" is merely the first one seen there:
-            // a merge of two `int32` constants at a depth that earlier held a
-            // `bool` argument was typed `bool`, and a slot given that type
-            // truncates what it stores. Such a phi starts untyped and
-            // `settle_phi_types` types it from its operands. An ungrouped phi
-            // left unknown for good stopped every conversion chain that reads
-            // it from collapsing, since a chain is walked by its sources'
-            // widths.
-            let slot_group_limit =
-                u32::try_from(self.ssa.num_args.saturating_add(self.ssa.num_locals))
-                    .unwrap_or(u32::MAX);
-            let var_type = (*group < slot_group_limit)
-                .then(|| self.ctx.group_types.get(group).cloned())
-                .flatten()
-                .or_else(|| {
-                    standing_for
-                        .and_then(|parent| self.ssa.variable(parent))
-                        .map(|parent| parent.var_type().clone())
-                })
-                .unwrap_or_else(T::unknown_type);
-            let new_var_id = match standing_for {
-                Some(parent) => self.ssa.create_variable_derived(
-                    parent,
-                    *origin,
-                    version,
-                    DefSite::phi(block_idx),
-                    var_type,
-                    Derivation::Rename,
-                ),
-                None => {
-                    self.ssa
-                        .create_variable(*origin, version, DefSite::phi(block_idx), var_type)
-                }
-            };
-            self.ssa.set_rename_group(new_var_id, *group);
-
-            if let Some(block) = self.ssa.block_mut(block_idx)
-                && let Some(phi) = block.phi_nodes_mut().get_mut(i)
-            {
-                phi.set_result(new_var_id);
-            }
-
-            version_stacks.entry(*group).or_default().push(new_var_id);
-            pushed.version(*group);
-
-            // A phi at a handler or filter entry is a barrier for its group: a
-            // definition that dominates the root still does not reach it, since
-            // the throw may have happened before that definition ran. Without
-            // this, a use in the handler resolves to its own dominating
-            // version and reads straight past the merge this phi exists to
-            // express.
-            if self.ctx.exceptional_roots.contains(&block_idx) {
-                identity.barrier(*group, version_stacks, pushed);
-            }
-
-            // The phi placed here for this group stands for the one cleared
-            // from the same place, so uses of that phi's result keep naming it.
-            if let Some(original) = original {
-                identity.bind(original.result, new_var_id, *group, version_stacks, pushed);
-                replaced_phis.insert(original.result, new_var_id);
-            }
-
-            if *old_result != new_var_id {
-                rename_map.insert(*old_result, new_var_id);
-            }
-        }
-    }
-    /// Rewrites each instruction's uses to the current reaching definition and
-    /// mints fresh versions for its definitions.
-    ///
-    /// Uses are redirected to the top of their group's version stack; new
-    /// definitions push a fresh version onto that stack, preferring a
-    /// per-variable type over the group type so stack-derived local types
-    /// survive. `LoadArg` / `LoadLocal` are the exception: rather than defining a
-    /// new version, their destination is resolved to the slot group's current
-    /// reaching definition and the load is turned into a `Nop`, so repeated loads
-    /// of one slot collapse to the same SSA value (enabling identities like
-    /// `x - x = 0`). The reaching definition is also pushed onto the destination
-    /// group's stack so within-block uses - which resolve via the version stacks
-    /// rather than the rename map - see it too.
-    fn rename_instructions(&mut self, block_idx: usize, pushed: &mut Pushed) {
-        let RenameState {
-            version_stacks,
-            next_version,
-            rename_map,
-            identity,
-            ..
-        } = &mut self.state;
-        // Groups below this are the canonical groups of the arguments and
-        // locals (see `VariableOrigin::canonical_rename_group`).
-        let slot_group_limit = u32::try_from(self.ssa.num_args.saturating_add(self.ssa.num_locals))
-            .unwrap_or(u32::MAX);
-        // Collect instruction info including load targets for LoadArg/LoadLocal.
-        // A load_target of Some(group) means the instruction is a LoadArg/LoadLocal
-        // that reads from the given arg/local group. During rename, these are
-        // resolved to the current reaching definition instead of creating new versions,
-        // ensuring multiple loads of the same arg/local produce the same SSA variable.
-        type InstrRenameInfo = (usize, Vec<SsaVarId>, Vec<SsaVarId>, Option<u32>);
-        let instr_info: Vec<InstrRenameInfo> = self
-            .ssa
-            .block(block_idx)
-            .map(|b| {
-                b.instructions()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, instr)| {
-                        // A load of a slot whose address escaped is a read of
-                        // memory: a store through the pointer changed what it
-                        // holds, and no value in the graph says so. Resolving
-                        // it to the slot's current SSA value would read the
-                        // value the slot had *before* that store.
-                        let load_target_group = match instr.op() {
-                            SsaOp::LoadArg { arg_index, .. } => {
-                                (!self.ctx.address_taken.argument(*arg_index))
-                                    .then(|| argument_group(*arg_index))
-                            }
-                            SsaOp::LoadLocal { local_index, .. } => {
-                                (!self.ctx.address_taken.local(*local_index))
-                                    .then(|| local_group(self.ctx.num_args, *local_index))
-                            }
-                            _ => None,
-                        };
-                        (i, instr.uses(), instr.defs().collect(), load_target_group)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (instr_idx, old_uses, old_defs, load_target_group) in &instr_info {
-            // Apply use renames directly to the instruction
-            let mut use_renames: Vec<(SsaVarId, SsaVarId)> = Vec::new();
-            for &old_use in old_uses {
-                // Its own definition where that is in scope; the group's
-                // reaching definition only where it is not.
-                let group = self.ssa.rename_group(old_use);
-                let reaching_def = identity.resolve(old_use).or_else(|| {
-                    (group != u32::MAX)
-                        .then(|| version_stacks.get(&group).and_then(|s| s.last().copied()))
-                        .flatten()
-                });
-                if let Some(reaching_def) = reaching_def
-                    && reaching_def != old_use
-                {
-                    use_renames.push((old_use, reaching_def));
-                }
-            }
-
-            if !use_renames.is_empty()
-                && let Some(block) = self.ssa.block_mut(block_idx)
-                && let Some(instr) = block.instructions_mut().get_mut(*instr_idx)
-            {
-                let op = instr.op_mut();
-                for (old_use, new_use) in &use_renames {
-                    op.replace_uses(*old_use, *new_use);
-                }
-            }
-
-            if !old_defs.is_empty() {
-                // LoadArg/LoadLocal: resolve dest to the current reaching definition
-                // for the arg/local instead of creating a new version. This ensures
-                // that multiple loads of the same arg/local produce the same SSA
-                // variable, enabling patterns like `x - x = 0` to be recognized.
-                if let (Some(target_group), Some(old_dest)) = (load_target_group, old_defs.first())
-                    && let Some(reaching_def) = version_stacks
-                        .get(target_group)
-                        .and_then(|stack| stack.last().copied())
-                {
-                    rename_map.insert(*old_dest, reaching_def);
-                    // Also push the reaching def onto the dest's group stack
-                    // so that within-block uses (which resolve via version_stacks, not
-                    // rename_map) also see the correct reaching definition.
-                    let dest_group = self.ssa.rename_group(*old_dest);
-                    let bound_group = if dest_group == u32::MAX {
-                        *target_group
-                    } else {
-                        version_stacks
-                            .entry(dest_group)
-                            .or_default()
-                            .push(reaching_def);
-                        pushed.version(dest_group);
-                        dest_group
-                    };
-                    identity.bind(*old_dest, reaching_def, bound_group, version_stacks, pushed);
-                    // The load's destination is gone and the slot's reaching
-                    // definition stands for it, so what the host knew about the
-                    // loaded value folds into the value it resolved to.
-                    self.ssa.note_substitution(
-                        *old_dest,
-                        reaching_def,
-                        Substitution::SlotLoadCollapse,
-                    );
-                    // Convert to Nop since the value is the reaching definition
-                    if let Some(block) = self.ssa.block_mut(block_idx)
-                        && let Some(instr) = block.instructions_mut().get_mut(*instr_idx)
-                    {
-                        instr.set_op(SsaOp::Nop);
-                    }
-                    continue;
-                }
-
-                let mut def_renames = Vec::new();
-                for old_dest in old_defs {
-                    let group = self.ssa.rename_group(*old_dest);
-                    let origin = self.ctx.var_origins.get(old_dest).copied();
-                    if group != u32::MAX
-                        && let Some(origin) = origin
-                    {
-                        let version = *next_version.get(&group).unwrap_or(&0);
-                        let nv = next_version.entry(group).or_insert(0);
-                        *nv = nv.saturating_add(1);
-
-                        // Use per-variable type first (preserves stack-derived local types),
-                        // fall back to the group's type only where the group is
-                        // an argument or local slot: every version of a slot
-                        // has its type. Any other group - a stack depth, a
-                        // minted orphan group - holds unrelated values, and its
-                        // "type" is merely the first one seen there.
-                        let slot_group = group < slot_group_limit;
-                        let var_type = self
-                            .ctx
-                            .var_types
-                            .get(old_dest)
-                            .or_else(|| {
-                                slot_group
-                                    .then(|| self.ctx.group_types.get(&group))
-                                    .flatten()
-                            })
-                            .cloned()
-                            .unwrap_or_else(T::unknown_type);
-                        // The renamed definition is the same value under a new
-                        // id, so the host's facts about it - and the role it
-                        // was declared with - come along.
-                        let new_var_id = self.ssa.create_variable_derived(
-                            *old_dest,
-                            origin,
-                            version,
-                            DefSite::instruction(block_idx, *instr_idx),
-                            var_type,
-                            Derivation::Rename,
-                        );
-                        self.ssa.set_rename_group(new_var_id, group);
-
-                        version_stacks.entry(group).or_default().push(new_var_id);
-                        pushed.version(group);
-                        identity.bind(*old_dest, new_var_id, group, version_stacks, pushed);
-
-                        if *old_dest != new_var_id {
-                            rename_map.insert(*old_dest, new_var_id);
-                            def_renames.push((*old_dest, new_var_id));
-                        }
-                    }
-                }
-
-                if !def_renames.is_empty()
-                    && let Some(block) = self.ssa.block_mut(block_idx)
-                    && let Some(instr) = block.instructions_mut().get_mut(*instr_idx)
-                {
-                    for (old_dest, new_dest) in def_renames {
-                        instr.op_mut().replace_def(old_dest, new_dest);
-                    }
-                }
-            }
-        }
-    }
-    /// Fills each successor block's phi operands for this edge with the current
-    /// reaching definition of the phi's group.
-    ///
-    /// This is the standard "fill successor phis on the way down the dominator
-    /// tree" step: an edge carries the group's newest reaching definition. On a
-    /// back edge whose loop does not redefine the group that is the successor's
-    /// own phi - the value goes round unchanged - and the operand names it.
-    /// Where the phi cleared from this place carried a value on this edge that
-    /// is still in scope, the edge keeps that value instead.
-    fn fill_successor_phi_operands(&mut self, block_idx: usize) {
-        let RenameState {
-            version_stacks,
-            identity,
-            ..
-        } = &mut self.state;
-        let successors = self
-            .ctx
-            .successor_map
-            .get(&block_idx)
-            .cloned()
-            .unwrap_or_default();
-        for succ_idx in successors {
-            // The successor map carries the synthesized edge from a region's
-            // guard to its handler, which is not a terminator edge: control
-            // gets there by throwing, from anywhere in the region. Its operands
-            // are the exceptional ones `fill_exceptional_phi_operands` adds, so
-            // filling a normal operand here would assert an edge the block's
-            // terminator does not take.
-            if self.ctx.exceptional_roots.contains(&succ_idx)
-                && !self
-                    .ctx
-                    .terminator_successor_map
-                    .get(&block_idx)
-                    .is_some_and(|successors| successors.contains(&succ_idx))
-            {
+    /// A stand-in ([`RenameState::entry_placeholders`]) is not a value a throw
+    /// can carry: it means the group had nothing yet, and an operand naming it
+    /// would be a read of something never produced. A throw before the group's
+    /// first definition simply contributes nothing to the merge.
+    fn fill_placed(&mut self, placements: &[(usize, u32)], operands: Vec<Vec<Operand<SsaVarId>>>) {
+        for (&(block_idx, group), operands) in placements.iter().zip(operands) {
+            let Some(&index) = self.ctx.placed.get(&(block_idx, group)) else {
                 continue;
-            }
-            // Collect each successor phi's group from the phi_groups mapping
-            let phi_updates: Vec<(usize, u32)> = {
-                let succ_phi_groups = self.ctx.phi_groups.get(&succ_idx);
-                self.ssa
-                    .block(succ_idx)
-                    .map(|b| {
-                        b.phi_nodes()
-                            .iter()
-                            .enumerate()
-                            .map(|(i, phi)| {
-                                let group = succ_phi_groups
-                                    .and_then(|groups| groups.get(i).copied())
-                                    .unwrap_or_else(|| {
-                                        // Fallback for phis created outside place_pruned_phis
-                                        // (e.g., by rename itself). Use the phi result's group.
-                                        let result = phi.result();
-                                        if self.ssa.rename_groups.records(result) {
-                                            self.ssa.rename_group(result)
-                                        } else {
-                                            phi.origin()
-                                                .canonical_rename_group(self.ctx.num_args)
-                                                .unwrap_or(u32::MAX)
-                                        }
-                                    });
-                                (i, group)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
             };
-
-            for (phi_idx, group) in phi_updates {
-                if group == u32::MAX {
-                    continue;
-                }
-                // The newest definition of the group dominating this edge. On a
-                // back edge the loop does not redefine the group through, that
-                // is the successor's own phi: the variable goes round holding
-                // the value it came in with. A definition further down the
-                // stack is the one the loop was *entered* with, and naming it
-                // resets the variable to that on every iteration - a dispatcher
-                // re-entered through a forwarding block handed each case the
-                // `null` a local held before the first case assigned it.
-                //
-                // Where the phi cleared from this place received a value along
-                // this edge and that value's definition is still in scope, the
-                // edge keeps it: the group's newest version may be a different
-                // value live at the same time. That is also what keeps a value
-                // LICM hoisted to a preheader and left on the edge.
-                let original_operand = self
-                    .ctx
-                    .original_phis
-                    .get(&(succ_idx, group))
-                    .and_then(Option::as_ref)
-                    .and_then(|original| original.operands.get(&block_idx))
-                    .and_then(|value| identity.resolve(*value));
-                let reaching_def = original_operand.or_else(|| {
-                    version_stacks
-                        .get(&group)
-                        .and_then(|stack| stack.last().copied())
-                });
-                if let Some(reaching_def) = reaching_def
-                    && let Some(succ_block) = self.ssa.block_mut(succ_idx)
-                    && let Some(phi) = succ_block.phi_nodes_mut().get_mut(phi_idx)
-                {
-                    phi.set_operand(block_idx, reaching_def);
-                }
-            }
-        }
-    }
-    /// Fills the phis of every handler this block can throw to with the values
-    /// the block may hold while it runs.
-    ///
-    /// A throw can happen at any point in a protected block, so the handler may
-    /// see the merged storage holding what it held on entry to the block, or
-    /// any value the block defined before the throw. Each is recorded as an
-    /// exceptional operand naming this block; the handler's phi therefore merges
-    /// over program points rather than over edges, which is what an exception
-    /// edge actually is.
-    ///
-    /// # Arguments
-    ///
-    /// * `block_idx` - The block just renamed.
-    /// * `pushed` - What this block pushed, which is what it defined.
-    fn fill_exceptional_phi_operands(&mut self, block_idx: usize, pushed: &Pushed) {
-        let roots = self.ctx.exceptional_successors.get(&block_idx);
-        let Some(roots) = roots.filter(|roots| !roots.is_empty()) else {
-            return;
-        };
-        let placeholders = &self.state.entry_placeholders;
-
-        // The groups this block carries a phi for. A phi holds from the very
-        // start of the block, so for those groups the phi's result *is* the
-        // value on entry - the value the predecessor supplied never holds here,
-        // and listing it would have the handler merge a value no throw in this
-        // block can see.
-        let phi_groups_here: BTreeSet<u32> = self
-            .ctx
-            .phi_groups
-            .get(&block_idx)
-            .map(|groups| groups.iter().copied().collect())
-            .unwrap_or_default();
-
-        for root in roots.clone() {
-            // The phis at the root, paired with the group each merges.
-            let phi_groups: Vec<(usize, u32)> = {
-                let root_phi_groups = self.ctx.phi_groups.get(&root);
-                self.ssa
-                    .block(root)
-                    .map(|block| {
-                        block
-                            .phi_nodes()
-                            .iter()
-                            .enumerate()
-                            .map(|(index, phi)| {
-                                let group = root_phi_groups
-                                    .and_then(|groups| groups.get(index).copied())
-                                    .unwrap_or_else(|| self.ssa.rename_group(phi.result()));
-                                (index, group)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
+            let Some(phi) = self
+                .ssa
+                .block_mut(block_idx)
+                .and_then(|block| block.phi_nodes_mut().get_mut(index))
+            else {
+                continue;
             };
-
-            for (phi_idx, group) in phi_groups {
-                if group == u32::MAX {
-                    continue;
-                }
-                let Some(stack) = self.state.version_stacks.get(&group) else {
+            for (pred, edge, value) in operands {
+                let Some(value) = value else {
                     continue;
                 };
-                // Everything this block pushed for the group is a value it
-                // defined, and the entry below them is what the block started
-                // with. A throw can land before, between or after any of them -
-                // except where a phi here supplies the entry value, in which
-                // case the pushes are the whole story.
-                let defined_here = pushed.versions.get(&group).copied().unwrap_or(0);
-                let entry_position = stack.len().saturating_sub(defined_here);
-                let first = if phi_groups_here.contains(&group) {
-                    entry_position
-                } else {
-                    entry_position.saturating_sub(1)
-                };
-                let values: Vec<SsaVarId> = stack.iter().skip(first).copied().collect();
-                let Some(root_block) = self.ssa.block_mut(root) else {
-                    continue;
-                };
-                let Some(phi) = root_block.phi_nodes_mut().get_mut(phi_idx) else {
-                    continue;
-                };
-                // A block holding the handler's own merge - the handler itself,
-                // or a block it reaches before the group is redefined, when the
-                // clause may be thrown to from anywhere - throws that merge
-                // back, and the operand names the phi's own result, as a loop's
-                // back edge does for a normal phi.
-                for value in values {
-                    // A stand-in is not a value a throw can carry: it means the
-                    // group had nothing yet, and an operand naming it would be
-                    // a read of something never produced. A throw before the
-                    // group's first definition simply contributes nothing to
-                    // the merge.
-                    if placeholders.contains(&value) {
-                        continue;
+                match edge {
+                    PhiEdge::Normal => phi.set_operand(pred, value),
+                    PhiEdge::Exceptional => {
+                        if !self.state.entry_placeholders.contains(&value) {
+                            phi.add_exceptional_operand(pred, value);
+                        }
                     }
-                    phi.add_exceptional_operand(block_idx, value);
                 }
             }
         }
     }
+
     /// Rewrites every remaining variable use in the function through the
     /// old-to-new rename map, following chains transitively.
     ///
@@ -3058,7 +1746,7 @@ impl<T: Target> Renamer<'_, T> {
         // Collect all instruction use updates. A single def-site index avoids
         // re-scanning the whole function for every renamed use, which would make
         // this pass quadratic in instruction count on large functions.
-        let def_sites = InstructionDefSites::of(self.ssa);
+        let def_sites = InstructionDefSites::of(self.ssa.blocks(), self.ssa.var_id_bound());
         let mut instr_updates: Vec<(usize, usize, SsaVarId, SsaVarId)> = Vec::new();
         // Scratch buffers reused across every instruction.
         let mut use_buf: Vec<SsaVarId> = Vec::new();
@@ -3133,22 +1821,321 @@ impl<T: Target> Renamer<'_, T> {
     }
 }
 
-/// The handler and filter entries each block can throw to.
-///
-/// Materialized once per rebuild because the rename walk asks it per block,
-/// and [`FunctionRoots`] is rebuilt from the exception table each time it is
-/// constructed.
-fn covering_map<T: Target>(ssa: &SsaFunction<T>) -> BTreeMap<usize, Vec<usize>> {
-    let roots = FunctionRoots::of(ssa);
-    if !roots.has_flow_roots() {
-        return BTreeMap::new();
+impl<T: Target> Visitor for Renamer<'_, T> {
+    type Value = SsaVarId;
+
+    fn start(&mut self, scope: &mut Scope<SsaVarId>) {
+        for (&group, &value) in &self.state.seeds {
+            scope.arrive(group, value);
+        }
     }
-    (0..ssa.block_count())
-        .filter_map(|block| {
-            let covering = roots.exceptional_successors(block);
-            (!covering.is_empty()).then(|| (block, covering.to_vec()))
-        })
-        .collect()
+
+    /// Mints a fresh SSA version for the phi placed for `group` at `block_idx`
+    /// and makes it the phi's result.
+    ///
+    /// A phi result is a joined value, but not yet: reconstruction places the
+    /// phis and fills their operands afterwards, so there is nothing to join
+    /// here. [`SsaFunction::refresh_phi_facts`] performs the join at the repair
+    /// boundary, once the operands are in place - unless it is a phi that
+    /// already existed, one cleared from the same place, which it goes on
+    /// being, so it starts with what the host knew about it.
+    fn phi(&mut self, block_idx: usize, group: u32) -> SsaVarId {
+        let version = self.state.next_version.get(&group).copied().unwrap_or(0);
+        let next = self.state.next_version.entry(group).or_insert(0);
+        *next = next.saturating_add(1);
+        let index = self.ctx.placed.get(&(block_idx, group)).copied();
+        let origin = index
+            .and_then(|index| {
+                self.ssa
+                    .block(block_idx)
+                    .and_then(|block| block.phi_nodes().get(index))
+            })
+            .map_or(VariableOrigin::Phi, PhiNode::origin);
+        let standing_for = self
+            .ctx
+            .original_phis
+            .get(&(block_idx, group))
+            .and_then(Option::as_ref)
+            .map(|original| original.result)
+            .filter(|parent| self.ssa.variable(*parent).is_some());
+        // The group's type where the group is an argument or local slot,
+        // every version of which has the slot's type; otherwise the type of
+        // the phi this one goes on being. A stack depth holds unrelated
+        // values, and its group "type" is merely the first one seen there: a
+        // merge of two `int32` constants at a depth that earlier held a `bool`
+        // argument was typed `bool`, and a slot given that type truncates what
+        // it stores. Such a phi starts untyped and `settle_phi_types` types it
+        // from its operands. An ungrouped phi left unknown for good stopped
+        // every conversion chain that reads it from collapsing, since a chain
+        // is walked by its sources' widths.
+        let slot_group_limit = u32::try_from(
+            self.ssa
+                .num_args
+                .held()
+                .saturating_add(self.ssa.num_locals.held()),
+        )
+        .unwrap_or(u32::MAX);
+        let var_type = (group < slot_group_limit)
+            .then(|| self.ctx.group_types.get(&group).cloned())
+            .flatten()
+            .or_else(|| {
+                standing_for
+                    .and_then(|parent| self.ssa.variable(parent))
+                    .map(|parent| parent.var_type().clone())
+            })
+            .unwrap_or_else(T::unknown_type);
+        let result = match standing_for {
+            Some(parent) => self.ssa.create_variable_derived(
+                parent,
+                origin,
+                version,
+                DefSite::phi(block_idx),
+                var_type,
+                Derivation::Rename,
+            ),
+            None => self
+                .ssa
+                .create_variable(origin, version, DefSite::phi(block_idx), var_type),
+        };
+        self.ssa.set_rename_group(result, group);
+        if let Some(index) = index
+            && let Some(phi) = self
+                .ssa
+                .block_mut(block_idx)
+                .and_then(|block| block.phi_nodes_mut().get_mut(index))
+        {
+            phi.set_result(result);
+        }
+        self.state.minted.insert((block_idx, group), result);
+        result
+    }
+
+    /// Binds the result of each phi cleared from this block to the phi placed
+    /// for its group: the placed phi stands for the cleared one, so uses of
+    /// the cleared result keep naming it.
+    fn enter(&mut self, block_idx: usize, scope: &mut Scope<SsaVarId>) {
+        for (&(_, group), &result) in self
+            .state
+            .minted
+            .range((block_idx, 0)..=(block_idx, u32::MAX))
+        {
+            if let Some(original) = self
+                .ctx
+                .original_phis
+                .get(&(block_idx, group))
+                .and_then(Option::as_ref)
+            {
+                scope.bind(original.result, result, group);
+                self.state.replaced_phis.insert(original.result, result);
+            }
+        }
+    }
+
+    /// Rewrites each instruction's uses to the definition reaching it and
+    /// mints fresh versions for its definitions.
+    ///
+    /// A use keeps its own variable, renamed, wherever that variable's
+    /// definition dominates it ([`Scope::resolve`]): renaming by group alone
+    /// treats every member of a group as a version of one storage slot, which
+    /// is only right while no two members are live at once, and values joined
+    /// by a phi often are - in `return i++` the pre-increment value is read
+    /// after the increment is defined. It falls back to the group's reaching
+    /// definition only where a CFG edit left the definition no longer
+    /// dominating.
+    ///
+    /// New definitions take a fresh version, preferring a per-variable type
+    /// over the group type so stack-derived local types survive. `LoadArg` /
+    /// `LoadLocal` are the exception: rather than defining a new version, their
+    /// destination is resolved to the slot group's current reaching definition
+    /// and the load is turned into a `Nop`, so repeated loads of one slot
+    /// collapse to the same SSA value (enabling identities like `x - x = 0`).
+    fn block(&mut self, block_idx: usize, scope: &mut Scope<SsaVarId>) {
+        // Groups below this are the canonical groups of the arguments and
+        // locals (see `VariableOrigin::canonical_rename_group`).
+        let slot_group_limit = u32::try_from(
+            self.ssa
+                .num_args
+                .held()
+                .saturating_add(self.ssa.num_locals.held()),
+        )
+        .unwrap_or(u32::MAX);
+        // Each instruction's uses, definitions and, for a `LoadArg` /
+        // `LoadLocal`, the slot group it reads.
+        type InstrRenameInfo = (usize, SsaUses, Vec<SsaVarId>, Option<u32>);
+        let instr_info: Vec<InstrRenameInfo> = self
+            .ssa
+            .block(block_idx)
+            .map(|b| {
+                b.instructions()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, instr)| {
+                        // A load of a slot whose address escaped is a read of
+                        // memory: a store through the pointer changed what it
+                        // holds, and no value in the graph says so. Resolving
+                        // it to the slot's current SSA value would read the
+                        // value the slot had *before* that store.
+                        let load_target_group = match instr.op() {
+                            SsaOp::LoadArg { arg_index, .. } => {
+                                (!self.ctx.address_taken.argument(*arg_index))
+                                    .then(|| argument_group(*arg_index))
+                            }
+                            SsaOp::LoadLocal { local_index, .. } => {
+                                (!self.ctx.address_taken.local(*local_index))
+                                    .then(|| local_group(self.ctx.num_args, *local_index))
+                            }
+                            _ => None,
+                        };
+                        (i, instr.uses(), instr.defs().collect(), load_target_group)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (instr_idx, old_uses, old_defs, load_target_group) in &instr_info {
+            let mut use_renames: Vec<(SsaVarId, SsaVarId)> = Vec::new();
+            for &old_use in old_uses {
+                // Its own definition where that is in scope; the group's
+                // reaching definition only where it is not.
+                let group = self.ssa.rename_group(old_use);
+                let reaching_def = scope
+                    .resolve(old_use)
+                    .or_else(|| (group != u32::MAX).then(|| scope.reaching(group)).flatten());
+                if let Some(reaching_def) = reaching_def
+                    && reaching_def != old_use
+                {
+                    use_renames.push((old_use, reaching_def));
+                }
+            }
+
+            if !use_renames.is_empty()
+                && let Some(block) = self.ssa.block_mut(block_idx)
+                && let Some(instr) = block.instructions_mut().get_mut(*instr_idx)
+            {
+                let op = instr.op_mut();
+                for (old_use, new_use) in &use_renames {
+                    op.replace_uses(*old_use, *new_use);
+                }
+            }
+
+            if old_defs.is_empty() {
+                continue;
+            }
+            // LoadArg/LoadLocal: resolve dest to the current reaching definition
+            // for the arg/local instead of creating a new version. This ensures
+            // that multiple loads of the same arg/local produce the same SSA
+            // variable, enabling patterns like `x - x = 0` to be recognized.
+            if let (Some(target_group), Some(old_dest)) = (load_target_group, old_defs.first())
+                && let Some(reaching_def) = scope.reaching(*target_group)
+            {
+                self.state.rename_map.insert(*old_dest, reaching_def);
+                // The reaching definition is also what the destination's group
+                // holds from here, so a use later in the block, which resolves
+                // through the scope rather than the rename map, sees it too.
+                let dest_group = self.ssa.rename_group(*old_dest);
+                let bound_group = if dest_group == u32::MAX {
+                    *target_group
+                } else {
+                    scope.define(dest_group, reaching_def);
+                    dest_group
+                };
+                scope.bind(*old_dest, reaching_def, bound_group);
+                // The load's destination is gone and the slot's reaching
+                // definition stands for it, so what the host knew about the
+                // loaded value folds into the value it resolved to.
+                self.ssa
+                    .note_substitution(*old_dest, reaching_def, Substitution::SlotLoadCollapse);
+                // Convert to Nop since the value is the reaching definition
+                if let Some(block) = self.ssa.block_mut(block_idx)
+                    && let Some(instr) = block.instructions_mut().get_mut(*instr_idx)
+                {
+                    instr.set_op(SsaOp::Nop);
+                }
+                continue;
+            }
+
+            let mut def_renames = Vec::new();
+            for old_dest in old_defs {
+                let group = self.ssa.rename_group(*old_dest);
+                let origin = self.ctx.var_origins.get(old_dest).copied();
+                if group != u32::MAX
+                    && let Some(origin) = origin
+                {
+                    let version = self.state.next_version.get(&group).copied().unwrap_or(0);
+                    let next = self.state.next_version.entry(group).or_insert(0);
+                    *next = next.saturating_add(1);
+
+                    // Use per-variable type first (preserves stack-derived local
+                    // types), fall back to the group's type only where the group
+                    // is an argument or local slot: every version of a slot has
+                    // its type. Any other group - a stack depth, a minted orphan
+                    // group - holds unrelated values, and its "type" is merely
+                    // the first one seen there.
+                    let slot_group = group < slot_group_limit;
+                    let var_type = self
+                        .ctx
+                        .var_types
+                        .get(old_dest)
+                        .or_else(|| {
+                            slot_group
+                                .then(|| self.ctx.group_types.get(&group))
+                                .flatten()
+                        })
+                        .cloned()
+                        .unwrap_or_else(T::unknown_type);
+                    // The renamed definition is the same value under a new
+                    // id, so the host's facts about it - and the role it was
+                    // declared with - come along.
+                    let new_var_id = self.ssa.create_variable_derived(
+                        *old_dest,
+                        origin,
+                        version,
+                        DefSite::instruction(block_idx, *instr_idx),
+                        var_type,
+                        Derivation::Rename,
+                    );
+                    self.ssa.set_rename_group(new_var_id, group);
+
+                    scope.define(group, new_var_id);
+                    scope.bind(*old_dest, new_var_id, group);
+
+                    if *old_dest != new_var_id {
+                        self.state.rename_map.insert(*old_dest, new_var_id);
+                        def_renames.push((*old_dest, new_var_id));
+                    }
+                }
+            }
+
+            if !def_renames.is_empty()
+                && let Some(block) = self.ssa.block_mut(block_idx)
+                && let Some(instr) = block.instructions_mut().get_mut(*instr_idx)
+            {
+                for (old_dest, new_dest) in def_renames {
+                    instr.op_mut().replace_def(old_dest, new_dest);
+                }
+            }
+        }
+    }
+
+    /// Where the phi cleared from `to` received a value along this edge and
+    /// that value's definition is still in scope, the edge keeps it: the
+    /// group's newest version may be a different value live at the same
+    /// time. That is also what keeps a value LICM hoisted to a preheader and
+    /// left on the edge.
+    fn carried(
+        &mut self,
+        from: usize,
+        to: usize,
+        group: u32,
+        scope: &Scope<SsaVarId>,
+    ) -> Option<SsaVarId> {
+        self.ctx
+            .original_phis
+            .get(&(to, group))
+            .and_then(Option::as_ref)
+            .and_then(|original| original.operands.get(&from))
+            .and_then(|value| scope.resolve(*value))
+    }
 }
 
 /// Clones side-effect-free defs from unreachable blocks into the entry
@@ -3305,7 +2292,7 @@ mod tests {
         block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
         ssa.add_block(block);
 
-        let sites = InstructionDefSites::of(&ssa);
+        let sites = InstructionDefSites::of(ssa.blocks(), ssa.var_id_bound());
         assert_eq!(sites.get(near), Some((0, 0)));
         assert_eq!(sites.get(far), Some((0, 1)));
         assert_eq!(sites.get(SsaVarId::PLACEHOLDER), None);

@@ -46,7 +46,7 @@ use crate::{
     bitset::BitSet,
     events::EventKind,
     ir::{
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         variable::SsaVarId,
         varstore::VarSet,
     },
@@ -245,7 +245,7 @@ impl CopyPropagationPass {
         F: FnMut(&mut SsaFunction<T>, &BTreeMap<SsaVarId, SsaVarId>),
     {
         let mut changed = false;
-        let mut rounds = env.context().budget().rounds(Budget::CopyRounds);
+        let mut rounds = env.context().rounds(Budget::CopyRounds);
         while rounds.next_round() {
             if self.run_iteration(ssa, env, &mut on_resolved) == 0 {
                 rounds.settle();
@@ -303,31 +303,33 @@ impl CopyPropagationPass {
         protect_same_block_ordering(&first_uses, &source_defs, &mut resolved);
 
         on_resolved(ssa, &resolved);
+        // No copy to forward is nothing to rewrite: no session, whose
+        // verification of the function as it stands no change of this pass
+        // asks for.
+        if resolved.is_empty() {
+            return 0;
+        }
 
         // A copy into a version of a slot the function reads as storage is a write
         // to the slot, whatever its SSA readers: propagated, it stays.
         let slots = ssa.storage_slots();
         let mut result = None;
-        let edit_result = ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                let propagation = editor.propagate_copies(&resolved);
-                for dest in propagation.fully_propagated.iter() {
-                    let writes_slot = editor
-                        .function()
-                        .variable(dest)
-                        .is_some_and(|variable| slots.contains(variable.origin()));
-                    if !writes_slot {
-                        editor.nop_copy_defining(dest);
-                    }
+        let edit_result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+            let propagation = editor.propagate_copies(&resolved);
+            for dest in propagation.fully_propagated.iter() {
+                let writes_slot = editor
+                    .function()
+                    .variable(dest)
+                    .is_some_and(|variable| slots.contains(variable.origin()));
+                if !writes_slot {
+                    editor.nop_copy_defining(dest);
                 }
-                result = Some(propagation);
-                Ok(())
-            },
-        );
-        if edit_result.is_err() {
+            }
+            result = Some(propagation);
+            Ok(())
+        });
+        if let Err(error) = edit_result {
+            env.declined("copy propagation", &error);
             return 0;
         }
         let Some(result) = result else {

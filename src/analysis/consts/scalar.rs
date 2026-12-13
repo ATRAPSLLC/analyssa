@@ -948,6 +948,46 @@ mod tests {
         );
     }
 
+    /// **Java's division rules**: dividing by zero raises for quotient and
+    /// remainder alike, and the minimum integer divided by minus one gives
+    /// itself with a zero remainder, at both widths.
+    #[test]
+    fn java_division_raises_on_zero_and_wraps_the_minimum() {
+        let java = |op, width| {
+            let mut operation = operation(ScalarKind::Numeric(op), width, true);
+            operation.machine.division = DivisionRules::JAVA;
+            operation
+        };
+        for op in [NumericOp::DivS, NumericOp::RemS] {
+            assert_eq!(
+                java(op, 32)
+                    .evaluate::<MockTarget>(Some(ConstValue::I32(7)), Some(ConstValue::I32(0))),
+                Evaluation::Trap(ArithmeticTrap::DivideByZero),
+                "{op:?}"
+            );
+        }
+        assert_eq!(
+            java(NumericOp::DivS, 32)
+                .evaluate::<MockTarget>(Some(ConstValue::I32(i32::MIN)), Some(ConstValue::I32(-1))),
+            Evaluation::Value(ConstValue::I32(i32::MIN))
+        );
+        assert_eq!(
+            java(NumericOp::RemS, 32)
+                .evaluate::<MockTarget>(Some(ConstValue::I32(i32::MIN)), Some(ConstValue::I32(-1))),
+            Evaluation::Value(ConstValue::I32(0))
+        );
+        assert_eq!(
+            java(NumericOp::DivS, 64)
+                .evaluate::<MockTarget>(Some(ConstValue::I64(i64::MIN)), Some(ConstValue::I64(-1))),
+            Evaluation::Value(ConstValue::I64(i64::MIN))
+        );
+        assert_eq!(
+            java(NumericOp::RemS, 64)
+                .evaluate::<MockTarget>(Some(ConstValue::I64(i64::MIN)), Some(ConstValue::I64(-1))),
+            Evaluation::Value(ConstValue::I64(0))
+        );
+    }
+
     #[test]
     fn boolean_conversion_and_copy_preserve_interpretation() {
         let mut conversion = operation(

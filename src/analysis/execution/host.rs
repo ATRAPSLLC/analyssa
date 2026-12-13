@@ -20,8 +20,8 @@
 //! A virtual call names a method its receiver may override, so the named
 //! method is not necessarily the one that runs. Execution answers it only
 //! when the host resolves the receiver to an implementation
-//! ([`ExecutionHost::dispatch`]), and then as a direct call to that.
-//! Constrained calls use [`ExecutionHost::dispatch_constrained`] to select an
+//! ([`CallResolver::dispatch`]), and then as a direct call to that.
+//! Constrained calls use [`CallResolver::dispatch_constrained`] to select an
 //! implementation or adapter by the constraint type while retaining the
 //! original argument shape, including an instance receiver's address.
 //!
@@ -39,47 +39,42 @@
 
 use std::{fmt, ops::Range, sync::Arc};
 
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
-
+pub use crate::model::{
+    BitOp32Kind, Computation, KernelError, LibraryModel, MathUnaryKind, ModelValue,
+    ProtectionResult, SliceKind, StringBound, StringResult, TextEncoding, TrimKind, ValuePredicate,
+};
 use crate::{
     analysis::{
         Machine,
         budget::Exhaustion,
         consts::{Destination, OperandLayout},
         execution::{
-            ArgumentBindings, BranchContinuation, BranchSite, CallValues, CodeMemory, DataWrites,
-            EnteredCode, EntrySite, InstructionSources, MachineEffects, MemoryWriteGuard,
-            ModelCall, ProtectionEncoding, RealignedExtent, ReturnBinding, ReturnContract,
-            StackCongruence,
+            ArgumentBindings, BranchContinuation, BranchSite, CallValues, CodeMemory, EnteredCode,
+            EntrySite, InstructionSources, MachineEffects, MemoryWriteGuard, ModelCall,
+            RealignedExtent, ReturnBinding, ReturnContract, RootCongruence,
             access::Access,
-            allocation::{
-                Allocation, Conditions, Deallocation, Delivery, Duplication, FreeResult, Operand,
-                Pages, Reallocation,
-            },
             arguments::PhysicalArgument,
+            dependence::{Carried, Dependence},
             facts::StorageObject,
             inputs::InputIndex,
-            memory::{AllocatorFamily, BlockSize, Memory, MemoryRefusal, Through},
-            provenance::Pointer,
+            memory::{Memory, MemoryRefusal, Writing},
             register,
             scalar::Scalar,
-            thrown::Thrown,
+            span::Span,
             uses::UseTrace,
             value::{Address, Value},
         },
     },
     ir::{
-        AccessMode, CallAccess, CallInputKey, CallLocation, CallMemory, PointeeExtent,
+        CallAccess, CallEffects, CallInputKey,
         function::SsaFunction,
         instruction::SsaInstruction,
-        integer::{IntegerBits, IntegerType},
+        integer::IntegerType,
         ops::SsaOp,
-        value::ConstValue,
         variable::{SsaVarId, VariableOrigin},
     },
     pointer::PointerSize,
-    target::{Endianness, Target, TypeLayout},
+    target::{Target, TypeLayout},
 };
 
 /// One call, as the host is asked about it: the calling function and where
@@ -131,6 +126,17 @@ struct StackBindings<'a> {
     access: Access<'a>,
 }
 
+/// Which caller input supplied one bound callee parameter in [`ParameterBindings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParameterSource {
+    /// Bound from ordinary call argument `index`.
+    Argument(usize),
+    /// Bound from implicit call input `index`.
+    Implicit(usize),
+    /// Bound from shared stack memory or another non-direct source.
+    Other,
+}
+
 /// What the explorer binds one call's parameters from: its arguments, the
 /// implicit inputs it captured with their keyed lookup, and the caller's
 /// memory with the callee's entry stack pointer.
@@ -162,6 +168,18 @@ pub trait ExecutorParameters<'a, T: Target> {
     /// Attaches the carriers belonging to the actual logical argument view.
     #[must_use]
     fn with_physical(self, physical: Option<&'a [PhysicalArgument<T>]>) -> Self;
+
+    /// States what else is known of the ordinary arguments and the implicit
+    /// inputs ([`Carried`]), by position: a parameter bound from one depends
+    /// on the launch alike ([`ParameterBindings::dependence`]) and spans
+    /// what it spans read at the parameter's width
+    /// ([`ParameterBindings::spans`]).
+    #[must_use]
+    fn with_carried(self, ordinary: &'a [Carried], implicit: &'a [Carried]) -> Self;
+
+    /// The values bound alongside their originating caller input source, in
+    /// the host's binding order.
+    fn finish_with_sources(self) -> Vec<(SsaVarId, Value<T>, ParameterSource)>;
 }
 
 impl<'a, T: Target> ExecutorParameters<'a, T> for ParameterBindings<'a, T> {
@@ -176,6 +194,11 @@ impl<'a, T: Target> ExecutorParameters<'a, T> for ParameterBindings<'a, T> {
             implicit,
             input_index,
             values: Vec::new(),
+            sources: Vec::new(),
+            argument_carried: &[],
+            implicit_carried: &[],
+            dependence: Vec::new(),
+            spans: Vec::new(),
             exhaustion: None,
             stack: binding.stack.and_then(|(memory, entry, access)| {
                 entry.map(|entry| StackBindings {
@@ -196,11 +219,25 @@ impl<'a, T: Target> ExecutorParameters<'a, T> for ParameterBindings<'a, T> {
         self.physical = physical;
         self
     }
+
+    fn with_carried(mut self, ordinary: &'a [Carried], implicit: &'a [Carried]) -> Self {
+        self.argument_carried = ordinary;
+        self.implicit_carried = implicit;
+        self
+    }
+
+    fn finish_with_sources(self) -> Vec<(SsaVarId, Value<T>, ParameterSource)> {
+        self.values
+            .into_iter()
+            .zip(self.sources)
+            .map(|((var, val), src)| (var, val, src))
+            .collect()
+    }
 }
 
 /// The construction of one callee's actual input values.
 ///
-/// An [`ExecutionHost::parameters`] implementation visits the callee's inputs
+/// An [`CallResolver::parameters`] implementation visits the callee's inputs
 /// and calls [`Self::bind`] for each justified argument pairing or
 /// [`Self::bind_implicit`] for a host-defined hidden input. Missing arguments
 /// leave the input unknown.
@@ -217,7 +254,8 @@ impl<'a, T: Target> ExecutorParameters<'a, T> for ParameterBindings<'a, T> {
 /// ```rust
 /// use analyssa::{
 ///     analysis::{context::AnalysisContext, execution::{
-///         CallSite, ExecutionHost, ParameterBindings, StaticExecution,
+///         CallResolver, CallSite, CodeRelifter, ParameterBindings, ProcessEnvironment,
+///         StaticExecution,
 ///     }},
 ///     ir::{Callee, ConstValue, function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
 ///         variable::{DefSite, VariableOrigin}},
@@ -225,7 +263,9 @@ impl<'a, T: Target> ExecutorParameters<'a, T> for ParameterBindings<'a, T> {
 /// };
 ///
 /// struct Host { callee: SsaFunction<MockTarget> }
-/// impl ExecutionHost<MockTarget> for Host {
+/// impl ProcessEnvironment<MockTarget> for Host {}
+/// impl CodeRelifter<MockTarget> for Host {}
+/// impl CallResolver<MockTarget> for Host {
 ///     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
 ///         (*method == 5).then_some(&self.callee)
 ///     }
@@ -269,6 +309,16 @@ pub struct ParameterBindings<'a, T: Target> {
     input_index: Option<&'a InputIndex>,
     /// Input copies in the host's binding order.
     values: Vec<(SsaVarId, Value<T>)>,
+    /// Caller input source corresponding to each entry in `values`.
+    sources: Vec<ParameterSource>,
+    /// What else is known of each ordinary argument.
+    argument_carried: &'a [Carried],
+    /// What else is known of each implicit input.
+    implicit_carried: &'a [Carried],
+    /// The inputs bound from a value depending on the launch, with how.
+    dependence: Vec<(SsaVarId, Dependence)>,
+    /// The inputs bound from a value with a span, with the span.
+    spans: Vec<(SsaVarId, Span)>,
     /// Configured staging exhaustion retained until the executor rejects the invocation.
     exhaustion: Option<Exhaustion>,
     /// Measured shared stack, absent when the host supplied no valid mapping.
@@ -289,10 +339,17 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
         machine: Machine,
     ) {
         if let Some(physical) = self.physical.and_then(|values| values.get(argument)) {
-            self.values.push((
+            let view = register::read(&physical.value, physical.layout, target, machine);
+            let carried = self.argument_carried(argument).viewed(
+                Self::layout_bits(physical.layout),
+                Self::bits(target, machine),
+            );
+            self.push(
                 parameter,
-                register::read(&physical.value, physical.layout, target, machine),
-            ));
+                view,
+                carried,
+                ParameterSource::Argument(argument),
+            );
         }
     }
 
@@ -332,11 +389,18 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
             stack.memory.refuse(MemoryRefusal::AddressRange);
             return false;
         };
-        if let Err(exhaustion) =
+        // The staged bytes hold what the argument holds of the launch.
+        let held = self
+            .argument_carried
+            .get(argument)
+            .map_or_else(Dependence::default, |carried| carried.dependence);
+        stack.memory.begin_operation(Writing::storing(held));
+        let stored =
             stack
                 .access
-                .store_layout(stack.memory, &Value::Addr(address), value, layout, None)
-        {
+                .store_layout(stack.memory, &Value::Addr(address), value, layout, None);
+        stack.memory.begin_operation(Writing::default());
+        if let Err(exhaustion) = stored {
             self.exhaustion = Some(exhaustion);
             return false;
         }
@@ -366,6 +430,8 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
         if self.exhaustion.is_some() {
             return false;
         }
+        let mut held = Dependence::Fixed;
+        let mut span = None;
         let value = match self.stack.as_mut() {
             Some(stack) => {
                 let Some(address) = stack.entry.moved(offset, stack.access.ptr_size()) else {
@@ -379,6 +445,16 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
                     None,
                 ) {
                     Ok(read) => {
+                        held = read
+                            .footprint
+                            .map_or(Dependence::Fixed, |(address, bytes)| {
+                                stack.memory.launch_read(address, bytes, Dependence::Fixed)
+                            });
+                        // A value staged whole keeps the span its caller
+                        // knew of it, as one handed in a register does.
+                        span = read
+                            .footprint
+                            .and_then(|(address, bytes)| stack.memory.stored_span(address, bytes));
                         if let Some(uses) = &self.uses {
                             if let Some((address, bytes)) = read.footprint {
                                 uses.access(address, bytes);
@@ -401,7 +477,15 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
                 Value::Unknown
             }
         };
-        self.values.push((parameter, value));
+        self.push(
+            parameter,
+            value,
+            Carried {
+                dependence: held,
+                span,
+            },
+            ParameterSource::Other,
+        );
         true
     }
 
@@ -414,7 +498,12 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
     /// input.
     pub fn bind(&mut self, parameter: SsaVarId, argument: usize) {
         if let Some(value) = self.arguments.get(argument) {
-            self.values.push((parameter, value.clone()));
+            self.push(
+                parameter,
+                value.clone(),
+                self.argument_carried(argument),
+                ParameterSource::Argument(argument),
+            );
         }
     }
 
@@ -465,7 +554,15 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
             |_| value.clone(),
             |_| source,
         );
-        self.values.push((parameter, converted));
+        let carried = self
+            .argument_carried(argument)
+            .viewed(Some(source_type.bits()), Some(target_type.bits()));
+        self.push(
+            parameter,
+            converted,
+            carried,
+            ParameterSource::Argument(argument),
+        );
     }
 
     /// Binds a host-justified physical register through its actual typed view.
@@ -489,7 +586,15 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
     ) {
         if let Some(value) = self.arguments.get(argument) {
             let view = register::read(value, source, target, machine);
-            self.values.push((parameter, view));
+            let carried = self
+                .argument_carried(argument)
+                .viewed(Self::layout_bits(source), Self::bits(target, machine));
+            self.push(
+                parameter,
+                view,
+                carried,
+                ParameterSource::Argument(argument),
+            );
         }
     }
 
@@ -501,12 +606,13 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
     /// key denotes the input under the callee's ABI or runtime contract.
     ///
     pub fn bind_implicit(&mut self, parameter: SsaVarId, key: CallInputKey) {
-        if let Some(value) = self
-            .input_index
-            .and_then(|index| index.get(key))
-            .and_then(|index| self.implicit.get(index))
-        {
-            self.values.push((parameter, value.clone()));
+        if let Some((index, value)) = self.implicit_input(key) {
+            self.push(
+                parameter,
+                value.clone(),
+                self.implicit_carried(index),
+                ParameterSource::Implicit(index),
+            );
         }
     }
 
@@ -526,13 +632,12 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
         target: &T::Type,
         machine: Machine,
     ) {
-        if let Some(value) = self
-            .input_index
-            .and_then(|index| index.get(key))
-            .and_then(|index| self.implicit.get(index))
-        {
+        if let Some((index, value)) = self.implicit_input(key) {
             let view = register::read(value, source, target, machine);
-            self.values.push((parameter, view));
+            let carried = self
+                .implicit_carried(index)
+                .viewed(Self::layout_bits(source), Self::bits(target, machine));
+            self.push(parameter, view, carried, ParameterSource::Implicit(index));
         }
     }
 
@@ -541,14 +646,135 @@ impl<'a, T: Target> ParameterBindings<'a, T> {
         self.exhaustion
     }
 
+    /// The inputs bound from a value depending on the process launch, with
+    /// how they depend on it: an argument or implicit input the call holds
+    /// so, or stack bytes holding what depends on it.
+    #[must_use]
+    pub fn dependence(&self) -> &[(SsaVarId, Dependence)] {
+        &self.dependence
+    }
+
+    /// The inputs bound from a value with a span ([`Span`]), with the span
+    /// read at the input's width.
+    #[must_use]
+    pub fn spans(&self) -> &[(SsaVarId, Span)] {
+        &self.spans
+    }
+
     /// The values bound, in the host's binding order.
     pub fn finish(self) -> Vec<(SsaVarId, Value<T>)> {
         self.values
     }
+
+    /// Binds `parameter` to `value`, with what else is known of it.
+    fn push(
+        &mut self,
+        parameter: SsaVarId,
+        value: Value<T>,
+        carried: Carried,
+        source: ParameterSource,
+    ) {
+        if carried.dependence != Dependence::Fixed {
+            self.dependence.push((parameter, carried.dependence));
+        }
+        if let Some(span) = carried.span {
+            self.spans.push((parameter, span));
+        }
+        self.values.push((parameter, value));
+        self.sources.push(source);
+    }
+
+    /// What else is known of ordinary argument `argument`.
+    fn argument_carried(&self, argument: usize) -> Carried {
+        self.argument_carried
+            .get(argument)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// What else is known of the implicit input at `index`.
+    fn implicit_carried(&self, index: usize) -> Carried {
+        self.implicit_carried
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The width a value of type `target` is read at as a number
+    /// ([`Self::layout_bits`]).
+    fn bits(target: &T::Type, machine: Machine) -> Option<u32> {
+        Self::layout_bits(T::type_layout(target, machine.ptr_size))
+    }
+
+    /// The width a value of `layout` is read at as a number: a pointer's
+    /// that of the integer it converts to.
+    fn layout_bits(layout: Option<TypeLayout>) -> Option<u32> {
+        layout
+            .and_then(TypeLayout::integer_conversion_type)
+            .map(IntegerType::bits)
+    }
+
+    /// The implicit input `key` names, with its position.
+    fn implicit_input(&self, key: CallInputKey) -> Option<(usize, &'a Value<T>)> {
+        let index = self.input_index?.get(key)?;
+        Some((index, self.implicit.get(index)?))
+    }
+}
+
+/// One cell of a process launch ([`Launch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchCell {
+    /// Bytes the launch states, lowest address first.
+    Bytes(Vec<u8>),
+    /// An address the launch states, a pointer-width word: an argument
+    /// string's, an object of the image's.
+    Address(Address),
+    /// This many bytes the launch holds without stating them: a random seed,
+    /// a user id.
+    Unknown(usize),
+}
+
+/// How what one cell of a launch holds varies between the launches the
+/// program may be started with ([`Launch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CellVariation {
+    /// Every launch holds the same there, where its vectors put the cell: a
+    /// key of the auxiliary vector, a terminator, what the kernel states of
+    /// the image.
+    Same,
+    /// The number of entries the vector at this index of
+    /// [`Launch::vectors`] holds: the argument count.
+    Count(usize),
+    /// Another launch may hold anything else: an argument, a variable of
+    /// the environment, a string's address, a random seed, a user id.
+    Varies,
+}
+
+/// The process launch a root the kernel starts finds above its entry stack
+/// pointer, as its host states one launch of the many the program may be
+/// started with: the argument count, the argument and environment vectors,
+/// the auxiliary vector and the strings they point at, each cell at its
+/// offset from the entry stack pointer ([`ProcessEnvironment::launch`]).
+///
+/// The vectors lie one after another, each a run of pointer-width entries
+/// ended by a null one. Another launch's vector may hold more or fewer
+/// entries, so a cell past a vector's terminator lies a word further on per
+/// entry more: what a cell holds is the same in every launch where it says
+/// so ([`CellVariation`]) at the place the vectors before it put it, not at
+/// its offset from the entry stack pointer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// The cells, by their offset from the entry stack pointer, with how
+    /// what each holds varies.
+    pub cells: Vec<(i64, LaunchCell, CellVariation)>,
+    /// The null-terminated vectors, in the order they lie, each by the
+    /// offsets of its first entry and of its terminator from the entry stack
+    /// pointer.
+    pub vectors: Vec<Range<i64>>,
 }
 
 /// The objects of storage outside the heap one root's run addresses, as its
-/// host states them ([`ExecutionHost::object_extents`]).
+/// host states them ([`ProcessEnvironment::object_extents`]).
 ///
 /// The table is the host's own, handed to the run's memory for the run's
 /// lifetime, so it holds what it answers rather than borrowing it.
@@ -562,7 +788,307 @@ pub trait ObjectExtents: fmt::Debug + Send + Sync {
 ///
 /// Every method has a default that knows nothing, so a host implements only
 /// what it can answer; `()` knows nothing at all.
-pub trait ExecutionHost<T: Target> {
+/// Call resolution, library models, and ABI argument/return binding hooks for
+/// [`StaticExecution`](crate::analysis::execution::StaticExecution).
+///
+/// Every method defaults to knowing nothing, so a host implements only what it
+/// can answer.
+pub trait CallResolver<T: Target> {
+    /// The registers the selected model leaves its result in, once at its
+    /// call: what the call's keyed outputs read. The default states none,
+    /// and every keyed output of the call is unknown; the call's own result
+    /// keeps its separately checked return binding.
+    fn model_machine_effects(
+        &self,
+        _site: CallSite<'_, T>,
+        _method: &T::MethodRef,
+        _model: &dyn CallModel<T>,
+    ) -> MachineEffects {
+        MachineEffects::default()
+    }
+
+    /// Returns whether call effects that execution leaves unevaluated are admissible.
+    ///
+    /// Execution asks before an unanswered call's conservative fallback, and
+    /// before a call stated never to return skips its body where a handler
+    /// may catch its raise or where its callee's code is no body that admits
+    /// ([`CodeRelifter::admit_code_source`]): termination alone is no proof of what
+    /// a handler sees, and a statement read in other code proves nothing of
+    /// this code. The default permits ordinary conservative value execution.
+    /// An audit requiring evaluated effects returns `false`; execution then
+    /// ends with [`crate::analysis::execution::Completion::UnevaluatedEffects`]
+    /// and withholds every observation.
+    fn admit_unevaluated_call(&self, _site: CallSite<'_, T>) -> bool {
+        true
+    }
+
+    /// The body of `method`, to execute a call to it in place.
+    ///
+    /// # Arguments
+    ///
+    /// * `method` - The method a call names.
+    fn body(&self, _method: &T::MethodRef) -> Option<&SsaFunction<T>> {
+        None
+    }
+
+    /// The key of the register the call at `site` receives its result in:
+    /// the one its caller reads the result from, which code that follows no
+    /// convention chooses for itself, else the one its convention returns a
+    /// result in. The value a callee leaves there is the call's result,
+    /// whatever the callee's own return states. The default states none.
+    fn call_result_register(&self, _site: CallSite<'_, T>) -> Option<CallInputKey> {
+        None
+    }
+
+    /// Binds one logical ABI argument view before observation or transfer.
+    ///
+    /// The values of ordinary and staged SSA inputs are already captured. Hosts
+    /// may select their checked representations or declare actual reaching stack
+    /// words through `bindings`. Callee parameters, the selected model and pre-call
+    /// observations consume the same list. This callback runs before tail-frame
+    /// retirement. The default preserves independently supplied semantic operands.
+    /// `model` is the actual selected implementation; no second lookup is needed.
+    /// Runs only when a body or model was selected. Unanswered calls retain the
+    /// source operand domain used by their stated effect contracts.
+    fn arguments(
+        &self,
+        _site: CallSite<'_, T>,
+        _method: Option<&T::MethodRef>,
+        _body: Option<&SsaFunction<T>>,
+        _model: Option<&dyn CallModel<T>>,
+        _bindings: &mut ArgumentBindings<'_, T>,
+    ) {
+    }
+
+    /// Binds actual call arguments to the callee's SSA inputs.
+    ///
+    /// The default binds version-zero [`VariableOrigin::Argument`] inputs to
+    /// their declared argument indices. A host whose call lists contain only
+    /// selected arguments matches their recorded register or stack locations
+    /// instead of assuming positional identity.
+    ///
+    /// Emit each pairing through [`ParameterBindings::bind`] or
+    /// [`ParameterBindings::bind_implicit`]. The default does not bind implicit
+    /// inputs; their keys and callee mapping belong to the host's contract.
+    /// Returning without a pairing leaves that input unknown, which is the
+    /// conservative answer when the ABI or call provenance is unavailable.
+    /// Such inputs can still alias private storage whose pointer the call
+    /// supplied in either domain; declining a pairing does not prove disjointness.
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The original caller and source-bearing call position.
+    /// * `method` - The resolved method being entered.
+    /// * `body` - The exact body returned by [`Self::body`].
+    /// * `bindings` - The actual argument values, and where to bind them.
+    fn parameters(
+        &self,
+        _site: CallSite<'_, T>,
+        _method: &T::MethodRef,
+        body: &SsaFunction<T>,
+        bindings: &mut ParameterBindings<'_, T>,
+    ) {
+        for variable in body.variables() {
+            if variable.version() == 0
+                && let VariableOrigin::Argument(index) = variable.origin()
+            {
+                bindings.bind(variable.id(), usize::from(index));
+            }
+        }
+    }
+
+    /// Returns the unchanged-result contract for the selected body.
+    ///
+    /// The default follows semantic IR's call/result contract. Native hosts
+    /// must attest physical identity and covered bits before admitting a view.
+    /// For a tail call this maps to the retired function's own return, including
+    /// any result conversion the transfer skips. This answer must be stable for
+    /// the same source call and selected implementation. Observation admission
+    /// never changes this execution contract.
+    fn body_return_binding(
+        &self,
+        _site: CallSite<'_, T>,
+        _method: &T::MethodRef,
+        _body: &SsaFunction<T>,
+    ) -> ReturnBinding {
+        ReturnBinding::Identity
+    }
+
+    /// Returns the unchanged-result contract for the selected model.
+    ///
+    /// `model` is the actual implementation selected after body lookup, without
+    /// another host lookup. Native hosts attest its physical return contract;
+    /// an unsupported mapping withholds its result while preserving its effects.
+    /// The default follows the generic host's semantic call/result contract.
+    fn model_return_binding(
+        &self,
+        _site: CallSite<'_, T>,
+        _method: &T::MethodRef,
+        _model: &dyn CallModel<T>,
+    ) -> ReturnBinding {
+        ReturnBinding::Identity
+    }
+
+    /// What calling `method` does, for a function the host knows by its
+    /// semantics rather than its body.
+    ///
+    /// # Arguments
+    ///
+    /// * `method` - The method a call names.
+    fn model(&self, _method: &T::MethodRef) -> Option<&dyn CallModel<T>> {
+        None
+    }
+
+    /// Resolves a direct call's source-qualified method in its actual reaching state.
+    ///
+    /// The default preserves the declared method. A recovering host can select a
+    /// current code version before body lookup, ABI argument projection or tail
+    /// retirement. The selected identity is used consistently by body/machine
+    /// lookup, bindings, observations and return continuation handling. An
+    /// unresolved required target returns `None`; this grants no source admission.
+    fn method_for_call(
+        &self,
+        _site: CallSite<'_, T>,
+        method: &T::MethodRef,
+        _memory: CodeMemory<'_>,
+    ) -> Option<T::MethodRef> {
+        Some(method.clone())
+    }
+
+    /// Resolves a declared call using its already captured source and machine inputs.
+    ///
+    /// The default preserves [`Self::method_for_call`]. A native host can select
+    /// a pointer captured before a later cell write without reloading the cell,
+    /// projecting arguments, retiring stack storage, or executing a prefix again.
+    fn method_for_call_with_inputs(
+        &self,
+        site: CallSite<'_, T>,
+        method: &T::MethodRef,
+        _inputs: CallValues<'_, T>,
+        memory: CodeMemory<'_>,
+    ) -> Option<T::MethodRef> {
+        self.method_for_call(site, method, memory)
+    }
+
+    /// The method at `address` in the host's symbol space, for a call through
+    /// a pointer the execution knows.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - Where the call goes.
+    fn method_at(&self, _address: u64) -> Option<T::MethodRef> {
+        None
+    }
+
+    /// Whether a pointer holding `address` names code: the entry of a method
+    /// the host knows at that address ([`Self::method_at`]), in whichever
+    /// instruction set the pointer selects. The bytes behind it are the
+    /// program's code, which no byte observation reports as data: a function
+    /// pointer handed to a call, held across an edge, used or returned.
+    ///
+    /// Answered from what the host already knows, so it recovers no code:
+    /// [`Self::method_at_address`] may.
+    fn names_code(&self, address: Address) -> bool {
+        address
+            .image_address()
+            .and_then(|at| self.method_at(at))
+            .is_some()
+    }
+
+    /// Resolves a known indirect target with its actual address-space identity.
+    ///
+    /// The default delegates image addresses to [`Self::method_at`]. A recovering
+    /// host may also resolve live stack or allocated code using `memory`, keeping
+    /// object lifetime, representation, entry offset and mode in its method key.
+    /// Unavailable or unsupported code returns `None`.
+    fn method_at_address(&self, address: Address, _memory: CodeMemory<'_>) -> Option<T::MethodRef> {
+        self.method_at(address.image_address()?)
+    }
+
+    /// Resolves an indirect call using its actual source site and reaching memory.
+    ///
+    /// The default preserves [`Self::method_at_address`]. A native recovering
+    /// host can retain the caller's physical return requirement while selecting
+    /// the code version, before arguments or return bindings are constructed.
+    fn method_at_call(
+        &self,
+        _site: CallSite<'_, T>,
+        address: Address,
+        memory: CodeMemory<'_>,
+    ) -> Option<T::MethodRef> {
+        self.method_at_address(address, memory)
+    }
+
+    /// Resolves a symbolic function reference held as a first-class value
+    /// (`ConstValue::Symbol`) during an indirect call.
+    ///
+    /// Scripting and managed languages commonly bind built-in or user functions
+    /// into variables or globals as symbolic references before calling them
+    /// indirectly. The default resolves no symbolic targets.
+    fn method_for_symbol(&self, _symbol: &T::SymbolRef) -> Option<T::MethodRef> {
+        None
+    }
+
+    /// The implementation a virtual call to `method` runs on `receiver`, or
+    /// `None` when the host cannot say, which leaves the call opaque.
+    ///
+    /// The named method is the answer only when nothing can override it: a
+    /// final method, a sealed class, a receiver whose exact type the host
+    /// knows. Entering the named body otherwise executes code the program may
+    /// never run there.
+    ///
+    /// # Arguments
+    ///
+    /// * `method` - The method the call names.
+    /// * `receiver` - The value of the call's receiver, its first argument.
+    fn dispatch(&self, _method: &T::MethodRef, _receiver: &Value<T>) -> Option<T::MethodRef> {
+        None
+    }
+
+    /// Resolves the implementation selected by a call's exact type constraint.
+    ///
+    /// An instance call supplies its receiver's address as `Some`; a static
+    /// constrained call supplies `None`. The returned method or adapter must
+    /// consume the original ordinary and implicit inputs with their stated
+    /// semantics. If the language requires boxing or another adaptation, the
+    /// selected body or model must perform it; an object method expecting a
+    /// boxed receiver cannot consume the unmodified value address.
+    ///
+    /// Returns `None` when the implementation cannot be established, leaving
+    /// the call opaque. The default supplies no resolution. This lookup is
+    /// separate from [`Self::dispatch`], whose receiver is an object.
+    ///
+    /// # Arguments
+    ///
+    /// * `method` - The declared method, not an assumed implementation.
+    /// * `constraint_type` - The type selecting the implementation.
+    /// * `receiver` - The original instance receiver address, or `None` for a static call.
+    fn dispatch_constrained(
+        &self,
+        _method: &T::MethodRef,
+        _constraint_type: &T::TypeRef,
+        _receiver: Option<&Value<T>>,
+    ) -> Option<T::MethodRef> {
+        None
+    }
+
+    /// Returns the known call effects of `method` when no body or model answers it.
+    ///
+    /// Consulted when a call instruction carried no stated effects at lift time
+    /// (for example, a devirtualized indirect call to an external runtime helper),
+    /// so bounded effects preserve unrelated managed state instead of clobbering
+    /// everything conservatively. The default returns `None`.
+    fn call_effects(&self, _method: &T::MethodRef) -> Option<CallEffects<T>> {
+        None
+    }
+}
+
+/// Process, stack, memory-layout, and machine-contract hooks for
+/// [`StaticExecution`](crate::analysis::execution::StaticExecution).
+///
+/// Every method defaults to knowing nothing, so a host implements only what it
+/// can answer.
+pub trait ProcessEnvironment<T: Target> {
     /// How `body` returns, where it is native code that returns through an
     /// address its caller leaves it: on the stack, or in a link register.
     ///
@@ -614,17 +1140,18 @@ pub trait ExecutionHost<T: Target> {
         Vec::new()
     }
 
-    /// The registers the selected model leaves its result in, once at its
-    /// call: what the call's keyed outputs read. The default states none,
-    /// and every keyed output of the call is unknown; the call's own result
-    /// keeps its separately checked return binding.
-    fn model_machine_effects(
+    /// Returns static field values established at every entry to `body` when
+    /// executed as a root (for example, write-once module globals initialized
+    /// unconditionally at program startup).
+    ///
+    /// A callee entered from a caller reads the caller's live static fields
+    /// instead. The default attests none.
+    fn root_static_fields(
         &self,
-        _site: CallSite<'_, T>,
-        _method: &T::MethodRef,
-        _model: &dyn CallModel<T>,
-    ) -> MachineEffects {
-        MachineEffects::default()
+        _body: &SsaFunction<T>,
+        _method: Option<&T::MethodRef>,
+    ) -> Vec<(T::FieldRef, Value<T>)> {
+        Vec::new()
     }
 
     /// Returns the body's declared machine interpretation, when the host supplies one.
@@ -657,7 +1184,7 @@ pub trait ExecutionHost<T: Target> {
         &self,
         _body: &SsaFunction<T>,
         _method: Option<&T::MethodRef>,
-    ) -> Option<StackCongruence> {
+    ) -> Option<RootCongruence> {
         None
     }
 
@@ -675,6 +1202,137 @@ pub trait ExecutionHost<T: Target> {
         None
     }
 
+    /// Returns numeric ranges proven disjoint from the image, stack and allocations.
+    ///
+    /// The ranges are scoped to this execution root. They establish address
+    /// identity only. Memory contents and store permissions use their own
+    /// reaching contracts.
+    fn disjoint_numeric_ranges(&self) -> Vec<Range<u64>> {
+        Vec::new()
+    }
+
+    /// Returns the exact physical bits of an address in a live allocation.
+    ///
+    /// The executor checks that the address is inside the reaching allocation
+    /// before calling this method. The host establishes the physical mapping
+    /// for this execution root and allocation identity. The default supplies
+    /// no concrete representation for relative allocation addresses.
+    fn heap_address_bits(&self, _address: Address) -> Option<u64> {
+        None
+    }
+
+    /// Returns the objects of storage a run of `root` addresses outside the
+    /// heap, each with where its extent comes from: image objects (a sized
+    /// symbol, a recovered data object) for symbol addresses, and objects of
+    /// `root`'s own frame (its recovered slots) for stack addresses,
+    /// measured from its entry stack. A heap allocation's extent is the
+    /// executor's own. No object is stated by default.
+    ///
+    /// The run asks for a stack address's object only where the root
+    /// function's frame lies: above the entry of every callee live on its
+    /// stack, whose storage the root's layout does not describe, and while
+    /// the root's activation runs the root's body, not another it went on in
+    /// by a tail call or a continuation.
+    ///
+    /// An access past an object's extent, judged against the object the
+    /// pointer was formed into or else the one the access lands in, is a
+    /// finding of its extent's source ([`FindingKind::PastExtent`]), and the
+    /// run goes on. An exact extent ([`ExtentSource::exact`]) also bounds what
+    /// an observation reports behind a pointer ([`ByteBound::Object`]).
+    ///
+    /// [`ByteBound::Object`]: crate::analysis::execution::ByteBound::Object
+    /// [`ExtentSource::exact`]: crate::analysis::execution::ExtentSource::exact
+    /// [`FindingKind::PastExtent`]: crate::analysis::execution::FindingKind::PastExtent
+    fn object_extents(
+        &self,
+        _root: &SsaFunction<T>,
+        _method: Option<&T::MethodRef>,
+    ) -> Option<Arc<dyn ObjectExtents>> {
+        None
+    }
+
+    /// Returns the process launch `root` begins in, where the kernel starts
+    /// the process there and the host states one launch: the cells above its
+    /// entry stack pointer ([`Launch`]). What the run computes from them, and
+    /// what the ways the launch decides change, depends on the launch; its
+    /// facts keep what holds for every launch
+    /// ([`StaticFacts::with_launch_read`]). None by default.
+    ///
+    /// [`StaticFacts::with_launch_read`]: crate::analysis::execution::StaticFacts::with_launch_read
+    fn launch(&self, _root: &SsaFunction<T>, _method: Option<&T::MethodRef>) -> Option<Launch> {
+        None
+    }
+
+    /// Returns storage proven writable throughout one activation, relative to its entry stack.
+    ///
+    /// The half-open range names accessible bytes in this function's frame, not
+    /// merely offsets used by its instructions. The promise includes backing
+    /// and ordinary write permission until the activation returns or tail-calls.
+    /// It must remain valid across its calls. Unknown frame size, guard pages,
+    /// conditional allocation or remapping require `None` or a smaller proven
+    /// range. No stack range is assumed by default.
+    fn stack_extent(
+        &self,
+        _body: &SsaFunction<T>,
+        _method: Option<&T::MethodRef>,
+    ) -> Option<Range<i64>> {
+        None
+    }
+
+    /// Returns storage proven writable throughout one activation below the
+    /// base a mask realigned its stack pointer to ([`RealignedExtent`]).
+    ///
+    /// The promise is [`Self::stack_extent`]'s, for the one realignment the
+    /// extent names. No range is assumed by default.
+    fn realigned_stack_extent(
+        &self,
+        _body: &SsaFunction<T>,
+        _method: Option<&T::MethodRef>,
+    ) -> Option<RealignedExtent> {
+        None
+    }
+
+    /// Where the callee of the call at `site` finds its stack pointer, or
+    /// `None` when the host cannot say.
+    ///
+    /// When this returns `None`, execution also asks [`Self::call_stack_from_entry`]
+    /// for a measured entry-relative relation. Without either mapping, the
+    /// callee runs on a separate stack and incoming stack contents are unknown.
+    /// An explicitly supplied but unresolved SSA pointer remains unresolved.
+    ///
+    /// # Arguments
+    ///
+    /// * `site` - The call.
+    fn call_stack(&self, _site: CallSite<'_, T>) -> Option<CallStack> {
+        None
+    }
+
+    /// Resolves a string-pool identifier (`ConstValue::String(id)`) to its
+    /// underlying UTF-8 text when the host carries a string pool.
+    ///
+    /// Used by pure [`Computation`] models and string comparisons so interned
+    /// strings evaluate uniformly alongside freshly synthesized
+    /// `ConstValue::DecryptedString` values.
+    fn resolve_string(&self, _id: u32) -> Option<&str> {
+        None
+    }
+
+    /// Returns whether scalar arithmetic and comparison operations coerce
+    /// numeric strings (such as `"191"` or `"0x1f"`) into numbers.
+    ///
+    /// Disabled by default (standard typed native and bytecode semantics).
+    /// Dynamically typed scripting languages whose `+`/`-`/`*`/`/` operators
+    /// accept decimal or hexadecimal strings opt in here.
+    fn coerces_numeric_strings(&self) -> bool {
+        false
+    }
+}
+
+/// Code stability, source lifecycle, self-modifying code, and continuation
+/// relifting hooks for [`StaticExecution`](crate::analysis::execution::StaticExecution).
+///
+/// Every method defaults to stable, immutable semantic IR.
+pub trait CodeRelifter<T: Target> {
     /// Returns whether this body's instruction semantics remain valid for the whole run.
     ///
     /// The default admits semantic IR independent of mutable instruction storage.
@@ -726,37 +1384,13 @@ pub trait ExecutionHost<T: Target> {
         None
     }
 
-    /// Returns whether call effects that execution leaves unevaluated are admissible.
-    ///
-    /// Execution asks before an unanswered call's conservative fallback, and
-    /// before a call stated never to return skips its body where a handler
-    /// may catch its raise or where its callee's code is no body that admits
-    /// ([`Self::admit_code_source`]): termination alone is no proof of what
-    /// a handler sees, and a statement read in other code proves nothing of
-    /// this code. The default permits ordinary conservative value execution.
-    /// An audit requiring evaluated effects returns `false`; execution then
-    /// ends with [`crate::analysis::execution::Completion::UnevaluatedEffects`]
-    /// and withholds every observation.
-    fn admit_unevaluated_call(&self, _site: CallSite<'_, T>) -> bool {
-        true
-    }
-
-    /// The body of `method`, to execute a call to it in place.
-    ///
-    /// # Arguments
-    ///
-    /// * `method` - The method a call names.
-    fn body(&self, _method: &T::MethodRef) -> Option<&SsaFunction<T>> {
-        None
-    }
-
     /// Returns an owned semantic body selected from the current reaching memory.
     ///
     /// This lookup runs before argument projection, observation, or tail retirement.
-    /// A returned body has priority over [`Self::body`] and remains immutable while
+    /// A returned body has priority over [`CallResolver::body`] and remains immutable while
     /// entered; later calls may select another allocation for another code version.
     /// The host retains exact source, machine, and method identities and ordinary
-    /// source admission still applies. `Ok(None)` falls back to [`Self::body`].
+    /// source admission still applies. `Ok(None)` falls back to [`CallResolver::body`].
     ///
     /// # Errors
     ///
@@ -787,14 +1421,6 @@ pub trait ExecutionHost<T: Target> {
         _memory: CodeMemory<'_>,
     ) -> Result<Option<BranchContinuation<T>>, MemoryRefusal> {
         Ok(None)
-    }
-
-    /// The key of the register the call at `site` receives its result in,
-    /// where its convention returns one in a register: the value a callee
-    /// leaves there is the call's result, whatever the callee's own return
-    /// states. The default states none.
-    fn call_result_register(&self, _site: CallSite<'_, T>) -> Option<CallInputKey> {
-        None
     }
 
     /// Whether `next` belongs to the source instruction `written` was lowered
@@ -906,303 +1532,51 @@ pub trait ExecutionHost<T: Target> {
         false
     }
 
-    /// Returns numeric ranges proven disjoint from the image, stack and allocations.
-    ///
-    /// The ranges are scoped to this execution root. They establish address
-    /// identity only. Memory contents and store permissions use their own
-    /// reaching contracts.
-    fn disjoint_numeric_ranges(&self) -> Vec<Range<u64>> {
+    /// Where the bytes of the body `method` names lie in the execution's
+    /// memory, for code the program wrote: each span's first byte and
+    /// length. A recorded transfer into it states the instructions whose
+    /// writes those bytes hold as it enters
+    /// ([`StaticFacts::code_transfer_writers`](crate::analysis::execution::StaticFacts::code_transfer_writers)).
+    /// None by default: a body the image holds was written by no
+    /// instruction of the run.
+    fn code_spans(&self, method: &T::MethodRef) -> Vec<(Address, usize)> {
+        let _ = method;
         Vec::new()
-    }
-
-    /// Returns the exact physical bits of an address in a live allocation.
-    ///
-    /// The executor checks that the address is inside the reaching allocation
-    /// before calling this method. The host establishes the physical mapping
-    /// for this execution root and allocation identity. The default supplies
-    /// no concrete representation for relative allocation addresses.
-    fn heap_address_bits(&self, _address: Address) -> Option<u64> {
-        None
-    }
-
-    /// Returns the objects of storage a run of `root` addresses outside the
-    /// heap, each with where its extent comes from: image objects (a sized
-    /// symbol, a recovered data object) for symbol addresses, and objects of
-    /// `root`'s own frame (its recovered slots) for stack addresses,
-    /// measured from its entry stack. A heap allocation's extent is the
-    /// executor's own. No object is stated by default.
-    ///
-    /// An access past an object's extent, judged against the object the
-    /// pointer was formed into or else the one the access lands in, is a
-    /// finding of its extent's source ([`FindingKind::PastExtent`]), and the
-    /// run goes on. An exact extent ([`ExtentSource::exact`]) also bounds what
-    /// an observation reports behind a pointer ([`ByteBound::Object`]).
-    ///
-    /// [`ByteBound::Object`]: crate::analysis::execution::ByteBound::Object
-    /// [`ExtentSource::exact`]: crate::analysis::execution::ExtentSource::exact
-    /// [`FindingKind::PastExtent`]: crate::analysis::execution::FindingKind::PastExtent
-    fn object_extents(
-        &self,
-        _root: &SsaFunction<T>,
-        _method: Option<&T::MethodRef>,
-    ) -> Option<Arc<dyn ObjectExtents>> {
-        None
-    }
-
-    /// Returns storage proven writable throughout one activation, relative to its entry stack.
-    ///
-    /// The half-open range names accessible bytes in this function's frame, not
-    /// merely offsets used by its instructions. The promise includes backing
-    /// and ordinary write permission until the activation returns or tail-calls.
-    /// It must remain valid across its calls. Unknown frame size, guard pages,
-    /// conditional allocation or remapping require `None` or a smaller proven
-    /// range. No stack range is assumed by default.
-    fn stack_extent(
-        &self,
-        _body: &SsaFunction<T>,
-        _method: Option<&T::MethodRef>,
-    ) -> Option<Range<i64>> {
-        None
-    }
-
-    /// Returns storage proven writable throughout one activation below the
-    /// base a mask realigned its stack pointer to ([`RealignedExtent`]).
-    ///
-    /// The promise is [`Self::stack_extent`]'s, for the one realignment the
-    /// extent names. No range is assumed by default.
-    fn realigned_stack_extent(
-        &self,
-        _body: &SsaFunction<T>,
-        _method: Option<&T::MethodRef>,
-    ) -> Option<RealignedExtent> {
-        None
-    }
-
-    /// Binds one logical ABI argument view before observation or transfer.
-    ///
-    /// The values of ordinary and staged SSA inputs are already captured. Hosts
-    /// may select their checked representations or declare actual reaching stack
-    /// words through `bindings`. Callee parameters, the selected model and pre-call
-    /// observations consume the same list. This callback runs before tail-frame
-    /// retirement. The default preserves independently supplied semantic operands.
-    /// `model` is the actual selected implementation; no second lookup is needed.
-    /// Runs only when a body or model was selected. Unanswered calls retain the
-    /// source operand domain used by their stated effect contracts.
-    fn arguments(
-        &self,
-        _site: CallSite<'_, T>,
-        _method: Option<&T::MethodRef>,
-        _body: Option<&SsaFunction<T>>,
-        _model: Option<&dyn CallModel<T>>,
-        _bindings: &mut ArgumentBindings<'_, T>,
-    ) {
-    }
-
-    /// Binds actual call arguments to the callee's SSA inputs.
-    ///
-    /// The default binds version-zero [`VariableOrigin::Argument`] inputs to
-    /// their declared argument indices. A host whose call lists contain only
-    /// selected arguments matches their recorded register or stack locations
-    /// instead of assuming positional identity.
-    ///
-    /// Emit each pairing through [`ParameterBindings::bind`] or
-    /// [`ParameterBindings::bind_implicit`]. The default does not bind implicit
-    /// inputs; their keys and callee mapping belong to the host's contract.
-    /// Returning without a pairing leaves that input unknown, which is the
-    /// conservative answer when the ABI or call provenance is unavailable.
-    /// Such inputs can still alias private storage whose pointer the call
-    /// supplied in either domain; declining a pairing does not prove disjointness.
-    ///
-    /// # Arguments
-    ///
-    /// * `site` - The original caller and source-bearing call position.
-    /// * `method` - The resolved method being entered.
-    /// * `body` - The exact body returned by [`Self::body`].
-    /// * `bindings` - The actual argument values, and where to bind them.
-    fn parameters(
-        &self,
-        _site: CallSite<'_, T>,
-        _method: &T::MethodRef,
-        body: &SsaFunction<T>,
-        bindings: &mut ParameterBindings<'_, T>,
-    ) {
-        for variable in body.variables() {
-            if variable.version() == 0
-                && let VariableOrigin::Argument(index) = variable.origin()
-            {
-                bindings.bind(variable.id(), usize::from(index));
-            }
-        }
-    }
-
-    /// Returns the unchanged-result contract for the selected body.
-    ///
-    /// The default follows semantic IR's call/result contract. Native hosts
-    /// must attest physical identity and covered bits before admitting a view.
-    /// For a tail call this maps to the retired function's own return, including
-    /// any result conversion the transfer skips. This answer must be stable for
-    /// the same source call and selected implementation. Observation admission
-    /// never changes this execution contract.
-    fn body_return_binding(
-        &self,
-        _site: CallSite<'_, T>,
-        _method: &T::MethodRef,
-        _body: &SsaFunction<T>,
-    ) -> ReturnBinding {
-        ReturnBinding::Identity
-    }
-
-    /// Returns the unchanged-result contract for the selected model.
-    ///
-    /// `model` is the actual implementation selected after body lookup, without
-    /// another host lookup. Native hosts attest its physical return contract;
-    /// an unsupported mapping withholds its result while preserving its effects.
-    /// The default follows the generic host's semantic call/result contract.
-    fn model_return_binding(
-        &self,
-        _site: CallSite<'_, T>,
-        _method: &T::MethodRef,
-        _model: &dyn CallModel<T>,
-    ) -> ReturnBinding {
-        ReturnBinding::Identity
-    }
-
-    /// Where the callee of the call at `site` finds its stack pointer, or
-    /// `None` when the host cannot say.
-    ///
-    /// When this returns `None`, execution also asks [`Self::call_stack_from_entry`]
-    /// for a measured entry-relative relation. Without either mapping, the
-    /// callee runs on a separate stack and incoming stack contents are unknown.
-    /// An explicitly supplied but unresolved SSA pointer remains unresolved.
-    ///
-    /// # Arguments
-    ///
-    /// * `site` - The call.
-    fn call_stack(&self, _site: CallSite<'_, T>) -> Option<CallStack> {
-        None
-    }
-
-    /// What calling `method` does, for a function the host knows by its
-    /// semantics rather than its body.
-    ///
-    /// # Arguments
-    ///
-    /// * `method` - The method a call names.
-    fn model(&self, _method: &T::MethodRef) -> Option<&dyn CallModel<T>> {
-        None
-    }
-
-    /// Resolves a direct call's source-qualified method in its actual reaching state.
-    ///
-    /// The default preserves the declared method. A recovering host can select a
-    /// current code version before body lookup, ABI argument projection or tail
-    /// retirement. The selected identity is used consistently by body/machine
-    /// lookup, bindings, observations and return continuation handling. An
-    /// unresolved required target returns `None`; this grants no source admission.
-    fn method_for_call(
-        &self,
-        _site: CallSite<'_, T>,
-        method: &T::MethodRef,
-        _memory: CodeMemory<'_>,
-    ) -> Option<T::MethodRef> {
-        Some(method.clone())
-    }
-
-    /// Resolves a declared call using its already captured source and machine inputs.
-    ///
-    /// The default preserves [`Self::method_for_call`]. A native host can select
-    /// a pointer captured before a later cell write without reloading the cell,
-    /// projecting arguments, retiring stack storage, or executing a prefix again.
-    fn method_for_call_with_inputs(
-        &self,
-        site: CallSite<'_, T>,
-        method: &T::MethodRef,
-        _inputs: CallValues<'_, T>,
-        memory: CodeMemory<'_>,
-    ) -> Option<T::MethodRef> {
-        self.method_for_call(site, method, memory)
-    }
-
-    /// The method at `address` in the host's symbol space, for a call through
-    /// a pointer the execution knows.
-    ///
-    /// # Arguments
-    ///
-    /// * `address` - Where the call goes.
-    fn method_at(&self, _address: u64) -> Option<T::MethodRef> {
-        None
-    }
-
-    /// Resolves a known indirect target with its actual address-space identity.
-    ///
-    /// The default delegates image addresses to [`Self::method_at`]. A recovering
-    /// host may also resolve live stack or allocated code using `memory`, keeping
-    /// object lifetime, representation, entry offset and mode in its method key.
-    /// Unavailable or unsupported code returns `None`.
-    fn method_at_address(&self, address: Address, _memory: CodeMemory<'_>) -> Option<T::MethodRef> {
-        self.method_at(address.image_address()?)
-    }
-
-    /// Resolves an indirect call using its actual source site and reaching memory.
-    ///
-    /// The default preserves [`Self::method_at_address`]. A native recovering
-    /// host can retain the caller's physical return requirement while selecting
-    /// the code version, before arguments or return bindings are constructed.
-    fn method_at_call(
-        &self,
-        _site: CallSite<'_, T>,
-        address: Address,
-        memory: CodeMemory<'_>,
-    ) -> Option<T::MethodRef> {
-        self.method_at_address(address, memory)
-    }
-
-    /// The implementation a virtual call to `method` runs on `receiver`, or
-    /// `None` when the host cannot say, which leaves the call opaque.
-    ///
-    /// The named method is the answer only when nothing can override it: a
-    /// final method, a sealed class, a receiver whose exact type the host
-    /// knows. Entering the named body otherwise executes code the program may
-    /// never run there.
-    ///
-    /// # Arguments
-    ///
-    /// * `method` - The method the call names.
-    /// * `receiver` - The value of the call's receiver, its first argument.
-    fn dispatch(&self, _method: &T::MethodRef, _receiver: &Value<T>) -> Option<T::MethodRef> {
-        None
-    }
-
-    /// Resolves the implementation selected by a call's exact type constraint.
-    ///
-    /// An instance call supplies its receiver's address as `Some`; a static
-    /// constrained call supplies `None`. The returned method or adapter must
-    /// consume the original ordinary and implicit inputs with their stated
-    /// semantics. If the language requires boxing or another adaptation, the
-    /// selected body or model must perform it; an object method expecting a
-    /// boxed receiver cannot consume the unmodified value address.
-    ///
-    /// Returns `None` when the implementation cannot be established, leaving
-    /// the call opaque. The default supplies no resolution. This lookup is
-    /// separate from [`Self::dispatch`], whose receiver is an object.
-    ///
-    /// # Arguments
-    ///
-    /// * `method` - The declared method, not an assumed implementation.
-    /// * `constraint_type` - The type selecting the implementation.
-    /// * `receiver` - The original instance receiver address, or `None` for a static call.
-    fn dispatch_constrained(
-        &self,
-        _method: &T::MethodRef,
-        _constraint_type: &T::TypeRef,
-        _receiver: Option<&Value<T>>,
-    ) -> Option<T::MethodRef> {
-        None
     }
 }
 
-/// The host that knows nothing: every call is opaque.
-impl<T: Target> ExecutionHost<T> for () {}
+/// Complete host interface for [`StaticExecution`](crate::analysis::execution::StaticExecution),
+/// composed from [`CallResolver`], [`ProcessEnvironment`], and [`CodeRelifter`].
+///
+/// Any type implementing all three facet traits automatically implements
+/// `ExecutionHost<T>` via the blanket implementation.
+pub trait ExecutionHost<T: Target>:
+    CallResolver<T> + ProcessEnvironment<T> + CodeRelifter<T>
+{
+}
+
+impl<T, H> ExecutionHost<T> for H
+where
+    T: Target,
+    H: CallResolver<T> + ProcessEnvironment<T> + CodeRelifter<T> + ?Sized,
+{
+}
+
+impl<T: Target> CallResolver<T> for () {}
+impl<T: Target> ProcessEnvironment<T> for () {}
+impl<T: Target> CodeRelifter<T> for () {}
+
+/// An argument a model reads only as whether each of some groups of its
+/// bits holds a set bit ([`CallModel::flag_tests`]): an allocator's flags,
+/// which it reads only for whether they zero the block, place it, or ask for
+/// what no model states. The groups are disjoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagTests {
+    /// The argument.
+    pub argument: usize,
+    /// The groups of its bits, each read as whether any of them is set.
+    pub groups: Vec<u64>,
+}
 
 /// The semantics of a function a host knows by what it does.
 ///
@@ -1286,6 +1660,16 @@ pub trait CallModel<T: Target> {
         self.call(call);
     }
 
+    /// The arguments the model reads only through tests of their bits
+    /// ([`FlagTests`]). A call passing such an argument with the outcome of
+    /// a test unknown runs the model once for each outcome its known bits
+    /// leave possible, the argument read as a constant that gives the tests
+    /// those outcomes, every bit no test reads clear: the routine does one of
+    /// those for whatever the program passed. None by default.
+    fn flag_tests(&self) -> Vec<FlagTests> {
+        Vec::new()
+    }
+
     /// Whether the call's whole effect is what it does to memory.
     ///
     /// A loop whose calls are all such can be replaced by the memory it leaves
@@ -1307,996 +1691,54 @@ pub enum ModelControl {
     NoReturn,
     /// The call raises an unhandled exception or trap.
     Trap,
-    /// The model cannot establish the control outcome for this alternative.
+    /// The model cannot state what the call does: the run treats it as a
+    /// call it does not follow, which the host admits or not as any other,
+    /// and which may write anything and end any block.
     Unsupported,
+    /// The call places pages the run cannot place: at an address, of a
+    /// length or under a protection it cannot know, or over code it cannot
+    /// follow a change of. Nothing is changed; the path hands control on
+    /// there, as a transfer to code the run cannot know does
+    /// ([`HandOffReason::UnplacedMapping`](crate::analysis::execution::HandOffReason::UnplacedMapping)).
+    HandOff,
     /// A configured operation extent was exceeded before its memory effects were applied.
     Exhausted(Exhaustion),
 }
 
-/// The C library's memory, string and allocation functions, and the platform
-/// functions that do the same.
-///
-/// Each variant names the arguments it reads by position, so one model covers
-/// every spelling of a function: `malloc(n)` allocates the size argument `0`
-/// holds and `HeapAlloc(heap, flags, n)` the one `2` holds
-/// ([`Allocation`]).
-///
-/// Copy, fill and string-writing models retain a known destination as their
-/// normal return value even when unknown inputs require forgetting the bytes.
-/// String length scans retain no byte buffer; string copies retain each byte
-/// and their terminator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum LibraryModel {
-    /// `memcpy(dest, src, n)` and `memmove`: copies `n` bytes, returns `dest`.
-    Copy,
-    /// `memset(dest, byte, n)`: fills `n` bytes, returns `dest`.
-    Fill,
-    /// `strlen(s)`: returns the length of a string.
-    Length,
-    /// `strcpy(dest, src)`: copies a string and its terminator, returns `dest`.
-    CopyString,
-    /// `strcat(dest, src)`: appends a string, returns `dest`.
-    AppendString,
-    /// An allocator: `malloc`, `calloc`, `aligned_alloc`, `posix_memalign`,
-    /// `HeapAlloc`, `operator new`.
-    Allocate(Allocation),
-    /// A reallocator: `realloc`, `reallocarray`, `HeapReAlloc`.
-    Reallocate(Reallocation),
-    /// A string duplicator: `strdup`, `strndup`.
-    Duplicate(Duplication),
-    /// A deallocator: `free`, `operator delete`, `HeapFree`, `LocalFree`.
-    Free(Deallocation),
-    /// A function that preserves memory and object lifetimes, such as a clock.
-    ///
-    /// Its result is unknown. This does not model `free` or other operations
-    /// that end lifetimes, and does not authorize deleting the call.
-    NoWrites,
-    /// A function that writes data but no code: `getcwd`, `fprintf`, `stat`.
-    ///
-    /// It writes through the pointers it is handed but those it only reads,
-    /// and data the program let escape, and may end the lifetime of what it
-    /// reaches ([`DataWrites::write`]). It writes no instruction, so every
-    /// body a run entered stays the code it was checked to be. Its result is
-    /// unknown.
-    WritesData(DataWrites),
-    /// A function that returns one of its arguments and writes nothing:
-    /// `LocalLock(h)` and `GlobalLock(h)` of a fixed block return the block.
-    Identity {
-        /// Which argument it returns.
-        argument: usize,
-    },
-    /// A function that never returns normally, such as process termination.
-    NoReturn,
-    /// `__cxa_throw(object, type_info, destructor)`: puts `object` in flight
-    /// as an exception of the type `type_info` names, which the runtime
-    /// destroys with `destructor` once handled, and raises it
-    /// ([`Exceptions`](crate::analysis::execution::Exceptions)).
-    Throw {
-        /// Which argument holds the exception object.
-        object: usize,
-        /// Which argument holds the address of its `type_info`.
-        type_info: usize,
-        /// Which argument holds its destructor, or null.
-        destructor: usize,
-    },
-    /// `__cxa_rethrow()`: raises again the exception the innermost handler
-    /// caught; with none, ends the program (`std::terminate`).
-    Rethrow,
-    /// `_Unwind_Resume(exception)`: resumes the raise of the exception in
-    /// flight, as a cleanup's landing pad does once it has run.
-    Resume,
-    /// `__cxa_begin_catch(exception)`: takes the exception in flight into the
-    /// handler and returns its object.
-    BeginCatch,
-    /// `__cxa_end_catch()`: the innermost handler is done with its exception,
-    /// which the runtime destroys and frees, a block of `family`. One whose
-    /// destructor is not a known null would run program code, which a model
-    /// cannot, so its call is unmodeled.
-    EndCatch {
-        /// The family of the exception's block.
-        family: AllocatorFamily,
-    },
-    /// A heap's creation: `HeapCreate(options, initial, maximum)` returns a
-    /// handle, a block of `family`, that names the heap the blocks allocated
-    /// with it belong to; null on failure.
-    CreateHeap {
-        /// The family of the handle's block.
-        family: AllocatorFamily,
-    },
-    /// A heap's destruction: `HeapDestroy(heap)` ends the handle and every
-    /// block allocated in its heap, and returns a `BOOL`.
-    DestroyHeap {
-        /// Where the handle is read.
-        handle: Operand,
-        /// The family of the handle's block.
-        family: AllocatorFamily,
-    },
-    /// A host-attested protection routine changing the access of a byte
-    /// extent: `mprotect(address, size, protection)` and
-    /// `VirtualProtect(address, size, protection, previous)`, and
-    /// `NtProtectVirtualMemory(process, &address, &size, protection, previous)`.
-    ///
-    /// The access installed is the protection argument read in `encoding`; a
-    /// protection that is no constant, or that `encoding` decodes to nothing
-    /// the model can hold, leaves the call unmodeled. A successful call
-    /// writes the access the extent held before, as `encoding` spells it, to
-    /// the 32-bit cell `previous` points at. The routine preserves readable
-    /// backing and byte contents, including on failure, and changes nothing
-    /// when it fails.
-    ProtectCode {
-        /// Where the extent's base is read; a cell is updated on success.
-        address: Operand,
-        /// Where the extent's byte count is read; a cell is updated on success.
-        size: Operand,
-        /// Which argument holds the access to install.
-        protection: usize,
-        /// How the protection argument spells an access.
-        encoding: ProtectionEncoding,
-        /// What the routine returns on success and on failure.
-        result: ProtectionResult,
-        /// Which argument points at the cell receiving the previous access,
-        /// where the routine reports one.
-        previous: Option<usize>,
-        /// What a call must state for either outcome to be modeled.
-        #[cfg_attr(
-            feature = "serde",
-            serde(default, skip_serializing_if = "Conditions::is_none")
-        )]
-        requires: Conditions,
-        /// The exact pages the extent covers, rounded outwards on success.
-        ///
-        /// Rounding requires known physical address bits and an exact page
-        /// size; otherwise the successful alternative is unmodeled.
-        #[cfg_attr(
-            feature = "serde",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
-        pages: Option<Pages>,
-    },
+/// What the host states of a routine beyond its model, which the memory a
+/// call to it touches reads ([`LibraryModel::memory`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RoutineFacts<'a, T: Target> {
+    /// The cell holding the runtime's state - its error (`errno`, Windows'
+    /// last error), and what it keeps of the process: credentials, locale,
+    /// limits - where the host names one. A routine that may set any of it
+    /// writes that cell, and escaped memory where the host names none; one
+    /// that reports any of it reads that cell ([`LibraryModel::ReadsState`]).
+    /// The program reaches the state only through what the runtime hands it
+    /// (`__errno_location`), never through an object of its own.
+    pub error: Option<&'a T::FieldRef>,
+    /// The cell standing for the storage of its own the runtime hands out
+    /// pointers into and overwrites on a later call (`getpwnam`'s record,
+    /// shared with `getpwuid`), where the host names one: one cell for all
+    /// of it, which a routine returning such storage
+    /// ([`DataWrites::returns_storage`](crate::model::DataWrites::returns_storage)) writes, and escaped memory where the
+    /// host names none. Like the error state, it is no object of the
+    /// program's own: the program reaches it only through a pointer the
+    /// runtime handed it.
+    pub storage: Option<&'a T::FieldRef>,
+    /// What a [confined](crate::model::DataWrites::confined) routine reaches through its
+    /// arguments, by the host's declaration of each: every argument it
+    /// reaches memory through, with how far and how. An argument none of
+    /// them names is reached through by none.
+    pub reached: &'a [CallAccess<T>],
 }
 
-/// What one argument or the result of a modeled routine holds, as the model
-/// reads or makes it: the kind a host with no declared signature passes or
-/// receives it as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ModelValue {
-    /// No value: a result only, of a routine that returns nothing.
-    Nothing,
-    /// A pointer.
-    Pointer,
-    /// An unsigned count at the pointer width (`size_t`).
-    Size,
-    /// A signed 32-bit integer: a fill byte's `int`, a protection's or a
-    /// flags `DWORD`, a status.
-    Int32,
-    /// A signed integer at the pointer width: a kernel's result (`long`).
-    Offset,
-}
-
-/// What a protection routine returns: a signed 32-bit integer from a library
-/// routine, a signed one at the pointer width from a kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum ProtectionResult {
-    /// Zero on success and minus one on failure, as `mprotect` returns.
-    ZeroOrMinusOne,
-    /// One on success and zero on failure, a Windows `BOOL`, as
-    /// `VirtualProtect` returns.
-    OneOrZero,
-    /// Zero on success and the given failing signed 32-bit `NTSTATUS`.
-    NtStatus {
-        /// The status a failed call returns.
-        failure: i32,
-    },
-    /// Zero on success, and on failure a negated `errno` (from -4095 to
-    /// -1) at the pointer width, as a Linux system call returns.
-    ZeroOrNegatedErrno,
-}
-
-impl ProtectionResult {
-    /// The value the routine returns, on success or on failure, at
-    /// `pointer`'s width where it returns at the pointer width: a failed
-    /// system call's negated `errno` is no one number, only one whose bits
-    /// from 12 up are all set.
-    #[must_use]
-    pub fn returned<T: Target>(self, succeeded: bool, pointer: PointerSize) -> Value<T> {
-        let int = |value| Value::Const(ConstValue::I32(value));
-        match (self, succeeded) {
-            (Self::ZeroOrMinusOne | Self::NtStatus { .. }, true) | (Self::OneOrZero, false) => {
-                int(0)
-            }
-            (Self::ZeroOrMinusOne, false) => int(-1),
-            (Self::OneOrZero, true) => int(1),
-            (Self::NtStatus { failure }, false) => int(failure),
-            (Self::ZeroOrNegatedErrno, true) => Value::Const(ConstValue::native(pointer, 0)),
-            (Self::ZeroOrNegatedErrno, false) => {
-                let width = pointer.bits();
-                let all = IntegerType::new(width, false).map_or(0, IntegerType::mask);
-                IntegerBits::new(width, 0, all & !0xfff)
-                    .map_or(Value::Unknown, |bits| Value::partial_integer(bits, false))
-            }
-        }
-    }
-
-    /// The kind of value the routine returns.
-    #[must_use]
-    pub const fn kind(self) -> ModelValue {
-        match self {
-            Self::ZeroOrNegatedErrno => ModelValue::Offset,
-            Self::ZeroOrMinusOne | Self::OneOrZero | Self::NtStatus { .. } => ModelValue::Int32,
-        }
-    }
-}
-
-impl<T: Target> CallModel<T> for LibraryModel {
-    fn call(&self, call: &mut ModelCall<'_, T>) {
-        match *self {
-            Self::Copy => call.copy_arguments(),
-            Self::Fill => call.fill_arguments(),
-            Self::Length => {
-                let Some(string) = call.pointer(0) else {
-                    call.trace.taint();
-                    return;
-                };
-                if let Some(length) = call
-                    .string_length(string, call.access.string_limit())
-                    .and_then(|length| i64::try_from(length).ok())
-                {
-                    call.return_value(Value::Const(ConstValue::native(call.ptr_size(), length)));
-                }
-            }
-            Self::CopyString | Self::AppendString => {
-                call.copy_string(*self == Self::AppendString);
-            }
-            Self::Allocate(allocation) => allocation.allocate(call),
-            Self::Reallocate(reallocation) => reallocation.reallocate(call),
-            Self::Duplicate(duplication) => duplication.duplicate(call),
-            Self::Free(deallocation) => deallocation.free(call),
-            Self::NoWrites => {}
-            Self::WritesData(writes) => writes.write(call),
-            Self::Identity { argument } => match call.argument(argument).cloned() {
-                Some(value) => call.return_value(value),
-                None => call.set_control(ModelControl::Unsupported),
-            },
-            Self::NoReturn => call.set_control(ModelControl::NoReturn),
-            Self::Throw {
-                object,
-                type_info,
-                destructor,
-            } => {
-                let thrown = match (call.argument(object), call.argument(destructor)) {
-                    (Some(object), Some(destructor)) => {
-                        Thrown::new(object.clone(), call.address(type_info), destructor.clone())
-                    }
-                    _ => {
-                        call.set_control(ModelControl::Unsupported);
-                        return;
-                    }
-                };
-                call.exceptions_mut().throw(thrown);
-                call.set_control(ModelControl::Trap);
-            }
-            Self::Rethrow => {
-                let control = if call.exceptions_mut().rethrow() {
-                    ModelControl::Trap
-                } else {
-                    ModelControl::NoReturn
-                };
-                call.set_control(control);
-            }
-            Self::Resume => {
-                let control = if call.exceptions().in_flight().is_some() {
-                    ModelControl::Trap
-                } else {
-                    ModelControl::Unsupported
-                };
-                call.set_control(control);
-            }
-            Self::BeginCatch => {
-                let caught = call
-                    .exceptions_mut()
-                    .begin_catch()
-                    .map(|thrown| thrown.object.clone());
-                match caught {
-                    Some(object) => call.return_value(object),
-                    None => call.set_control(ModelControl::Unsupported),
-                }
-            }
-            Self::EndCatch { family } => match call.exceptions_mut().end_catch() {
-                Some(thrown) if thrown.destroys_nothing() => {
-                    if let Value::Addr(object) = thrown.object {
-                        let _ = call.free(object, Some(family));
-                    }
-                }
-                _ => call.set_control(ModelControl::Unsupported),
-            },
-            Self::CreateHeap { family } => {
-                let handle = call.allocate_block(BlockSize::UNSTATED, false, Some(family));
-                call.return_value(Value::Addr(handle));
-            }
-            Self::DestroyHeap { handle, family } => {
-                let named = handle.address(call);
-                call.destroy_heap(named);
-                if let Some(named) = named {
-                    let _ = call.free(named, Some(family));
-                }
-                call.return_value(Value::Const(ConstValue::I32(1)));
-            }
-            Self::ProtectCode { .. } => self.protect(call, true),
-        }
-    }
-
-    fn tracks_all_memory_accesses(&self) -> bool {
-        matches!(
-            self,
-            Self::Copy
-                | Self::Fill
-                | Self::Length
-                | Self::CopyString
-                | Self::AppendString
-                | Self::Identity { .. }
-                | Self::ProtectCode { .. }
-        )
-    }
-
-    fn observation_bound(
-        &self,
-        argument: usize,
-        arguments: &[Value<T>],
-        ptr_size: PointerSize,
-    ) -> Option<usize> {
-        if !matches!(self, Self::Copy | Self::Fill) || arguments.len() != 3 {
-            return None;
-        }
-        let bytes = usize::try_from(arguments.get(2)?.native_count(ptr_size)?).ok()?;
-        match (self, argument) {
-            (Self::Copy, 0 | 1) | (Self::Fill, 0) => Some(bytes),
-            (_, 0..=2) => Some(0),
-            _ => None,
-        }
-    }
-
-    fn alternatives(&self) -> usize {
-        match self {
-            Self::Allocate(_)
-            | Self::Reallocate(_)
-            | Self::Duplicate(_)
-            | Self::CreateHeap { .. }
-            | Self::ProtectCode { .. } => 2,
-            _ => 1,
-        }
-    }
-
-    fn call_alternative(&self, alternative: usize, call: &mut ModelCall<'_, T>) {
-        match (self, alternative) {
-            (Self::Allocate(allocation), 1) => allocation.fail(call),
-            (Self::Reallocate(reallocation), 1) => reallocation.fail(call),
-            (Self::Duplicate(_) | Self::CreateHeap { .. }, 1) => {
-                call.return_value(Value::Const(ConstValue::native(call.ptr_size(), 0)));
-            }
-            (Self::ProtectCode { .. }, 1) => self.protect(call, false),
-            _ => self.call(call),
-        }
-    }
-
-    fn only_memory(&self) -> bool {
-        matches!(
-            self,
-            Self::Copy | Self::Fill | Self::Length | Self::CopyString | Self::AppendString
-        )
-    }
-}
-
-impl LibraryModel {
-    /// The memory a call to the routine touches, and how: the bytes its
-    /// pointer arguments reach, what it ends, and the routine's own state it
-    /// may set (an allocator's `errno`); nothing else. A pointer of
-    /// `pointer`'s width is what an allocator hands back through an out
-    /// argument.
-    ///
-    /// What the model says the routine does, read as accesses: a block copy
-    /// or a fill replaces exactly the bytes its size argument counts, so a
-    /// store to them before it is dead; a string's bytes run to its
-    /// terminator, which no extent states, so a string written may leave
-    /// bytes past it as they were; ending an object (`free`, the old block
-    /// of a `realloc`) changes what its bytes hold without saying to what. A
-    /// routine that writes nothing ([`Self::NoWrites`]) may still read
-    /// anything the program let escape (`getenv` reads the environment), and
-    /// one that never returns has no footprint a caller sees past it.
-    #[must_use]
-    pub fn memory<T: Target>(&self, pointer: PointerSize) -> CallMemory<T> {
-        let pointee = |arg: usize, extent: PointeeExtent, access: AccessMode| CallAccess {
-            location: CallLocation::Pointee {
-                arg: u32::try_from(arg).unwrap_or(u32::MAX),
-                extent,
-            },
-            access,
-        };
-        let counted =
-            |arg: usize| PointeeExtent::InArgument(u32::try_from(arg).unwrap_or(u32::MAX));
-        let escaped = |access: AccessMode| CallAccess {
-            location: CallLocation::Escaped,
-            access,
-        };
-        let word = PointeeExtent::Bytes(u64::try_from(pointer.bytes()).unwrap_or(u64::MAX));
-        // The pointer-width cell an operand read through points at.
-        let cell = |operand: Operand, access: AccessMode| match operand {
-            Operand::Argument(_) => None,
-            Operand::Through { through } => Some(pointee(through, word, access)),
-        };
-        let required = |requires: Conditions| {
-            requires
-                .iter()
-                .filter_map(|condition| cell(condition.operand, AccessMode::Read))
-                .collect::<Vec<_>>()
-        };
-        let accesses = match *self {
-            Self::Copy => vec![
-                pointee(0, counted(2), AccessMode::Write),
-                pointee(1, counted(2), AccessMode::Read),
-            ],
-            Self::Fill => vec![pointee(0, counted(2), AccessMode::Write)],
-            Self::Length => vec![pointee(0, PointeeExtent::Unbounded, AccessMode::Read)],
-            Self::CopyString => vec![
-                pointee(0, PointeeExtent::Unbounded, AccessMode::MayWrite),
-                pointee(1, PointeeExtent::Unbounded, AccessMode::Read),
-            ],
-            Self::AppendString => vec![
-                pointee(0, PointeeExtent::Unbounded, AccessMode::Read),
-                pointee(0, PointeeExtent::Unbounded, AccessMode::MayWrite),
-                pointee(1, PointeeExtent::Unbounded, AccessMode::Read),
-            ],
-            Self::Allocate(Allocation {
-                delivery,
-                size,
-                requires,
-                protection,
-                ..
-            }) => {
-                let mut accesses = vec![escaped(AccessMode::MayWrite)];
-                if let Delivery::Out { out, .. } = delivery {
-                    accesses.push(pointee(out, word, AccessMode::MayWrite));
-                }
-                accesses.extend(cell(size, AccessMode::Read));
-                accesses.extend(cell(size, AccessMode::MayWrite));
-                accesses.extend(
-                    protection.and_then(|protection| cell(protection.operand, AccessMode::Read)),
-                );
-                accesses.extend(required(requires));
-                accesses
-            }
-            Self::Reallocate(Reallocation { pointer: old, .. }) => vec![
-                pointee(old, PointeeExtent::Unbounded, AccessMode::Read),
-                pointee(old, PointeeExtent::Unbounded, AccessMode::MayWrite),
-                escaped(AccessMode::MayWrite),
-            ],
-            Self::Duplicate(Duplication { source, limit, .. }) => vec![
-                pointee(
-                    source,
-                    limit.map_or(PointeeExtent::Unbounded, counted),
-                    AccessMode::Read,
-                ),
-                escaped(AccessMode::MayWrite),
-            ],
-            Self::Free(Deallocation {
-                pointer: object,
-                requires,
-                whole,
-                released,
-                ..
-            }) => {
-                let mut accesses = match object {
-                    // The object behind a cell is one no argument names.
-                    Operand::Argument(index) => {
-                        vec![pointee(
-                            index,
-                            PointeeExtent::Unbounded,
-                            AccessMode::MayWrite,
-                        )]
-                    }
-                    Operand::Through { .. } => vec![escaped(AccessMode::MayWrite)],
-                };
-                accesses.extend(cell(object, AccessMode::Read));
-                accesses.extend(whole.and_then(|(operand, _)| cell(operand, AccessMode::Read)));
-                accesses.extend(released.and_then(|operand| cell(operand, AccessMode::MayWrite)));
-                accesses.extend(required(requires));
-                accesses
-            }
-            Self::NoWrites => vec![escaped(AccessMode::Read)],
-            // What its pointers reach of what the program let escape is all
-            // the program can name; a pointer into the frame escaped with it.
-            Self::WritesData(_) => vec![escaped(AccessMode::Read), escaped(AccessMode::MayWrite)],
-            Self::Identity { .. } => Vec::new(),
-            // The handle is a fresh block, as an allocator's is.
-            Self::CreateHeap { .. } => vec![escaped(AccessMode::MayWrite)],
-            // Every block of the heap ends, wherever it escaped to.
-            Self::DestroyHeap { handle, .. } => {
-                let mut accesses = vec![escaped(AccessMode::MayWrite)];
-                accesses.extend(cell(handle, AccessMode::Read));
-                accesses
-            }
-            Self::ProtectCode {
-                address,
-                size,
-                previous,
-                requires,
-                ..
-            } => {
-                let mut accesses = required(requires);
-                for operand in [address, size] {
-                    accesses.extend(cell(operand, AccessMode::Read));
-                    accesses.extend(cell(operand, AccessMode::MayWrite));
-                }
-                accesses
-                    .extend(previous.map(|index| {
-                        pointee(index, PointeeExtent::Bytes(4), AccessMode::MayWrite)
-                    }));
-                accesses
-            }
-            Self::NoReturn => return CallMemory::Unknown,
-            // The runtime's own state is all a throw, a resumed unwind or a
-            // handler's taking of its exception writes: the exception's
-            // header before its object, and the thread's chain of them.
-            Self::Throw { .. } | Self::Rethrow | Self::Resume | Self::BeginCatch => Vec::new(),
-            // The handled exception ends, wherever its object escaped.
-            Self::EndCatch { .. } => vec![escaped(AccessMode::MayWrite)],
-        };
-        CallMemory::Only(accesses)
-    }
-
-    /// The arguments the model reads, by position, where it names every
-    /// position up to the last one it reads; `None` where it skips one (as
-    /// `HeapAlloc`'s heap), whose kind only a signature states, or reads
-    /// none it names.
-    #[must_use]
-    pub fn arguments(&self) -> Option<Vec<ModelValue>> {
-        // An operand read through a cell is a pointer argument, whatever the
-        // cell holds.
-        let operand = |operand: Operand, kind: ModelValue| match operand {
-            Operand::Argument(index) => (index, kind),
-            Operand::Through { through } => (through, ModelValue::Pointer),
-        };
-        let named: Vec<(usize, ModelValue)> = match *self {
-            Self::Copy => vec![
-                (0, ModelValue::Pointer),
-                (1, ModelValue::Pointer),
-                (2, ModelValue::Size),
-            ],
-            Self::Fill => vec![
-                (0, ModelValue::Pointer),
-                (1, ModelValue::Int32),
-                (2, ModelValue::Size),
-            ],
-            Self::Length => vec![(0, ModelValue::Pointer)],
-            Self::CopyString | Self::AppendString => {
-                vec![(0, ModelValue::Pointer), (1, ModelValue::Pointer)]
-            }
-            Self::Allocate(allocation) => {
-                let mut named = vec![operand(allocation.size, ModelValue::Size)];
-                named.extend(allocation.count.map(|index| (index, ModelValue::Size)));
-                named.extend(allocation.alignment.map(|index| (index, ModelValue::Size)));
-                named.extend(
-                    allocation
-                        .flags
-                        .map(|flags| (flags.argument, ModelValue::Int32)),
-                );
-                if let Delivery::Out { out, .. } = allocation.delivery {
-                    named.push((out, ModelValue::Pointer));
-                }
-                named.extend(
-                    allocation
-                        .protection
-                        .map(|protection| operand(protection.operand, ModelValue::Int32)),
-                );
-                named
-            }
-            Self::Reallocate(reallocation) => {
-                let mut named = vec![
-                    (reallocation.pointer, ModelValue::Pointer),
-                    (reallocation.size, ModelValue::Size),
-                ];
-                named.extend(reallocation.count.map(|index| (index, ModelValue::Size)));
-                named.extend(
-                    reallocation
-                        .flags
-                        .map(|flags| (flags.argument, ModelValue::Int32)),
-                );
-                named
-            }
-            Self::Duplicate(duplication) => {
-                let mut named = vec![(duplication.source, ModelValue::Pointer)];
-                named.extend(duplication.limit.map(|index| (index, ModelValue::Size)));
-                named
-            }
-            Self::Free(deallocation) => {
-                let mut named = vec![operand(deallocation.pointer, ModelValue::Pointer)];
-                named.extend(deallocation.size.map(|index| (index, ModelValue::Size)));
-                named.extend(
-                    deallocation
-                        .whole
-                        .map(|(released, _)| operand(released, ModelValue::Size)),
-                );
-                named.extend(
-                    deallocation
-                        .released
-                        .map(|released| operand(released, ModelValue::Size)),
-                );
-                named
-            }
-            Self::Identity { argument } => vec![(argument, ModelValue::Pointer)],
-            Self::DestroyHeap { handle, .. } => vec![operand(handle, ModelValue::Pointer)],
-            Self::CreateHeap { .. } => return None,
-            Self::NoWrites | Self::WritesData(_) | Self::NoReturn => return None,
-            Self::Throw {
-                object,
-                type_info,
-                destructor,
-            } => vec![
-                (object, ModelValue::Pointer),
-                (type_info, ModelValue::Pointer),
-                (destructor, ModelValue::Pointer),
-            ],
-            Self::Resume | Self::BeginCatch => vec![(0, ModelValue::Pointer)],
-            Self::Rethrow | Self::EndCatch { .. } => return None,
-            Self::ProtectCode {
-                address,
-                size,
-                protection,
-                previous,
-                ..
-            } => {
-                let mut named = vec![
-                    operand(address, ModelValue::Pointer),
-                    operand(size, ModelValue::Size),
-                    (protection, ModelValue::Int32),
-                ];
-                named.extend(previous.map(|index| (index, ModelValue::Pointer)));
-                named
-            }
-        };
-        let mut arguments: Vec<Option<ModelValue>> = Vec::new();
-        for (index, kind) in named {
-            if arguments.len() <= index {
-                arguments.resize(index.checked_add(1)?, None);
-            }
-            *arguments.get_mut(index)? = Some(kind);
-        }
-        arguments.into_iter().collect()
-    }
-
-    /// Whether the model states what becomes of the function the routine
-    /// takes at argument `parameter`. A model runs no program code, so a
-    /// routine that calls a function it is handed back runs its model only
-    /// where the model accounts for that function: a throw's destructor is
-    /// not called by the throw but by whatever finishes with the exception,
-    /// and finishing ([`Self::EndCatch`]) declines an exception that has one.
-    /// A routine that writes data keeps the functions its statement names
-    /// without calling them ([`DataWrites::kept`]). No other model accounts
-    /// for a callback.
-    #[must_use]
-    pub const fn accounts_for_callback(&self, parameter: usize) -> bool {
-        match self {
-            Self::Throw { destructor, .. } => *destructor == parameter,
-            Self::WritesData(writes) => writes.kept.contains(parameter),
-            Self::Copy
-            | Self::Fill
-            | Self::CopyString
-            | Self::AppendString
-            | Self::Identity { .. }
-            | Self::Length
-            | Self::Allocate(_)
-            | Self::Reallocate(_)
-            | Self::Duplicate(_)
-            | Self::Free(_)
-            | Self::NoWrites
-            | Self::CreateHeap { .. }
-            | Self::DestroyHeap { .. }
-            | Self::NoReturn
-            | Self::ProtectCode { .. }
-            | Self::Rethrow
-            | Self::Resume
-            | Self::BeginCatch
-            | Self::EndCatch { .. } => false,
-        }
-    }
-
-    /// The argument, by position, the routine returns when it returns
-    /// normally: the destination a copy, a fill or a string copy or append
-    /// writes, which `memcpy(p, s, n)` hands back as `p` is. `None` where the
-    /// result is a value of its own, as an allocation's object or a
-    /// length is.
-    #[must_use]
-    pub const fn returned_argument(&self) -> Option<usize> {
-        match self {
-            Self::Copy | Self::Fill | Self::CopyString | Self::AppendString => Some(0),
-            Self::Identity { argument } => Some(*argument),
-            Self::Length
-            | Self::Allocate(_)
-            | Self::Reallocate(_)
-            | Self::Duplicate(_)
-            | Self::Free(_)
-            | Self::NoWrites
-            | Self::WritesData(_)
-            | Self::CreateHeap { .. }
-            | Self::DestroyHeap { .. }
-            | Self::NoReturn
-            | Self::ProtectCode { .. }
-            | Self::Throw { .. }
-            | Self::Rethrow
-            | Self::Resume
-            | Self::BeginCatch
-            | Self::EndCatch { .. } => None,
-        }
-    }
-
-    /// What the routine returns, where the model states it.
-    #[must_use]
-    pub const fn returns(&self) -> Option<ModelValue> {
-        match self {
-            Self::Copy
-            | Self::Fill
-            | Self::CopyString
-            | Self::AppendString
-            | Self::Reallocate(_)
-            | Self::Duplicate(_)
-            | Self::Identity { .. }
-            | Self::CreateHeap { .. } => Some(ModelValue::Pointer),
-            Self::DestroyHeap { .. } => Some(ModelValue::Int32),
-            Self::Allocate(Allocation {
-                delivery: Delivery::Out { .. },
-                ..
-            }) => Some(ModelValue::Int32),
-            Self::ProtectCode { result, .. } => Some(result.kind()),
-            Self::Allocate(_) => Some(ModelValue::Pointer),
-            Self::Length => Some(ModelValue::Size),
-            Self::Free(Deallocation { result, .. }) => Some(match result {
-                FreeResult::Nothing => ModelValue::Nothing,
-                FreeResult::One | FreeResult::Zero => ModelValue::Int32,
-                FreeResult::Null => ModelValue::Pointer,
-            }),
-            Self::BeginCatch => Some(ModelValue::Pointer),
-            Self::EndCatch { .. } => Some(ModelValue::Nothing),
-            Self::NoWrites
-            | Self::WritesData(_)
-            | Self::NoReturn
-            | Self::Throw { .. }
-            | Self::Rethrow
-            | Self::Resume => None,
-        }
-    }
-
-    /// Executes a protection outcome, updating the extent's cells and
-    /// reporting its previous access only on success.
-    fn protect<T: Target>(self, call: &mut ModelCall<'_, T>, succeeded: bool) {
-        let Self::ProtectCode {
-            address,
-            size,
-            protection,
-            encoding,
-            result,
-            previous,
-            requires,
-            pages,
-        } = self
-        else {
-            return;
-        };
-        if !requires.hold(call) {
-            call.set_control(ModelControl::Unsupported);
-            return;
-        }
-        if !succeeded {
-            call.return_value(result.returned(false, call.ptr_size()));
-            return;
-        }
-        let range = call.protection_range(address, size, pages);
-        let installed = call
-            .count(protection)
-            .and_then(|value| u64::try_from(value).ok())
-            .and_then(|value| encoding.decode(value));
-        let report = match previous.map(|index| call.pointer(index)) {
-            Some(None) => {
-                call.set_control(ModelControl::Unsupported);
-                return;
-            }
-            Some(Some(cell)) => Some(cell),
-            None => None,
-        };
-        let (Some((base, len)), Some(installed)) = (range, installed) else {
-            call.set_control(ModelControl::Unsupported);
-            return;
-        };
-        let Some(held) = call.protect_code(base, len, installed) else {
-            return;
-        };
-        if let Some(cell) = address.cell(call) {
-            call.write_address(cell, base);
-        }
-        if let Some(cell) = size.cell(call) {
-            call.write_count(cell, u64::try_from(len).unwrap_or(u64::MAX));
-        }
-        if let Some(cell) = report {
-            match (held, call.access.byte_order()) {
-                (Some(held), Some(order)) => {
-                    let value = u32::try_from(encoding.encode(held)).unwrap_or(u32::MAX);
-                    let bytes = match order {
-                        Endianness::Little => value.to_le_bytes(),
-                        Endianness::Big => value.to_be_bytes(),
-                    };
-                    call.write(cell, &bytes);
-                }
-                _ => call.write_unknown(cell, 4),
-            }
-        }
-        call.return_value(result.returned(true, call.ptr_size()));
-    }
-}
-
-impl<T: Target> ModelCall<'_, T> {
-    /// Reads the protection extent, rounding to exact pages when the
-    /// physical address is known and refusing empty or wrapping ranges.
-    fn protection_range(
-        &mut self,
-        address: Operand,
-        size: Operand,
-        pages: Option<Pages>,
-    ) -> Option<(Address, usize)> {
-        let base = address.address(self)?;
-        let len = size.count(self).or_else(|| {
-            let Operand::Argument(index) = size else {
-                return None;
-            };
-            let value = self.argument(index)?.address()?;
-            self.access.physical_address_bits(value).map(u128::from)
-        })?;
-        let len = usize::try_from(len).ok()?;
-        let Some(pages) = pages else {
-            return Some((base, len));
-        };
-        if !pages.exact || !pages.size.is_power_of_two() || len == 0 {
-            return None;
-        }
-        let physical = self.access.physical_address_bits(base)?;
-        let mask = pages.size.checked_sub(1)?;
-        let below = physical & mask;
-        let base = base.moved(i64::try_from(below).ok()?.checked_neg()?, self.ptr_size())?;
-        let len = u64::try_from(len)
-            .ok()?
-            .checked_add(below)?
-            .checked_add(mask)?
-            & !mask;
-        let len = usize::try_from(len).ok()?;
-        let physical_end = u128::from(physical & !mask).checked_add(len as u128)?;
-        let address_limit = u128::from(self.ptr_size().mask_unsigned(u64::MAX)).checked_add(1)?;
-        (physical_end <= address_limit && base.linear_prefix_len(len) == len).then_some((base, len))
-    }
-    /// Reads a native byte count, retaining explicit exhaustion for guarded writes.
-    fn checked_size(&mut self, index: usize) -> Option<usize> {
-        let raw = self.count(index)?;
-        let Ok(len) = usize::try_from(raw) else {
-            if self.access.has_write_guard() {
-                self.state.memory_mut().refuse(MemoryRefusal::AddressRange);
-            }
-            return None;
-        };
-        if self.access.has_write_guard() {
-            self.check_write_extent(len).then_some(len)
-        } else {
-            (len <= self.access.buffer_limit()).then_some(len)
-        }
-    }
-    /// Records the exact destination returned on every modeled normal return.
-    ///
-    /// Unknown source bytes or sizes affect memory knowledge independently of
-    /// this pointer. A missing destination establishes no exact return value.
-    fn returned_destination(&mut self) -> Option<Pointer> {
-        let destination = self.pointer(0)?;
-        self.return_value(Value::Addr(destination.address()));
-        Some(destination)
-    }
-    /// Copies source bytes as observed before the self, including unknown bytes.
-    ///
-    /// Snapshot semantics implement `memmove` and every defined `memcpy` self.
-    /// Overlapping `memcpy` arguments have no defined C result; this model does
-    /// not use that case to infer a forward-copy result.
-    fn copy_arguments(&mut self) {
-        let destination = self.returned_destination();
-        let Some(len) = self.checked_size(2) else {
-            self.clobber();
-            return;
-        };
-        if len == 0 {
-            return;
-        }
-        let Some(dest) = destination else {
-            self.clobber();
-            return;
-        };
-        self.copy(dest, 1, len);
-    }
-    /// Fills the destination, retaining its normal return when size or bytes are unknown.
-    fn fill_arguments(&mut self) {
-        let destination = self.returned_destination();
-        let Some(len) = self.checked_size(2) else {
-            self.clobber();
-            return;
-        };
-        if len == 0 {
-            return;
-        }
-        let Some(dest) = destination else {
-            self.clobber();
-            return;
-        };
-        match self.integer(1) {
-            Some(byte) => self.fill(dest, byte.to_le_bytes()[0], len),
-            None => self.write_unknown(dest, len),
-        }
-    }
-    /// Checks the first byte a normal string-copy return must write, then
-    /// forgets the unknown tail: the rest of the object the destination
-    /// points into ([`ModelCall::forget_from`]).
-    fn unknown_string(&mut self, destination: Pointer) {
-        self.through(Through {
-            reads: None,
-            writes: destination.object(),
-        });
-        if self
-            .access
-            .preflight_block_write(
-                self.state.memory_mut(),
-                &Value::<T>::Addr(destination.address()),
-                1,
-                1,
-                Some(false),
-                false,
-            )
-            .is_err()
-        {
-            return;
-        }
-        self.forget_from(destination, false);
-    }
-    /// Copies or appends a bounded string and its terminator.
-    ///
-    /// Append offsets use a scan without retained storage. An unknown
-    /// source, or a destination whose end nobody knows, forgets the rest of
-    /// the destination's object ([`ModelCall::forget_from`]).
-    fn copy_string(&mut self, append: bool) {
-        let Some(dest) = self.returned_destination() else {
-            self.clobber();
-            return;
-        };
-        let at = if append {
-            // Nobody knows where the string ends: the append writes
-            // somewhere from the destination to the end of its object.
-            let Some(existing) = self.string_length(dest, self.access.string_limit()) else {
-                self.forget_from(dest, false);
-                return;
-            };
-            let Some(at) = i64::try_from(existing)
-                .ok()
-                .and_then(|length| dest.moved(length, self.ptr_size()))
-            else {
-                self.state.memory_mut().refuse(MemoryRefusal::AddressRange);
-                self.trace.taint();
-                return;
-            };
-            at
-        } else {
-            dest
-        };
-        let Some(src) = self.pointer(1) else {
-            self.unknown_string(at);
-            return;
-        };
-        match self.read_string(src, self.access.string_limit()) {
-            Some(mut string) => {
-                string.push(0);
-                self.write(at, &string);
-            }
-            None => self.unknown_string(at),
+impl<T: Target> Default for RoutineFacts<'_, T> {
+    fn default() -> Self {
+        Self {
+            error: None,
+            storage: None,
+            reached: &[],
         }
     }
 }
@@ -2311,26 +1753,34 @@ mod tests {
             budget::{Budget, WorkBudget},
             context::AnalysisContext,
             execution::{
-                AllocatedProtection, AllocationFlags, AllocatorFamily, ArgumentSet, Completion,
-                Condition, ExtentSource, FindingKind, Findings, InstructionPermissions, ObjectKind,
-                Pages, StaticExecution, Test,
+                AllocatedProtection, Allocation, AllocationFlags, AllocatorFamily, ArgumentSet,
+                CallResolver, CodeRelifter, Completion, Condition, Conditions, DataWrites,
+                Deallocation, Delivery, Duplication, Ending, ExtentSource, FindingKind, Findings,
+                FixedPlacement, FreeResult, InForce, InstructionPermissions, LengthPrefix, Limit,
+                NullSource, ObjectKind, Operand, Pages, ProcessEnvironment, ProtectionEncoding,
+                Reallocation, ReleaseFault, StaticExecution, StringUnit, Test, WritePath,
+                WriteReach,
                 access::Access,
                 frame::Frame,
-                memory::{Loaded, WriteSite},
+                memory::{FreeOutcome, Lifetime, Loaded, WriteSite},
                 state::State,
                 trace::Trace,
                 value::{Address, Root},
             },
-            image::{ImageData, ImageRegion, Mutability},
+            handed::Reach,
+            image::Mutability,
         },
         ir::{
-            Callee, SsaDefSpec, SsaFunctionBuilder,
+            AccessMode, CallLocation, CallMemory, Callee, Capture, PointeeExtent, PointerReach,
+            SsaDefSpec, SsaFunctionBuilder,
             float::{FloatBits, FloatFormat},
             integer::IntegerBits,
             lanes::VectorConst,
+            value::ConstValue,
             variable::{DefSite, VariableRole},
         },
-        testing::{MACHINE, MockTarget, MockType},
+        target::Endianness,
+        testing::{BytesImage, MACHINE, MockTarget, MockType},
     };
 
     /// Native integer register reads preserve low bits and the callee's signed type.
@@ -2487,7 +1937,10 @@ mod tests {
         }
     }
 
-    /// Unsupported views discard exact bits without discarding a possible stack escape.
+    /// Unsupported views discard exact bits without discarding a possible
+    /// stack escape. A register no layout describes still holds what an
+    /// integer constant states of itself: `7` as a `u64`, read as a `u64`,
+    /// is 7 ([`register::read`](crate::analysis::execution::register::read)).
     #[test]
     fn parameter_binding_register_view_refuses_unsupported_bits() {
         for (source, target) in [
@@ -2505,7 +1958,13 @@ mod tests {
                 Value::StackDerived,
                 Value::Addr(Address::new(Root::Stack, -16, MACHINE.ptr_size)),
             ] {
-                let expected = value.join(&Value::Unknown);
+                let own_width = matches!(source, None | Some(MockType::Unknown))
+                    && value == Value::Const(ConstValue::U64(7));
+                let expected = if own_width {
+                    value.clone()
+                } else {
+                    value.join(&Value::Unknown)
+                };
                 let arguments = [value];
                 let mut bindings = ParameterBindings::of_call(CallBinding {
                     arguments: &arguments,
@@ -2675,16 +2134,11 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         /// Deliberately ignores a memory refusal during ABI placement.
         struct IgnoresRefusal(SsaFunction<MockTarget>);
-        impl ExecutionHost<MockTarget> for IgnoresRefusal {
+        impl CallResolver<MockTarget> for IgnoresRefusal {
             fn body(&self, _: &u32) -> Option<&SsaFunction<MockTarget>> {
                 Some(&self.0)
             }
-            fn call_stack(&self, site: CallSite<'_, MockTarget>) -> Option<CallStack> {
-                Some(CallStack {
-                    stack_pointer: Some(site.caller.entry_stack_pointer()?),
-                    adjustment: 0,
-                })
-            }
+
             fn parameters(
                 &self,
                 _: CallSite<'_, MockTarget>,
@@ -2699,6 +2153,17 @@ mod tests {
                 );
             }
         }
+
+        impl ProcessEnvironment<MockTarget> for IgnoresRefusal {
+            fn call_stack(&self, site: CallSite<'_, MockTarget>) -> Option<CallStack> {
+                Some(CallStack {
+                    stack_pointer: Some(site.caller.entry_stack_pointer()?),
+                    adjustment: 0,
+                })
+            }
+        }
+
+        impl CodeRelifter<MockTarget> for IgnoresRefusal {}
         let mut callee = SsaFunctionBuilder::<MockTarget>::new(0, 0);
         callee.in_block(0, |block| {
             let answer = block.const_value(SsaDefSpec::tmp(MockType::I64), ConstValue::I64(7))?;
@@ -2868,11 +2333,8 @@ mod tests {
                 return Err(MemoryRefusal::InstructionSource);
             }
             let held = sources
-                .permissions(address)
-                .unwrap_or(InstructionPermissions {
-                    writable: false,
-                    executable: true,
-                });
+                .held_permissions(address, u64::try_from(len).unwrap_or(u64::MAX))?
+                .unwrap_or(InstructionPermissions::readable(false, true));
             sources.set_permissions(address, u64::try_from(len).unwrap_or(u64::MAX), permissions);
             Ok(Some(held))
         }
@@ -2904,15 +2366,14 @@ mod tests {
     };
 
     /// **Each encoding decodes every access that keeps the bytes readable,
-    /// and nothing else; what it encodes decodes back.** POSIX bits without
-    /// `PROT_READ`, or with a bit above `PROT_EXEC`, and Windows' no-access,
+    /// and no access at all; what it encodes decodes back.** `PROT_NONE` and
+    /// `PAGE_NOACCESS` are no access. POSIX bits granting a write or a fetch
+    /// without `PROT_READ`, or with a bit above `PROT_EXEC`, and Windows'
     /// execute-only and modified values decode to none.
     #[test]
     fn protection_encodings_decode_readable_accesses() {
-        let permissions = |writable, executable| InstructionPermissions {
-            writable,
-            executable,
-        };
+        let permissions =
+            |writable, executable| InstructionPermissions::readable(writable, executable);
         for (encoding, value, expected) in [
             (
                 ProtectionEncoding::Posix,
@@ -2922,7 +2383,12 @@ mod tests {
             (ProtectionEncoding::Posix, 3, Some(permissions(true, false))),
             (ProtectionEncoding::Posix, 5, Some(permissions(false, true))),
             (ProtectionEncoding::Posix, 7, Some(permissions(true, true))),
-            (ProtectionEncoding::Posix, 0, None),
+            (
+                ProtectionEncoding::Posix,
+                0,
+                Some(InstructionPermissions::NO_ACCESS),
+            ),
+            (ProtectionEncoding::Posix, 2, None),
             (ProtectionEncoding::Posix, 6, None),
             (ProtectionEncoding::Posix, 0x0100_0007, None),
             (
@@ -2955,7 +2421,11 @@ mod tests {
                 0x80,
                 Some(permissions(true, true)),
             ),
-            (ProtectionEncoding::Windows, 0x01, None),
+            (
+                ProtectionEncoding::Windows,
+                0x01,
+                Some(InstructionPermissions::NO_ACCESS),
+            ),
             (ProtectionEncoding::Windows, 0x10, None),
             (ProtectionEncoding::Windows, 0x140, None),
         ] {
@@ -2963,6 +2433,7 @@ mod tests {
         }
         for encoding in [ProtectionEncoding::Posix, ProtectionEncoding::Windows] {
             for held in [
+                InstructionPermissions::NO_ACCESS,
                 permissions(false, false),
                 permissions(true, false),
                 permissions(false, true),
@@ -2982,7 +2453,7 @@ mod tests {
         arguments: Vec<Value<MockTarget>>,
         state: &mut State<MockTarget>,
         order: Option<Endianness>,
-    ) -> (Option<Value<MockTarget>>, ModelControl) {
+    ) -> (Option<Value<MockTarget>>, ModelControl, Option<bool>) {
         let context = AnalysisContext::new(Machine {
             byte_order: order,
             ..MACHINE
@@ -2995,33 +2466,32 @@ mod tests {
             Access::new(&context).with_write_guard(Some(&ProtectionGuard)),
         );
         model.call_alternative(alternative, &mut call);
-        (call.take_returned(), call.control())
+        let failed = call.failed();
+        (call.take_returned(), call.control(), failed)
     }
 
     /// **A protection call installs the access its argument states over the
     /// exact mapping, on success only.** `mprotect`'s `PROT_READ |
     /// PROT_EXEC` returns zero and installs it; its failure returns minus one
     /// and installs nothing; an extent the host does not attest is refused;
-    /// a protection that is no constant, or no readable access, leaves the
-    /// call unmodeled with nothing installed.
+    /// a protection nobody knows hands control on, and one spelling no
+    /// readable access leaves the call unmodeled, either with nothing
+    /// installed.
     #[test]
     fn protection_call_updates_only_the_successful_exact_mapping() {
         let base = Address::new(Root::Symbol, 0x2000, PointerSize::Bit64);
-        let installed = InstructionPermissions {
-            writable: false,
-            executable: true,
-        };
+        let installed = InstructionPermissions::readable(false, true);
         let int = |value| Value::Const(ConstValue::I64(value));
         for (alternative, length, protection, expected, effective, control) in [
             (0, 8, int(5), Some(0), Some(installed), ModelControl::Return),
             (1, 8, int(5), Some(-1), None, ModelControl::Return),
             (0, 7, int(5), None, None, ModelControl::Return),
-            (0, 8, Value::Unknown, None, None, ModelControl::Unsupported),
+            (0, 8, Value::Unknown, None, None, ModelControl::HandOff),
             (0, 8, int(4), None, None, ModelControl::Unsupported),
         ] {
             let mut state = state();
             state.memory_mut().store_bytes(base, b"content!");
-            let (returned, ended) = protect(
+            let (returned, ended, failed) = protect(
                 MPROTECT,
                 alternative,
                 vec![Value::Addr(base), int(length), protection],
@@ -3032,16 +2502,131 @@ mod tests {
                 returned,
                 expected.map(|value| Value::Const(ConstValue::I32(value)))
             );
+            // Each alternative states whether it is the failure; one that
+            // does not return publishes nothing it states.
+            assert_eq!(failed, Some(alternative == 1), "{alternative} {length}");
             assert_eq!(ended, control);
             assert_eq!(
                 state.memory().instruction_sources().permissions(base),
-                effective
+                InForce::from(effective)
             );
             assert_eq!(state.memory().known_run(base, 8, None), b"content!");
             assert_eq!(
                 state.memory().refusal(),
                 (length != 8).then_some(MemoryRefusal::InstructionSource)
             );
+        }
+    }
+
+    /// **A protection change over pages the run cannot place hands control
+    /// on, changing nothing.** As a mapping it cannot place does: the change
+    /// may take away or grant the access the code it executes next needs.
+    /// `mprotect` at an address nobody knows, at an input's, which may be
+    /// any storage, at one known only to lie on a page (a segment's, as a
+    /// loader protects it where the mapping that placed it met its failure
+    /// on another path), at an offset nobody knows in a block, for a length
+    /// nobody knows, or to a protection nobody knows, does so on its
+    /// successful alternative. The controls: a protection
+    /// spelling no access is unmodeled; a known extent and protection
+    /// install it.
+    #[test]
+    fn a_protection_change_the_run_cannot_place_hands_control_on() {
+        let base = Address::new(Root::Symbol, 0x2000, PointerSize::Bit64);
+        let int = |value| Value::Const(ConstValue::I64(value));
+        let paged = Value::partial_integer(IntegerBits::new(64, 0xfff, 0).unwrap(), false);
+        let within = Value::Within {
+            root: Root::Heap(0),
+            width: PointerSize::Bit64,
+        };
+        let input = Value::Addr(Address::new(
+            Root::Opaque {
+                activation: 0,
+                value: SsaVarId::from_index(0),
+                run: 0,
+            },
+            0,
+            PointerSize::Bit64,
+        ));
+        for (case, address, length, protection, control) in [
+            ("input", input, int(8), int(5), ModelControl::HandOff),
+            (
+                "unknown address",
+                Value::Unknown,
+                int(8),
+                int(5),
+                ModelControl::HandOff,
+            ),
+            (
+                "paged address",
+                paged,
+                int(8),
+                int(5),
+                ModelControl::HandOff,
+            ),
+            (
+                "offset in a block",
+                within,
+                int(8),
+                int(5),
+                ModelControl::HandOff,
+            ),
+            (
+                "unknown length",
+                Value::Addr(base),
+                Value::Unknown,
+                int(5),
+                ModelControl::HandOff,
+            ),
+            (
+                "unknown protection",
+                Value::Addr(base),
+                int(8),
+                Value::Unknown,
+                ModelControl::HandOff,
+            ),
+            (
+                "no access",
+                Value::Addr(base),
+                int(8),
+                int(4),
+                ModelControl::Unsupported,
+            ),
+            (
+                "placed",
+                Value::Addr(base),
+                int(8),
+                int(5),
+                ModelControl::Return,
+            ),
+        ] {
+            let mut state = state();
+            state.memory_mut().store_bytes(base, b"content!");
+            let (returned, ended, failed) = protect(
+                MPROTECT,
+                0,
+                vec![address, length, protection],
+                &mut state,
+                None,
+            );
+            assert_eq!(ended, control, "{case}");
+            assert_eq!(failed, Some(false), "{case}");
+            let placed = control == ModelControl::Return;
+            assert_eq!(
+                returned,
+                placed.then_some(Value::Const(ConstValue::I32(0))),
+                "{case}"
+            );
+            assert_eq!(
+                state.memory().instruction_sources().permissions(base),
+                InForce::from(placed.then_some(InstructionPermissions::readable(false, true))),
+                "{case}"
+            );
+            assert_eq!(
+                state.memory().known_run(base, 8, None),
+                b"content!",
+                "{case}"
+            );
+            assert_eq!(state.memory().refusal(), None, "{case}");
         }
     }
 
@@ -3053,7 +2638,7 @@ mod tests {
     /// `mprotect` returns a 32-bit zero or minus one.
     #[test]
     fn a_kernel_protection_call_returns_a_negated_errno_at_the_pointer_width() {
-        let kernel = ProtectionResult::ZeroOrNegatedErrno;
+        let kernel = ProtectionResult::Kernel(KernelError::Negated);
         assert_eq!(kernel.kind(), ModelValue::Offset);
         assert_eq!(
             kernel.returned::<MockTarget>(true, PointerSize::Bit64),
@@ -3064,6 +2649,19 @@ mod tests {
         assert_eq!(bits.width(), 64);
         assert_eq!(bits.ones(), u128::from(u64::MAX) & !0xfff);
         assert_eq!(bits.sign(), Some(true));
+        assert!(failed.constant().is_none());
+        // A kernel that flags its failure apart returns the `errno` itself:
+        // its bits from 12 up all clear.
+        let flagged = ProtectionResult::Kernel(KernelError::Flagged);
+        assert_eq!(flagged.kind(), ModelValue::Offset);
+        assert_eq!(
+            flagged.returned::<MockTarget>(true, PointerSize::Bit64),
+            Value::Const(ConstValue::I64(0))
+        );
+        let failed = flagged.returned::<MockTarget>(false, PointerSize::Bit64);
+        let bits = failed.integer_bits().expect("known bits");
+        assert_eq!(bits.zeros(), u128::from(u64::MAX) & !0xfff);
+        assert_eq!(bits.sign(), Some(false));
         assert!(failed.constant().is_none());
         let library = ProtectionResult::ZeroOrMinusOne;
         assert_eq!(library.kind(), ModelValue::Int32);
@@ -3109,7 +2707,7 @@ mod tests {
             },
         );
         let int = |value| Value::Const(ConstValue::I64(value));
-        let (returned, ended) = protect(
+        let (returned, ended, _) = protect(
             MPROTECT,
             0,
             vec![Value::Addr(base), int(8), int(5)],
@@ -3141,7 +2739,7 @@ mod tests {
         for order in [Some(Endianness::Little), Some(Endianness::Big), None] {
             let mut flipped = state();
             for (protection, reported) in [(0x04, 0x20), (0x20, 0x04)] {
-                let (returned, _) = protect(
+                let (returned, _, _) = protect(
                     VIRTUAL_PROTECT,
                     0,
                     arguments(protection),
@@ -3157,7 +2755,7 @@ mod tests {
         }
 
         let mut failed = state();
-        let (returned, _) = protect(
+        let (returned, _, _) = protect(
             VIRTUAL_PROTECT,
             1,
             arguments(0x04),
@@ -3168,7 +2766,7 @@ mod tests {
         assert!(failed.memory().known_run(at(-8), 4, None).is_empty());
 
         let mut unnamed = state();
-        let (returned, control) = protect(
+        let (returned, control, _) = protect(
             VIRTUAL_PROTECT,
             0,
             vec![Value::Addr(base), int(8), int(0x04), Value::Unknown],
@@ -3178,7 +2776,7 @@ mod tests {
         assert_eq!((returned, control), (None, ModelControl::Unsupported));
         assert_eq!(
             unnamed.memory().instruction_sources().permissions(base),
-            None
+            InForce::OWN
         );
     }
 
@@ -3216,34 +2814,15 @@ mod tests {
                 *asked = Some((address.offset().cast_unsigned(), len));
             }
             sources.set_permissions(address, u64::try_from(len).unwrap_or(u64::MAX), permissions);
-            Ok(Some(InstructionPermissions {
-                writable: false,
-                executable: true,
-            }))
+            Ok(Some(InstructionPermissions::readable(false, true)))
         }
     }
 
     /// An image whose integers are its symbols' addresses (a stated load
     /// base), serving no bytes: what makes an address's bits known, which a
     /// page rounding reads.
-    struct LoadedImage;
-
-    impl ImageData for LoadedImage {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-
-        fn region(&self, _: u64) -> Option<ImageRegion> {
-            None
-        }
-
-        fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
-            None
-        }
-
-        fn number_offset(&self) -> Option<i64> {
-            Some(0)
-        }
+    fn loaded_image() -> BytesImage {
+        BytesImage::new().with_number_offset(0)
     }
 
     /// `NtProtectVirtualMemory(process, &base, &size, protection, previous)`
@@ -3303,7 +2882,7 @@ mod tests {
             ]
         };
         let run = |alternative, process, state: &mut State<MockTarget>, guard: &RecordingGuard| {
-            let image = LoadedImage;
+            let image = loaded_image();
             let context = AnalysisContext::new(Machine {
                 byte_order: Some(Endianness::Little),
                 ..MACHINE
@@ -3357,40 +2936,17 @@ mod tests {
         assert_eq!(guard.asked(), None);
     }
 
+    /// The read-only region's bytes: `"%s\n"` at `0x1000`, `"%d%n"` at
+    /// `0x1010`.
+    const DATA_READ_ONLY: [u8; 0x20] =
+        *b"%s\n\0\0\0\0\0\0\0\0\0\0\0\0\0%d%n\0\0\0\0\0\0\0\0\0\0\0\0";
+
     /// An image of a read-only region at `0x1000` holding format strings and
     /// a writable one at `0x3000`, for the routines that write data.
-    struct DataImage;
-
-    impl DataImage {
-        /// The read-only region's bytes: `"%s\n"` at `0x1000`, `"%d%n"` at
-        /// `0x1010`.
-        const READ_ONLY: [u8; 0x20] =
-            *b"%s\n\0\0\0\0\0\0\0\0\0\0\0\0\0%d%n\0\0\0\0\0\0\0\0\0\0\0\0";
-    }
-
-    impl ImageData for DataImage {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-
-        fn region(&self, address: u64) -> Option<ImageRegion> {
-            [
-                (0x1000, 0x1020, Mutability::ReadOnly),
-                (0x3000, 0x3100, Mutability::Writable),
-            ]
-            .into_iter()
-            .find(|&(start, end, _)| (start..end).contains(&address))
-            .map(|(start, end, mutability)| ImageRegion {
-                start,
-                end,
-                mutability,
-            })
-        }
-
-        fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-            let start = usize::try_from(address.checked_sub(0x1000)?).ok()?;
-            Self::READ_ONLY.get(start..start.checked_add(len)?)
-        }
+    fn data_image() -> BytesImage {
+        BytesImage::new()
+            .with_span(0x1000, DATA_READ_ONLY, Mutability::ReadOnly)
+            .with_unread_span(0x3000, 0x100, Mutability::Writable)
     }
 
     /// A source audit: every unresolved write is refused, but one at a
@@ -3418,11 +2974,12 @@ mod tests {
     impl MemoryWriteGuard for AuditGuard {
         fn check_unresolved_write(
             &self,
-            pointer: Option<Address>,
+            _: &mut WritePath<'_>,
+            reach: WriteReach,
             _: Option<usize>,
         ) -> Result<(), MemoryRefusal> {
             if self.unplaced
-                || (self.stack && pointer.is_some_and(|pointer| pointer.root().is_stack_storage()))
+                || (self.stack && reach.root().is_some_and(|root| root.is_stack_storage()))
             {
                 Ok(())
             } else {
@@ -3430,11 +2987,14 @@ mod tests {
             }
         }
 
-        fn check_unresolved_data_write(&self) -> Result<(), MemoryRefusal> {
+        fn check_unresolved_data_write(
+            &self,
+            path: &mut WritePath<'_>,
+        ) -> Result<(), MemoryRefusal> {
             if self.data {
                 Ok(())
             } else {
-                self.check_unresolved_write(None, None)
+                self.check_unresolved_write(path, WriteReach::Anywhere, None)
             }
         }
 
@@ -3462,18 +3022,19 @@ mod tests {
         arguments: Vec<Value<MockTarget>>,
         guard: &AuditGuard,
     ) -> State<MockTarget> {
-        run_model(&LibraryModel::WritesData(writes), arguments, guard)
+        run_model(&LibraryModel::WritesData(writes), arguments, &[], guard)
     }
 
-    /// Runs `model` on `arguments` over the data image under `guard`, with
-    /// the stack's `-16` holding `"abc"` and the fetch vouched for
-    /// beforehand.
+    /// Runs `model` on `arguments`, which it reaches through as `reaches`
+    /// bound, over the data image under `guard`, with the stack's `-16`
+    /// holding `"abc"` and the fetch vouched for beforehand.
     fn run_model(
         model: &LibraryModel,
         arguments: Vec<Value<MockTarget>>,
+        reaches: &[PointerReach],
         guard: &AuditGuard,
     ) -> State<MockTarget> {
-        let image = DataImage;
+        let image = data_image();
         let context = AnalysisContext::new(Machine {
             byte_order: Some(Endianness::Little),
             ..MACHINE
@@ -3491,9 +3052,130 @@ mod tests {
             &mut state,
             &mut trace,
             Access::new(&context).with_write_guard(Some(guard)),
-        );
+        )
+        .with_reaches(reaches);
         model.call(&mut call);
         state
+    }
+
+    /// **A write of unknown length runs only through the storage it starts
+    /// in.** A confined routine handed a pointer into the frame, bounded by
+    /// nothing, forgets the frame, and the stack escapes; a block of the
+    /// heap whose address escaped, which may hold code a run wrote, keeps
+    /// its bytes, and so does the writable image's `0x3040`. Handed a pointer into the block
+    /// instead, it forgets the block and keeps the frame; handed null, it
+    /// writes nothing. The control: a pointer nobody knows may reach
+    /// anything the program let escape, the block and the image, and
+    /// forgets them; the private frame keeps its bytes.
+    #[test]
+    fn a_write_of_unknown_length_runs_only_through_the_storage_it_starts_in() {
+        let image = data_image();
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        })
+        .with_image(&image);
+        let guard = AuditGuard {
+            data: true,
+            stack: true,
+            unplaced: true,
+            ..AuditGuard::default()
+        };
+        let block = Address::new(Root::Heap(0), 0, PointerSize::Bit64);
+        let cell = Address::new(Root::Symbol, 0x3040, PointerSize::Bit64);
+        for (argument, kept) in [
+            (Value::Const(ConstValue::U64(0)), [true, true, true]),
+            (stack(-16), [false, true, true]),
+            (Value::Addr(block), [true, false, true]),
+            (Value::Unknown, [true, false, false]),
+        ] {
+            let mut state = state();
+            state
+                .memory_mut()
+                .allocate(block.root(), Some(2), None, None);
+            state.memory_mut().escape_heap(block.root());
+            state.memory_mut().store_bytes(at(-16), b"abc");
+            state.memory_mut().store_bytes(block, b"\x90\xc3");
+            state.memory_mut().store_bytes(cell, b"x");
+            let mut trace = Trace::new();
+            let mut call = ModelCall::new(
+                vec![argument.clone()],
+                &mut state,
+                &mut trace,
+                Access::new(&context).with_write_guard(Some(&guard)),
+            );
+            LibraryModel::WritesData(DataWrites {
+                confined: true,
+                ..DataWrites::default()
+            })
+            .call(&mut call);
+            let memory = state.memory();
+            assert_eq!(memory.refusal(), None, "{argument:?}");
+            let held = [
+                memory.known_run(at(-16), 3, None) == b"abc",
+                memory.known_run(block, 2, None) == b"\x90\xc3",
+                matches!(
+                    memory.load(cell, 1, Some(&image)),
+                    Loaded::Bytes(bytes) if bytes.as_slice() == b"x"
+                ),
+            ];
+            assert_eq!(held, kept, "{argument:?}");
+        }
+    }
+
+    /// **A routine writes no further than its declaration bounds it.**
+    /// `read(fd, buf, count)` writes `count` bytes of `buf` at most: with
+    /// `count` a known 2, the stack's `-16` and `-15` read unknown after it
+    /// and `-14` keeps its `c`, and the frame stays private, the write being
+    /// placed. A bound of one byte stated outright keeps `-15` as well, and
+    /// so does the tighter of the two stated together. The controls: a count
+    /// nobody knows, and no bound stated, leave the write unbounded, and the
+    /// frame escapes and is forgotten.
+    #[test]
+    fn a_routine_writes_no_further_than_its_declaration_bounds_it() {
+        let guard = AuditGuard {
+            data: true,
+            stack: true,
+            ..AuditGuard::default()
+        };
+        let read = LibraryModel::WritesData(DataWrites {
+            read_only: ArgumentSet::EMPTY.with(0).with(2),
+            confined: true,
+            ..DataWrites::default()
+        });
+        let counted = PointerReach {
+            arg: 1,
+            extent: PointeeExtent::InArgument {
+                index: 2,
+                element_bytes: 1,
+            },
+        };
+        let one = PointerReach {
+            arg: 1,
+            extent: PointeeExtent::Bytes(1),
+        };
+        let two = Value::Const(ConstValue::I64(2));
+        for (reaches, count, kept) in [
+            (vec![counted], two.clone(), [false, false, true]),
+            (vec![one], Value::Unknown, [false, true, true]),
+            (vec![counted, one], two.clone(), [false, true, true]),
+            (vec![counted], Value::Unknown, [false, false, false]),
+            (Vec::new(), two.clone(), [false, false, false]),
+        ] {
+            let state = run_model(
+                &read,
+                vec![Value::Unknown, stack(-16), count.clone()],
+                &reaches,
+                &guard,
+            );
+            let memory = state.memory();
+            assert_eq!(memory.refusal(), None, "{reaches:?} {count:?}");
+            let held: Vec<bool> = (-16..-13)
+                .map(|offset| memory.known_run(at(offset), 1, None).len() == 1)
+                .collect();
+            assert_eq!(held, kept, "{reaches:?} {count:?}");
+            assert_eq!(memory.stack_escaped(), !kept[2], "{reaches:?} {count:?}");
+        }
     }
 
     /// **A routine that writes no code leaves the code vouched for.** It
@@ -3543,7 +3225,7 @@ mod tests {
     /// anything drops the binding.
     #[test]
     fn a_routine_writing_data_forgets_writable_image_and_keeps_bindings() {
-        let image = DataImage;
+        let image = data_image();
         let context = AnalysisContext::new(Machine {
             byte_order: Some(Endianness::Little),
             ..MACHINE
@@ -3574,12 +3256,52 @@ mod tests {
         }
         assert!(matches!(
             memory.load(address(0x1000), 2, Some(&image)),
-            Loaded::Bytes(bytes) if bytes == b"%s"
+            Loaded::Bytes(bytes) if bytes.as_slice() == b"%s"
         ));
         assert!(memory.initial_image_binding(address(0x3080), 8));
 
         state.memory_mut().clobber();
         assert!(!state.memory().initial_image_binding(address(0x3080), 8));
+    }
+
+    /// **A confined routine writes no data but what its arguments reach.**
+    /// `read` sets `errno` and fills its buffer: with no argument, the
+    /// writable image's byte at `0x3040`, data the program let escape, keeps
+    /// what it held. The control: the same routine unconfined forgets it.
+    #[test]
+    fn a_confined_routine_keeps_the_data_the_program_let_escape() {
+        let image = data_image();
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        })
+        .with_image(&image);
+        let guard = AuditGuard {
+            data: true,
+            ..AuditGuard::default()
+        };
+        let address = |at: i64| Address::new(Root::Symbol, at, PointerSize::Bit64);
+        for confined in [true, false] {
+            let mut state = state();
+            state.memory_mut().store_bytes(address(0x3040), b"x");
+            let mut trace = Trace::new();
+            let mut call = ModelCall::new(
+                Vec::new(),
+                &mut state,
+                &mut trace,
+                Access::new(&context).with_write_guard(Some(&guard)),
+            );
+            LibraryModel::WritesData(DataWrites {
+                confined,
+                ..DataWrites::default()
+            })
+            .call(&mut call);
+            let kept = matches!(
+                state.memory().load(address(0x3040), 1, Some(&image)),
+                Loaded::Bytes(bytes) if bytes.as_slice() == b"x"
+            );
+            assert_eq!(kept, confined, "confined: {confined}");
+        }
     }
 
     /// **A pointer into the frame makes the frame escape.** Nothing bounds
@@ -3621,6 +3343,36 @@ mod tests {
                 kept,
                 "{read_only:?}"
             );
+        }
+    }
+
+    /// **A write under one root at an offset nobody knows is judged in that
+    /// root.** A pointer the run knows only to lie in the stack
+    /// ([`Value::Within`]) reaches the stack and nothing else, so the policy
+    /// is told the root: a guard that admits unplaced writes into the stack
+    /// admits it, and the stack's bytes are forgotten; a guard for which the
+    /// stack may hold code refuses it.
+    #[test]
+    fn a_write_within_one_root_is_judged_in_that_root() {
+        let within = Value::Within {
+            root: Root::Stack,
+            width: PointerSize::Bit64,
+        };
+        for (stack, refused) in [(true, false), (false, true)] {
+            let guard = AuditGuard {
+                data: true,
+                stack,
+                ..AuditGuard::default()
+            };
+            let state = write_data(DataWrites::default(), vec![within.clone()], &guard);
+            assert_eq!(
+                state.memory().refusal(),
+                refused.then_some(MemoryRefusal::UnresolvedWrite),
+                "stack: {stack}"
+            );
+            if !refused {
+                assert_ne!(state.memory().known_run(at(-16), 3, None), b"abc");
+            }
         }
     }
 
@@ -3723,11 +3475,25 @@ mod tests {
     fn an_unknown_string_forgets_the_rest_of_its_destination() {
         for (model, written) in [
             // The copy checks the first byte it must write first.
-            (LibraryModel::CopyString, vec![(0x3010, 1), (0x3010, 0xf0)]),
-            (LibraryModel::AppendString, vec![(0x3010, 0xf0)]),
+            (
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
+                vec![(0x3010, 1), (0x3010, 0xf0)],
+            ),
+            (
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
+                vec![(0x3010, 0xf0)],
+            ),
         ] {
             let guard = AuditGuard::default();
-            let state = run_model(&model, vec![symbol(0x3010), Value::Unknown], &guard);
+            let state = run_model(&model, vec![symbol(0x3010), Value::Unknown], &[], &guard);
             assert_eq!(state.memory().refusal(), None, "{model:?}");
             assert_eq!(guard.written(), written, "{model:?}");
             assert_eq!(
@@ -3763,7 +3529,7 @@ mod tests {
                 data: true,
                 ..AuditGuard::default()
             };
-            let state = run_model(&model, vec![symbol(0x3010)], &guard);
+            let state = run_model(&model, vec![symbol(0x3010)], &[], &guard);
             assert_eq!(state.memory().refusal(), None, "{kept:?}");
             assert_eq!(guard.written(), written, "{kept:?}");
         }
@@ -3896,14 +3662,17 @@ mod tests {
         assert_eq!(returned, Some(stack(-8)));
         assert_eq!(state.memory().known_run(at(-8), 4, None), b"abc\0".to_vec());
         assert_eq!(
-            trace.loops().first().map(|visit| visit.written.len()),
+            trace.loops().first().map(|visit| visit.written_bytes()),
             Some(4)
         );
         assert!(<LibraryModel as CallModel<MockTarget>>::only_memory(
             &LibraryModel::Copy
         ));
         let length = call(
-            LibraryModel::Length,
+            LibraryModel::Length {
+                unit: StringUnit::Byte,
+                bound: None,
+            },
             vec![stack(-8)],
             &mut state,
             &mut trace,
@@ -3927,9 +3696,29 @@ mod tests {
                 LibraryModel::Fill,
                 vec![stack(-32), Value::Const(ConstValue::I32(0x78)), four],
             ),
-            (LibraryModel::CopyString, vec![stack(-32), stack(-16)]),
-            (LibraryModel::AppendString, vec![stack(-32), stack(-16)]),
-            (LibraryModel::Length, vec![stack(-16)]),
+            (
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
+                vec![stack(-32), stack(-16)],
+            ),
+            (
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
+                vec![stack(-32), stack(-16)],
+            ),
+            (
+                LibraryModel::Length {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                },
+                vec![stack(-16)],
+            ),
         ] {
             let mut state = state();
             let mut trace = Trace::new();
@@ -3959,7 +3748,15 @@ mod tests {
             state.memory_mut().store_bytes(at(-32), b"safe\0");
             trace.enter_loop(0, 0);
             assert_eq!(
-                call(LibraryModel::Length, arguments, &mut state, &mut trace),
+                call(
+                    LibraryModel::Length {
+                        unit: StringUnit::Byte,
+                        bound: None
+                    },
+                    arguments,
+                    &mut state,
+                    &mut trace
+                ),
                 expected
             );
             assert!(trace.loops().iter().all(|visit| !visit.clean));
@@ -3972,7 +3769,10 @@ mod tests {
         trace.enter_loop(0, 0);
         assert_eq!(
             call(
-                LibraryModel::Length,
+                LibraryModel::Length {
+                    unit: StringUnit::Byte,
+                    bound: None
+                },
                 vec![stack(-32)],
                 &mut state,
                 &mut trace
@@ -4002,16 +3802,32 @@ mod tests {
                 vec![stack(-32), Value::Const(ConstValue::I32(0x78)), five],
                 5,
             ),
-            ("length", LibraryModel::Length, vec![stack(-16)], 7),
+            (
+                "length",
+                LibraryModel::Length {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                },
+                vec![stack(-16)],
+                7,
+            ),
             (
                 "copy string",
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 vec![stack(-32), stack(-16)],
                 14,
             ),
             (
                 "append string",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 vec![stack(-32), stack(-16)],
                 17,
             ),
@@ -4047,6 +3863,129 @@ mod tests {
             assert_eq!(returned, Some(stack(dest)));
             assert_eq!(state.memory().known_run(at(-16), 6, None), expected);
         }
+    }
+
+    /// **The bounded string family writes and returns what its bound says.**
+    /// With `"hello"` at `-16` and a destination at `-40` filled with `X`:
+    /// `strnlen` stops at its bound or the string's end; `strncpy` writes
+    /// exactly its bound's bytes, padding with NULs and leaving no terminator
+    /// where the string fills them, and `stpncpy` returns where its copy
+    /// ends; `strlcpy` always terminates within its bound and returns the
+    /// source's length; `strncat` appends at most its bound and then a NUL;
+    /// `strlcat` fills at most its bound and returns the length it meant,
+    /// appending nothing where the destination already fills the bound; and
+    /// `memccpy` copies through its stop byte and returns the byte past it,
+    /// or null where its bound comes first. The control: a count nobody
+    /// knows forgets the destination.
+    #[test]
+    fn bounded_string_models_write_and_return_what_their_bounds_say() {
+        let byte = StringUnit::Byte;
+        let number = |value: i64| Value::Const(ConstValue::I64(value));
+        let length = |value: i64| Some(Value::Const(ConstValue::native(PointerSize::Bit64, value)));
+        let run = |model: LibraryModel, destination: &[u8], arguments: Vec<Value<MockTarget>>| {
+            let mut state = state();
+            let mut trace = Trace::new();
+            state.memory_mut().store_bytes(at(-16), b"hello\0");
+            state.memory_mut().store_bytes(at(-40), &[b'X'; 16]);
+            state.memory_mut().store_bytes(at(-40), destination);
+            let mut handed = vec![stack(-40), stack(-16)];
+            handed.extend(arguments);
+            let returned = call(model, handed, &mut state, &mut trace);
+            (returned, state.memory().known_run(at(-40), 16, None))
+        };
+        let copy = |bound, result| LibraryModel::CopyString {
+            unit: byte,
+            bound: Some(bound),
+            result,
+        };
+        let append = |bound, result| LibraryModel::AppendString {
+            unit: byte,
+            bound: Some(bound),
+            result,
+        };
+        // strnlen(src, n)
+        for (bound, expected) in [(3, 3), (10, 5)] {
+            let mut state = state();
+            let mut trace = Trace::new();
+            state.memory_mut().store_bytes(at(-16), b"hello\0");
+            let returned = call(
+                LibraryModel::Length {
+                    unit: byte,
+                    bound: Some(1),
+                },
+                vec![stack(-16), number(bound)],
+                &mut state,
+                &mut trace,
+            );
+            assert_eq!(returned, length(expected), "strnlen(src, {bound})");
+        }
+        let pads = copy(StringBound::Pads(2), StringResult::Destination);
+        assert_eq!(
+            run(pads, b"", vec![number(8)]),
+            (Some(stack(-40)), b"hello\0\0\0XXXXXXXX".to_vec()),
+            "strncpy pads to its bound"
+        );
+        assert_eq!(
+            run(pads, b"", vec![number(3)]).1,
+            b"helXXXXXXXXXXXXX".to_vec(),
+            "strncpy leaves no terminator where the string fills its bound"
+        );
+        let end = copy(StringBound::Pads(2), StringResult::End);
+        assert_eq!(
+            run(end, b"", vec![number(8)]).0,
+            Some(stack(-35)),
+            "stpncpy: the first NUL"
+        );
+        assert_eq!(
+            run(end, b"", vec![number(3)]).0,
+            Some(stack(-37)),
+            "stpncpy: its bound"
+        );
+        let terminates = copy(StringBound::Terminates(2), StringResult::Length);
+        assert_eq!(
+            run(terminates, b"", vec![number(4)]),
+            (length(5), b"hel\0XXXXXXXXXXXX".to_vec()),
+            "strlcpy truncates, terminates and returns the source's length"
+        );
+        assert_eq!(
+            run(terminates, b"", vec![number(0)]),
+            (length(5), vec![b'X'; 16]),
+            "strlcpy with no room writes nothing"
+        );
+        let appends = append(StringBound::Appends(2), StringResult::Destination);
+        assert_eq!(
+            run(appends, b"ab\0", vec![number(3)]),
+            (Some(stack(-40)), b"abhel\0XXXXXXXXXX".to_vec()),
+            "strncat appends at most its bound, then a NUL"
+        );
+        let totals = append(StringBound::Totals(2), StringResult::Length);
+        assert_eq!(
+            run(totals, b"ab\0", vec![number(5)]),
+            (length(7), b"abhe\0XXXXXXXXXXX".to_vec()),
+            "strlcat fills its bound and returns the length it meant"
+        );
+        assert_eq!(
+            run(totals, b"abcdef", vec![number(4)]),
+            (length(9), b"abcdefXXXXXXXXXX".to_vec()),
+            "strlcat appends nothing where the destination fills its bound"
+        );
+        let until = LibraryModel::CopyUntil { stop: 2, bound: 3 };
+        assert_eq!(
+            run(until, b"", vec![number(i64::from(b'l')), number(10)]),
+            (Some(stack(-37)), b"helXXXXXXXXXXXXX".to_vec()),
+            "memccpy copies through its stop byte and returns the byte past it"
+        );
+        assert_eq!(
+            run(until, b"", vec![number(i64::from(b'z')), number(4)]),
+            (length(0), b"hellXXXXXXXXXXXX".to_vec()),
+            "memccpy returns null where its bound comes first"
+        );
+        // Control: a count nobody knows forgets the destination.
+        assert_eq!(
+            run(pads, b"", vec![Value::Unknown]).1,
+            Vec::<u8>::new(),
+            "an unknown count forgets the destination"
+        );
     }
 
     /// Unknown bytes overwrite the destination without hiding later known bytes.
@@ -4098,6 +4037,7 @@ mod tests {
             flags: None,
             delivery: Delivery::Returned,
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -4109,6 +4049,7 @@ mod tests {
         LibraryModel::Free(Deallocation {
             family,
             pointer: Operand::Argument(0),
+            header: 0,
             size: None,
             result: FreeResult::Nothing,
             requires: Conditions::NONE,
@@ -4116,6 +4057,103 @@ mod tests {
             released: None,
             heap: None,
         })
+    }
+
+    /// **A bounded string model states what its bound reaches.** `strnlen`
+    /// reads at most its bound's units; `strncpy` writes exactly them and
+    /// reads at most them; `strlcpy` writes at most them and reads its whole
+    /// source; `strncat` reads at most its bound of its source and appends
+    /// where nobody knows; `strlcat` keeps within its bound in the
+    /// destination; `memccpy` reaches at most its count of bytes either way.
+    /// A wide unit counts its own bytes. The control: the unbounded forms
+    /// reach to the strings' ends.
+    #[test]
+    fn a_bounded_string_model_states_what_its_bound_reaches() {
+        let only = |model: LibraryModel| match model
+            .memory::<MockTarget>(PointerSize::Bit64, &RoutineFacts::default())
+        {
+            CallMemory::Only(accesses) => accesses
+                .into_iter()
+                .map(|access| (access.location, access.access))
+                .collect::<Vec<_>>(),
+            CallMemory::Unknown => panic!("{model:?} states no memory"),
+        };
+        let at = |arg: u32, extent: PointeeExtent| CallLocation::Pointee { arg, extent };
+        let counted = |index: u32, element_bytes: u32| PointeeExtent::InArgument {
+            index,
+            element_bytes,
+        };
+        let unbounded = PointeeExtent::Unbounded;
+        let copy = |unit, bound| LibraryModel::CopyString {
+            unit,
+            bound,
+            result: StringResult::Destination,
+        };
+        let append = |bound| LibraryModel::AppendString {
+            unit: StringUnit::Byte,
+            bound,
+            result: StringResult::Destination,
+        };
+        assert_eq!(
+            only(LibraryModel::Length {
+                unit: StringUnit::Byte,
+                bound: Some(1)
+            }),
+            vec![(at(0, counted(1, 1)), AccessMode::Read)]
+        );
+        assert_eq!(
+            only(copy(StringUnit::Byte, Some(StringBound::Pads(2)))),
+            vec![
+                (at(0, counted(2, 1)), AccessMode::Write),
+                (at(1, counted(2, 1)), AccessMode::Read),
+            ]
+        );
+        assert_eq!(
+            only(copy(StringUnit::Wide32, Some(StringBound::Pads(2)))),
+            vec![
+                (at(0, counted(2, 4)), AccessMode::Write),
+                (at(1, counted(2, 4)), AccessMode::Read),
+            ],
+            "a wide unit counts four bytes"
+        );
+        assert_eq!(
+            only(copy(StringUnit::Byte, Some(StringBound::Terminates(2)))),
+            vec![
+                (at(0, counted(2, 1)), AccessMode::MayWrite),
+                (at(1, unbounded), AccessMode::Read),
+            ]
+        );
+        assert_eq!(
+            only(append(Some(StringBound::Appends(2)))),
+            vec![
+                (at(0, unbounded), AccessMode::Read),
+                (at(0, unbounded), AccessMode::MayWrite),
+                (at(1, counted(2, 1)), AccessMode::Read),
+            ]
+        );
+        assert_eq!(
+            only(append(Some(StringBound::Totals(2)))),
+            vec![
+                (at(0, counted(2, 1)), AccessMode::Read),
+                (at(0, counted(2, 1)), AccessMode::MayWrite),
+                (at(1, unbounded), AccessMode::Read),
+            ]
+        );
+        assert_eq!(
+            only(LibraryModel::CopyUntil { stop: 2, bound: 3 }),
+            vec![
+                (at(0, counted(3, 1)), AccessMode::MayWrite),
+                (at(1, counted(3, 1)), AccessMode::Read),
+            ]
+        );
+        // Control: unbounded, the strings run to their ends.
+        assert_eq!(
+            only(copy(StringUnit::Byte, None)),
+            vec![
+                (at(0, unbounded), AccessMode::MayWrite),
+                (at(1, unbounded), AccessMode::Read),
+            ]
+        );
     }
 
     /// **A model states the memory a call touches, and nothing else.** A block
@@ -4131,7 +4169,9 @@ mod tests {
     /// `free(in.buf)`).
     #[test]
     fn a_model_states_the_memory_a_call_touches() {
-        let only = |model: LibraryModel| match model.memory::<MockTarget>(PointerSize::Bit64) {
+        let only = |model: LibraryModel| match model
+            .memory::<MockTarget>(PointerSize::Bit64, &RoutineFacts::default())
+        {
             CallMemory::Only(accesses) => accesses
                 .into_iter()
                 .map(|access| (access.location, access.access))
@@ -4143,20 +4183,54 @@ mod tests {
         assert_eq!(
             only(LibraryModel::Copy),
             vec![
-                (at(0, PointeeExtent::InArgument(2)), AccessMode::Write),
-                (at(1, PointeeExtent::InArgument(2)), AccessMode::Read),
+                (
+                    at(
+                        0,
+                        PointeeExtent::InArgument {
+                            index: 2,
+                            element_bytes: 1
+                        }
+                    ),
+                    AccessMode::Write
+                ),
+                (
+                    at(
+                        1,
+                        PointeeExtent::InArgument {
+                            index: 2,
+                            element_bytes: 1
+                        }
+                    ),
+                    AccessMode::Read
+                ),
             ]
         );
         assert_eq!(
             only(LibraryModel::Fill),
-            vec![(at(0, PointeeExtent::InArgument(2)), AccessMode::Write)]
+            vec![(
+                at(
+                    0,
+                    PointeeExtent::InArgument {
+                        index: 2,
+                        element_bytes: 1
+                    }
+                ),
+                AccessMode::Write
+            )]
         );
         assert_eq!(
-            only(LibraryModel::Length),
+            only(LibraryModel::Length {
+                unit: StringUnit::Byte,
+                bound: None
+            }),
             vec![(unbounded(0), AccessMode::Read)]
         );
         assert_eq!(
-            only(LibraryModel::CopyString),
+            only(LibraryModel::CopyString {
+                unit: StringUnit::Byte,
+                bound: None,
+                result: StringResult::Destination
+            }),
             vec![
                 (unbounded(0), AccessMode::MayWrite),
                 (unbounded(1), AccessMode::Read)
@@ -4184,6 +4258,7 @@ mod tests {
                 failure: 12,
             },
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -4200,9 +4275,548 @@ mod tests {
             vec![(CallLocation::Escaped, AccessMode::Read)]
         );
         assert_eq!(
-            LibraryModel::NoReturn.memory::<MockTarget>(PointerSize::Bit64),
+            LibraryModel::NoReturn
+                .memory::<MockTarget>(PointerSize::Bit64, &RoutineFacts::default()),
             CallMemory::Unknown
         );
+    }
+
+    /// **The runtime's error state is the cell the host names, and a confined
+    /// routine touches only what its arguments reach.** With the host naming
+    /// `errno`'s cell, an allocator and `strdup` may write that cell rather
+    /// than everything the program let escape; `read(fd, buf, n)`, stated
+    /// confined and declared to write `buf`'s `n` elements, may write those
+    /// and the cell, so a frame cell whose address escaped to another callee
+    /// keeps its value across it (dash's `argstr` reloads `local_bc` past
+    /// every `read`). Unconfined, a data writer may still read and write all
+    /// escaped memory, as `fprintf` writes its stream's buffer, beside what
+    /// its arguments reach; and with no cell named, the error state is
+    /// escaped memory again.
+    #[test]
+    fn a_routine_sets_the_error_cell_the_host_names_and_a_confined_one_nothing_else() {
+        let errno: u32 = 7;
+        let buffer = CallAccess::<MockTarget> {
+            location: CallLocation::Pointee {
+                arg: 1,
+                extent: PointeeExtent::InArgument {
+                    index: 2,
+                    element_bytes: 1,
+                },
+            },
+            access: AccessMode::MayWrite,
+        };
+        let reached = [buffer.clone()];
+        let named = RoutineFacts {
+            error: Some(&errno),
+            storage: None,
+            reached: &reached,
+        };
+        let unnamed = RoutineFacts {
+            error: None,
+            storage: None,
+            reached: &reached,
+        };
+        let only =
+            |model: LibraryModel, routine: &RoutineFacts<'_, MockTarget>| match model
+                .memory::<MockTarget>(PointerSize::Bit64, routine)
+            {
+                CallMemory::Only(accesses) => accesses,
+                CallMemory::Unknown => panic!("{model:?} states no memory"),
+            };
+        let cell = CallAccess::<MockTarget> {
+            location: CallLocation::Field(errno),
+            access: AccessMode::MayWrite,
+        };
+        let escaped = |access: AccessMode| CallAccess::<MockTarget> {
+            location: CallLocation::Escaped,
+            access,
+        };
+        assert_eq!(only(malloc(false), &named), vec![cell.clone()]);
+        let strdup = LibraryModel::Duplicate(Duplication {
+            source: 0,
+            limit: None,
+            unit: StringUnit::Byte,
+            prefix: None,
+            null_source: NullSource::Reads,
+            family: LIBC,
+        });
+        assert_eq!(
+            only(strdup, &named),
+            vec![
+                CallAccess {
+                    location: CallLocation::Pointee {
+                        arg: 0,
+                        extent: PointeeExtent::Unbounded,
+                    },
+                    access: AccessMode::Read,
+                },
+                cell.clone(),
+            ]
+        );
+        let read = LibraryModel::WritesData(DataWrites {
+            read_only: ArgumentSet::EMPTY.with(0).with(2),
+            confined: true,
+            ..DataWrites::default()
+        });
+        assert_eq!(only(read, &named), vec![buffer.clone(), cell]);
+        assert_eq!(
+            only(read, &unnamed),
+            vec![buffer.clone(), escaped(AccessMode::MayWrite)]
+        );
+        // Control: unconfined, the same writer reaches all escaped memory.
+        let unconfined = LibraryModel::WritesData(DataWrites {
+            confined: false,
+            ..match read {
+                LibraryModel::WritesData(writes) => writes,
+                _ => DataWrites::default(),
+            }
+        });
+        assert_eq!(
+            only(unconfined, &named),
+            vec![
+                buffer,
+                escaped(AccessMode::Read),
+                escaped(AccessMode::MayWrite)
+            ]
+        );
+    }
+
+    /// **A routine reporting the runtime's state reads its cell.** `getuid()`
+    /// reaches nothing through an argument and reads the runtime's state, the
+    /// cell `setuid`, confined, may write as it may write `errno`: a call to
+    /// it is not pure, so it is neither merged with a `getuid()` across a
+    /// `setuid(0)` nor moved over one, while a frame cell, no cell of the
+    /// runtime's, keeps its store across it (dash's `main` stores `local_44`
+    /// past `getgid()`). `toupper`-like routines that also read their
+    /// arguments read both; with no cell named, the state is what escaped.
+    /// The control: reading its arguments alone, it touches nothing.
+    #[test]
+    fn a_routine_reporting_the_runtimes_state_reads_its_cell() {
+        let state: u32 = 7;
+        let named = RoutineFacts::<MockTarget> {
+            error: Some(&state),
+            ..RoutineFacts::default()
+        };
+        let only =
+            |model: LibraryModel, routine: &RoutineFacts<'_, MockTarget>| match model
+                .memory::<MockTarget>(PointerSize::Bit64, routine)
+            {
+                CallMemory::Only(accesses) => accesses,
+                CallMemory::Unknown => panic!("{model:?} states no memory"),
+            };
+        let read = |location| CallAccess::<MockTarget> {
+            location,
+            access: AccessMode::Read,
+        };
+        assert_eq!(
+            only(LibraryModel::ReadsState, &named),
+            vec![read(CallLocation::Field(state))]
+        );
+        let setuid = LibraryModel::WritesData(DataWrites {
+            read_only: ArgumentSet::ALL,
+            confined: true,
+            ..DataWrites::default()
+        });
+        assert!(
+            only(setuid, &named).contains(&CallAccess {
+                location: CallLocation::Field(state),
+                access: AccessMode::MayWrite,
+            }),
+            "a confined setter writes the state it is ordered by"
+        );
+        let string = read(CallLocation::Pointee {
+            arg: 0,
+            extent: PointeeExtent::Unbounded,
+        });
+        let reached = [string.clone()];
+        assert_eq!(
+            only(
+                LibraryModel::ReadsState,
+                &RoutineFacts {
+                    reached: &reached,
+                    ..named
+                }
+            ),
+            vec![string, read(CallLocation::Field(state))]
+        );
+        assert_eq!(
+            only(LibraryModel::ReadsState, &RoutineFacts::default()),
+            vec![read(CallLocation::Escaped)]
+        );
+        assert_eq!(LibraryModel::ReadsState.read_only(), ArgumentSet::ALL);
+        // Control: a routine reading its arguments alone reads no state.
+        assert_eq!(only(LibraryModel::ReadsArguments, &named), Vec::new());
+    }
+
+    /// **A routine returning the runtime's storage writes the cell the host
+    /// names for it.** `getpwnam(name)`, confined and stated to return
+    /// storage of its own, reads `name`, may set `errno`, and may write the
+    /// one cell standing for what the runtime hands out, which a read
+    /// through an earlier result (`p->pw_uid` after a second `getpwnam`)
+    /// aliases and a frame cell does not (which-x86's `tilde_expand_word`
+    /// keeps `local_10` across it). With no cell named, it may write escaped
+    /// memory, as an unconfined writer does. The control: the same routine
+    /// returning no storage of its own writes neither.
+    #[test]
+    fn a_routine_returning_its_storage_writes_the_cell_the_host_names() {
+        let errno: u32 = 7;
+        let record: u32 = 8;
+        let name = CallAccess::<MockTarget> {
+            location: CallLocation::Pointee {
+                arg: 0,
+                extent: PointeeExtent::Unbounded,
+            },
+            access: AccessMode::Read,
+        };
+        let reached = [name.clone()];
+        let named = RoutineFacts {
+            error: Some(&errno),
+            storage: Some(&record),
+            reached: &reached,
+        };
+        let unnamed = RoutineFacts {
+            storage: None,
+            ..named
+        };
+        let written = |location| CallAccess::<MockTarget> {
+            location,
+            access: AccessMode::MayWrite,
+        };
+        let getpwnam = |returns_storage| {
+            LibraryModel::WritesData(DataWrites {
+                read_only: ArgumentSet::EMPTY.with(0),
+                confined: true,
+                returns_storage,
+                ..DataWrites::default()
+            })
+        };
+        let only =
+            |model: LibraryModel, routine: &RoutineFacts<'_, MockTarget>| match model
+                .memory::<MockTarget>(PointerSize::Bit64, routine)
+            {
+                CallMemory::Only(accesses) => accesses,
+                CallMemory::Unknown => panic!("{model:?} states no memory"),
+            };
+        assert_eq!(
+            only(getpwnam(true), &named),
+            vec![
+                name.clone(),
+                written(CallLocation::Field(errno)),
+                written(CallLocation::Field(record)),
+            ]
+        );
+        assert_eq!(
+            only(getpwnam(true), &unnamed),
+            vec![
+                name.clone(),
+                written(CallLocation::Field(errno)),
+                written(CallLocation::Escaped),
+            ]
+        );
+        // Control: no storage of its own, no write of it.
+        assert_eq!(
+            only(getpwnam(false), &named),
+            vec![name, written(CallLocation::Field(errno))]
+        );
+    }
+
+    /// **A run holds nothing under what a storage-returning routine hands
+    /// back.** The result of `getpwnam` names no object the run knows: it is
+    /// unknown, or at most derived from the stack it was handed, which a
+    /// store through it forgets as a whole. So no byte a program stores
+    /// through it is one the run keeps, and a later call that overwrites the
+    /// record leaves no stale byte behind. The string it read is read, not
+    /// written.
+    #[test]
+    fn a_run_keeps_nothing_under_a_returned_storage() {
+        let mut state = state();
+        let mut trace = Trace::new();
+        state.memory_mut().store_bytes(at(-16), b"root\0");
+        let returned = call(
+            LibraryModel::WritesData(DataWrites {
+                read_only: ArgumentSet::EMPTY.with(0),
+                confined: true,
+                retained: Some(ArgumentSet::EMPTY),
+                returns_storage: true,
+                ..DataWrites::default()
+            }),
+            vec![stack(-16)],
+            &mut state,
+            &mut trace,
+        );
+        assert!(
+            matches!(returned, None | Some(Value::StackDerived)),
+            "the record is nowhere the run can name: {returned:?}"
+        );
+        assert!(
+            matches!(
+                state.memory().load(at(-16), 5, None),
+                Loaded::Bytes(bytes) if bytes.as_slice() == b"root\0"
+            ),
+            "the name is only read"
+        );
+    }
+
+    /// **A computation hashes a string as its unit spells it.** Java's
+    /// `String.hashCode` (UTF-16 units, `31`) gives the hashes javac's string
+    /// switch tests; a code point past the basic plane is two UTF-16 units
+    /// but one code point, so the units read decide the hash; and the
+    /// equality computes no hash.
+    #[test]
+    fn a_computation_hashes_a_string_in_its_unit() {
+        let java = Computation::StringHash {
+            unit: StringUnit::Wide16,
+            multiplier: 31,
+        };
+        assert_eq!(java.string_hash("alpha"), Some(92_909_918));
+        assert_eq!(java.string_hash("beta"), Some(3_020_272));
+        assert_eq!(java.string_hash("gamma"), Some(98_120_615));
+        assert_eq!(java.string_hash(""), Some(0));
+        // Wraps at 32 bits, as Java's `int` does.
+        assert_eq!(java.string_hash("polygenelubricants"), Some(0x8000_0000));
+        let points = Computation::StringHash {
+            unit: StringUnit::Wide32,
+            multiplier: 31,
+        };
+        let bytes = Computation::StringHash {
+            unit: StringUnit::Byte,
+            multiplier: 31,
+        };
+        assert_eq!(java.string_hash("\u{1F600}"), Some(0xD83D * 31 + 0xDE00));
+        assert_eq!(points.string_hash("\u{1F600}"), Some(0x1F600));
+        assert_eq!(
+            bytes.string_hash("\u{e9}"),
+            Some(0xC3 * 31 + 0xA9),
+            "UTF-8 bytes"
+        );
+        assert_eq!(
+            Computation::StringEquals {
+                unit: StringUnit::Wide16
+            }
+            .string_hash("alpha"),
+            None
+        );
+    }
+
+    /// **A computation is a pure read of its arguments with a 32-bit
+    /// result.** It writes through none of them, as a routine that reads
+    /// only its arguments, and its result is an `int`.
+    #[test]
+    fn a_computation_reads_its_arguments_and_returns_an_int() {
+        for computation in [
+            Computation::StringHash {
+                unit: StringUnit::Wide16,
+                multiplier: 31,
+            },
+            Computation::StringEquals {
+                unit: StringUnit::Wide16,
+            },
+        ] {
+            let model = LibraryModel::Computes(computation);
+            assert_eq!(model.read_only(), ArgumentSet::ALL);
+            assert_eq!(model.returned_argument(), None);
+            assert_eq!(model.returns(), Some(ModelValue::Int32));
+        }
+    }
+
+    /// **A routine that reads only its arguments touches nothing else.**
+    /// `strcmp(a, b)`, declared to read both strings, reads those bytes and
+    /// no other: not the runtime's state, nor anything the program let
+    /// escape, so a frame cell whose address escaped elsewhere keeps its
+    /// store across the call; `abs` reaches nothing. A pointee the host declares
+    /// written is only read, and once: the routine writes nothing. The
+    /// control: the same routine as
+    /// [`LibraryModel::NoWrites`] reads every escaped cell.
+    #[test]
+    fn a_routine_reading_only_its_arguments_reads_nothing_else() {
+        let errno: u32 = 7;
+        let string = |arg: u32, access: AccessMode| CallAccess::<MockTarget> {
+            location: CallLocation::Pointee {
+                arg,
+                extent: PointeeExtent::Unbounded,
+            },
+            access,
+        };
+        let reached = [
+            string(0, AccessMode::Read),
+            string(1, AccessMode::MayWrite),
+            string(0, AccessMode::MayWrite),
+        ];
+        let routine = RoutineFacts {
+            error: Some(&errno),
+            storage: None,
+            reached: &reached,
+        };
+        let only =
+            |model: LibraryModel, routine: &RoutineFacts<'_, MockTarget>| match model
+                .memory::<MockTarget>(PointerSize::Bit64, routine)
+            {
+                CallMemory::Only(accesses) => accesses,
+                CallMemory::Unknown => panic!("{model:?} states no memory"),
+            };
+        assert_eq!(
+            only(LibraryModel::ReadsArguments, &routine),
+            vec![string(0, AccessMode::Read), string(1, AccessMode::Read)]
+        );
+        assert_eq!(
+            only(LibraryModel::ReadsArguments, &RoutineFacts::default()),
+            Vec::new(),
+            "abs reaches nothing"
+        );
+        assert_eq!(LibraryModel::ReadsArguments.read_only(), ArgumentSet::ALL);
+        // Control: a routine that writes nothing but may read what escaped.
+        assert_eq!(
+            only(LibraryModel::NoWrites, &routine),
+            vec![CallAccess {
+                location: CallLocation::Escaped,
+                access: AccessMode::Read,
+            }]
+        );
+    }
+
+    /// **`strndup` reads at most its bound.** Of an 8-byte block holding
+    /// no terminator, `strndup(block, 8)` reads the 8 bytes and copies them
+    /// with a terminator, finding nothing: no byte past the block is read.
+    #[test]
+    fn a_bounded_duplicate_reads_no_byte_past_its_bound() {
+        let mut state = state();
+        let findings = Findings::default();
+        state.memory_mut().set_findings(findings.clone());
+        state.memory_mut().set_writer(
+            0,
+            WriteSite {
+                body: 0,
+                block: 0,
+                instruction: 0,
+            },
+        );
+        let block = Address::new(Root::Heap(0), 0, PointerSize::Bit64);
+        state
+            .memory_mut()
+            .allocate(block.root(), Some(8), Some(b'A'), Some(LIBC));
+        let strndup = LibraryModel::Duplicate(Duplication {
+            source: 0,
+            limit: Some(Limit::AtMost(1)),
+            unit: StringUnit::Byte,
+            prefix: None,
+            null_source: NullSource::Reads,
+            family: LIBC,
+        });
+        let (copy, _) = alternative(strndup, 0, vec![Value::Addr(block), number(8)], &mut state);
+        let copy = object(copy);
+        assert!(findings.all().is_empty(), "{:?}", findings.all());
+        assert_eq!(
+            state.memory().object(copy.root()).map(|(size, _)| size),
+            Some(9)
+        );
+        assert_eq!(
+            state.memory().known_run(copy, 9, None),
+            b"AAAAAAAA\0".to_vec()
+        );
+    }
+
+    /// **A routine keeps what its model says, and returns what its result
+    /// points into without keeping it.** `memcpy`, `memset` and `strcpy`
+    /// return their destination and keep nothing; `strlen`, `strdup` and
+    /// `free` keep nothing. A data writer keeps what its producer states it
+    /// retains and the functions it keeps (`strtok`'s string, `signal`'s
+    /// handler), and anything where nothing states what it retains; what its
+    /// result points into it returns (`stpncpy`'s destination). A lookup
+    /// states nothing of its result (`strchr` returns into its string) and
+    /// may keep anything.
+    #[test]
+    fn a_routine_keeps_what_its_model_says_and_returns_what_its_result_points_into() {
+        assert_eq!(LibraryModel::Copy.captures(3), Capture::Nothing);
+        assert_eq!(LibraryModel::Fill.captures(3), Capture::Nothing);
+        assert_eq!(
+            LibraryModel::CopyString {
+                unit: StringUnit::Byte,
+                bound: None,
+                result: StringResult::Destination
+            }
+            .captures(2),
+            Capture::Nothing
+        );
+        assert_eq!(
+            LibraryModel::Length {
+                unit: StringUnit::Byte,
+                bound: None
+            }
+            .captures(1),
+            Capture::Nothing
+        );
+        assert_eq!(malloc(false).captures(1), Capture::Nothing);
+        let writes = |retained, result_into, kept| {
+            LibraryModel::WritesData(DataWrites {
+                retained,
+                result_into,
+                kept,
+                ..DataWrites::default()
+            })
+        };
+        let none = Some(ArgumentSet::EMPTY);
+        assert_eq!(
+            writes(none, None, ArgumentSet::EMPTY).captures(6),
+            Capture::Nothing,
+            "a formatter that keeps nothing"
+        );
+        assert_eq!(
+            writes(none, Some(0), ArgumentSet::EMPTY).captures(3),
+            Capture::Nothing,
+            "stpncpy"
+        );
+        assert_eq!(
+            writes(Some(ArgumentSet::EMPTY.with(0)), None, ArgumentSet::EMPTY).captures(2),
+            Capture::AnyBut(vec![1]),
+            "strtok"
+        );
+        assert_eq!(
+            writes(none, None, ArgumentSet::EMPTY.with(1)).captures(2),
+            Capture::AnyBut(vec![0]),
+            "signal"
+        );
+        assert_eq!(
+            writes(None, None, ArgumentSet::EMPTY).captures(2),
+            Capture::Any,
+            "nothing states what it retains"
+        );
+        assert_eq!(LibraryModel::NoWrites.captures(2), Capture::Any, "strchr");
+        assert_eq!(LibraryModel::Copy.result_into(), Some(0));
+        assert_eq!(
+            writes(none, Some(0), ArgumentSet::EMPTY).result_into(),
+            Some(0)
+        );
+        assert_eq!(
+            LibraryModel::Length {
+                unit: StringUnit::Byte,
+                bound: None
+            }
+            .result_into(),
+            None
+        );
+    }
+
+    /// **A formatter handed a `va_list` it keeps nothing of reaches the
+    /// arguments the list holds from where each points up.** `vsnprintf`'s
+    /// list reads a string through one argument and writes an integer
+    /// through another; its other arguments, a list nothing states it keeps
+    /// nothing of, and a copy's source, whose pointers it copies on, state
+    /// nothing of what is read through them.
+    #[test]
+    fn a_formatter_reaches_the_arguments_its_list_holds() {
+        let formatter = |retained| {
+            LibraryModel::WritesData(DataWrites {
+                format: Some(2),
+                list: Some(3),
+                retained,
+                ..DataWrites::default()
+            })
+        };
+        let lends = formatter(Some(ArgumentSet::EMPTY));
+        assert_eq!(lends.elements(3), Reach::Upward(Some(AccessMode::Update)));
+        assert_eq!(lends.elements(0), Reach::Unbounded);
+        assert_eq!(formatter(None).elements(3), Reach::Unbounded);
+        assert_eq!(LibraryModel::Copy.elements(1), Reach::Unbounded);
     }
 
     /// Runs one alternative of `model`, returning what it returned and its
@@ -4271,6 +4885,7 @@ mod tests {
             flags: None,
             delivery: Delivery::Returned,
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -4301,9 +4916,11 @@ mod tests {
                 argument: 1,
                 zeroing: 0x8,
                 unmodeled: 0x4,
+                placing: None,
             }),
             delivery: Delivery::Returned,
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -4366,6 +4983,7 @@ mod tests {
                 },
             ])
             .unwrap_or_else(|| process::abort()),
+            fails_unless: Conditions::NONE,
             pages: Some(Pages { size: 4096, exact }),
             protection: Some(AllocatedProtection {
                 operand: Operand::Argument(3),
@@ -4406,6 +5024,7 @@ mod tests {
                 },
             ])
             .unwrap_or_else(|| process::abort()),
+            fails_unless: Conditions::NONE,
             pages: Some(Pages {
                 size: 4096,
                 exact: true,
@@ -4425,6 +5044,7 @@ mod tests {
         LibraryModel::Free(Deallocation {
             family: AllocatorFamily(8),
             pointer: Operand::Through { through: 1 },
+            header: 0,
             size: None,
             result: FreeResult::Zero,
             requires: Conditions::of([
@@ -4460,8 +5080,8 @@ mod tests {
     /// not fixed, the page is only the least the block holds, and no access is
     /// past it. A mapping that fails returns its routine's failure value,
     /// `mmap`'s minus one. The controls: an address to place the block at, a
-    /// type that only reserves, an executable protection and an unknown one
-    /// each leave the call unmodeled.
+    /// type that only reserves and an unknown protection each leave the call
+    /// unmodeled.
     #[test]
     fn a_page_allocator_grants_whole_pages_under_its_requirements() {
         let arguments = |address: Value<MockTarget>, kind: u64, protection: Value<MockTarget>| {
@@ -4524,11 +5144,714 @@ mod tests {
         for refused in [
             arguments(stack(-8), COMMIT, number(READ_WRITE)),
             arguments(number(0), 0x2000, number(READ_WRITE)),
-            arguments(number(0), COMMIT, number(0x40)),
             arguments(number(0), COMMIT, Value::Unknown),
         ] {
             let (_, control) = alternative(page_allocator(true), 0, refused, &mut state());
             assert_eq!(control, ModelControl::Unsupported);
+        }
+    }
+
+    /// Admits a protection change over any heap block, as a host whose
+    /// program makes its own memory executable does.
+    #[derive(Debug)]
+    struct HeapProtectionGuard;
+
+    impl MemoryWriteGuard for HeapProtectionGuard {
+        fn check_write(
+            &self,
+            _: &mut InstructionSources,
+            _: Address,
+            _: usize,
+        ) -> Result<(), MemoryRefusal> {
+            Ok(())
+        }
+
+        fn change_instruction_permissions(
+            &self,
+            sources: &mut InstructionSources,
+            address: Address,
+            len: usize,
+            _: Option<u32>,
+            permissions: InstructionPermissions,
+        ) -> Result<Option<InstructionPermissions>, MemoryRefusal> {
+            if !matches!(address.root(), Root::Heap(_)) {
+                return Err(MemoryRefusal::InstructionSource);
+            }
+            let held = sources.held_permissions(address, u64::try_from(len).unwrap_or(u64::MAX))?;
+            sources.set_permissions(address, u64::try_from(len).unwrap_or(u64::MAX), permissions);
+            Ok(held)
+        }
+    }
+
+    /// **A block allocated executable runs what is written into it.**
+    /// `VirtualAlloc(NULL, 100, MEM_COMMIT | MEM_RESERVE,
+    /// PAGE_EXECUTE_READWRITE)` makes its page and installs the protection
+    /// over it, as a protection change does, where the host admits the
+    /// change; so does one read-only, or with no access at all. The
+    /// controls: a host that admits no change refuses the call's memory, and
+    /// a readable and writable block installs nothing.
+    #[test]
+    fn a_block_allocated_executable_installs_its_protection() {
+        let installed = InstructionPermissions::readable(true, true);
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        });
+        let run = |protection, guarded: bool| {
+            let mut state = state();
+            let mut trace = Trace::new();
+            let access = Access::new(&context)
+                .with_write_guard(guarded.then_some(&HeapProtectionGuard as &dyn MemoryWriteGuard));
+            let mut call = ModelCall::new(
+                vec![number(0), number(100), number(COMMIT), number(protection)],
+                &mut state,
+                &mut trace,
+                access,
+            );
+            page_allocator(true).call_alternative(0, &mut call);
+            let returned = call.take_returned();
+            (returned, state)
+        };
+        let (returned, state) = run(0x40, true);
+        let block = object(returned);
+        assert_eq!(
+            state.memory().instruction_sources().permissions(block),
+            InForce::from(installed)
+        );
+        assert_eq!(
+            state
+                .memory()
+                .instruction_sources()
+                .permissions_over(block, 4096),
+            vec![(block, 4096, InForce::from(installed))]
+        );
+        assert_eq!(state.memory().refusal(), None);
+
+        let (_, state) = run(0x40, false);
+        assert_eq!(
+            state.memory().refusal(),
+            Some(MemoryRefusal::InstructionSource)
+        );
+
+        let (returned, state) = run(READ_WRITE, true);
+        assert_eq!(
+            state
+                .memory()
+                .instruction_sources()
+                .permissions(object(returned)),
+            InForce::OWN
+        );
+        for (protection, held) in [
+            (0x01, InstructionPermissions::NO_ACCESS),
+            (0x02, InstructionPermissions::readable(false, false)),
+        ] {
+            let (returned, state) = run(protection, true);
+            assert_eq!(
+                state
+                    .memory()
+                    .instruction_sources()
+                    .permissions(object(returned)),
+                InForce::from(Some(held)),
+                "{protection:#x}"
+            );
+        }
+    }
+
+    /// Admits a protection change over any storage.
+    #[derive(Debug)]
+    struct AnyProtectionGuard;
+
+    impl MemoryWriteGuard for AnyProtectionGuard {
+        fn check_write(
+            &self,
+            _: &mut InstructionSources,
+            _: Address,
+            _: usize,
+        ) -> Result<(), MemoryRefusal> {
+            Ok(())
+        }
+
+        fn change_instruction_permissions(
+            &self,
+            sources: &mut InstructionSources,
+            address: Address,
+            len: usize,
+            _: Option<u32>,
+            permissions: InstructionPermissions,
+        ) -> Result<Option<InstructionPermissions>, MemoryRefusal> {
+            let held = sources.held_permissions(address, u64::try_from(len).unwrap_or(u64::MAX))?;
+            sources.set_permissions(address, u64::try_from(len).unwrap_or(u64::MAX), permissions);
+            Ok(held)
+        }
+    }
+
+    /// **An allocator reads its flags only through tests of their bits.**
+    /// It tests whether any zeroing bit is set, any bit no model states, any
+    /// replacing placement bit: one group each, a bit two of them name read
+    /// in the first, a group left with no bit of its own dropped (an
+    /// exclusive bit no model states). A requirement that none of some bits
+    /// is set tests them as one group, one that all are tests each, and one
+    /// on another argument tests nothing of the flags. A reallocator's flags
+    /// read the same groups. The controls: a requirement that the flags
+    /// equal a value, and a size read from the flags argument, read it
+    /// whole; with no flags, nothing is read through tests.
+    #[test]
+    fn an_allocator_reads_its_flags_only_through_tests_of_their_bits() {
+        let flags = AllocationFlags {
+            argument: 3,
+            zeroing: 0x8,
+            unmodeled: 0xf08,
+            placing: Some(FixedPlacement {
+                address: Operand::Argument(0),
+                replacing: 0x10,
+                exclusive: 0x100,
+            }),
+        };
+        let condition = |argument: usize, test: Test| Condition {
+            operand: Operand::Argument(argument),
+            test,
+        };
+        let allocation =
+            |requires: Conditions, size: usize, flags: Option<AllocationFlags>| Allocation {
+                family: AllocatorFamily(2),
+                size: Operand::Argument(size),
+                count: None,
+                alignment: None,
+                zeroed: false,
+                flags,
+                delivery: Delivery::Returned,
+                requires,
+                fails_unless: Conditions::NONE,
+                pages: None,
+                protection: None,
+                heap: None,
+            };
+        let requires = Conditions::of([
+            condition(3, Test::NoneSet(0x1000_0000)),
+            condition(3, Test::AllSet(0x3)),
+            condition(2, Test::Equals(0)),
+        ])
+        .unwrap_or_else(|| process::abort());
+        assert_eq!(
+            allocation(requires, 1, Some(flags)).flag_tests(),
+            Some(FlagTests {
+                argument: 3,
+                groups: vec![0x8, 0xf00, 0x10, 0x1000_0000, 0x1, 0x2],
+            })
+        );
+        let reallocation = |size: usize| Reallocation {
+            family: AllocatorFamily(2),
+            pointer: 0,
+            size,
+            count: None,
+            flags: Some(flags),
+            null_allocates: true,
+            heap: None,
+        };
+        assert_eq!(
+            reallocation(1).flag_tests(),
+            Some(FlagTests {
+                argument: 3,
+                groups: vec![0x8, 0xf00, 0x10],
+            })
+        );
+
+        let equals =
+            Conditions::of([condition(3, Test::Equals(0x22))]).unwrap_or_else(|| process::abort());
+        assert_eq!(allocation(equals, 1, Some(flags)).flag_tests(), None);
+        assert_eq!(
+            allocation(Conditions::NONE, 3, Some(flags)).flag_tests(),
+            None
+        );
+        assert_eq!(reallocation(3).flag_tests(), None);
+        assert_eq!(allocation(Conditions::NONE, 1, None).flag_tests(), None);
+    }
+
+    /// **A mapping placed at a fixed address replaces the pages there.**
+    /// `mmap(0x1000, 16, protection, MAP_PRIVATE | MAP_ANONYMOUS | flags, -1,
+    /// 0)` over sixteen bytes of read-only image: with `MAP_FIXED` the page
+    /// reads zero, takes the protection the call asks for (written though
+    /// the image's code was read-only, or no access at all), and the call
+    /// returns its address; `munmap` of it then leaves nothing to read and no
+    /// access. The controls: `MAP_FIXED_NOREPLACE` over the image's code, and
+    /// a fixed address on no page, fail and leave the image as it was;
+    /// without either flag the address is a hint, and the block is the
+    /// allocator's own.
+    #[test]
+    fn a_mapping_placed_at_a_fixed_address_replaces_the_pages_there() {
+        const FIXED: u64 = 0x10;
+        const NOREPLACE: u64 = 0x10_0000;
+        const PRIVATE_ANONYMOUS: u64 = 0x2 | 0x20;
+        let code: Vec<u8> = (0x40..0x50).collect();
+        let image = BytesImage::new()
+            .with_span(0x1000, code.clone(), Mutability::ReadOnly)
+            .with_number_offset(0);
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        })
+        .with_image(&image);
+        let pages = Pages {
+            size: 0x1000,
+            exact: true,
+        };
+        let mapping = LibraryModel::Allocate(Allocation {
+            family: AllocatorFamily(2),
+            size: Operand::Argument(1),
+            count: None,
+            alignment: None,
+            zeroed: true,
+            flags: Some(AllocationFlags {
+                argument: 3,
+                zeroing: 0,
+                unmodeled: !(PRIVATE_ANONYMOUS | FIXED | NOREPLACE),
+                placing: Some(FixedPlacement {
+                    address: Operand::Argument(0),
+                    replacing: FIXED,
+                    exclusive: NOREPLACE,
+                }),
+            }),
+            delivery: Delivery::Kernel(KernelError::Negated),
+            requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
+            pages: Some(pages),
+            protection: Some(AllocatedProtection {
+                operand: Operand::Argument(2),
+                encoding: ProtectionEncoding::Posix,
+            }),
+            heap: None,
+        });
+        let unmapping = LibraryModel::Free(Deallocation {
+            family: AllocatorFamily(2),
+            pointer: Operand::Argument(0),
+            header: 0,
+            size: None,
+            result: FreeResult::Zero,
+            requires: Conditions::NONE,
+            whole: Some((Operand::Argument(1), Some(pages))),
+            released: None,
+            heap: None,
+        });
+        let page = Address::new(Root::Symbol, 0x1000, PointerSize::Bit64);
+        let run = |model: &LibraryModel, arguments: Vec<u64>, state: &mut State<MockTarget>| {
+            let mut trace = Trace::new();
+            let access = Access::new(&context).with_write_guard(Some(&AnyProtectionGuard));
+            let mut call = ModelCall::new(
+                arguments.into_iter().map(number).collect(),
+                state,
+                &mut trace,
+                access,
+            );
+            model.call_alternative(0, &mut call);
+            (call.failed(), call.take_returned())
+        };
+        let read = |path: &State<MockTarget>| path.memory().known_run(page, 16, Some(&image));
+        let map = |address: u64, protection: u64, flags: u64, state: &mut State<MockTarget>| {
+            run(
+                &mapping,
+                vec![
+                    address,
+                    16,
+                    protection,
+                    PRIVATE_ANONYMOUS | flags,
+                    u64::MAX,
+                    0,
+                ],
+                state,
+            )
+        };
+
+        let mut memory = state();
+        let (failed, returned) = map(0x1000, 3, FIXED, &mut memory);
+        assert_eq!(failed, Some(false));
+        assert_eq!(returned.and_then(|value| value.address()), Some(page));
+        assert_eq!(read(&memory), [0; 16]);
+        assert_eq!(
+            memory.memory().instruction_sources().permissions(page),
+            InForce::from(Some(InstructionPermissions::readable(true, false)))
+        );
+        assert_eq!(memory.memory().write_refusal(page, 16, Some(&image)), None);
+
+        let (_, returned) = run(&unmapping, vec![0x1000, 16], &mut memory);
+        assert_eq!(returned, Some(Value::Const(ConstValue::I32(0))));
+        assert_eq!(read(&memory), Vec::<u8>::new());
+        assert!(memory.memory().unreadable(page, 1));
+
+        let mut memory = state();
+        map(0x1000, 0, FIXED, &mut memory);
+        assert_eq!(
+            memory.memory().instruction_sources().permissions(page),
+            InForce::from(Some(InstructionPermissions::NO_ACCESS))
+        );
+
+        for (address, flags) in [(0x1000, NOREPLACE), (0x1001, FIXED)] {
+            let mut memory = state();
+            let (failed, _) = map(address, 3, flags, &mut memory);
+            assert_eq!(failed, Some(true), "{address:#x} {flags:#x}");
+            assert_eq!(read(&memory), code, "{address:#x} {flags:#x}");
+        }
+
+        let mut memory = state();
+        let (_, returned) = map(0x1000, 3, 0, &mut memory);
+        object(returned);
+        assert_eq!(read(&memory), code);
+    }
+
+    /// **A mapping placed in a block the program mapped replaces the pages
+    /// there.** UPX's stub reserves an interpreter's span, `mmap(0, 0x4000,
+    /// PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)`, then maps the
+    /// interpreter's segments into it with `MAP_FIXED`, from its file where
+    /// `MAP_ANONYMOUS` is clear. At a known offset an anonymous page reads
+    /// zero and a file's page nothing, each takes the protection asked for,
+    /// and the pages beside them keep their bytes and their protection; at an
+    /// offset nobody knows, no byte of the block is known nor what protection
+    /// holds there, and the call returns the address it was handed, as it
+    /// does of a length nobody knows, read from the same file. Pages the run
+    /// cannot place hand control on and change nothing: at an address nobody
+    /// can name, as an interpreter's own read from its file, in a block
+    /// another family made, over the image for a length nobody knows, or
+    /// under a protection nobody knows; and so does releasing pages at an
+    /// address nobody can name or for a length nobody knows. Unmapping
+    /// part of the block leaves that part no access, and the rest live.
+    /// The controls: an offset off a page, or `MAP_FIXED_NOREPLACE` over the
+    /// reserved bytes, fails; a file offset off a page fails where known, and
+    /// succeeds where unknown, as one of the call's two alternatives.
+    #[test]
+    fn a_mapping_placed_in_a_block_the_program_mapped_replaces_its_pages() {
+        const FIXED: u64 = 0x10;
+        const NOREPLACE: u64 = 0x10_0000;
+        const PRIVATE: u64 = 0x2;
+        const ANONYMOUS: u64 = 0x20;
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        });
+        let pages = Pages {
+            size: 0x1000,
+            exact: true,
+        };
+        let offset = Condition {
+            operand: Operand::Argument(5),
+            test: Test::NoneSet(0xfff),
+        };
+        let mapping = LibraryModel::Allocate(Allocation {
+            family: AllocatorFamily(2),
+            size: Operand::Argument(1),
+            count: None,
+            alignment: None,
+            zeroed: false,
+            flags: Some(AllocationFlags {
+                argument: 3,
+                zeroing: ANONYMOUS,
+                unmodeled: !(PRIVATE | ANONYMOUS | FIXED | NOREPLACE),
+                placing: Some(FixedPlacement {
+                    address: Operand::Argument(0),
+                    replacing: FIXED,
+                    exclusive: NOREPLACE,
+                }),
+            }),
+            delivery: Delivery::Kernel(KernelError::Negated),
+            requires: Conditions::NONE,
+            fails_unless: Conditions::of([offset]).unwrap_or_else(|| process::abort()),
+            pages: Some(pages),
+            protection: Some(AllocatedProtection {
+                operand: Operand::Argument(2),
+                encoding: ProtectionEncoding::Posix,
+            }),
+            heap: None,
+        });
+        let unmapping = LibraryModel::Free(Deallocation {
+            family: AllocatorFamily(2),
+            pointer: Operand::Argument(0),
+            header: 0,
+            size: None,
+            result: FreeResult::Zero,
+            requires: Conditions::NONE,
+            whole: Some((Operand::Argument(1), Some(pages))),
+            released: None,
+            heap: None,
+        });
+        let run = |model: &LibraryModel,
+                   arguments: Vec<Value<MockTarget>>,
+                   state: &mut State<MockTarget>| {
+            let mut trace = Trace::new();
+            let access = Access::new(&context).with_write_guard(Some(&AnyProtectionGuard));
+            let mut call = ModelCall::new(arguments, state, &mut trace, access);
+            model.call_alternative(0, &mut call);
+            (call.failed(), call.take_returned(), call.control())
+        };
+        let map = |address: Value<MockTarget>,
+                   protection: u64,
+                   flags: u64,
+                   offset: Value<MockTarget>,
+                   state: &mut State<MockTarget>| {
+            run(
+                &mapping,
+                vec![
+                    address,
+                    number(0x1000),
+                    number(protection),
+                    number(PRIVATE | flags),
+                    number(3),
+                    offset,
+                ],
+                state,
+            )
+        };
+        let reserve = |state: &mut State<MockTarget>| {
+            let (_, returned, _) = run(
+                &mapping,
+                vec![
+                    number(0),
+                    number(0x4000),
+                    number(0),
+                    number(PRIVATE | ANONYMOUS),
+                    number(u64::MAX),
+                    number(0),
+                ],
+                state,
+            );
+            let block = object(returned);
+            let beside = block
+                .moved(0x3000, PointerSize::Bit64)
+                .unwrap_or_else(|| process::abort());
+            state.memory_mut().store_bytes(beside, &[0x55]);
+            (block, beside)
+        };
+        let page = |block: Address, offset: i64| {
+            Value::Addr(
+                block
+                    .moved(offset, PointerSize::Bit64)
+                    .unwrap_or_else(|| process::abort()),
+            )
+        };
+        let read = |state: &State<MockTarget>, address: Address| {
+            state.memory().known_run(address, 4, None)
+        };
+        let permissions = |state: &State<MockTarget>, address: Address| {
+            state.memory().instruction_sources().permissions(address)
+        };
+
+        for (flags, held) in [(ANONYMOUS, vec![0; 4]), (0, Vec::new())] {
+            let mut path = state();
+            let (block, beside) = reserve(&mut path);
+            let at = page(block, 0x1000);
+            let (failed, returned, _) = map(at.clone(), 3, FIXED | flags, number(0), &mut path);
+            assert_eq!((failed, returned.clone()), (Some(false), Some(at.clone())));
+            let at = at.address().unwrap_or_else(|| process::abort());
+            assert_eq!(read(&path, at), held, "{flags:#x}");
+            assert_eq!(
+                permissions(&path, at),
+                InForce::from(Some(InstructionPermissions::readable(true, false)))
+            );
+            assert_eq!(read(&path, beside), [0x55, 0, 0, 0]);
+            assert_eq!(
+                permissions(&path, block),
+                InForce::from(Some(InstructionPermissions::NO_ACCESS))
+            );
+        }
+
+        let mut path = state();
+        let (block, beside) = reserve(&mut path);
+        let within = Value::Within {
+            root: block.root(),
+            width: PointerSize::Bit64,
+        };
+        let (failed, returned, _) = map(within.clone(), 5, FIXED, number(0x2000), &mut path);
+        assert_eq!((failed, returned), (Some(false), Some(within)));
+        assert_eq!(read(&path, beside), Vec::<u8>::new());
+        assert_eq!(permissions(&path, block), InForce::OWN);
+        assert!(
+            path.memory()
+                .instruction_sources()
+                .protection_changed(beside, 1)
+        );
+
+        let mut path = state();
+        let (block, beside) = reserve(&mut path);
+        let at = page(block, 0x1000);
+        let (failed, returned, _) = run(
+            &mapping,
+            vec![
+                at.clone(),
+                Value::Unknown,
+                number(3),
+                number(PRIVATE | FIXED),
+                number(3),
+                number(0),
+            ],
+            &mut path,
+        );
+        assert_eq!((failed, returned), (Some(false), Some(at)));
+        assert_eq!(permissions(&path, block), InForce::OWN);
+        assert_eq!(read(&path, beside), Vec::<u8>::new());
+
+        // Pages the run cannot place hand control on and change nothing:
+        // at an address nobody can name, in a block another family made,
+        // over the image for a length nobody knows, under a protection
+        // nobody knows; and released at an address nobody can name, or for
+        // a length nobody knows.
+        let image = Value::Addr(Address::new(Root::Symbol, 0x1000, PointerSize::Bit64));
+        let mut trace = Trace::new();
+        for (case, unplaced) in [
+            "nameless",
+            "elsewhere",
+            "image",
+            "protection",
+            "unmap nameless",
+            "unmap length",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut path = state();
+            let (block, beside) = reserve(&mut path);
+            let map = |address: Value<MockTarget>,
+                       len: Value<MockTarget>,
+                       protection: Value<MockTarget>,
+                       path: &mut State<MockTarget>| {
+                run(
+                    &mapping,
+                    vec![
+                        address,
+                        len,
+                        protection,
+                        number(PRIVATE | FIXED),
+                        number(3),
+                        number(0),
+                    ],
+                    path,
+                )
+            };
+            let (failed, returned, control) = match case {
+                0 => map(Value::Unknown, number(0x1000), number(5), &mut path),
+                1 => {
+                    let other = object(call(
+                        malloc(false),
+                        vec![number(0x4000)],
+                        &mut path,
+                        &mut trace,
+                    ));
+                    map(page(other, 0x1000), number(0x1000), number(5), &mut path)
+                }
+                2 => map(image.clone(), Value::Unknown, number(5), &mut path),
+                3 => map(
+                    page(block, 0x1000),
+                    number(0x1000),
+                    Value::Unknown,
+                    &mut path,
+                ),
+                4 => run(&unmapping, vec![Value::Unknown, number(0x1000)], &mut path),
+                _ => run(
+                    &unmapping,
+                    vec![page(block, 0x1000), Value::Unknown],
+                    &mut path,
+                ),
+            };
+            assert_eq!(
+                (failed, returned, control),
+                (None, None, ModelControl::HandOff),
+                "{unplaced}"
+            );
+            assert_eq!(read(&path, beside), [0x55, 0, 0, 0], "{unplaced}");
+            assert_eq!(
+                permissions(&path, block),
+                InForce::from(Some(InstructionPermissions::NO_ACCESS)),
+                "{unplaced}"
+            );
+        }
+
+        let mut path = state();
+        let (block, _) = reserve(&mut path);
+        let (_, returned, _) = run(
+            &unmapping,
+            vec![page(block, 0x2000), number(0x1000)],
+            &mut path,
+        );
+        assert_eq!(returned, Some(Value::Const(ConstValue::I32(0))));
+        let unmapped = block
+            .moved(0x2000, PointerSize::Bit64)
+            .unwrap_or_else(|| process::abort());
+        assert!(path.memory().unreadable(unmapped, 1));
+        assert!(path.memory().made_by(block.root()).is_some());
+
+        let unknown = Value::Unknown;
+        for (address, flags, offset, fails) in [
+            (0x1001, FIXED | ANONYMOUS, number(0), true),
+            (0x1000, NOREPLACE | ANONYMOUS, number(0), true),
+            (0x1000, FIXED, number(0x10), true),
+            (0x1000, FIXED, unknown, false),
+        ] {
+            let mut path = state();
+            let (block, beside) = reserve(&mut path);
+            let (failed, _, _) = map(page(block, address), 3, flags, offset.clone(), &mut path);
+            assert_eq!(failed, Some(fails), "{address:#x} {flags:#x} {offset:?}");
+            if fails {
+                assert_eq!(read(&path, beside), [0x55, 0, 0, 0]);
+            }
+        }
+    }
+
+    /// **A mapping entered by its trap fails as its kernel reports a
+    /// failure.** `mmap` entered by a system call returns the block, or the
+    /// error its kernel reports: a negated `errno` (bits from 12 up all set)
+    /// on Linux, the `errno` itself (those bits all clear) on a kernel that
+    /// flags the failure apart. Either way the call states whether it failed,
+    /// for the kernel that reports it apart. The control: the library's
+    /// `mmap` returns `MAP_FAILED` and states nothing of a flag.
+    #[test]
+    fn a_mapping_entered_by_its_trap_fails_as_its_kernel_reports() {
+        let context = AnalysisContext::new(Machine {
+            byte_order: Some(Endianness::Little),
+            ..MACHINE
+        });
+        let arguments = vec![number(0), number(100), number(COMMIT), number(READ_WRITE)];
+        for delivery in [
+            Delivery::Kernel(KernelError::Negated),
+            Delivery::Kernel(KernelError::Flagged),
+            Delivery::ReturnedOr { failure: -1 },
+        ] {
+            let LibraryModel::Allocate(allocation) = page_allocator(true) else {
+                process::abort()
+            };
+            let mapping = LibraryModel::Allocate(Allocation {
+                delivery,
+                ..allocation
+            });
+            let kernel = matches!(delivery, Delivery::Kernel(_));
+            for alternative in [0, 1] {
+                let mut state = state();
+                let mut trace = Trace::new();
+                let mut call = ModelCall::new(
+                    arguments.clone(),
+                    &mut state,
+                    &mut trace,
+                    Access::new(&context),
+                );
+                mapping.call_alternative(alternative, &mut call);
+                let failed = call.failed();
+                let returned = call.take_returned();
+                assert_eq!(failed, kernel.then_some(alternative == 1), "{delivery:?}");
+                if alternative == 0 {
+                    object(returned);
+                    continue;
+                }
+                let returned = returned.unwrap_or(Value::Unknown);
+                match delivery {
+                    Delivery::Kernel(error) => {
+                        let bits = returned.integer_bits().unwrap_or_else(|| process::abort());
+                        let above = u128::from(u64::MAX) & !0xfff;
+                        let (zeros, ones) = if error == KernelError::Negated {
+                            (0, above)
+                        } else {
+                            (above, 0)
+                        };
+                        assert_eq!((bits.zeros() & above, bits.ones()), (zeros, ones));
+                        assert!(returned.constant().is_none());
+                    }
+                    _ => assert_eq!(returned, Value::Const(ConstValue::I64(-1))),
+                }
+            }
         }
     }
 
@@ -4656,10 +5979,11 @@ mod tests {
         }
     }
 
-    /// **A release of an extent must release the whole block.** `munmap(p,
-    /// n)` of a block of 5000 bytes, granted as two pages, releases it for
-    /// any `n` that rounds up to both pages, and leaves the call unmodeled
-    /// for one page, which keeps the second mapped.
+    /// **A release of an extent releases the whole block only where it
+    /// covers it.** `munmap(p, n)` of a block of 5000 bytes, granted as two
+    /// pages, releases it for any `n` that rounds up to both pages; for one
+    /// page it unmaps that page, which no access may touch, and the block
+    /// lives on in the second.
     #[test]
     fn a_release_of_an_extent_must_release_the_whole_block() {
         let pages = Some(Pages {
@@ -4669,6 +5993,7 @@ mod tests {
         let munmap = LibraryModel::Free(Deallocation {
             family: AllocatorFamily(7),
             pointer: Operand::Argument(0),
+            header: 0,
             size: None,
             result: FreeResult::Zero,
             requires: Conditions::NONE,
@@ -4685,17 +6010,32 @@ mod tests {
                 &mut state,
             );
             let block = object(returned);
-            let (returned, control) =
-                alternative(munmap, 0, vec![Value::Addr(block), number(len)], &mut state);
+            // Unmapping one page changes its protection, which a host that
+            // follows protection changes admits.
+            let context = AnalysisContext::new(MACHINE);
+            let mut trace = Trace::new();
+            let access = Access::new(&context).with_write_guard(Some(&AnyProtectionGuard));
+            let mut call = ModelCall::new(
+                vec![Value::Addr(block), number(len)],
+                &mut state,
+                &mut trace,
+                access,
+            );
+            munmap.call_alternative(0, &mut call);
+            let (returned, control) = (call.take_returned(), call.control());
             assert_eq!(
                 state.memory().object(block.root()).is_none(),
                 whole,
                 "{len}"
             );
-            if whole {
-                assert_eq!(returned, Some(Value::Const(ConstValue::I32(0))));
-            } else {
-                assert_eq!(control, ModelControl::Unsupported);
+            assert_eq!(control, ModelControl::Return, "{len}");
+            assert_eq!(returned, Some(Value::Const(ConstValue::I32(0))), "{len}");
+            if !whole {
+                let second = block
+                    .moved(4096, PointerSize::Bit64)
+                    .unwrap_or_else(|| process::abort());
+                assert!(state.memory().unreadable(block, 1));
+                assert!(!state.memory().unreadable(second, 1));
             }
         }
     }
@@ -4734,6 +6074,7 @@ mod tests {
             flags: None,
             delivery: Delivery::Returned,
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: Some(Operand::Argument(0)),
@@ -4745,6 +6086,7 @@ mod tests {
         LibraryModel::Free(Deallocation {
             family: HEAP,
             pointer: Operand::Argument(2),
+            header: 0,
             size: None,
             result: FreeResult::One,
             requires: Conditions::NONE,
@@ -4774,7 +6116,10 @@ mod tests {
                 instruction: 0,
             },
         );
-        let create = LibraryModel::CreateHeap { family: HANDLES };
+        let create = LibraryModel::CreateHeap {
+            family: HANDLES,
+            base: None,
+        };
         let (first, _) = alternative(create, 0, Vec::new(), &mut state);
         let (second, _) = alternative(create, 0, Vec::new(), &mut state);
         let (first, second) = (object(first), object(second));
@@ -4808,6 +6153,7 @@ mod tests {
         let destroy = LibraryModel::DestroyHeap {
             handle: Operand::Argument(0),
             family: HANDLES,
+            result: FreeResult::One,
         };
         let (returned, _) = alternative(destroy, 0, vec![Value::Addr(first)], &mut state);
         assert_eq!(returned, Some(Value::Const(ConstValue::I32(1))));
@@ -4825,6 +6171,100 @@ mod tests {
             "the control: a block of a heap the run cannot name"
         );
         assert_eq!(findings.all().len(), 1);
+    }
+
+    /// **A heap built in the caller's memory is that memory.**
+    /// `RtlCreateHeap(flags, base, ...)` handed a block builds the heap in it:
+    /// it returns the block as the handle, and its bookkeeping overwrites what
+    /// the block held. A block allocated with that handle is the heap's, and
+    /// `RtlDestroyHeap` ends it and returns null, while the caller's block it
+    /// was built in stays live, no release of the handle's family and no
+    /// finding. The controls: a null base makes a handle of its own, and a
+    /// base nobody can tell from null leaves the call unmodeled.
+    #[test]
+    fn a_heap_built_in_the_callers_memory_is_that_memory() {
+        let mut state = state();
+        let findings = Findings::default();
+        state.memory_mut().set_findings(findings.clone());
+        state.memory_mut().set_writer(
+            0,
+            WriteSite {
+                body: 0,
+                block: 0,
+                instruction: 0,
+            },
+        );
+        let create = LibraryModel::CreateHeap {
+            family: HANDLES,
+            base: Some(1),
+        };
+        let arguments = |base: Value<MockTarget>| {
+            vec![number(0), base, number(0), number(0), number(0), number(0)]
+        };
+        let buffer = object(
+            alternative(
+                heap_alloc(),
+                0,
+                vec![Value::Unknown, number(0), number(64)],
+                &mut state,
+            )
+            .0,
+        );
+        alternative(
+            LibraryModel::Fill,
+            0,
+            vec![Value::Addr(buffer), number(0x41), number(8)],
+            &mut state,
+        );
+        let (handle, control) = alternative(create, 0, arguments(Value::Addr(buffer)), &mut state);
+        assert_eq!(control, ModelControl::Return);
+        assert_eq!(handle, Some(Value::Addr(buffer)), "the base is the handle");
+        assert!(
+            !matches!(state.memory().load(buffer, 1, None), Loaded::Bytes(_)),
+            "the heap's bookkeeping overwrites the base"
+        );
+        let block = object(
+            alternative(
+                heap_alloc(),
+                0,
+                vec![Value::Addr(buffer), number(0), number(8)],
+                &mut state,
+            )
+            .0,
+        );
+        let destroy = LibraryModel::DestroyHeap {
+            handle: Operand::Argument(0),
+            family: HANDLES,
+            result: FreeResult::Null,
+        };
+        let (returned, _) = alternative(destroy, 0, vec![Value::Addr(buffer)], &mut state);
+        assert_eq!(
+            returned,
+            Some(Value::Const(ConstValue::native(PointerSize::Bit64, 0)))
+        );
+        assert!(
+            state.memory().object(block.root()).is_none(),
+            "the heap's block ends"
+        );
+        assert!(
+            state.memory().object(buffer.root()).is_some(),
+            "the caller's memory stays"
+        );
+        assert!(findings.all().is_empty(), "{:?}", findings.all());
+
+        let (own, _) = alternative(create, 0, arguments(number(0)), &mut state);
+        let own = object(own);
+        assert_ne!(own.root(), buffer.root(), "a null base makes a handle");
+        assert_eq!(
+            state.memory().object(own.root()).map(|(_, family)| family),
+            Some(Some(HANDLES))
+        );
+        let (_, control) = alternative(create, 0, arguments(Value::Unknown), &mut state);
+        assert_eq!(
+            control,
+            ModelControl::Unsupported,
+            "a base that may be null"
+        );
     }
 
     /// **An allocator hands its object over as its routine does.**
@@ -4846,6 +6286,7 @@ mod tests {
                 failure: 12,
             },
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -5006,11 +6447,14 @@ mod tests {
     /// all of a shorter one; its failure returns null.
     #[test]
     fn a_duplicate_holds_the_string_and_its_terminator() {
-        let duplicate = |limit| {
+        let duplicate = |limit: Option<usize>| {
             LibraryModel::Duplicate(Duplication {
                 family: LIBC,
                 source: 0,
-                limit,
+                limit: limit.map(Limit::AtMost),
+                unit: StringUnit::Byte,
+                prefix: None,
+                null_source: NullSource::Reads,
             })
         };
         for (model, source, limit, expected) in [
@@ -5032,6 +6476,282 @@ mod tests {
             assert_eq!(state.memory().known_run(copy, 8, None), expected);
             let (returned, _) = alternative(model, 1, arguments, &mut state);
             assert_eq!(returned, Some(Value::Const(ConstValue::I64(0))));
+        }
+    }
+
+    /// **A wide string ends at its first unit that is all zero, and its
+    /// length counts units.** `wcslen` over a 16-bit `L"a\u{100}"`, whose
+    /// second unit has a zero low byte, and over the same string in 32-bit
+    /// units, is two; `strlen` over the 16-bit bytes stops at the first zero
+    /// byte. `wcscpy` copies every unit and a whole zero unit, and `wcscat`
+    /// appends after the destination's own units.
+    #[test]
+    fn a_wide_string_ends_at_a_whole_zero_unit() {
+        let narrow16 = [0x61, 0, 0, 1, 0, 0];
+        let wide32 = [0x61, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for (unit, source, units) in [
+            (StringUnit::Wide16, narrow16.as_slice(), 2),
+            (StringUnit::Wide32, wide32.as_slice(), 2),
+            (StringUnit::Byte, narrow16.as_slice(), 1),
+        ] {
+            let mut state = state();
+            state.memory_mut().store_bytes(at(-16), source);
+            let (returned, _) = alternative(
+                LibraryModel::Length { unit, bound: None },
+                0,
+                vec![stack(-16)],
+                &mut state,
+            );
+            assert_eq!(
+                returned,
+                Some(Value::Const(ConstValue::I64(units))),
+                "{unit:?}"
+            );
+        }
+        let mut state = state();
+        state.memory_mut().store_bytes(at(-16), &narrow16);
+        alternative(
+            LibraryModel::CopyString {
+                unit: StringUnit::Wide16,
+                bound: None,
+                result: StringResult::Destination,
+            },
+            0,
+            vec![stack(-64), stack(-16)],
+            &mut state,
+        );
+        assert_eq!(state.memory().known_run(at(-64), 8, None), narrow16);
+        state.memory_mut().store_bytes(at(-48), &[0x78, 0, 0, 0]);
+        alternative(
+            LibraryModel::AppendString {
+                unit: StringUnit::Wide16,
+                bound: None,
+                result: StringResult::Destination,
+            },
+            0,
+            vec![stack(-48), stack(-16)],
+            &mut state,
+        );
+        assert_eq!(
+            state.memory().known_run(at(-48), 8, None),
+            [0x78, 0, 0x61, 0, 0, 1, 0, 0]
+        );
+    }
+
+    /// **A `BSTR` block holds its byte count before the string the pointer
+    /// names.** `SysAllocString(L"ab")` makes a block of ten bytes: the
+    /// count four, the units, a zero unit, and returns the block plus four;
+    /// of a null source it returns null. `SysAllocStringLen(s, 3)` copies
+    /// three units, a zero among them, and of a null source holds three
+    /// units nobody wrote; of a source nobody can read, three units nobody
+    /// knows, still in a block of known size.
+    #[test]
+    fn a_counted_string_block_holds_its_length_before_the_string() {
+        let bstr = AllocatorFamily(9);
+        let allocate = |limit, null_source| {
+            LibraryModel::Duplicate(Duplication {
+                family: bstr,
+                source: 0,
+                limit,
+                unit: StringUnit::Wide16,
+                prefix: Some(LengthPrefix { bytes: 4 }),
+                null_source,
+            })
+        };
+        let string = allocate(None, NullSource::Null);
+        let counted = allocate(Some(Limit::Exactly(1)), NullSource::Unwritten);
+        let block_of = |pointer: Address| Address::new(pointer.root(), 0, PointerSize::Bit64);
+        let byte = |pointer: Address, offset| {
+            pointer
+                .moved(offset, PointerSize::Bit64)
+                .unwrap_or_else(|| process::abort())
+        };
+
+        let mut state = state();
+        state
+            .memory_mut()
+            .store_bytes(at(-16), &[0x61, 0, 0x62, 0, 0, 0]);
+        let pointer = object(alternative(string, 0, vec![stack(-16)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(pointer.offset(), 4);
+        assert_eq!(state.memory().object(block.root()), Some((10, Some(bstr))));
+        assert_eq!(
+            state.memory().known_run(block, 10, None),
+            [4, 0, 0, 0, 0x61, 0, 0x62, 0, 0, 0]
+        );
+        let null = Value::Const(ConstValue::native(PointerSize::Bit64, 0));
+        assert_eq!(
+            alternative(string, 0, vec![null.clone()], &mut state).0,
+            Some(null.clone())
+        );
+
+        state
+            .memory_mut()
+            .store_bytes(at(-32), &[0x61, 0, 0, 0, 0x62, 0, 0x63, 0]);
+        let pointer = object(alternative(counted, 0, vec![stack(-32), number(3)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(state.memory().object(block.root()), Some((12, Some(bstr))));
+        assert_eq!(
+            state.memory().known_run(block, 12, None),
+            [6, 0, 0, 0, 0x61, 0, 0, 0, 0x62, 0, 0, 0]
+        );
+
+        let pointer = object(alternative(counted, 0, vec![null, number(3)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(state.memory().object(block.root()), Some((12, Some(bstr))));
+        assert_eq!(state.memory().known_run(block, 4, None), [6, 0, 0, 0]);
+        assert!(state.memory().unwritten_bits(pointer, 6).is_some());
+        assert_eq!(state.memory().known_run(byte(pointer, 6), 2, None), [0, 0]);
+
+        let pointer =
+            object(alternative(counted, 0, vec![Value::Unknown, number(3)], &mut state).0);
+        let block = block_of(pointer);
+        assert_eq!(state.memory().object(block.root()), Some((12, Some(bstr))));
+        assert_eq!(state.memory().unwritten_bits(pointer, 6), None);
+        assert!(state.memory().known_run(pointer, 6, None).is_empty());
+        assert_eq!(state.memory().known_run(byte(pointer, 6), 2, None), [0, 0]);
+    }
+
+    /// **A release by a header frees the block the pointer points into.**
+    /// `SysFreeString(bstr)` ends the block that begins four bytes before the
+    /// `BSTR` and finds nothing; of null it does nothing. The control:
+    /// `free(bstr)`, with no header, releases an interior pointer, a finding
+    /// that ends nothing.
+    #[test]
+    fn a_release_by_a_header_frees_the_block_the_pointer_points_into() {
+        let bstr = AllocatorFamily(9);
+        let allocate = LibraryModel::Duplicate(Duplication {
+            family: bstr,
+            source: 0,
+            limit: None,
+            unit: StringUnit::Wide16,
+            prefix: Some(LengthPrefix { bytes: 4 }),
+            null_source: NullSource::Null,
+        });
+        let release = |header| {
+            LibraryModel::Free(Deallocation {
+                family: bstr,
+                pointer: Operand::Argument(0),
+                header,
+                size: None,
+                result: FreeResult::Nothing,
+                requires: Conditions::NONE,
+                whole: None,
+                released: None,
+                heap: None,
+            })
+        };
+        for (header, ends) in [(4, true), (0, false)] {
+            let mut state = state();
+            let findings = Findings::default();
+            state.memory_mut().set_findings(findings.clone());
+            state.memory_mut().set_writer(
+                0,
+                WriteSite {
+                    body: 0,
+                    block: 0,
+                    instruction: 0,
+                },
+            );
+            state.memory_mut().store_bytes(at(-16), &[0x61, 0, 0, 0]);
+            let pointer = object(alternative(allocate, 0, vec![stack(-16)], &mut state).0);
+            let null = Value::Const(ConstValue::native(PointerSize::Bit64, 0));
+            let (_, control) = alternative(release(header), 0, vec![null], &mut state);
+            assert_eq!(control, ModelControl::Return);
+            let (_, control) =
+                alternative(release(header), 0, vec![Value::Addr(pointer)], &mut state);
+            assert_eq!(control, ModelControl::Return);
+            assert_eq!(
+                state.memory().object(pointer.root()).is_none(),
+                ends,
+                "{header}"
+            );
+            let kinds: Vec<_> = findings.all().into_iter().map(|found| found.kind).collect();
+            if ends {
+                assert!(kinds.is_empty(), "{kinds:?}");
+            } else {
+                assert_eq!(kinds, [FindingKind::Release(ReleaseFault::Interior)]);
+            }
+        }
+    }
+
+    /// **A release of a pointer the run cannot follow ends only blocks whose
+    /// address escaped.** `a = malloc(4); free(ctx->buf); free(a)` is correct
+    /// code: `ctx->buf` cannot be `a`, whose address never left the
+    /// execution, so `a` stays live with its zeros, and the second `free`
+    /// releases it rather than being a repeated release. Stored in a global
+    /// or handed to a routine that may end what it is handed, `a`'s address
+    /// is one the unknown pointer may be: `a` may have ended, and its bytes
+    /// are no longer known.
+    #[test]
+    fn an_unknown_release_ends_only_blocks_whose_address_escaped() {
+        let opaque = Value::Addr(Address::new(
+            Root::Opaque {
+                activation: 0,
+                value: SsaVarId::from_index(3),
+                run: 0,
+            },
+            0,
+            PointerSize::Bit64,
+        ));
+        let context = AnalysisContext::new(MACHINE);
+        // How `a` fares after `free(ctx->buf)`, its address handed on first by
+        // `escape`.
+        let after_unknown_release = |escape: &dyn Fn(Address, &mut State<MockTarget>)| {
+            let mut state = state();
+            let mut trace = Trace::new();
+            let block = object(call(malloc(true), vec![number(4)], &mut state, &mut trace));
+            escape(block, &mut state);
+            call(free(LIBC), vec![opaque.clone()], &mut state, &mut trace);
+            let kept = state.memory().known_run(block, 4, None) == [0; 4];
+            let finding = state.memory().access_finding(block, 1);
+            let outcome = state.memory_mut().free(block, Some(LIBC), Some((5, 1)));
+            (kept, finding, outcome)
+        };
+        let (kept, finding, outcome) = after_unknown_release(&|_, _| {});
+        assert!(kept, "a private block keeps its bytes");
+        assert_eq!(finding, None, "and is live");
+        assert_eq!(outcome, FreeOutcome::Released);
+        let global = |block: Address, state: &mut State<MockTarget>| {
+            Access::new(&context).write_address(
+                state.memory_mut(),
+                Address::new(Root::Symbol, 0x3000, PointerSize::Bit64),
+                block,
+            );
+        };
+        let handed = |block: Address, state: &mut State<MockTarget>| {
+            let mut trace = Trace::new();
+            let mut call = ModelCall::new(
+                vec![Value::Addr(block)],
+                state,
+                &mut trace,
+                Access::new(&context),
+            );
+            LibraryModel::WritesData(DataWrites {
+                read_only: ArgumentSet::EMPTY.with(0),
+                ..DataWrites::default()
+            })
+            .call(&mut call);
+        };
+        for (escape, how) in [
+            (
+                &global as &dyn Fn(Address, &mut State<MockTarget>),
+                "stored in a global",
+            ),
+            (&handed, "handed to a routine"),
+        ] {
+            let (kept, finding, outcome) = after_unknown_release(escape);
+            assert!(!kept, "{how}: its bytes are no longer known");
+            assert_eq!(finding, Some(FindingKind::Ended(Ending::Possibly)), "{how}");
+            assert!(
+                matches!(
+                    outcome,
+                    FreeOutcome::Ended {
+                        lifetime: Lifetime::PossiblyEnded { .. }
+                    }
+                ),
+                "{how}: {outcome:?}"
+            );
         }
     }
 
@@ -5065,12 +6785,16 @@ mod tests {
     }
 
     /// **A deallocator returns as its routine does.** `HeapFree` returns a
-    /// `BOOL` one and `LocalFree` a null pointer.
+    /// `BOOL` one, `LocalFree` a null pointer, and `munmap` entered by its
+    /// trap a zero at the pointer width, where the library's returns a
+    /// 32-bit one.
     #[test]
     fn deallocators_return_as_their_routines_do() {
         for (result, expected) in [
             (FreeResult::One, Some(Value::Const(ConstValue::I32(1)))),
             (FreeResult::Null, Some(Value::Const(ConstValue::I64(0)))),
+            (FreeResult::Zero, Some(Value::Const(ConstValue::I32(0)))),
+            (FreeResult::Kernel, Some(Value::Const(ConstValue::I64(0)))),
             (FreeResult::Nothing, None),
         ] {
             let mut state = state();
@@ -5079,6 +6803,7 @@ mod tests {
             let model = LibraryModel::Free(Deallocation {
                 family: LIBC,
                 pointer: Operand::Argument(0),
+                header: 0,
                 size: None,
                 result,
                 requires: Conditions::NONE,
@@ -5106,6 +6831,7 @@ mod tests {
             flags: None,
             delivery: Delivery::Returned,
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -5122,6 +6848,7 @@ mod tests {
                 failure: 12,
             },
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -5136,9 +6863,11 @@ mod tests {
                 argument: 1,
                 zeroing: 0x8,
                 unmodeled: 0,
+                placing: None,
             }),
             delivery: Delivery::Returned,
             requires: Conditions::NONE,
+            fails_unless: Conditions::NONE,
             pages: None,
             protection: None,
             heap: None,
@@ -5161,42 +6890,66 @@ mod tests {
     fn string_models_write_exact_terminated_bytes() {
         for (model, source, before, expected, written) in [
             (
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 b"abc\0extra".as_slice(),
                 b"XXXXXX".as_slice(),
                 b"abc\0XX".as_slice(),
                 4,
             ),
             (
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 b"\xff\x80\0tail".as_slice(),
                 b"abcdef".as_slice(),
                 b"\xff\x80\0def".as_slice(),
                 3,
             ),
             (
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 b"\0hidden".as_slice(),
                 b"ABCD".as_slice(),
                 b"\0BCD".as_slice(),
                 1,
             ),
             (
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 b"xy\0tail".as_slice(),
                 b"ab\0???".as_slice(),
                 b"abxy\0?".as_slice(),
                 3,
             ),
             (
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 b"\0hidden".as_slice(),
                 b"ab\0???".as_slice(),
                 b"ab\0???".as_slice(),
                 1,
             ),
             (
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 b"xy\0tail".as_slice(),
                 b"\0?????".as_slice(),
                 b"xy\0???".as_slice(),
@@ -5220,7 +6973,7 @@ mod tests {
                 source,
                 "{model:?}"
             );
-            assert_eq!(trace.loops()[0].written.len(), written, "{model:?}");
+            assert_eq!(trace.loops()[0].written_bytes(), written, "{model:?}");
             assert!(trace.loops()[0].clean, "{model:?}");
             assert!(<LibraryModel as CallModel<MockTarget>>::only_memory(&model));
         }
@@ -5252,31 +7005,51 @@ mod tests {
             ),
             (
                 "string source pointer",
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 vec![stack(-64), Value::Unknown],
                 false,
             ),
             (
                 "append source pointer",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 vec![stack(-64), Value::Unknown],
                 false,
             ),
             (
                 "append prefix",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 vec![stack(-64), stack(-128)],
                 true,
             ),
             (
                 "string source bytes",
-                LibraryModel::CopyString,
+                LibraryModel::CopyString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 vec![stack(-64), stack(-128)],
                 false,
             ),
             (
                 "append source bytes",
-                LibraryModel::AppendString,
+                LibraryModel::AppendString {
+                    unit: StringUnit::Byte,
+                    bound: None,
+                    result: StringResult::Destination,
+                },
                 vec![stack(-64), stack(-128)],
                 false,
             ),
@@ -5320,8 +7093,16 @@ mod tests {
         for model in [
             LibraryModel::Copy,
             LibraryModel::Fill,
-            LibraryModel::CopyString,
-            LibraryModel::AppendString,
+            LibraryModel::CopyString {
+                unit: StringUnit::Byte,
+                bound: None,
+                result: StringResult::Destination,
+            },
+            LibraryModel::AppendString {
+                unit: StringUnit::Byte,
+                bound: None,
+                result: StringResult::Destination,
+            },
         ] {
             let mut state = state();
             let mut trace = Trace::new();
@@ -5352,8 +7133,11 @@ mod tests {
         let mut trace = Trace::new();
         state.memory_mut().store_bytes(at(-64), b"abcd\0tail");
         let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-        assert_eq!(call.read_string(at(-64), 4), None);
-        assert_eq!(call.read_string(at(-64), 5), Some(b"abcd".to_vec()));
+        assert_eq!(call.read_string(at(-64), StringUnit::Byte, 4), None);
+        assert_eq!(
+            call.read_string(at(-64), StringUnit::Byte, 5),
+            Some(b"abcd".to_vec())
+        );
         assert_eq!(state.memory().known_run(at(-64), 9, None), b"abcd\0tail");
     }
 
@@ -5371,7 +7155,11 @@ mod tests {
             &mut trace,
             Access::new(&context),
         );
-        LibraryModel::Length.call(&mut call);
+        LibraryModel::Length {
+            unit: StringUnit::Byte,
+            bound: None,
+        }
+        .call(&mut call);
         assert_eq!(call.take_returned(), Some(Value::Const(ConstValue::I64(4))));
     }
 
@@ -5392,7 +7180,10 @@ mod tests {
             state.memory_mut().store_bytes(at(-64), bytes);
             trace.enter_loop(0, 0);
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-            assert_eq!(call.string_length(at(-64), limit), expected);
+            assert_eq!(
+                call.string_length(at(-64), StringUnit::Byte, limit),
+                expected
+            );
             assert_eq!(call.work(), inspected);
             assert_eq!(trace.loops()[0].clean, expected.is_some());
         }
@@ -5425,7 +7216,11 @@ mod tests {
                 address
             };
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-            assert_eq!(call.string_length(address, 4), None, "{made} {wraps}");
+            assert_eq!(
+                call.string_length(address, StringUnit::Byte, 4),
+                None,
+                "{made} {wraps}"
+            );
             assert_eq!(
                 state.memory().refusal(),
                 wraps.then_some(MemoryRefusal::AddressRange),
@@ -5454,7 +7249,11 @@ mod tests {
                 .memory_mut()
                 .store_bytes(Address::new(Root::Symbol, 0, width), b"\0");
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
-            assert_eq!(call.string_length(address, 2), Some(1), "{width:?}");
+            assert_eq!(
+                call.string_length(address, StringUnit::Byte, 2),
+                Some(1),
+                "{width:?}"
+            );
             assert_eq!(state.memory().refusal(), None);
         }
     }
@@ -5469,10 +7268,10 @@ mod tests {
             state.memory_mut().store_bytes(at(-64), b"abcd\0tail");
             let mut call = ModelCall::new(vec![], &mut state, &mut trace, Access::new(&context));
             assert_eq!(
-                call.read_string(at(-64), 32),
+                call.read_string(at(-64), StringUnit::Byte, 32),
                 (maximum >= 4).then(|| b"abcd".to_vec())
             );
-            assert_eq!(call.string_length(at(-64), 32), Some(4));
+            assert_eq!(call.string_length(at(-64), StringUnit::Byte, 32), Some(4));
             assert_eq!(state.memory().known_run(at(-64), 9, None), b"abcd\0tail");
         }
     }

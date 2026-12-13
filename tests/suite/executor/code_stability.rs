@@ -7,7 +7,7 @@ use analyssa::{
     analysis::{
         Machine,
         context::AnalysisContext,
-        execution::{Completion, ExecutionHost, StaticExecution},
+        execution::{CallResolver, CodeRelifter, Completion, ProcessEnvironment, StaticExecution},
     },
     ir::{
         Callee,
@@ -25,10 +25,15 @@ struct Host {
     callee_stable: bool,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         matches!(*method, 1 | 2).then_some(&self.callee)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {
     fn code_is_stable(&self, _body: &SsaFunction<MockTarget>, method: Option<&u32>) -> bool {
         if method == Some(&2) {
             self.callee_stable
@@ -94,10 +99,13 @@ struct MachineHost {
     callee_machine: Machine,
 }
 
-impl ExecutionHost<MockTarget> for MachineHost {
+impl CallResolver<MockTarget> for MachineHost {
     fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
         matches!(*method, 1 | 2).then_some(&self.callee)
     }
+}
+
+impl ProcessEnvironment<MockTarget> for MachineHost {
     fn body_machine(&self, _: &SsaFunction<MockTarget>, method: Option<&u32>) -> Option<Machine> {
         Some(if method == Some(&2) {
             self.callee_machine
@@ -106,6 +114,8 @@ impl ExecutionHost<MockTarget> for MachineHost {
         })
     }
 }
+
+impl CodeRelifter<MockTarget> for MachineHost {}
 
 #[test]
 fn incompatible_machine_roots_and_callees_withhold_all_observations() -> Result<(), Box<dyn Error>>

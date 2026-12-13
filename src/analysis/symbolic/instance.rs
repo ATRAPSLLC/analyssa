@@ -19,8 +19,7 @@ use crate::ir::variable::SsaVarId;
 /// Equality identifies a token within its producing context. Distinct tokens
 /// can still denote equal concrete values.
 ///
-/// Instances originate in [`crate::analysis::evaluator::SsaEvaluator`]. Ordinary
-/// SSA bindings cannot resolve them; use
+/// Ordinary SSA bindings cannot resolve instances; use
 /// [`crate::analysis::symbolic::SymbolicExpr::evaluate_with`] with explicit
 /// instance bindings when evaluating a concrete scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

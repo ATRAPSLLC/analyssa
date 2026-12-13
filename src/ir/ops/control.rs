@@ -6,6 +6,8 @@
 
 use std::convert::Infallible;
 
+use smallvec::SmallVec;
+
 use crate::{
     ir::{
         ops::{def::SsaOp, execution::Computation, kinds::KindedVecData, vector::Contraction},
@@ -13,6 +15,11 @@ use crate::{
     },
     target::Target,
 };
+
+/// The blocks a terminator transfers to ([`SsaOp::successors`]): held inline up
+/// to two, as a jump's and a branch's are, so collecting them allocates only for
+/// a switch or an indirect branch of more targets.
+pub type SsaSuccessors = SmallVec<[usize; 2]>;
 
 impl<T: Target> SsaOp<T> {
     /// Builds an integer conversion that cannot overflow.
@@ -106,12 +113,12 @@ impl<T: Target> SsaOp<T> {
     ///     true_target: 1,
     ///     false_target: 2,
     /// };
-    /// assert_eq!(op.successors(), vec![1, 2]);
+    /// assert_eq!(op.successors()[..], [1, 2]);
     /// ```
     #[must_use]
-    pub fn successors(&self) -> Vec<usize> {
+    pub fn successors(&self) -> SsaSuccessors {
         match self {
-            Self::Jump { target } | Self::Leave { target } => vec![*target],
+            Self::Jump { target } | Self::Leave { target } => SsaSuccessors::from_slice(&[*target]),
             Self::Branch {
                 true_target,
                 false_target,
@@ -126,19 +133,17 @@ impl<T: Target> SsaOp<T> {
                 true_target,
                 false_target,
                 ..
-            } => vec![*true_target, *false_target],
-            Self::Switch {
-                targets, default, ..
-            } => {
-                let mut succs = targets.clone();
+            } => SsaSuccessors::from_slice(&[*true_target, *false_target]),
+            Self::Switch { cases, default, .. } => {
+                let mut succs: SsaSuccessors = cases.targets().collect();
                 succs.push(*default);
                 succs
             }
             Self::IndirectBranch {
                 resolved_targets, ..
-            } => resolved_targets.clone(),
+            } => SsaSuccessors::from_slice(resolved_targets),
             // Return, Throw, Rethrow, EndFinally, EndFilter have no successors
-            _ => vec![],
+            _ => SsaSuccessors::new(),
         }
     }
 
@@ -246,11 +251,9 @@ impl<T: Target> SsaOp<T> {
                 f(*true_target)?;
                 f(*false_target)?;
             }
-            Self::Switch {
-                targets, default, ..
-            } => {
-                for target in targets {
-                    f(*target)?;
+            Self::Switch { cases, default, .. } => {
+                for target in cases.targets() {
+                    f(target)?;
                 }
                 f(*default)?;
             }
@@ -290,9 +293,7 @@ impl<T: Target> SsaOp<T> {
                 false_target,
                 ..
             } => *true_target == block || *false_target == block,
-            Self::Switch {
-                targets, default, ..
-            } => *default == block || targets.contains(&block),
+            Self::Switch { cases, default, .. } => *default == block || cases.has_target(block),
             Self::IndirectBranch {
                 resolved_targets, ..
             } => resolved_targets.contains(&block),
@@ -329,7 +330,7 @@ impl<T: Target> SsaOp<T> {
     /// if op.redirect_target(2, 5) {
     ///     println!("Target redirected");
     /// }
-    /// assert_eq!(op.successors(), vec![5, 3]);
+    /// assert_eq!(op.successors()[..], [5, 3]);
     /// ```
     pub fn redirect_target(&mut self, old_target: usize, new_target: usize) -> bool {
         if old_target == new_target {
@@ -390,10 +391,8 @@ impl<T: Target> SsaOp<T> {
                 visit(true_target);
                 visit(false_target);
             }
-            Self::Switch {
-                targets, default, ..
-            } => {
-                targets.iter_mut().for_each(&mut visit);
+            Self::Switch { cases, default, .. } => {
+                cases.targets_mut().for_each(&mut visit);
                 visit(default);
             }
             Self::IndirectBranch {

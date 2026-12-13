@@ -14,7 +14,7 @@ use analyssa::{
         address::AddressBase,
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
         memory::{
             IndirectLocation, MemoryDefSite, MemoryLocation, MemoryOp, MemoryRegion, MemorySsa,
             MemoryVersion,
@@ -34,10 +34,11 @@ use analyssa::{
     passes::MemoryOptimizationPass,
     scheduling::{FunctionPass, PassEnv},
     target::{Endianness, Target},
-    testing::{FactfulTarget, MACHINE, MockTarget, MockType},
+    testing::{BytesImage, FactfulTarget, MACHINE, MockTarget, MockType},
 };
 
-/// A two-region image: read-only bytes at `0x1000`, writable at `0x2000`.
+/// The knobs of a two-region image: read-only bytes at `0x1000`, writable at
+/// `0x2000` ([`TestImage::bytes_image`]).
 struct TestImage {
     /// Byte order the image is read in.
     endianness: Endianness,
@@ -63,50 +64,24 @@ impl TestImage {
         }
     }
 
-    /// The region `address` falls in, with its bytes.
-    fn region_of(&self, address: u64) -> Option<(ImageRegion, &[u8])> {
-        let regions = [
-            (0x1000u64, &self.rodata, Mutability::ReadOnly),
-            (0x2000u64, &self.data, Mutability::Writable),
-        ];
-        regions.into_iter().find_map(|(start, bytes, mutability)| {
-            let end = start.checked_add(u64::try_from(bytes.len()).ok()?)?;
-            (address >= start && address < end).then_some((
-                ImageRegion {
-                    start,
-                    end,
-                    mutability,
-                },
-                bytes.as_slice(),
-            ))
-        })
-    }
-}
-
-impl ImageData for TestImage {
-    fn endianness(&self) -> Endianness {
-        self.endianness
-    }
-
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        self.region_of(address).map(|(region, _)| region)
-    }
-
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let (region, bytes) = self.region_of(address)?;
-        let start = usize::try_from(address.checked_sub(region.start)?).ok()?;
-        bytes.get(start..start.checked_add(len)?)
-    }
-
-    fn number_offset(&self) -> Option<i64> {
-        self.number_offset
-    }
-
-    fn address_at(&self, address: u64, len: u64) -> Option<u64> {
+    /// The image these knobs describe.
+    fn bytes_image(&self) -> BytesImage {
+        let image = BytesImage::new()
+            .with_span(0x1000, self.rodata.clone(), Mutability::ReadOnly)
+            .with_span(0x2000, self.data.clone(), Mutability::Writable);
+        let image = match self.endianness {
+            Endianness::Big => image.big_endian(),
+            Endianness::Little => image,
+        };
+        let image = match self.number_offset {
+            Some(offset) => image.with_number_offset(offset),
+            None => image,
+        };
         self.addresses
             .iter()
-            .find(|(cell, width, _)| (*cell, *width) == (address, len))
-            .map(|(_, _, named)| *named)
+            .fold(image, |image, &(cell, width, address)| {
+                image.with_address(cell, width, address)
+            })
     }
 }
 
@@ -156,6 +131,26 @@ fn load_of<T: Target<Type = MockType>>(
     ssa.add_block(b0);
     ssa.recompute_uses();
     (ssa, loaded)
+}
+
+/// One local of `ssa` per type in `types`, the `at`th defined at row `row(at)`
+/// of block 0.
+fn locals<T: Target<Type = MockType>, const N: usize>(
+    ssa: &mut SsaFunction<T>,
+    types: [MockType; N],
+    row: impl Fn(usize) -> usize,
+) -> [SsaVarId; N] {
+    let mut at = 0usize;
+    types.map(|ty| {
+        let local = ssa.create_variable(
+            VariableOrigin::Local(u16::try_from(at).unwrap_or(u16::MAX)),
+            0,
+            DefSite::instruction(0, row(at)),
+            ty,
+        );
+        at = at.saturating_add(1);
+        local
+    })
 }
 
 /// **A cell a call goes through is a read the program enters.** The cell at
@@ -213,7 +208,8 @@ fn definition<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId) -> Option<SsaOp<
 /// Runs the memory pass over `ssa` with `image`, returning the events.
 fn fold<T: Target<MethodRef = u32>>(ssa: &mut SsaFunction<T>, image: &TestImage) -> EventLog<T> {
     let events = EventLog::new();
-    let context = AnalysisContext::new(MACHINE).with_image(image);
+    let image = image.bytes_image();
+    let context = AnalysisContext::new(MACHINE).with_image(&image);
     assert!(
         MemoryOptimizationPass
             .run(ssa, &PassEnv::new(&0u32, &events, context))
@@ -604,27 +600,6 @@ fn a_dead_table_read_at_a_guarded_index_is_removed() {
 #[test]
 fn a_store_through_one_folded_pool_word_reaches_a_load_through_another() {
     let mut ssa = SsaFunction::<MockTarget>::new(0, 8);
-    let mut values = Vec::new();
-    for (at, ty) in [
-        MockType::Ptr,
-        MockType::U32,
-        MockType::Ptr,
-        MockType::U32,
-        MockType::Ptr,
-        MockType::U32,
-        MockType::Ptr,
-        MockType::U32,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        values.push(ssa.create_variable(
-            VariableOrigin::Local(u16::try_from(at).unwrap_or(u16::MAX)),
-            0,
-            DefSite::instruction(0, at),
-            ty,
-        ));
-    }
     let [
         pool,
         first,
@@ -634,10 +609,20 @@ fn a_store_through_one_folded_pool_word_reaches_a_load_through_another() {
         second,
         loaded_at,
         loaded,
-    ] = values[..]
-    else {
-        unreachable!("eight values")
-    };
+    ] = locals(
+        &mut ssa,
+        [
+            MockType::Ptr,
+            MockType::U32,
+            MockType::Ptr,
+            MockType::U32,
+            MockType::Ptr,
+            MockType::U32,
+            MockType::Ptr,
+            MockType::U32,
+        ],
+        |at| at,
+    );
     let mut b0 = SsaBlock::new(0);
     for (pool, address, at) in [(pool, first, stored_at), (pool_again, second, loaded_at)] {
         b0.add_instruction(instr(SsaOp::Const {
@@ -713,19 +698,9 @@ fn a_store_through_one_folded_pool_word_reaches_a_load_through_another() {
 fn a_stored_value_of_another_type_is_forwarded_at_one_width() {
     let forwarded = |held: MockType, value: ConstValue<MockTarget>, access: MockType| {
         let mut ssa = SsaFunction::<MockTarget>::new(0, 8);
-        let mut values = Vec::new();
-        for (at, ty) in [MockType::Ptr, held, access].into_iter().enumerate() {
-            let at_instr = if at == 2 { 3 } else { at };
-            values.push(ssa.create_variable(
-                VariableOrigin::Local(u16::try_from(at).unwrap_or(u16::MAX)),
-                0,
-                DefSite::instruction(0, at_instr),
-                ty,
-            ));
-        }
-        let [cell, stored, loaded] = values[..] else {
-            unreachable!("three values")
-        };
+        let [cell, stored, loaded] = locals(&mut ssa, [MockType::Ptr, held, access], |at| {
+            if at == 2 { 3 } else { at }
+        });
         let mut b0 = SsaBlock::new(0);
         b0.add_instruction(instr(SsaOp::Const {
             dest: cell,
@@ -791,7 +766,7 @@ fn folding_stops_at_the_byte_budget_and_reports_it() {
     let (mut ssa, loaded) =
         load_of::<MockTarget>(ConstValue::Symbol(0x1000), MockType::U32, Vec::new());
     let events = EventLog::new();
-    let image = TestImage::new();
+    let image = TestImage::new().bytes_image();
     let context = AnalysisContext::new(MACHINE)
         .with_image(&image)
         .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ImageBytes, 3));
@@ -833,7 +808,7 @@ fn without_an_image_nothing_folds() {
 /// cell the image as its only definition.
 #[test]
 fn memory_ssa_places_locations_in_their_regions() {
-    let image = TestImage::new();
+    let image = TestImage::new().bytes_image();
     let context = AnalysisContext::new(MACHINE).with_image(&image);
     let cell = |base: AddressBase, address: i64| {
         MemoryLocation::<MockTarget>::Indirect(IndirectLocation::new(
@@ -889,29 +864,19 @@ fn memory_ssa_places_locations_in_their_regions() {
 #[test]
 fn a_composed_load_reads_the_forwarded_value_of_a_piece() {
     let mut ssa = SsaFunction::<MockTarget>::new(0, 12);
-    let mut values = Vec::new();
-    for (at, ty) in [
-        MockType::Ptr,
-        MockType::U32,
-        MockType::U32,
-        MockType::Ptr,
-        MockType::Ptr,
-        MockType::U32,
-        MockType::U64,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        values.push(ssa.create_variable(
-            VariableOrigin::Local(u16::try_from(at).unwrap_or(u16::MAX)),
-            0,
-            DefSite::instruction(0, at),
-            ty,
-        ));
-    }
-    let [base, stored, high, low_at, high_at, x, loaded] = values[..] else {
-        unreachable!("seven values")
-    };
+    let [base, stored, high, low_at, high_at, x, loaded] = locals(
+        &mut ssa,
+        [
+            MockType::Ptr,
+            MockType::U32,
+            MockType::U32,
+            MockType::Ptr,
+            MockType::Ptr,
+            MockType::U32,
+            MockType::U64,
+        ],
+        |at| at,
+    );
     let mut b0 = SsaBlock::new(0);
     for op in [
         SsaOp::Const {
@@ -994,27 +959,22 @@ fn a_composed_load_reads_the_forwarded_value_of_a_piece() {
     );
 }
 
-/// The load of `ssa`'s local after two 32-bit stores of entry values typed
-/// `piece` tile it, `gap` bytes apart, and the shifts and ors combining them.
-fn tiled(piece: MockType, gap: i64) -> (Option<SsaOp<MockTarget>>, usize) {
-    let mut ssa = SsaFunction::<MockTarget>::new(2, 8);
+/// A 64-bit load of a local after two 32-bit stores of entry values typed
+/// `piece` tile it, `gap` bytes apart, returning the function and the value
+/// it loads.
+fn tiled<T: Target<Type = MockType, SymbolRef = u32>>(
+    piece: MockType,
+    gap: i64,
+) -> (SsaFunction<T>, SsaVarId) {
+    let mut ssa = SsaFunction::<T>::new(2, 8);
     let low = ssa.create_variable(VariableOrigin::Argument(0), 0, DefSite::entry(), piece);
     let high = ssa.create_variable(VariableOrigin::Argument(1), 0, DefSite::entry(), piece);
-    let mut values = Vec::new();
-    for (at, ty) in [MockType::Ptr, MockType::Ptr, MockType::U64]
-        .into_iter()
-        .enumerate()
-    {
-        values.push(ssa.create_variable(
-            VariableOrigin::Local(u16::try_from(at).unwrap_or(u16::MAX)),
-            0,
-            DefSite::instruction(0, at),
-            ty,
-        ));
-    }
-    let [base, high_at, loaded] = values[..] else {
-        unreachable!("three values")
-    };
+    // The load comes after the two stores: the fifth row.
+    let [base, high_at, loaded] = locals(
+        &mut ssa,
+        [MockType::Ptr, MockType::Ptr, MockType::U64],
+        |at| if at == 2 { 4 } else { at },
+    );
     let mut b0 = SsaBlock::new(0);
     for op in [
         SsaOp::Const {
@@ -1053,6 +1013,13 @@ fn tiled(piece: MockType, gap: i64) -> (Option<SsaOp<MockTarget>>, usize) {
     }
     ssa.add_block(b0);
     ssa.recompute_uses();
+    (ssa, loaded)
+}
+
+/// What the load of [`tiled`]`(piece, gap)` reads after the pass, and the
+/// shifts and ors combining its pieces.
+fn composition(piece: MockType, gap: i64) -> (Option<SsaOp<MockTarget>>, usize) {
+    let (mut ssa, loaded) = tiled::<MockTarget>(piece, gap);
     fold(&mut ssa, &TestImage::new());
     assert_eq!(ssa.validate(), Ok(()));
     let combining = ssa
@@ -1072,14 +1039,14 @@ fn tiled(piece: MockType, gap: i64) -> (Option<SsaOp<MockTarget>>, usize) {
 /// a gap between the pieces, which compose nothing.
 #[test]
 fn a_load_two_stores_tile_reads_their_composition() {
-    let (definition, combining) = tiled(MockType::U32, 0);
+    let (definition, combining) = composition(MockType::U32, 0);
     assert!(
         !matches!(definition, Some(SsaOp::LoadIndirect { .. })),
         "the load reads the two stores: {definition:?}"
     );
     assert_eq!(combining, 2, "the high half shifted into place, then or-ed");
 
-    let (definition, combining) = tiled(MockType::U32, 4);
+    let (definition, combining) = composition(MockType::U32, 4);
     assert!(matches!(definition, Some(SsaOp::LoadIndirect { .. })));
     assert_eq!(combining, 0);
 }
@@ -1090,25 +1057,419 @@ fn a_load_two_stores_tile_reads_their_composition() {
 /// wrote, which is all a composition reads. The control leaves a gap.
 #[test]
 fn untyped_stores_that_tile_a_load_compose_at_their_store_widths() {
-    let (definition, combining) = tiled(MockType::Unknown, 0);
+    let (definition, combining) = composition(MockType::Unknown, 0);
     assert!(
         !matches!(definition, Some(SsaOp::LoadIndirect { .. })),
         "the load reads the two stores: {definition:?}"
     );
     assert_eq!(combining, 2, "the high half shifted into place, then or-ed");
 
-    let (definition, combining) = tiled(MockType::Unknown, 4);
+    let (definition, combining) = composition(MockType::Unknown, 4);
     assert!(matches!(definition, Some(SsaOp::LoadIndirect { .. })));
     assert_eq!(combining, 0);
 }
 
+/// The load of an 80-bit float from a local after a 64-bit store of the
+/// significand and a 16-bit store of the sign and exponent, `gap` bytes past
+/// it: x87's `fld tbyte` of a value built in memory. Returns the function and
+/// the value it loads.
+fn tiled_extended<T: Target<Type = MockType, SymbolRef = u32>>(
+    gap: i64,
+) -> (SsaFunction<T>, SsaVarId) {
+    let mut ssa = SsaFunction::<T>::new(2, 8);
+    let low = ssa.create_variable(
+        VariableOrigin::Argument(0),
+        0,
+        DefSite::entry(),
+        MockType::U64,
+    );
+    let high = ssa.create_variable(
+        VariableOrigin::Argument(1),
+        0,
+        DefSite::entry(),
+        MockType::U16,
+    );
+    let [base, high_at, loaded] = locals(
+        &mut ssa,
+        [MockType::Ptr, MockType::Ptr, MockType::F80],
+        // The load comes after the two stores: the fifth row.
+        |at| if at == 2 { 4 } else { at },
+    );
+    let mut b0 = SsaBlock::new(0);
+    for op in [
+        SsaOp::Const {
+            dest: base,
+            value: ConstValue::Symbol(0x2000),
+        },
+        SsaOp::PtrAdd {
+            dest: high_at,
+            base,
+            index: None,
+            stride: 0,
+            offset: gap.saturating_add(8),
+            result_type: MockType::Ptr,
+        },
+        SsaOp::StoreIndirect {
+            addr: base,
+            value: low,
+            value_type: MockType::U64,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::StoreIndirect {
+            addr: high_at,
+            value: high,
+            value_type: MockType::U16,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::LoadIndirect {
+            dest: loaded,
+            addr: base,
+            value_type: MockType::F80,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::returns(Some(loaded)),
+    ] {
+        b0.add_instruction(instr(op));
+    }
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    (ssa, loaded)
+}
+
+/// The load of a 128-bit integer from a local after two 32-bit stores and a
+/// 64-bit one tile it: three pieces, wider together than any integer the
+/// composition computes in, so their concatenation runs through the 64-bit
+/// one of the first two before the whole. Returns the function and the value
+/// it loads, the seventh row.
+fn tiled_in_three<T: Target<Type = MockType, SymbolRef = u32>>() -> (SsaFunction<T>, SsaVarId) {
+    let mut ssa = SsaFunction::<T>::new(3, 8);
+    let [low, middle, high] =
+        [(0, MockType::U32), (1, MockType::U32), (2, MockType::U64)].map(|(index, ty)| {
+            ssa.create_variable(VariableOrigin::Argument(index), 0, DefSite::entry(), ty)
+        });
+    let [base, middle_at, high_at, loaded] = locals(
+        &mut ssa,
+        [MockType::Ptr, MockType::Ptr, MockType::Ptr, MockType::U128],
+        |at| if at == 3 { 6 } else { at },
+    );
+    let mut b0 = SsaBlock::new(0);
+    let store = |addr, value, value_type| SsaOp::StoreIndirect {
+        addr,
+        value,
+        value_type,
+        access: AccessQualifiers::FLAT,
+    };
+    let offset = |dest, offset| SsaOp::PtrAdd {
+        dest,
+        base,
+        index: None,
+        stride: 0,
+        offset,
+        result_type: MockType::Ptr,
+    };
+    for op in [
+        SsaOp::Const {
+            dest: base,
+            value: ConstValue::Symbol(0x2000),
+        },
+        offset(middle_at, 4),
+        offset(high_at, 8),
+        store(base, low, MockType::U32),
+        store(middle_at, middle, MockType::U32),
+        store(high_at, high, MockType::U64),
+        SsaOp::LoadIndirect {
+            dest: loaded,
+            addr: base,
+            value_type: MockType::U128,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::returns(Some(loaded)),
+    ] {
+        b0.add_instruction(instr(op));
+    }
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    (ssa, loaded)
+}
+
+/// **A load wider than any integer reads what tiles it.** An 80-bit float
+/// built by a significand store and an exponent store is read as their
+/// concatenation, low part first: no integer is 80 bits wide, so the shifts
+/// and ors a narrower composition goes through have nothing to compute in.
+/// The control leaves a gap between the pieces, which compose nothing.
+#[test]
+fn a_load_wider_than_any_integer_reads_its_concatenated_pieces() {
+    let read = |gap| {
+        let (mut ssa, loaded) = tiled_extended::<MockTarget>(gap);
+        fold(&mut ssa, &TestImage::new());
+        assert_eq!(ssa.validate(), Ok(()));
+        definition(&ssa, loaded)
+    };
+    assert!(
+        matches!(
+            read(0),
+            Some(SsaOp::VectorConcat {
+                target_type: MockType::F80,
+                ..
+            })
+        ),
+        "{:?}",
+        read(0)
+    );
+    assert!(matches!(read(2), Some(SsaOp::LoadIndirect { .. })));
+}
+
+/// **A wide load tiled by what narrower loads read stays a load.** The
+/// significand and the exponent of an 80-bit float read one at a time, then
+/// the float read whole: concatenating the two reads would only read again
+/// what the float's load reads once, so it keeps reading memory.
+#[test]
+fn a_wide_load_tiled_by_narrower_loads_stays() {
+    let mut ssa = SsaFunction::<MockTarget>::new(0, 8);
+    let ty = [
+        MockType::Ptr,
+        MockType::Ptr,
+        MockType::U64,
+        MockType::U16,
+        MockType::F80,
+    ];
+    let [base, high_at, low, high, whole] = locals(&mut ssa, ty, |at| at);
+    let mut b0 = SsaBlock::new(0);
+    for op in [
+        SsaOp::Const {
+            dest: base,
+            value: ConstValue::Symbol(0x2000),
+        },
+        SsaOp::PtrAdd {
+            dest: high_at,
+            base,
+            index: None,
+            stride: 0,
+            offset: 8,
+            result_type: MockType::Ptr,
+        },
+        SsaOp::LoadIndirect {
+            dest: low,
+            addr: base,
+            value_type: MockType::U64,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::LoadIndirect {
+            dest: high,
+            addr: high_at,
+            value_type: MockType::U16,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::LoadIndirect {
+            dest: whole,
+            addr: base,
+            value_type: MockType::F80,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::returns(Some(whole)),
+    ] {
+        b0.add_instruction(instr(op));
+    }
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    fold(&mut ssa, &TestImage::new());
+    assert!(
+        matches!(definition(&ssa, whole), Some(SsaOp::LoadIndirect { .. })),
+        "{:?}",
+        definition(&ssa, whole)
+    );
+}
+
+/// The load of `read` bits at byte `at` of a local after an entry value of
+/// type `whole` is stored there: x87's `fstp tbyte` read back a part at a
+/// time, for an 80-bit float. Returns the function and the value it loads.
+fn sliced<T: Target<Type = MockType, SymbolRef = u32>>(
+    whole: MockType,
+    read: MockType,
+    at: i64,
+) -> (SsaFunction<T>, SsaVarId) {
+    let mut ssa = SsaFunction::<T>::new(1, 8);
+    let stored = ssa.create_variable(VariableOrigin::Argument(0), 0, DefSite::entry(), whole);
+    let base = ssa.create_variable(
+        VariableOrigin::Local(0),
+        0,
+        DefSite::instruction(0, 0),
+        MockType::Ptr,
+    );
+    let part = ssa.create_variable(
+        VariableOrigin::Local(1),
+        0,
+        DefSite::instruction(0, 1),
+        MockType::Ptr,
+    );
+    let loaded = ssa.create_variable(
+        VariableOrigin::Local(2),
+        0,
+        DefSite::instruction(0, 3),
+        read,
+    );
+    let mut b0 = SsaBlock::new(0);
+    for op in [
+        SsaOp::Const {
+            dest: base,
+            value: ConstValue::Symbol(0x2000),
+        },
+        SsaOp::PtrAdd {
+            dest: part,
+            base,
+            index: None,
+            stride: 0,
+            offset: at,
+            result_type: MockType::Ptr,
+        },
+        SsaOp::StoreIndirect {
+            addr: base,
+            value: stored,
+            value_type: whole,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::LoadIndirect {
+            dest: loaded,
+            addr: part,
+            value_type: read,
+            access: AccessQualifiers::FLAT,
+        },
+        SsaOp::returns(Some(loaded)),
+    ] {
+        b0.add_instruction(instr(op));
+    }
+    ssa.add_block(b0);
+    ssa.recompute_uses();
+    (ssa, loaded)
+}
+
+/// **A part of a value wider than any integer reads its bits.** An 80-bit
+/// float stored and read back as its 64-bit significand and its 16-bit sign
+/// and exponent reads each as its slice of the stored bits: no integer is 80
+/// bits wide to shift the float's bits down in.
+#[test]
+fn a_part_of_a_value_wider_than_any_integer_reads_its_slice() {
+    for (read, at) in [(MockType::U64, 0), (MockType::U16, 8)] {
+        let (mut ssa, loaded) = sliced::<MockTarget>(MockType::F80, read, at);
+        fold(&mut ssa, &TestImage::new());
+        assert_eq!(ssa.validate(), Ok(()));
+        let sliced = definition(&ssa, loaded);
+        assert!(
+            matches!(sliced, Some(SsaOp::VectorSlice { .. })),
+            "{read:?} at {at}: {sliced:?}"
+        );
+    }
+}
+
+/// **The rows a load's rewrite adds stand at the load.** A load the pass
+/// reads from what was stored, composed of two stores' pieces (shifts and an
+/// or), concatenated, or sliced out of a wider value (a vector slice, or a
+/// shift and a truncation), is rewritten in rows placed ahead of it that do
+/// its work. Lifted with an address for every instruction, the function the
+/// pass leaves has no row that stands for none, and the rows added stand at
+/// the load. Stated at no instruction, a host placed them at the store before
+/// the load.
+#[test]
+fn the_rows_a_loads_rewrite_adds_stand_at_the_load() {
+    let check = |label: &str, built: (SsaFunction<FactfulTarget>, SsaVarId), load_row: usize| {
+        let (mut ssa, loaded) = built;
+        FactfulTarget::lift(&mut ssa);
+        let load = FactfulTarget::address(0, load_row);
+        fold(&mut ssa, &TestImage::new());
+        assert_eq!(ssa.validate(), Ok(()), "{label}");
+        let read = definition(&ssa, loaded);
+        assert!(
+            !matches!(read, Some(SsaOp::LoadIndirect { .. })),
+            "{label}: the load is rewritten: {read:?}"
+        );
+        let unsourced = FactfulTarget::unsourced(&ssa);
+        assert!(
+            unsourced.is_empty(),
+            "{label}: rows of no instruction: {unsourced:?}"
+        );
+        let at_load = ssa.block(0).map_or(0, |block| {
+            block
+                .instructions()
+                .iter()
+                .filter(|row| *row.original() == load)
+                .count()
+        });
+        assert!(at_load > 1, "{label}: {at_load} rows stand at the load");
+    };
+    check("composed", tiled(MockType::U32, 0), 4);
+    check("concatenated", tiled_in_three(), 6);
+    check(
+        "sliced out of a float",
+        sliced(MockType::F80, MockType::U16, 8),
+        3,
+    );
+    check(
+        "sliced out of an integer",
+        sliced(MockType::U64, MockType::U32, 4),
+        3,
+    );
+}
+
+/// **The constants a load of read-only data folds to stand at the load.** Two
+/// interleaved segments read at once are two constants: the first takes the
+/// load's place, the second goes in after it, and both do the load's work.
+/// Stated at no instruction, a host placed the second at whatever row went
+/// before it.
+#[test]
+fn the_constants_a_folded_load_leaves_stand_at_the_load() {
+    let image = TestImage {
+        rodata: counting(8),
+        ..TestImage::new()
+    };
+    let v = SsaVarId::from_index;
+    let mut segments = function_of::<FactfulTarget>(
+        &[MockType::Ptr, MockType::V4I32, MockType::V4I32],
+        vec![
+            SsaOp::Const {
+                dest: v(0),
+                value: ConstValue::Symbol(0x1000),
+            },
+            SsaOp::VectorSegmentLoad {
+                dests: vec![v(1), v(2)],
+                base: v(0),
+                mask: None,
+                vector_type: MockType::V4I32,
+                segments: 2,
+                layout: VectorSegmentLayout::Interleaved,
+                access: AccessQualifiers::FLAT,
+            },
+        ],
+        2,
+    );
+    FactfulTarget::lift(&mut segments);
+    let load = FactfulTarget::address(0, 1);
+    fold(&mut segments, &image);
+    assert_eq!(segments.validate(), Ok(()));
+    let constants: Vec<u64> = segments
+        .block(0)
+        .map(|block| {
+            block
+                .instructions()
+                .iter()
+                .filter(|row| matches!(row.op(), SsaOp::Const { dest, .. } if *dest != v(0)))
+                .map(|row| *row.original())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        constants,
+        [load, load],
+        "both segments' constants: {segments}"
+    );
+}
+
 /// One block of `ops` over values `0..types.len()` typed `types`, returning
 /// `returned`.
-fn function_of(
+fn function_of<T: Target<Type = MockType>>(
     types: &[MockType],
-    ops: Vec<SsaOp<MockTarget>>,
+    ops: Vec<SsaOp<T>>,
     returned: usize,
-) -> SsaFunction<MockTarget> {
+) -> SsaFunction<T> {
     let mut ssa = SsaFunction::new(1, types.len());
     for (index, ty) in types.iter().enumerate() {
         ssa.create_variable(
@@ -1575,10 +1936,10 @@ fn a_masked_read_of_read_only_data_folds_to_the_lanes_it_enables() {
 /// memory SSA tracks, not an unknown one every access may alias.
 #[test]
 fn a_packing_access_is_placed_at_its_address() {
-    let image = TestImage::new();
+    let image = TestImage::new().bytes_image();
     let context = AnalysisContext::new(MACHINE).with_image(&image);
     let v = SsaVarId::from_index;
-    let ssa = function_of(
+    let ssa = function_of::<MockTarget>(
         &[
             MockType::Ptr,
             MockType::V4I32,

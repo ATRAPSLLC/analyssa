@@ -26,10 +26,10 @@
 //! cannot both be true (e.g., `x == 5` conflicts with `x > 10`). This enables
 //! detection of infeasible paths for opaque predicate identification.
 //!
-//! # Usage with SsaEvaluator
+//! # Usage in Path Analysis
 //!
-//! The [`SsaEvaluator`](crate::analysis::SsaEvaluator) tracks path constraints during evaluation.
-//! When taking a branch, the evaluator records constraints that must hold on that path.
+//! Path-sensitive analyses record constraints derived from branch conditions along
+//! a path.
 //!
 //! For example, after taking the true branch of `if (x == 5)`:
 //! - We know `x == 5` on this path

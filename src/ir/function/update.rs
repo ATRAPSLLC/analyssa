@@ -18,29 +18,33 @@
 //!
 //! For one [`ValueUpdate`], the definitions of "the variable" are the block
 //! defining `value` plus the tail of each new edge. Phis go at the iterated
-//! dominance frontier of those blocks, pruned to where the variable is live, and
-//! every read of `value` is rewritten to the definition that now reaches it. A
-//! read the edit did not disturb resolves to `value` itself and is left alone.
+//! dominance frontier of those blocks and at each handler a block defining
+//! the variable throws to, pruned to where the variable is live, and every
+//! read of `value` is rewritten to the definition that now reaches it. A read
+//! the edit did not disturb resolves to `value` itself and is left alone.
+//! Placement and the walk are the construction every SSA construction shares
+//! (`ir::function::reaching`), each value walked as a key of its own.
 //!
 //! # What it refuses
 //!
-//! A phi needs a value on every incoming edge. When a predecessor has none -
-//! the variable is not defined on any path reaching it - the reconstruction is
-//! abandoned rather than invented, because the alternative is a read answered
-//! by a value that never reached it. The caller's edit session then rolls back.
+//! A phi needs a value on every incoming edge, and on every throw into its
+//! block. When a predecessor has none - the variable is not defined on any
+//! path reaching it - the reconstruction is abandoned rather than invented,
+//! because the alternative is a read answered by a value that never reached
+//! it. The caller's edit session then rolls back.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    BitSet, Error, Result,
-    analysis::cfg::SsaCfg,
+    Error, Result,
+    analysis::liveness::GroupAccesses,
     facts::Derivation,
-    graph::{
-        NodeId,
-        algorithms::{DominatorTree, compute_dominance_frontiers, compute_dominators},
-    },
+    interrupt::Probe,
     ir::{
-        function::SsaFunction,
+        function::{
+            SsaFunction,
+            reaching::{Asked, Graph, Scope, Visitor},
+        },
         phi::{PhiEdge, PhiNode, PhiOperand},
         variable::{DefSite, SsaVarId},
     },
@@ -99,24 +103,6 @@ enum Def {
     NewPhi(usize),
 }
 
-/// Where the variable stands at the end of each block.
-struct Reaching {
-    /// Definition reaching the end of each block, once the walk has visited it.
-    at_end: BTreeMap<usize, Def>,
-    /// Blocks the dominator-tree walk entered, which is exactly the blocks the
-    /// program can reach. A predecessor outside this set is an edge from code
-    /// that no longer runs: the edit's boundary drops it, and asking it for a
-    /// value would refuse a reconstruction over a question nothing asks.
-    reachable: BTreeSet<usize>,
-}
-
-impl Reaching {
-    /// The definition a successor's phi should read for the edge from `block`.
-    fn on(&self, block: usize) -> Option<Def> {
-        self.at_end.get(&block).copied()
-    }
-}
-
 impl<T: Target> SsaFunction<T> {
     /// Reconstructs the values an edge-adding edit disturbed.
     ///
@@ -144,375 +130,372 @@ impl<T: Target> SsaFunction<T> {
         if updates.is_empty() || self.blocks.is_empty() {
             return Ok(Reconstruction::default());
         }
-        let placed = {
-            let cfg = SsaCfg::from_ssa(self);
-            let dominators = compute_dominators(&cfg, NodeId::new(0));
-            let frontiers = compute_dominance_frontiers(&cfg, &dominators);
-            let mut plans = Vec::new();
-            for update in updates {
-                plans.push(plan_update(self, &cfg, &dominators, &frontiers, update)?);
+        // One update per value: two naming one value state the definitions of
+        // one variable, and planned apart they would each place a phi where the
+        // other does.
+        let mut merged: BTreeMap<SsaVarId, BTreeMap<usize, SsaVarId>> = BTreeMap::new();
+        for update in updates {
+            let definitions = merged.entry(update.value).or_default();
+            for &(block, value) in &update.definitions {
+                if definitions
+                    .insert(block, value)
+                    .is_some_and(|known| known != value)
+                {
+                    return Err(Error::new(format!(
+                        "cannot reconstruct {:?}: B{block} is stated to end holding two values",
+                        update.value
+                    )));
+                }
             }
-            plans
-        };
+        }
+        // The plans read each value's definition and reads from its def site
+        // and use list, exact once refreshed: inside an edit session they can
+        // lag the session's edits, and a scan per value of the function would
+        // make a reconstruction of many values cost as many functions.
+        self.refresh_def_sites();
+        self.recompute_uses();
+        let placed = plan_updates(self, merged)?;
+        // Each plan names existing phis and instructions by index, which
+        // applying another plan leaves where they are: new phis are appended.
         let mut total = Reconstruction::default();
         for plan in placed {
             let applied = apply_plan(self, plan)?;
             total.phis = total.phis.saturating_add(applied.phis);
             total.rewritten = total.rewritten.saturating_add(applied.rewritten);
         }
+        if total.changed() {
+            self.refresh_def_sites();
+            self.recompute_uses();
+        }
         Ok(total)
     }
 }
+
+/// The operands of a phi a reconstruction places: for each, the predecessor,
+/// the kind of edge, and what reaches its end.
+type PlacedOperands = Vec<(usize, PhiEdge, Def)>;
 
 /// One reconstruction, resolved against the pre-edit graph and ready to apply.
 struct Plan {
     /// The value being reconstructed.
     value: SsaVarId,
-    /// Blocks that receive a new phi, in block order.
-    phi_blocks: Vec<usize>,
-    /// Where the variable stands at the end of every block.
-    reaching: Reaching,
+    /// Each block that receives a new phi, in block order, with its operands.
+    phis: Vec<(usize, PlacedOperands)>,
     /// Instruction reads to rewrite: `(block, instruction, replacement)`.
     reads: Vec<(usize, usize, Def)>,
     /// Phi operands to rewrite: `(block, phi index, operand index, replacement)`.
     operands: Vec<(usize, usize, usize, Def)>,
 }
 
-/// Decides where `update`'s phis go and what every read of it resolves to.
-fn plan_update<T: Target>(
-    ssa: &SsaFunction<T>,
-    cfg: &SsaCfg<'_, T>,
-    dominators: &DominatorTree,
-    frontiers: &[BitSet],
-    update: &ValueUpdate,
-) -> Result<Plan> {
-    let value = update.value;
-    let block_count = ssa.blocks.len();
-    let own_def = definition_block(ssa, value);
-
-    let stated: BTreeMap<usize, SsaVarId> = update
-        .definitions
-        .iter()
-        .filter(|(block, _)| *block < block_count)
-        .map(|(block, value)| (*block, *value))
-        .collect();
-    let mut def_blocks: BTreeSet<usize> = stated.keys().copied().collect();
-    if let Some(block) = own_def {
-        def_blocks.insert(block);
-    }
-
-    // A block that states a definition kills the variable for everything above
-    // it, exactly as the value's own definition does - the definition holds
-    // from the end of the block, so nothing before it needs the variable to
-    // arrive. Without this a stated definition inside a loop header asks for a
-    // phi *at* that header, whose operand on the entry edge is a value the
-    // variable does not have there.
-    //
-    // A block that also *reads* the value is not a kill: the read happens
-    // before the definition it states.
-    let mut kills: BTreeSet<usize> = own_def.into_iter().collect();
-    kills.extend(
-        stated
-            .keys()
-            .copied()
-            .filter(|block| !reads_value(ssa, *block, value)),
-    );
-    let live = live_blocks(ssa, cfg, value, &kills, block_count);
-    let phi_blocks = phi_placement(&def_blocks, frontiers, &live, block_count);
-
-    let placed: BTreeSet<usize> = phi_blocks.iter().copied().collect();
-
-    let mut reaching = Reaching {
-        at_end: BTreeMap::new(),
-        reachable: BTreeSet::new(),
-    };
-    let mut reads = Vec::new();
-    let mut operands = Vec::new();
-    walk(
-        ssa,
-        dominators,
-        value,
-        own_def,
-        &stated,
-        &placed,
-        &mut reaching,
-        &mut reads,
-        &mut operands,
-        cfg,
-    );
-
-    // Every new phi must have a value on every edge into its block. One that
-    // does not is a path the variable never reached, and inventing an operand
-    // there answers a read with a value that never arrived.
-    for block in &phi_blocks {
-        for predecessor in cfg.block_predecessors(*block) {
-            if !reaching.reachable.contains(predecessor) {
-                continue;
-            }
-            if reaching.on(*predecessor).is_none() {
-                return Err(Error::new(format!(
-                    "cannot reconstruct {value:?}: block B{block} is entered from \
-                     B{predecessor}, which the value does not reach"
-                )));
-            }
-            // A throw leaves its block from wherever it happened, so what
-            // reaches the handler is every value the block held, not the one it
-            // ends with. This walk knows only the latter. When the block
-            // defines the variable the two differ and the operand set cannot be
-            // stated here, so the reconstruction is refused rather than
-            // understated - the same rule as a value that does not reach at
-            // all. When it does not define it, the block held one value
-            // throughout and the end value is exactly that one.
-            if cfg.is_exception_edge(*predecessor, *block) && def_blocks.contains(predecessor) {
-                return Err(Error::new(format!(
-                    "cannot reconstruct {value:?}: a throw in B{predecessor} reaches B{block} \
-                     from part-way through a block that redefines the variable"
-                )));
-            }
-        }
-    }
-
-    Ok(Plan {
-        value,
-        phi_blocks,
-        reaching,
-        reads,
-        operands,
-    })
+/// Where a value is defined and read, from its def site and use list.
+struct Sites {
+    /// The block defining the value, and the instruction defining it there,
+    /// `None` for a phi; no block for a value the function is entered with
+    /// or that nothing defines.
+    definition: Option<(usize, Option<usize>)>,
+    /// Instructions reading the value, `(block, instruction)`.
+    reads: BTreeSet<(usize, usize)>,
+    /// Phi operands naming the value: `(block, phi index, operand index)`,
+    /// with the operand's predecessor and whether it is a throw's.
+    operands: BTreeSet<(usize, usize, usize, usize, bool)>,
 }
 
-/// The block that defines `value`, whether by phi or by instruction.
-fn definition_block<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId) -> Option<usize> {
-    for (block_idx, block) in ssa.blocks.iter().enumerate() {
-        if block.phi_nodes().iter().any(|phi| phi.result() == value) {
-            return Some(block_idx);
-        }
-        for instr in block.instructions() {
-            if instr.op().defs().any(|dest| dest == value) {
-                return Some(block_idx);
-            }
-        }
-    }
-    None
-}
-
-/// The blocks the variable is live *into*, so a phi is placed only where one is
-/// read.
-///
-/// Backward from every block that reads `value` - a phi operand counts at the
-/// predecessor whose edge supplies it - and stopping at a block that defines
-/// the variable, because nothing above such a block needs it to arrive.
-fn live_blocks<T: Target>(
-    ssa: &SsaFunction<T>,
-    cfg: &SsaCfg<'_, T>,
-    value: SsaVarId,
-    kills: &BTreeSet<usize>,
-    block_count: usize,
-) -> BitSet {
-    let mut live = BitSet::new(block_count);
-    let mut pending: Vec<usize> = Vec::new();
-    for (block_idx, block) in ssa.blocks.iter().enumerate() {
-        if block
-            .instructions()
-            .iter()
-            .any(|instr| instr.op().uses_var(value))
-        {
-            pending.push(block_idx);
-        }
-        for phi in block.phi_nodes() {
-            for operand in phi.operands() {
-                if operand.value() == value {
-                    pending.push(operand.predecessor());
-                }
-            }
-        }
-    }
-    while let Some(block_idx) = pending.pop() {
-        if block_idx >= block_count || kills.contains(&block_idx) || !live.insert(block_idx) {
-            continue;
-        }
-        pending.extend(cfg.block_predecessors(block_idx).iter().copied());
-    }
-    live
-}
-
-/// Whether `block` reads `value`, which is what stops a definition it states
-/// from killing the variable above it.
-///
-/// # Arguments
-///
-/// * `ssa` - The SSA function being reconstructed over.
-/// * `block` - The block to inspect.
-/// * `value` - The value whose reads are looked for.
-fn reads_value<T: Target>(ssa: &SsaFunction<T>, block: usize, value: SsaVarId) -> bool {
-    ssa.block(block).is_some_and(|this| {
-        this.instructions()
-            .iter()
-            .any(|instr| instr.op().uses_var(value))
-    }) || throws_value(ssa, block, value)
-}
-
-/// Whether a handler's phi names `value` for a throw in `block`.
-///
-/// A throw reads the variable where it happens, part-way through the block, so
-/// it is a read the block makes before any definition it states for its end.
-///
-/// # Arguments
-///
-/// * `ssa` - The SSA function being reconstructed over.
-/// * `block` - The block the throw is in.
-/// * `value` - The value the handler's operand names.
-fn throws_value<T: Target>(ssa: &SsaFunction<T>, block: usize, value: SsaVarId) -> bool {
-    ssa.blocks.iter().any(|handler| {
-        handler.phi_nodes().iter().any(|phi| {
-            phi.operands().iter().any(|operand| {
-                operand.is_exceptional()
-                    && operand.predecessor() == block
-                    && operand.value() == value
-            })
-        })
-    })
-}
-
-/// The blocks that receive a phi: the iterated dominance frontier of the
-/// definitions, kept where the variable is live.
-fn phi_placement(
-    def_blocks: &BTreeSet<usize>,
-    frontiers: &[BitSet],
-    live: &BitSet,
-    block_count: usize,
-) -> Vec<usize> {
-    let mut placed = BitSet::new(block_count);
-    let mut pending: Vec<usize> = def_blocks.iter().copied().collect();
-    let mut seen: BTreeSet<usize> = def_blocks.clone();
-    while let Some(block_idx) = pending.pop() {
-        let Some(frontier) = frontiers.get(block_idx) else {
-            continue;
+impl Sites {
+    /// Where `value` is defined and read in `ssa`, whose def sites and use
+    /// lists are exact.
+    fn of<T: Target>(ssa: &SsaFunction<T>, value: SsaVarId) -> Self {
+        let mut sites = Self {
+            definition: None,
+            reads: BTreeSet::new(),
+            operands: BTreeSet::new(),
         };
-        for target in frontier.iter() {
-            if !live.contains(target) || !placed.insert(target) {
-                continue;
-            }
-            if seen.insert(target) {
-                pending.push(target);
-            }
-        }
-    }
-    placed.iter().collect()
-}
-
-/// Walks the dominator tree recording what reaches each point, and collects the
-/// reads and phi operands the new definitions answer.
-#[expect(clippy::too_many_arguments, reason = "one walk, all of its outputs")]
-fn walk<T: Target>(
-    ssa: &SsaFunction<T>,
-    dominators: &DominatorTree,
-    value: SsaVarId,
-    own_def: Option<usize>,
-    stated: &BTreeMap<usize, SsaVarId>,
-    placed: &BTreeSet<usize>,
-    reaching: &mut Reaching,
-    reads: &mut Vec<(usize, usize, Def)>,
-    operands: &mut Vec<(usize, usize, usize, Def)>,
-    cfg: &SsaCfg<'_, T>,
-) {
-    let mut stack = vec![(0usize, None::<Def>)];
-    while let Some((block_idx, incoming)) = stack.pop() {
-        let Some(block) = ssa.blocks.get(block_idx) else {
-            continue;
+        let Some(variable) = ssa.variable(value) else {
+            return sites;
         };
-        reaching.reachable.insert(block_idx);
-        // A phi placed here answers for the variable from the top of the block;
-        // otherwise what reaches here is what reached the end of the immediate
-        // dominator.
-        let mut current = if placed.contains(&block_idx) {
-            Some(Def::NewPhi(block_idx))
+        sites.definition = if let Some(recorded) = ssa.recorded_definition(value) {
+            Some((recorded.block_index(), Some(recorded.instruction_index())))
         } else {
-            incoming
+            let site = variable.def_site();
+            let block = site.block();
+            site.index()
+                .is_none()
+                .then(|| {
+                    ssa.block(block)
+                        .and_then(|this| this.find_phi_defining(value).map(|_| (block, None)))
+                })
+                .flatten()
         };
-        // The value's own phi defines it at the top of its block, ahead of
-        // every instruction there: a read in the block reads the phi, and so
-        // does a throw out of it.
-        if Some(block_idx) == own_def && block.phi_nodes().iter().any(|phi| phi.result() == value) {
-            current = Some(Def::Value(value));
-        }
-        let at_entry = current;
-
-        for (instr_idx, instr) in block.instructions().iter().enumerate() {
-            if instr.op().uses_var(value)
-                && let Some(reaching_def) = current
-                && reaching_def != Def::Value(value)
-            {
-                reads.push((block_idx, instr_idx, reaching_def));
-            }
-            if instr.op().defs().any(|dest| dest == value) {
-                current = Some(Def::Value(value));
-            }
-        }
-        // A definition the caller stated holds from the end of its block, so it
-        // supersedes whatever the block's own instructions left standing.
-        if let Some(stated_value) = stated.get(&block_idx) {
-            current = Some(Def::Value(*stated_value));
-        }
-        if let Some(reaching_def) = current {
-            reaching.at_end.insert(block_idx, reaching_def);
-        }
-
-        // An existing phi in a successor that reads the value on this edge now
-        // reads whatever reaches the end of this block instead.
-        for successor in cfg.block_successors(block_idx) {
-            let Some(target) = ssa.blocks.get(*successor) else {
+        for used in variable.uses() {
+            let Some(this) = ssa.block(used.block()) else {
                 continue;
             };
-            for (phi_idx, phi) in target.phi_nodes().iter().enumerate() {
-                // By operand index, not by predecessor: one predecessor can
-                // supply a normal operand and several exceptional ones, and
-                // each states a different thing about the same edge. Rewriting
-                // by predecessor would collapse them into one normal operand,
-                // which claims the block ran to completion.
-                for (operand_idx, operand) in phi.operands().iter().enumerate() {
-                    if operand.predecessor() != block_idx || operand.value() != value {
-                        continue;
+            if used.is_phi_operand() {
+                let Some(phi) = this.phi_nodes().get(used.index()) else {
+                    continue;
+                };
+                for (index, operand) in phi.operands().iter().enumerate() {
+                    if operand.value() == value {
+                        sites.operands.insert((
+                            used.block(),
+                            used.index(),
+                            index,
+                            operand.predecessor(),
+                            operand.is_exceptional(),
+                        ));
                     }
-                    // A throw is seen where it happened. One naming `value` in
-                    // a block that does not define it came while the block
-                    // still held what it was entered with - before any
-                    // definition stated for the block's end, which is what
-                    // a transfer out of it carries instead.
-                    let edge = if operand.is_exceptional() {
-                        if own_def == Some(block_idx) {
-                            continue;
-                        }
-                        at_entry
-                    } else {
-                        reaching.on(block_idx)
-                    };
-                    let Some(edge) = edge else {
-                        continue;
-                    };
-                    if edge != Def::Value(value) {
-                        operands.push((*successor, phi_idx, operand_idx, edge));
+                }
+            } else if this
+                .instructions()
+                .get(used.index())
+                .is_some_and(|instr| instr.op().uses_var(value))
+            {
+                sites.reads.insert((used.block(), used.index()));
+            }
+        }
+        sites
+    }
+}
+
+/// One value being reconstructed: the key it is walked as.
+struct Update {
+    /// The value.
+    value: SsaVarId,
+    /// Where it is defined and read.
+    sites: Sites,
+}
+
+/// What one block does to the values being reconstructed, at an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Event {
+    /// The instruction reads the value.
+    Read,
+    /// The instruction defines the value.
+    Define(SsaVarId),
+}
+
+/// The walk's side of a reconstruction ([`plan_updates`]): each value's own
+/// definition and reads, and the definitions stated for the ends of blocks.
+#[derive(Default)]
+struct Updates {
+    /// Per block, the values a phi there defines, by key.
+    held: BTreeMap<usize, Vec<(u32, SsaVarId)>>,
+    /// Per block, each value's reads and its own definition, by instruction.
+    events: BTreeMap<usize, Vec<(usize, Event, u32)>>,
+    /// Per block, the values stated for its end, by key.
+    stated: BTreeMap<usize, Vec<(u32, SsaVarId)>>,
+    /// The definition reaching each read, as `(key, block, instruction)`.
+    reads: Vec<(u32, usize, usize, Def)>,
+}
+
+impl Visitor for Updates {
+    type Value = Def;
+
+    fn phi(&mut self, block: usize, _key: u32) -> Def {
+        Def::NewPhi(block)
+    }
+
+    fn enter(&mut self, block: usize, scope: &mut Scope<Def>) {
+        for &(key, value) in self.held.get(&block).into_iter().flatten() {
+            scope.hold(key, Def::Value(value));
+        }
+    }
+
+    fn block(&mut self, block: usize, scope: &mut Scope<Def>) {
+        for &(at, event, key) in self.events.get(&block).into_iter().flatten() {
+            match event {
+                Event::Read => {
+                    if let Some(def) = scope.reaching(key) {
+                        self.reads.push((key, block, at, def));
                     }
+                }
+                Event::Define(value) => scope.define(key, Def::Value(value)),
+            }
+        }
+        // A definition stated for the block's end is a value the block holds
+        // by then: the value may be defined part-way through the block, so a
+        // throw out of it may see it as well as what came before.
+        for &(key, value) in self.stated.get(&block).into_iter().flatten() {
+            scope.define(key, Def::Value(value));
+        }
+    }
+}
+
+/// Decides, for every value at once, where its phis go and what each of its
+/// reads and the phi operands naming it resolve to: one walk of the function,
+/// each value a key of its own, read from its def site and use list.
+///
+/// A value's variable is defined by the value's own definition and by the
+/// values stated for the ends of blocks. A block stating a definition kills
+/// the variable above it, the definition holding from its end, unless the
+/// block also reads the value first: without the kill a stated definition
+/// inside a loop header asked for a phi *at* that header, whose operand on the
+/// entry edge is a value the variable does not have there.
+fn plan_updates<T: Target>(
+    ssa: &SsaFunction<T>,
+    merged: BTreeMap<SsaVarId, BTreeMap<usize, SsaVarId>>,
+) -> Result<Vec<Plan>> {
+    let block_count = ssa.blocks.len();
+    let graph = Graph::of(ssa);
+    let mut updates: Vec<Update> = Vec::new();
+    let mut visitor = Updates::default();
+    let mut defs: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+    let mut accesses: BTreeMap<u32, GroupAccesses> = BTreeMap::new();
+    let mut asked = Asked::default();
+    for (key, (value, stated)) in (0u32..).zip(merged) {
+        let sites = Sites::of(ssa, value);
+        let own = sites.definition.map(|(block, _)| block);
+        let mut access = GroupAccesses::default();
+        for (&block, &stated) in stated.range(..block_count) {
+            access.written.insert(block);
+            visitor.stated.entry(block).or_default().push((key, stated));
+        }
+        match sites.definition {
+            Some((block, None)) => {
+                access.written.insert(block);
+                visitor.held.entry(block).or_default().push((key, value));
+            }
+            Some((block, Some(at))) => {
+                access.written.insert(block);
+                visitor
+                    .events
+                    .entry(block)
+                    .or_default()
+                    .push((at, Event::Define(value), key));
+            }
+            None => {}
+        }
+        for &(block, at) in &sites.reads {
+            if own != Some(block) {
+                access.exposed.insert(block);
+            }
+            visitor
+                .events
+                .entry(block)
+                .or_default()
+                .push((at, Event::Read, key));
+        }
+        // A phi operand reads what its edge carries: a transfer what its
+        // block exits holding, a throw what its block was entered with.
+        for &(_, _, _, predecessor, exceptional) in &sites.operands {
+            if !exceptional {
+                access.live_out.insert(predecessor);
+                asked.exits.insert((predecessor, key));
+            } else if own != Some(predecessor) {
+                access.exposed.insert(predecessor);
+                asked.entries.insert((predecessor, key));
+            }
+        }
+        defs.insert(key, access.written.clone());
+        accesses.insert(key, access);
+        updates.push(Update { value, sites });
+    }
+    for events in visitor.events.values_mut() {
+        events.sort_unstable();
+    }
+
+    let live_in = graph.liveness(accesses, |_| true);
+    // Nothing interrupts a construction with no probe.
+    let placements = graph
+        .place(&defs, Some(&live_in), Probe::none())
+        .unwrap_or_default();
+    let walked = graph.walk(&placements, &asked, &mut visitor);
+
+    let mut plans: Vec<Plan> = updates
+        .iter()
+        .map(|update| Plan {
+            value: update.value,
+            phis: Vec::new(),
+            reads: Vec::new(),
+            operands: Vec::new(),
+        })
+        .collect();
+    // Every new phi must have a value on every edge into its block. One that
+    // does not is a path the variable never reached, and inventing an operand
+    // there answers a read with a value that never arrived. A throw is the
+    // one exception: one before the variable's first definition in its block
+    // brings nothing, so long as the block brings some value.
+    for (&(block, key), operands) in placements.iter().zip(walked.phis) {
+        let Some(plan) = usize::try_from(key)
+            .ok()
+            .and_then(|index| plans.get_mut(index))
+        else {
+            continue;
+        };
+        let value = plan.value;
+        let mut edges: PlacedOperands = Vec::with_capacity(operands.len());
+        let mut silent: BTreeSet<usize> = BTreeSet::new();
+        for (predecessor, edge, carried) in operands {
+            match (edge, carried) {
+                (_, Some(carried)) => {
+                    silent.remove(&predecessor);
+                    edges.push((predecessor, edge, carried));
+                }
+                (PhiEdge::Exceptional, None) => {
+                    silent.insert(predecessor);
+                }
+                (PhiEdge::Normal, None) => {
+                    return Err(unreached(value, block, predecessor));
                 }
             }
         }
-
-        for child in dominators.children(NodeId::new(block_idx)) {
-            stack.push((child.index(), current));
+        if let Some(predecessor) = silent.first() {
+            return Err(unreached(value, block, *predecessor));
+        }
+        edges.dedup();
+        plan.phis.push((block, edges));
+    }
+    for (key, block, at, def) in visitor.reads {
+        if let Some(plan) = usize::try_from(key)
+            .ok()
+            .and_then(|index| plans.get_mut(index))
+            && def != Def::Value(plan.value)
+        {
+            plan.reads.push((block, at, def));
         }
     }
+    // An existing phi that reads the value on an edge now reads whatever the
+    // edge carries. By operand index, not by predecessor: one predecessor can
+    // supply a normal operand and several exceptional ones, and each states a
+    // different thing about the same edge. A throw out of the block defining
+    // the value names it as the block held it, and stays.
+    for ((key, update), plan) in (0u32..).zip(&updates).zip(&mut plans) {
+        let own = update.sites.definition.map(|(block, _)| block);
+        for &(block, phi, index, predecessor, exceptional) in &update.sites.operands {
+            let carried = if !exceptional {
+                walked.exits.get(&(predecessor, key))
+            } else if own != Some(predecessor) {
+                walked.entries.get(&(predecessor, key))
+            } else {
+                None
+            };
+            if let Some(&carried) = carried
+                && carried != Def::Value(update.value)
+            {
+                plan.operands.push((block, phi, index, carried));
+            }
+        }
+    }
+    Ok(plans)
+}
+
+/// The refusal of a phi whose block is entered from a predecessor the value
+/// does not reach.
+fn unreached(value: SsaVarId, block: usize, predecessor: usize) -> Error {
+    Error::new(format!(
+        "cannot reconstruct {value:?}: block B{block} is entered from \
+         B{predecessor}, which the value does not reach"
+    ))
 }
 
 /// Creates the planned phis, fills every operand, and rewrites the reads.
 fn apply_plan<T: Target>(ssa: &mut SsaFunction<T>, plan: Plan) -> Result<Reconstruction> {
     let Plan {
         value,
-        phi_blocks,
-        reaching,
+        phis,
         reads,
         operands,
     } = plan;
-    if phi_blocks.is_empty() && reads.is_empty() && operands.is_empty() {
+    if phis.is_empty() && reads.is_empty() && operands.is_empty() {
         return Ok(Reconstruction::default());
     }
 
@@ -521,11 +504,11 @@ fn apply_plan<T: Target>(ssa: &mut SsaFunction<T>, plan: Plan) -> Result<Reconst
         .map(|var| (var.origin(), var.var_type().clone()))
         .ok_or_else(|| Error::new(format!("cannot reconstruct missing value {value:?}")))?;
 
-    // Mint the results first, then resolve the placeholders the walk recorded:
+    // Mint the results first, then resolve the placeholders the plan recorded:
     // a phi's own operands can name another phi, so no order of creation makes
     // every id known in advance.
     let mut results: BTreeMap<usize, SsaVarId> = BTreeMap::new();
-    for block_idx in &phi_blocks {
+    for (block_idx, _) in &phis {
         // Each result stands for `value` on a path that no longer reaches its
         // definition, so it starts from what the host knew about `value`; the
         // join over the operands runs once they are filled in, at the repair
@@ -547,59 +530,29 @@ fn apply_plan<T: Target>(ssa: &mut SsaFunction<T>, plan: Plan) -> Result<Reconst
         }
     };
 
-    // One entry per operand the phi needs, not per predecessor: an operand for
-    // a throw states what a handler may see, which is a different claim from an
-    // operand for a transfer a terminator names, and one predecessor can owe
-    // both. A protected block that leaves to its own `finally` is the case -
-    // it gets there by running to the leave, and by throwing before it.
-    let predecessors: BTreeMap<usize, Vec<(usize, PhiEdge)>> = {
-        let cfg = SsaCfg::from_ssa(ssa);
-        phi_blocks
-            .iter()
-            .map(|block| {
-                let mut edges = Vec::new();
-                for pred in cfg.block_predecessors(*block) {
-                    if cfg.terminator_successors(*pred).contains(block) {
-                        edges.push((*pred, PhiEdge::Normal));
-                    }
-                    if cfg.is_exception_edge(*pred, *block) {
-                        edges.push((*pred, PhiEdge::Exceptional));
-                    }
-                }
-                edges.dedup();
-                (*block, edges)
-            })
-            .collect()
-    };
-
-    for block_idx in &phi_blocks {
-        let Some(result) = results.get(block_idx).copied() else {
+    let placed = phis.len();
+    for (block_idx, edges) in phis {
+        let Some(result) = results.get(&block_idx).copied() else {
             continue;
         };
         let mut phi = PhiNode::new(result, origin);
-        for (predecessor, edge) in predecessors.get(block_idx).into_iter().flatten() {
-            // An edge from code the program can no longer enter asks nothing:
-            // the edit's boundary drops the block and the operand with it.
-            if !reaching.reachable.contains(predecessor) {
-                continue;
-            }
-            let carried = reaching.on(*predecessor).and_then(resolve).ok_or_else(|| {
+        for (predecessor, edge, carried) in edges {
+            let carried = resolve(carried).ok_or_else(|| {
                 Error::new(format!(
                     "cannot reconstruct {value:?}: B{block_idx} is entered from \
                          B{predecessor}, which the value does not reach"
                 ))
             })?;
-            // Planning refused every throwing predecessor that redefines the
-            // variable, so the one value reaching the end of this one is the
-            // one it held throughout, and a single operand states it exactly.
+            // A throw states one operand for each value its block may hold
+            // when it throws.
             match edge {
                 PhiEdge::Exceptional => {
-                    phi.add_exceptional_operand(*predecessor, carried);
+                    phi.add_exceptional_operand(predecessor, carried);
                 }
-                PhiEdge::Normal => phi.add_operand(PhiOperand::new(carried, *predecessor)),
+                PhiEdge::Normal => phi.add_operand(PhiOperand::new(carried, predecessor)),
             }
         }
-        if let Some(block) = ssa.block_mut(*block_idx) {
+        if let Some(block) = ssa.block_mut(block_idx) {
             block.add_phi(phi);
         }
     }
@@ -630,10 +583,8 @@ fn apply_plan<T: Target>(ssa: &mut SsaFunction<T>, plan: Plan) -> Result<Reconst
         }
     }
 
-    ssa.refresh_def_sites();
-    ssa.recompute_uses();
     Ok(Reconstruction {
-        phis: phi_blocks.len(),
+        phis: placed,
         rewritten,
     })
 }
@@ -780,6 +731,58 @@ mod tests {
                 .map(|instr| instr.op().clone()),
             Some(SsaOp::returns(Some(phi.result()))),
             "the read is answered by the phi, not by the definition it lost"
+        );
+    }
+
+    /// **Two updates of one value are one.** The update of the new-edge
+    /// case asked twice, its definitions split between the two, places the
+    /// one phi at the join a single update places; two updates stating two
+    /// different values for one block's end are refused.
+    #[test]
+    fn two_updates_of_one_value_are_one() {
+        let (mut ssa, early, late) = straight_line();
+        if let Some(block) = ssa.block_mut(0)
+            && let Some(terminator) = block.instructions_mut().last_mut()
+        {
+            terminator.set_op(SsaOp::Branch {
+                condition: early,
+                true_target: 1,
+                false_target: 2,
+            });
+        }
+        let mut contradicted = ssa.clone();
+        let placed = ssa
+            .reconstruct_values(&[
+                ValueUpdate {
+                    value: late,
+                    definitions: vec![(0, early)],
+                },
+                ValueUpdate {
+                    value: late,
+                    definitions: vec![(1, late)],
+                },
+            ])
+            .expect("the value is defined on both paths");
+        assert_eq!(placed.phis, 1, "one join, one phi");
+        assert_eq!(
+            ssa.block(2).map(|block| block.phi_nodes().len()),
+            Some(1),
+            "one phi at the join"
+        );
+        assert!(
+            contradicted
+                .reconstruct_values(&[
+                    ValueUpdate {
+                        value: late,
+                        definitions: vec![(0, early)],
+                    },
+                    ValueUpdate {
+                        value: late,
+                        definitions: vec![(0, late)],
+                    },
+                ])
+                .is_err(),
+            "a block cannot end holding two values"
         );
     }
 
@@ -980,6 +983,7 @@ mod tests {
             handler_range: BlockRange::new(4, 5),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 

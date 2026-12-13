@@ -1,6 +1,6 @@
 //! Vector write footprints retain permissions, selected lanes and source history.
 
-use std::{error::Error, ops::Range};
+use std::{borrow::Cow, error::Error, ops::Range};
 
 use analyssa::{
     PointerSize,
@@ -9,8 +9,9 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            Address, Completion, ExecutionHost, FindingKind, InstructionSourceId,
-            InstructionSources, MemoryRefusal, MemoryWriteGuard, StaticExecution,
+            Address, CallResolver, CodeRelifter, Completion, FindingKind, InstructionSourceId,
+            InstructionSources, MemoryRefusal, MemoryWriteGuard, ProcessEnvironment,
+            StaticExecution,
         },
         image::{ImageData, ImageRegion, Mutability},
     },
@@ -46,7 +47,7 @@ impl ImageData for Image {
             })
         }
     }
-    fn bytes(&self, _: u64, _: usize) -> Option<&[u8]> {
+    fn bytes(&self, _: u64, _: usize) -> Option<Cow<'_, [u8]>> {
         None
     }
 }
@@ -78,7 +79,11 @@ impl MemoryWriteGuard for Guard {
 
 struct Host(Option<Guard>);
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {}
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {
     fn admit_code_source(
         &self,
         _: &SsaFunction<MockTarget>,
@@ -87,6 +92,7 @@ impl ExecutionHost<MockTarget> for Host {
     ) -> bool {
         sources.enter(InstructionSourceId::new(1))
     }
+
     fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
         self.0.as_ref().map(|guard| guard as &dyn MemoryWriteGuard)
     }

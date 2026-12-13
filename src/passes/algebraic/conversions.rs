@@ -42,7 +42,7 @@ pub fn flag_read<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidat
     let Site { ssa, op, .. } = *site;
     let dest = site.dest?;
     if let SsaOp::ReadFlags { flags, mask, .. } = op
-        && let Some(source) = flags::route(ssa, *flags, *mask)
+        && let Some(source) = flags::route(ssa, *flags, *mask, site.allowance)
     {
         let simplification = match source {
             FlagSource::Flags(flags) => Simplification::Rewrite(Box::new(SsaOp::ReadFlags {
@@ -67,7 +67,7 @@ pub fn flag_read<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidat
 pub fn reshape_chain<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
     let Site { ssa, op, .. } = *site;
     let dest = site.dest?;
-    if let Some(collapsed) = reshape::collapse_reshape(ssa, op) {
+    if let Some(collapsed) = reshape::collapse_reshape(ssa, op, site.allowance) {
         let (simplification, description) = match collapsed {
             SsaOp::Copy { src, .. } => (Simplification::Copy(src), "reshape back to its own bits"),
             collapsed => (

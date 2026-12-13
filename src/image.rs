@@ -1,7 +1,7 @@
 //! What a host knows about the image a program was loaded from: where its
 //! regions are, whether each may be written, and the bytes they start with.
 //!
-//! [`Target::symbol_address`] answers
+//! [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address) answers
 //! *where* a symbol is; [`ImageData`] answers *what is there*. Both are host
 //! knowledge an analysis cannot derive, and a host with nothing to say
 //! supplies no image at all, in which case every analysis that could read one
@@ -23,6 +23,7 @@
 //! storage, say) must not be served at all.
 
 use std::{
+    borrow::Cow,
     fmt,
     ops::{Deref, Range},
 };
@@ -135,7 +136,7 @@ pub struct ImageRead<T: Target> {
 /// A host's view of the image a program was loaded from.
 ///
 /// Addressed in the host's **symbol** space - the one
-/// [`Target::symbol_address`] answers
+/// [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address) answers
 /// in - so an address stated as a symbol reads here directly. An address the
 /// program states as a bare integer is in the program's own space, which the
 /// host relates to its symbol space through [`Self::number_offset`], or does
@@ -145,7 +146,8 @@ pub trait ImageData: Send + Sync {
     ///
     /// A returned identity covers every positive and negative answer from
     /// [`Self::endianness`], [`Self::region`], [`Self::read_only_overlap`],
-    /// [`Self::bytes`], [`Self::number_offset`] and [`Self::address_at`], including
+    /// [`Self::bytes`], [`Self::instruction_bytes`], [`Self::number_offset`] and
+    /// [`Self::address_at`], including
     /// the meaning and lifetime of its mutability promises. Those answers must stay
     /// unchanged for this provider's lifetime. The identity must bind its canonical
     /// data and query semantics; changing either requires a different identity.
@@ -213,11 +215,130 @@ pub trait ImageData: Send + Sync {
     /// The `len` bytes starting at `address`, or `None` when the host cannot
     /// serve all of them.
     ///
+    /// Borrowed where the host holds the bytes as they are read: a file's,
+    /// a loaded copy's. Owned where it puts them together for this read:
+    /// storage the loader fills with zeros, which a host need not hold at
+    /// its mapped size, and a read across a cell the loader writes. An owned
+    /// read costs `len` bytes, so a caller asks for what it reads - an
+    /// access's width, a string's next bytes - and one reading a run of
+    /// bytes in pieces holds the answer rather than asking again.
+    ///
     /// # Arguments
     ///
     /// * `address` - An address in the host's symbol space.
     /// * `len` - How many bytes.
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]>;
+    fn bytes(&self, address: u64, len: usize) -> Option<Cow<'_, [u8]>>;
+
+    /// Whether the host serves all `len` bytes at `address`, which
+    /// [`Self::bytes`] would answer, asked without reading them: a host that
+    /// puts a read together answers from where its bytes lie. The default
+    /// reads them.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - An address in the host's symbol space.
+    /// * `len` - How many bytes.
+    #[must_use]
+    fn serves(&self, address: u64, len: usize) -> bool {
+        self.bytes(address, len)
+            .is_some_and(|bytes| bytes.len() == len)
+    }
+
+    /// The `len` bytes starting at `address` the loader maps for execution,
+    /// as the module holds them before a run writes any: the code a run
+    /// fetches where no lifted body holds it (a computed transfer into code
+    /// no function starts at). `None` where the host maps no such code
+    /// there, the default.
+    ///
+    /// Apart from [`Self::bytes`], which serves only what a fold may rest
+    /// on: code is data a packer or a self-modifying routine rewrites, so it
+    /// is no constant of the program, and a run reads what its own writes
+    /// left there before these.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - An address in the host's symbol space.
+    /// * `len` - How many bytes.
+    fn instruction_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        let _ = (address, len);
+        None
+    }
+
+    /// The code from `address` on, up to `len` bytes of it, that lies in no
+    /// region ([`Self::region`]) and that [`Self::instruction_bytes`] serves
+    /// each byte of alone: it stops before the first byte that lies in a
+    /// region, and states that region, or that is not served. What a reader
+    /// fetching code a byte at a time reads, and asks about: those bytes,
+    /// and the one it stops at within `len`. The default asks so, a byte at
+    /// a time.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - An address in the host's symbol space.
+    /// * `len` - How many bytes at most.
+    fn instruction_run(&self, address: u64, len: usize) -> InstructionRun<'_> {
+        let mut bytes = Vec::new();
+        for index in 0..len {
+            let Some(at) = u64::try_from(index)
+                .ok()
+                .and_then(|index| address.checked_add(index))
+            else {
+                break;
+            };
+            if let Some(region) = self.region(at) {
+                return InstructionRun {
+                    bytes: Cow::Owned(bytes),
+                    region: Some(region),
+                };
+            }
+            let Some(byte) = self
+                .instruction_bytes(at, 1)
+                .and_then(|bytes| bytes.first().copied())
+            else {
+                break;
+            };
+            bytes.push(byte);
+        }
+        InstructionRun {
+            bytes: Cow::Owned(bytes),
+            region: None,
+        }
+    }
+
+    /// The read-only data from `address` on, up to `len` bytes of it, that lies
+    /// in read-only regions ([`Self::region`] with [`Mutability::ReadOnly`])
+    /// and that [`Self::bytes`] serves each byte of alone: it stops before the
+    /// first byte outside a read-only region or not served. What a reader
+    /// fetching read-only data a byte at a time reads, and asks about: those
+    /// bytes, and the one it stops at within `len`. The default asks so, a byte
+    /// at a time.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - An address in the host's symbol space.
+    /// * `len` - How many bytes at most.
+    fn read_only_run(&self, address: u64, len: usize) -> Cow<'_, [u8]> {
+        let mut bytes = Vec::new();
+        for index in 0..len {
+            let Some(at) = u64::try_from(index)
+                .ok()
+                .and_then(|index| address.checked_add(index))
+            else {
+                break;
+            };
+            let Some(region) = self.region(at) else {
+                break;
+            };
+            if region.mutability != Mutability::ReadOnly {
+                break;
+            }
+            let Some(byte) = self.bytes(at, 1).and_then(|bytes| bytes.first().copied()) else {
+                break;
+            };
+            bytes.push(byte);
+        }
+        Cow::Owned(bytes)
+    }
 
     /// What to add to an address the program states as a bare integer to reach
     /// the host's symbol space, or `None` when the host does not know.
@@ -271,6 +392,18 @@ pub trait ReadOnlyExtents: Send + Sync {
     /// * `address` - An address in the host's symbol space.
     fn served_word(&self, address: u64) -> Option<(Range<u64>, &[u8])>;
 
+    /// Whether any extent these facts serve read-only, a sealed extent or a
+    /// served word, intersects the `len` bytes at `address`; the span ends at
+    /// the last representable address rather than wrapping, and an empty one
+    /// touches nothing. A run asks it of whole spans a write forgets, so it
+    /// answers from the extents' order, not byte by byte.
+    ///
+    /// # Arguments
+    ///
+    /// * `address` - The span's first address.
+    /// * `len` - Its length in bytes.
+    fn read_only_overlap(&self, address: u64, len: u64) -> bool;
+
     /// The address the `len`-byte cell at `address` holds, for a served word
     /// that holds one; see [`ImageData::address_at`].
     ///
@@ -292,6 +425,16 @@ pub trait ReadOnlyExtents: Send + Sync {
         let _ = base;
         None
     }
+}
+
+/// Code an image serves from one address on ([`ImageData::instruction_run`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionRun<'a> {
+    /// The code, a byte for each address from the first.
+    pub bytes: Cow<'a, [u8]>,
+    /// The region holding the byte the run stops before, where it stops at
+    /// one.
+    pub region: Option<ImageRegion>,
 }
 
 /// An image with a host's proven extents served read-only.
@@ -331,6 +474,9 @@ impl<I, E> fmt::Debug for ReadOnlyOverlay<I, E> {
     }
 }
 
+/// Every method is answered here, the defaulted ones included, so that none
+/// answers a default in place of the image's override.
+#[deny(clippy::missing_trait_methods)]
 impl<I, E> ImageData for ReadOnlyOverlay<I, E>
 where
     I: Deref + Send + Sync,
@@ -373,7 +519,28 @@ where
         })
     }
 
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+    /// Mapped beneath, loader-mapped storage the image never serves
+    /// included, or a word the overlay serves outside it, whole.
+    fn mapped(&self, address: u64, len: u64) -> bool {
+        self.image.mapped(address, len)
+            || self
+                .extents
+                .served_word(address)
+                .is_some_and(|(extent, _)| {
+                    address
+                        .checked_add(len)
+                        .is_some_and(|end| end <= extent.end)
+                })
+    }
+
+    /// Read-only beneath, or a sealed extent or served word the overlay
+    /// adds: sealed extents lie in the image's writable data and served
+    /// words outside every region, so each is read-only where it lies.
+    fn read_only_overlap(&self, address: u64, len: u64) -> bool {
+        self.image.read_only_overlap(address, len) || self.extents.read_only_overlap(address, len)
+    }
+
+    fn bytes(&self, address: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         if self.image.region(address).is_some() {
             return self.image.bytes(address, len);
         }
@@ -383,7 +550,109 @@ where
             return None;
         }
         let from = usize::try_from(address.checked_sub(extent.start)?).ok()?;
-        bytes.get(from..from.checked_add(len)?)
+        bytes.get(from..from.checked_add(len)?).map(Cow::Borrowed)
+    }
+
+    /// Served beneath, or by a word the overlay serves, answered as
+    /// [`Self::bytes`] answers it: a served word's read borrows the facts'
+    /// slice, so it puts nothing together.
+    fn serves(&self, address: u64, len: usize) -> bool {
+        if self.image.region(address).is_some() {
+            return self.image.serves(address, len);
+        }
+        self.bytes(address, len).is_some()
+    }
+
+    fn instruction_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        self.image.instruction_bytes(address, len)
+    }
+
+    /// The image's run, up to the first word the overlay serves: that word
+    /// lies in a region of its own ([`Self::region`]). Where it stops, the
+    /// region there is the overlay's.
+    fn instruction_run(&self, address: u64, len: usize) -> InstructionRun<'_> {
+        let mut run = self.image.instruction_run(address, len);
+        let at = |index: usize| {
+            u64::try_from(index)
+                .ok()
+                .and_then(|index| address.checked_add(index))
+        };
+        let count = u64::try_from(run.bytes.len()).unwrap_or(u64::MAX);
+        let end = if self.extents.read_only_overlap(address, count) {
+            (0..run.bytes.len())
+                .find(|index| at(*index).is_some_and(|at| self.extents.served_word(at).is_some()))
+                .unwrap_or(run.bytes.len())
+        } else {
+            run.bytes.len()
+        };
+        match &mut run.bytes {
+            Cow::Borrowed(bytes) => *bytes = bytes.get(..end).unwrap_or_default(),
+            Cow::Owned(bytes) => bytes.truncate(end),
+        }
+        run.region = (end < len)
+            .then(|| at(end))
+            .flatten()
+            .and_then(|stop| self.region(stop));
+        run
+    }
+
+    /// Read-only data beneath, a sealed writable extent, or a served word of
+    /// the overlay, read in runs rather than a byte at a time.
+    fn read_only_run(&self, address: u64, len: usize) -> Cow<'_, [u8]> {
+        if len == 0 {
+            return Cow::Borrowed(&[]);
+        }
+        if let Some(region) = self.image.region(address) {
+            if region.mutability == Mutability::ReadOnly {
+                return self.image.read_only_run(address, len);
+            }
+            if region.mutability == Mutability::Writable
+                && let Some(extent) = self.extents.sealed_extent(address)
+            {
+                let end = region.end.min(extent.end);
+                let avail = usize::try_from(end.saturating_sub(address)).unwrap_or(usize::MAX);
+                let take = avail.min(len);
+                if take == 0 {
+                    return Cow::Borrowed(&[]);
+                }
+                if let Some(bytes) = self.image.bytes(address, take) {
+                    return bytes;
+                }
+                let mut bytes = Vec::new();
+                for index in 0..take {
+                    let Some(at) = u64::try_from(index)
+                        .ok()
+                        .and_then(|index| address.checked_add(index))
+                    else {
+                        break;
+                    };
+                    let Some(byte) = self
+                        .image
+                        .bytes(at, 1)
+                        .and_then(|slice| slice.first().copied())
+                    else {
+                        break;
+                    };
+                    bytes.push(byte);
+                }
+                return Cow::Owned(bytes);
+            }
+            return Cow::Borrowed(&[]);
+        }
+        if let Some((extent, bytes)) = self.extents.served_word(address) {
+            let Some(offset) = address
+                .checked_sub(extent.start)
+                .and_then(|delta| usize::try_from(delta).ok())
+            else {
+                return Cow::Borrowed(&[]);
+            };
+            let avail = usize::try_from(extent.end.saturating_sub(address)).unwrap_or(usize::MAX);
+            let take = avail.min(len);
+            if let Some(slice) = bytes.get(offset..offset.saturating_add(take)) {
+                return Cow::Borrowed(slice);
+            }
+        }
+        Cow::Borrowed(&[])
     }
 
     fn number_offset(&self) -> Option<i64> {
@@ -400,27 +669,97 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::BytesImage;
 
     /// A two-region image: writable data at `0x1000..0x1010`, nothing else.
-    struct Data([u8; 16]);
+    fn data(bytes: [u8; 16]) -> BytesImage {
+        BytesImage::new().with_span(0x1000, bytes, Mutability::Writable)
+    }
 
-    impl ImageData for Data {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
+    /// Code the loader maps at `0x3000..0x3004`, never served as data.
+    fn code(bytes: [u8; 4]) -> BytesImage {
+        BytesImage::new().with_instruction_bytes(0x3000, bytes)
+    }
 
-        fn region(&self, address: u64) -> Option<ImageRegion> {
-            (0x1000..0x1010).contains(&address).then_some(ImageRegion {
-                start: 0x1000,
-                end: 0x1010,
-                mutability: Mutability::Writable,
-            })
+    /// What fetching code a byte at a time from `address` reads of
+    /// `image`, up to `len` bytes, and the region of the byte it stops at:
+    /// the oracle of [`ImageData::instruction_run`].
+    fn fetched(image: &dyn ImageData, address: u64, len: usize) -> (Vec<u8>, Option<ImageRegion>) {
+        let mut bytes = Vec::new();
+        for at in (address..).take(len) {
+            if let Some(region) = image.region(at) {
+                return (bytes, Some(region));
+            }
+            match image.instruction_bytes(at, 1) {
+                Some([byte]) => bytes.push(*byte),
+                _ => break,
+            }
         }
+        (bytes, None)
+    }
 
-        fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-            let from = usize::try_from(address.checked_sub(0x1000)?).ok()?;
-            self.0.get(from..from.checked_add(len)?)
+    /// **A run of code is what fetching it a byte at a time reads.** Code
+    /// beside writable data, across a sealed extent and through a word the
+    /// overlay serves, read from every address around them at every length
+    /// up to past them: the image's run and the overlay's are each what
+    /// fetching code a byte at a time from that image reads, and stop at the
+    /// region it stops at.
+    #[test]
+    fn a_run_of_code_is_what_fetching_it_a_byte_at_a_time_reads() {
+        let image = data([3; 16])
+            .with_instruction_bytes(0xff0, (0..16).collect::<Vec<u8>>())
+            .with_instruction_bytes(0x1010, (16..32).collect::<Vec<u8>>())
+            .with_instruction_bytes(0x1ff8, (32..48).collect::<Vec<u8>>());
+        let overlay = ReadOnlyOverlay::new(&image, &Proven([9; 4]));
+        let mut stopped = 0;
+        for address in (0xfe8..0x1028).chain(0x1ff0..0x2010) {
+            for len in 0..40 {
+                for image in [&image as &dyn ImageData, &overlay] {
+                    let run = image.instruction_run(address, len);
+                    let (bytes, region) = fetched(image, address, len);
+                    assert_eq!(
+                        (run.bytes.as_ref(), run.region),
+                        (bytes.as_slice(), region),
+                        "{address:#x} {len}"
+                    );
+                    stopped += usize::from(region.is_some());
+                }
+            }
         }
+        assert!(stopped > 100);
+    }
+
+    /// **An overlay fetches the code beneath it.** The extents it proves
+    /// read-only are data, and the code the image maps for execution is
+    /// what a run fetches where no lifted body holds it: the overlay hands
+    /// it on as the image states it, and states none where the image does
+    /// not.
+    #[test]
+    fn an_overlay_fetches_the_code_beneath_it() {
+        let code = code([0x90, 0xc3, 0xcc, 0xcc]);
+        let overlay = ReadOnlyOverlay::new(&code, &Proven([0; 4]));
+        assert_eq!(
+            overlay.instruction_bytes(0x3001, 2),
+            Some(&[0xc3, 0xcc][..])
+        );
+        assert_eq!(overlay.bytes(0x3000, 1), None, "code is no data");
+        let data = data([0; 16]);
+        let plain = ReadOnlyOverlay::new(&data, &Proven([0; 4]));
+        assert_eq!(plain.instruction_bytes(0x1000, 1), None, "control: no code");
+    }
+
+    /// **An overlay maps what the image beneath maps, and the words it
+    /// serves.** The code the loader maps for execution is mapped though no
+    /// region serves it as data, and a served word is mapped whole; past its
+    /// end, and where nothing lies, nothing is.
+    #[test]
+    fn an_overlay_maps_what_the_image_beneath_maps() {
+        let code = code([0x90, 0xc3, 0xcc, 0xcc]);
+        let overlay = ReadOnlyOverlay::new(&code, &Proven([0; 4]));
+        assert!(overlay.mapped(0x3000, 4), "the code beneath");
+        assert!(overlay.mapped(0x2000, 4), "a served word");
+        assert!(!overlay.mapped(0x2002, 4), "past the served word");
+        assert!(!overlay.mapped(0x5000, 1), "nothing there");
     }
 
     /// `0x1004..0x1008` proven unwritten, and a served word at `0x2000`.
@@ -442,13 +781,22 @@ mod tests {
         fn served_address(&self, address: u64, len: u64) -> Option<u64> {
             (address == 0x2000 && len == 4).then_some(0x1000)
         }
+
+        fn read_only_overlap(&self, address: u64, len: u64) -> bool {
+            let end = u128::from(address).saturating_add(u128::from(len));
+            [0x1004..0x1008, 0x2000..0x2004]
+                .into_iter()
+                .any(|extent: Range<u64>| {
+                    len != 0 && u128::from(extent.start) < end && address < extent.end
+                })
+        }
     }
 
     /// A proven extent of writable data reads read-only, clipped to the
     /// extent; the rest stays writable; a served word is read-only data.
     #[test]
     fn proven_extents_are_served_read_only() {
-        let image = Data([0; 16]);
+        let image = data([0; 16]);
         let proven = Proven([1, 2, 3, 4]);
         let overlay = ReadOnlyOverlay::new(&image, &proven);
 
@@ -459,15 +807,52 @@ mod tests {
             overlay.region(0x1000).map(|region| region.mutability),
             Some(Mutability::Writable)
         );
-        assert_eq!(overlay.bytes(0x2001, 2), Some(&[2u8, 3][..]));
+        assert_eq!(overlay.bytes(0x2001, 2).as_deref(), Some(&[2u8, 3][..]));
         assert_eq!(overlay.bytes(0x2002, 4), None, "runs past the word");
+        assert!(overlay.serves(0x2001, 2) && !overlay.serves(0x2002, 4));
         assert_eq!(overlay.address_at(0x2000, 4), Some(0x1000));
+    }
+
+    /// Facts whose served word at `0x2000` holds fewer bytes than its extent.
+    struct Short;
+
+    impl ReadOnlyExtents for Short {
+        fn sealed_extent(&self, _: u64) -> Option<Range<u64>> {
+            None
+        }
+
+        fn served_word(&self, address: u64) -> Option<(Range<u64>, &[u8])> {
+            (0x2000..0x2004)
+                .contains(&address)
+                .then_some((0x2000..0x2004, &[1, 2][..]))
+        }
+
+        fn served_address(&self, _: u64, _: u64) -> Option<u64> {
+            None
+        }
+
+        fn read_only_overlap(&self, _: u64, _: u64) -> bool {
+            false
+        }
+    }
+
+    /// **An overlay serves what it reads.** A served word whose facts hold
+    /// fewer bytes than its extent reads nothing past them, and is not
+    /// served there either; within them it is.
+    #[test]
+    fn an_overlay_serves_what_it_reads() {
+        let image = data([0; 16]);
+        let overlay = ReadOnlyOverlay::new(&image, &Short);
+        assert_eq!(overlay.bytes(0x2001, 2), None);
+        assert!(!overlay.serves(0x2001, 2));
+        assert_eq!(overlay.bytes(0x2000, 2).as_deref(), Some(&[1u8, 2][..]));
+        assert!(overlay.serves(0x2000, 2));
     }
 
     /// A span starting writable can still intersect a smaller immutable overlay or a served word.
     #[test]
     fn readonly_overlap_checks_interior_overlay_and_gap_boundaries() {
-        let image = Data([0; 16]);
+        let image = data([0; 16]);
         let proven = Proven([1, 2, 3, 4]);
         let overlay = ReadOnlyOverlay::new(&image, &proven);
         for (start, len, expected) in [
@@ -480,6 +865,9 @@ mod tests {
             (0x1ffe, 3, true),
             (0x2003, 1, true),
             (0x2004, 1, false),
+            (0x2004, u64::MAX, false),
+            (0, u64::MAX, true),
+            (0x1009, 1 << 60, true),
         ] {
             assert_eq!(
                 overlay.read_only_overlap(start, len),
@@ -506,44 +894,31 @@ mod tests {
         assert!(!region.covers(u64::MAX, 2), "wraps");
     }
 
-    /// A fixed provider whose identity names its complete, immutable test universe.
-    struct CertifiedData;
-
     /// Immutable storage served by the certified fixture.
     static CERTIFIED_BYTES: [u8; 16] = [0; 16];
 
-    impl ImageData for CertifiedData {
-        fn snapshot_identity(&self) -> Option<ImageSnapshotId> {
-            Some(ImageSnapshotId::from_bytes([0x5a; 32]))
-        }
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-        fn region(&self, address: u64) -> Option<ImageRegion> {
-            (0x1000..0x1010).contains(&address).then_some(ImageRegion {
-                start: 0x1000,
-                end: 0x1010,
-                mutability: Mutability::Writable,
-            })
-        }
-        fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-            let start = usize::try_from(address.checked_sub(0x1000)?).ok()?;
-            CERTIFIED_BYTES.get(start..start.checked_add(len)?)
-        }
+    /// A fixed provider whose identity names its complete, immutable test universe.
+    fn certified_data() -> BytesImage {
+        BytesImage::new()
+            .with_span(0x1000, CERTIFIED_BYTES, Mutability::Writable)
+            .with_snapshot(ImageSnapshotId::from_bytes([0x5a; 32]))
     }
 
     /// An overlay cannot certify its additional answers by forwarding the base certificate.
     #[test]
     fn snapshot_certificates_default_to_none_and_do_not_cross_overlays() {
-        assert!(Data([0; 16]).snapshot_identity().is_none());
-        let image = CertifiedData;
+        assert!(data([0; 16]).snapshot_identity().is_none());
+        let image = certified_data();
         let identity = image.snapshot_identity();
         assert_eq!(identity, Some(ImageSnapshotId::from_bytes([0x5a; 32])));
         assert_eq!(identity.map(|id| *id.as_bytes()), Some([0x5a; 32]));
         let proven = Proven([1, 2, 3, 4]);
         let overlay = ReadOnlyOverlay::new(&image, &proven);
         assert!(overlay.snapshot_identity().is_none());
-        assert_eq!(overlay.bytes(0x2000, 4), Some([1, 2, 3, 4].as_slice()));
+        assert_eq!(
+            overlay.bytes(0x2000, 4).as_deref(),
+            Some([1, 2, 3, 4].as_slice())
+        );
         assert!(image.bytes(0x2000, 4).is_none());
     }
 }

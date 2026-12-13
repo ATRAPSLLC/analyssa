@@ -7,8 +7,9 @@ use analyssa::{
         SsaVerifier, VerifyLevel,
         context::AnalysisContext,
         execution::{
-            Address, CallSite, CallStack, Completion, ExecutionHost, InstructionSources,
-            MemoryRefusal, MemoryWriteGuard, StackCongruence, StaticExecution, Value,
+            Address, CallResolver, CallSite, CallStack, CodeRelifter, Completion,
+            InstructionSources, MemoryRefusal, MemoryWriteGuard, ProcessEnvironment,
+            RootCongruence, StaticExecution, Value, WritePath, WriteReach,
         },
     },
     ir::{
@@ -118,41 +119,45 @@ impl MemoryWriteGuard for Host {
     }
     fn check_unresolved_write(
         &self,
-        _: Option<Address>,
+        _: &mut WritePath<'_>,
+        _: WriteReach,
         _: Option<usize>,
     ) -> Result<(), MemoryRefusal> {
         Err(MemoryRefusal::UnresolvedWrite)
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
-    fn entry_stack_congruence(
-        &self,
-        _: &Function,
-        method: Option<&u32>,
-    ) -> Option<StackCongruence> {
+impl CallResolver<MockTarget> for Host {
+    fn body(&self, method: &u32) -> Option<&Function> {
+        (*method == 1).then_some(self.callee.as_ref()).flatten()
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {
+    fn entry_stack_congruence(&self, _: &Function, method: Option<&u32>) -> Option<RootCongruence> {
         let supplied = if method == Some(&0) {
             self.root_fact
         } else {
             self.callee_requirement
         };
         if supplied {
-            StackCongruence::from_low_bits(4, 8)
+            RootCongruence::from_low_bits(4, 8)
         } else {
             None
         }
     }
-    fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
-        Some(self)
-    }
-    fn body(&self, method: &u32) -> Option<&Function> {
-        (*method == 1).then_some(self.callee.as_ref()).flatten()
-    }
+
     fn call_stack(&self, _: CallSite<'_, MockTarget>) -> Option<CallStack> {
         self.call_stack.map(|stack_pointer| CallStack {
             stack_pointer: Some(stack_pointer),
             adjustment: 0,
         })
+    }
+}
+
+impl CodeRelifter<MockTarget> for Host {
+    fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
+        Some(self)
     }
 }
 
@@ -469,25 +474,33 @@ struct EntryRelative {
     offset: Option<i64>,
 }
 
-impl ExecutionHost<MockTarget> for EntryRelative {
+impl CallResolver<MockTarget> for EntryRelative {
+    fn body(&self, method: &u32) -> Option<&Function> {
+        self.host.body(method)
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for EntryRelative {
     fn entry_stack_congruence(
         &self,
         body: &Function,
         method: Option<&u32>,
-    ) -> Option<StackCongruence> {
+    ) -> Option<RootCongruence> {
         self.host.entry_stack_congruence(body, method)
     }
-    fn body(&self, method: &u32) -> Option<&Function> {
-        self.host.body(method)
-    }
-    fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
-        Some(&self.host)
-    }
+
     fn call_stack(&self, site: CallSite<'_, MockTarget>) -> Option<CallStack> {
         self.host.call_stack(site)
     }
+
     fn call_stack_from_entry(&self, _: CallSite<'_, MockTarget>) -> Option<i64> {
         self.offset
+    }
+}
+
+impl CodeRelifter<MockTarget> for EntryRelative {
+    fn write_guard(&self) -> Option<&dyn MemoryWriteGuard> {
+        Some(&self.host)
     }
 }
 

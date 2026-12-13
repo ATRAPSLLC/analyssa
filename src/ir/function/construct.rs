@@ -46,7 +46,7 @@
 
 use crate::{
     Error, Result,
-    analysis::{SsaCfg, SsaVerifier, VerifierError, VerifyLevel, exceptions::FunctionRoots},
+    analysis::{SsaCfg, SsaVerifier, VerifierError, VerifyLevel},
     ir::{
         function::{
             RebuildReport, SsaFunction, TrivialPhiOptions, VariableRemap, rebuild::SsaRebuilder,
@@ -253,7 +253,8 @@ impl<T: Target> SsaFunction<T> {
     ///
     /// Returns an error when reconstruction cannot resolve a read - a value
     /// used before any definition of its group reaches it - or when the entry
-    /// rule's split fails.
+    /// rule's split fails. The function is then as it was before the call: a
+    /// construction is applied whole or not at all.
     pub fn construct_ssa(&mut self, options: &SsaConstructOptions) -> Result<ConstructionReport> {
         // The phases address blocks by position and by the id each block
         // records; a table where the two differ has no meaning to construct
@@ -270,6 +271,20 @@ impl<T: Target> SsaFunction<T> {
                 block.id()
             )));
         }
+        // The phases rewrite in place, and one can fail after another has
+        // run: what the function was is kept to restore it from, sharing its
+        // blocks' contents until a phase writes them.
+        let before = self.clone();
+        let constructed = self.construct_in_place(options);
+        if constructed.is_err() {
+            *self = before;
+        }
+        constructed
+    }
+
+    /// [`Self::construct_ssa`]'s phases, which leave the function part-way
+    /// rebuilt when one fails.
+    fn construct_in_place(&mut self, options: &SsaConstructOptions) -> Result<ConstructionReport> {
         let mut report = ConstructionReport::default();
         self.reset_variable_remap();
         self.apply_entry_rule(options, &mut report)?;
@@ -425,11 +440,14 @@ impl<T: Target> SsaFunction<T> {
             return 0;
         }
 
-        let reachable = FunctionRoots::of(self).live_blocks(&SsaCfg::from_ssa(self));
+        let reachable = {
+            let cfg = SsaCfg::from_ssa(self);
+            cfg.roots().live_blocks(&cfg)
+        };
 
         let mut pruned = 0usize;
         for block_idx in 0..block_count {
-            if reachable.contains_checked(block_idx) {
+            if reachable.contains(block_idx) {
                 continue;
             }
             if let Some(block) = self.block_mut(block_idx) {
@@ -455,6 +473,7 @@ mod tests {
     use super::*;
     use crate::{
         ir::{
+            SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
@@ -637,6 +656,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -856,7 +876,7 @@ mod tests {
                 },
                 SsaOp::Switch {
                     value: state,
-                    targets: vec![3, 4, 5],
+                    cases: SwitchCases::dense(vec![3, 4, 5]),
                     default: 3,
                 },
             ],
@@ -927,6 +947,125 @@ mod tests {
             Some(merge.result()),
             "and the case reads the merge"
         );
+    }
+
+    /// `B0: local0 = 1; jump B1. B1: branch c, B2, B3. B2:` the body, then
+    /// `jump B1`. `B3: return c.` With `read_first` the body reads local 0
+    /// and then writes it; without, it writes it and then reads its own
+    /// write.
+    fn a_loop_over_local_zero(read_first: bool) -> SsaFunction<MockTarget> {
+        let mut ssa = SsaFunction::<MockTarget>::new(1, 1);
+        let var = |ssa: &mut SsaFunction<MockTarget>, origin, version, site, group| {
+            let id = ssa.create_variable(origin, version, site, MockType::I32);
+            ssa.set_rename_group(id, group);
+            id
+        };
+        let condition = var(
+            &mut ssa,
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            0,
+        );
+        let first = var(
+            &mut ssa,
+            VariableOrigin::Local(0),
+            0,
+            DefSite::instruction(0, 0),
+            1,
+        );
+        let (write_at, read_at) = if read_first { (1, 0) } else { (0, 1) };
+        let written = var(
+            &mut ssa,
+            VariableOrigin::Local(0),
+            1,
+            DefSite::instruction(2, write_at),
+            1,
+        );
+        let read = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(2, read_at),
+            MockType::I32,
+        );
+        let reading = SsaOp::LoadLocal {
+            dest: read,
+            local_index: 0,
+        };
+        let writing = SsaOp::Const {
+            dest: written,
+            value: ConstValue::I32(5),
+        };
+        // The read is consumed: a load nothing reads is no read of the local.
+        let sum = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(2, 2),
+            MockType::I32,
+        );
+        let consuming = SsaOp::Add {
+            dest: sum,
+            left: read,
+            right: condition,
+            flags: None,
+        };
+        let body = if read_first {
+            vec![reading, writing, consuming, SsaOp::Jump { target: 1 }]
+        } else {
+            vec![writing, reading, consuming, SsaOp::Jump { target: 1 }]
+        };
+        let blocks: [Vec<SsaOp<MockTarget>>; 4] = [
+            vec![
+                SsaOp::Const {
+                    dest: first,
+                    value: ConstValue::I32(1),
+                },
+                SsaOp::Jump { target: 1 },
+            ],
+            vec![SsaOp::Branch {
+                condition,
+                true_target: 2,
+                false_target: 3,
+            }],
+            body,
+            vec![SsaOp::returns(Some(condition))],
+        ];
+        for (index, ops) in blocks.into_iter().enumerate() {
+            let mut block = SsaBlock::new(index);
+            for op in ops {
+                block.add_instruction(SsaInstruction::synthetic(op));
+            }
+            ssa.add_block(block);
+        }
+        ssa.recompute_uses();
+        ssa.construct_ssa(&SsaConstructOptions::unverified())
+            .unwrap_or_else(|_| process::abort());
+        ssa
+    }
+
+    /// **A loop whose body writes a local before reading it merges nothing
+    /// at its head.** The body's read is its own write's, so the local is
+    /// live into no block and the head gets no phi of it; the control reads
+    /// the local before writing it, and the head merges the entry's value
+    /// with the body's.
+    #[test]
+    fn a_loop_writing_a_local_before_reading_it_merges_nothing_at_its_head() {
+        let local_phis = |ssa: &SsaFunction<MockTarget>| {
+            ssa.block(1).map_or(0, |block| {
+                block
+                    .phi_nodes()
+                    .iter()
+                    .filter(|phi| {
+                        ssa.variable(phi.result())
+                            .is_some_and(|v| v.origin() == VariableOrigin::Local(0))
+                    })
+                    .count()
+            })
+        };
+        let written_first = a_loop_over_local_zero(false);
+        assert_eq!(local_phis(&written_first), 0, "{written_first}");
+        let read_first = a_loop_over_local_zero(true);
+        assert_eq!(local_phis(&read_first), 1, "{read_first}");
     }
 
     #[test]

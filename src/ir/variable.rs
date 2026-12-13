@@ -49,7 +49,7 @@ use std::{cmp::Ordering, fmt, num::NonZeroU32};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::target::Target;
+use crate::{ir::shared::Shared, target::Target};
 
 /// Unique identifier for an SSA variable.
 ///
@@ -284,8 +284,8 @@ pub enum VariableOrigin {
 impl VariableOrigin {
     /// Returns the rename group this origin belongs to by construction.
     ///
-    /// Every version of one argument or local slot shares a version stack
-    /// during SSA renaming, so the slot itself names the group: argument `i`
+    /// Every version of one argument or local slot is a version of one
+    /// variable during SSA renaming, so the slot itself names the group: argument `i`
     /// is group `i`, local `i` is group `num_args + i`. A phi or entry live-in
     /// has no slot, and its group (if any) is assigned by connectivity during
     /// reconstruction.
@@ -399,7 +399,7 @@ impl fmt::Display for VariableOrigin {
 /// let id1 = alloc.alloc(); // SsaVarId(1)
 /// assert_eq!(alloc.count(), 2);
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct FunctionVarAllocator {
     next_id: usize,
@@ -720,7 +720,7 @@ pub struct SsaVariable<T: Target> {
     /// [`crate::ir::function::SsaFunction::recompute_uses`].
     /// Enables dead code elimination (empty uses = dead) and use-based
     /// analyses.
-    uses: Vec<UseSite>,
+    uses: Shared<Vec<UseSite>>,
 
     /// Whether this variable's address has been taken via `ldarga`/`ldloca`.
     ///
@@ -813,45 +813,6 @@ impl<T: Target> Clone for SsaVariable<T> {
             facts: facts.clone(),
         }
     }
-
-    /// Overwrites `self` from `source`, **reusing this variable's existing
-    /// `uses` allocation**.
-    ///
-    /// Hand-written for the same reason as
-    /// [`SsaFunction::clone_from`](crate::ir::function::SsaFunction): the
-    /// derived `Clone` supplies only the default `clone_from`
-    /// (`*self = source.clone()`), which drops and reallocates the `uses`
-    /// vector on every call. Because `Vec::clone_from` calls `clone_from`
-    /// element-wise, specializing here is what lets a whole-function snapshot
-    /// reuse every per-variable use-list buffer instead of stopping at the
-    /// `variables` spine. Functions carry one such vector *per SSA variable*, so
-    /// this is the largest count of small allocations the optimization
-    /// pipeline's repeated rollback snapshots would otherwise re-make.
-    ///
-    /// The exhaustive destructure is deliberate: adding a field makes this fail
-    /// to compile rather than silently producing a stale-in-one-field clone.
-    fn clone_from(&mut self, source: &Self) {
-        let Self {
-            id,
-            origin,
-            version,
-            def_site,
-            var_type,
-            uses,
-            address_taken,
-            role,
-            facts,
-        } = source;
-        self.id = *id;
-        self.origin = *origin;
-        self.version = *version;
-        self.def_site = *def_site;
-        self.var_type.clone_from(var_type);
-        self.uses.clone_from(uses);
-        self.address_taken = *address_taken;
-        self.role = *role;
-        self.facts.clone_from(facts);
-    }
 }
 
 impl<T: Target> SsaVariable<T> {
@@ -883,7 +844,7 @@ impl<T: Target> SsaVariable<T> {
             version,
             def_site,
             var_type,
-            uses: Vec::new(),
+            uses: Shared::default(),
             address_taken: false,
             role: None,
             facts: T::VariableFacts::default(),
@@ -948,16 +909,24 @@ impl<T: Target> SsaVariable<T> {
     }
 
     /// Updates where this variable is defined.
-    pub fn set_def_site(&mut self, site: DefSite) {
-        self.def_site = site;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_def_site(&mut self, site: DefSite) -> bool {
+        replace_changed(&mut self.def_site, site)
     }
 
     /// Sets the type of this variable.
     ///
     /// This is typically called during type inference or when resolving
     /// phi node types.
-    pub fn set_type(&mut self, var_type: T::Type) {
-        self.var_type = var_type;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_type(&mut self, var_type: T::Type) -> bool {
+        replace_changed(&mut self.var_type, var_type)
     }
 
     /// Returns `true` if the variable's type is known (not the host's "unknown" type).
@@ -995,24 +964,57 @@ impl<T: Target> SsaVariable<T> {
     /// Lets a caller that knows exactly which uses it rewrote keep this list
     /// exact without a whole-function rescan - the difference between an O(1)
     /// index update and an O(function) walk per replacement.
-    pub fn retain_uses<F>(&mut self, keep: F)
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn retain_uses<F>(&mut self, keep: F) -> bool
     where
         F: FnMut(&UseSite) -> bool,
     {
+        let before = self.uses.len();
         self.uses.retain(keep);
+        self.uses.len() != before
     }
 
     /// Adds a use site for this variable.
-    pub fn add_use(&mut self, use_site: UseSite) {
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable. Always: a use is
+    /// one more whether or not the site is listed already.
+    pub fn add_use(&mut self, use_site: UseSite) -> bool {
         self.uses.push(use_site);
+        true
+    }
+
+    /// Sets this variable's use sites to `uses`.
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_uses(&mut self, uses: Vec<UseSite>) -> bool {
+        if *self.uses == uses {
+            return false;
+        }
+        self.uses.replace(uses);
+        true
     }
 
     /// Clears all use sites for this variable.
     ///
     /// This is used when recomputing use information after SSA transformations
     /// that may have invalidated the use tracking.
-    pub fn clear_uses(&mut self) {
-        self.uses.clear();
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn clear_uses(&mut self) -> bool {
+        if self.uses.is_empty() {
+            return false;
+        }
+        self.uses.replace(Vec::new());
+        true
     }
 
     /// Releases the capacity the use list grew past its length.
@@ -1020,12 +1022,18 @@ impl<T: Target> SsaVariable<T> {
     /// Uses are appended one at a time, so the list ends up with up to twice the
     /// room it holds. Cheap to call once the uses have stopped changing.
     pub fn shrink_to_fit(&mut self) {
-        self.uses.shrink_to_fit();
+        if let Some(uses) = self.uses.unshared_mut() {
+            uses.shrink_to_fit();
+        }
     }
 
     /// Marks this variable as having its address taken.
-    pub fn set_address_taken(&mut self) {
-        self.address_taken = true;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_address_taken(&mut self) -> bool {
+        replace_changed(&mut self.address_taken, true)
     }
 
     /// Records that this value's slot no longer has its address taken.
@@ -1034,8 +1042,12 @@ impl<T: Target> SsaVariable<T> {
     /// the flag from the function: an edit that removed the last address-taking
     /// operation makes the slot an ordinary value again, and a flag that only
     /// ever went one way would keep pessimizing it.
-    pub fn clear_address_taken(&mut self) {
-        self.address_taken = false;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn clear_address_taken(&mut self) -> bool {
+        replace_changed(&mut self.address_taken, false)
     }
 
     /// Returns what the host declared this value to be, if anything.
@@ -1049,15 +1061,23 @@ impl<T: Target> SsaVariable<T> {
     /// # Arguments
     ///
     /// * `role` - The fact the front end states about the value.
-    pub fn set_role(&mut self, role: VariableRole) {
-        self.role = Some(role);
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_role(&mut self, role: VariableRole) -> bool {
+        replace_changed(&mut self.role, Some(role))
     }
 
     /// Withdraws what the host declared this value to be: the pair to
     /// [`Self::set_role`], for a host that learns the declaration no longer
     /// holds (a value it called a save turns out to be passed).
-    pub fn clear_role(&mut self) {
-        self.role = None;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn clear_role(&mut self) -> bool {
+        replace_changed(&mut self.role, None)
     }
 
     /// Returns what the host knows about this value.
@@ -1072,24 +1092,45 @@ impl<T: Target> SsaVariable<T> {
     }
 
     /// Replaces what the host knows about this value.
-    pub fn set_facts(&mut self, facts: T::VariableFacts) {
-        self.facts = facts;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_facts(&mut self, facts: T::VariableFacts) -> bool {
+        replace_changed(&mut self.facts, facts)
     }
 
     /// Sets the origin of this variable.
     ///
     /// This is used during local variable optimization to update indices
     /// after unused locals are removed.
-    pub fn set_origin(&mut self, origin: VariableOrigin) {
-        self.origin = origin;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_origin(&mut self, origin: VariableOrigin) -> bool {
+        replace_changed(&mut self.origin, origin)
     }
 
     /// Sets the variable's ID.
     ///
     /// Used during variable compaction to reassign dense IDs.
-    pub fn set_id(&mut self, id: SsaVarId) {
-        self.id = id;
+    ///
+    /// # Returns
+    ///
+    /// Whether it changed the variable.
+    pub fn set_id(&mut self, id: SsaVarId) -> bool {
+        replace_changed(&mut self.id, id)
     }
+}
+
+/// Puts `value` in `slot`, and says whether it differed from what was there.
+fn replace_changed<V: PartialEq>(slot: &mut V, value: V) -> bool {
+    if *slot == value {
+        return false;
+    }
+    *slot = value;
+    true
 }
 
 impl<T: Target> fmt::Display for SsaVariable<T> {

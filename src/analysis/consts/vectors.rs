@@ -14,7 +14,7 @@ use crate::{
         lanes::VectorConst,
         ops::{
             ComplexProduct, Contraction, ReduceGroups, SsaOp, SveComputeKind, VectorCastKind,
-            VectorMaskMode, VectorPackKind, VectorReduceKind, VectorShuffleSelector,
+            VectorElement, VectorMaskMode, VectorPackKind, VectorReduceKind, VectorShuffleSelector,
             VectorTernaryKind,
         },
         value::ConstValue,
@@ -108,13 +108,25 @@ where
                 target_type,
                 ..
             } => (|| {
-                let shape = types.vector_shape(target_type)?;
-                if lanes(*length)?.bits_at(0, 128) != u128::from(shape.total_bits) {
-                    return None;
-                }
+                let length = lanes(*length)?.bits_at(0, 128);
                 let source = lanes(*source)?;
                 let offset = u64::try_from(lanes(*offset)?.bits_at(0, 128)).ok()?;
-                vector(source.slice_bits(offset, shape.lane_bits, shape.lane_count))
+                // Into a vector's lanes, or into a scalar as wide as the slice.
+                match types.reinterpret_shape(target_type)? {
+                    ReinterpretShape::Vector(shape) => {
+                        if length != u128::from(shape.total_bits) {
+                            return None;
+                        }
+                        vector(source.slice_bits(offset, shape.lane_bits, shape.lane_count))
+                    }
+                    ReinterpretShape::Scalar(bits) => {
+                        if length != u128::from(bits) {
+                            return None;
+                        }
+                        let slice = source.slice_bits(offset, bits, 1)?;
+                        ConstValue::of_lane(bits, slice.bits_at(0, bits))
+                    }
+                }
             })(),
             SsaOp::VectorInsertSlice {
                 vector: source,
@@ -139,13 +151,20 @@ where
                 target_type,
                 ..
             } => (|| {
-                let shape = types.vector_shape(target_type)?;
                 let parts = [lanes(*left)?, lanes(*right)?];
-                vector(VectorConst::concatenate(
-                    &parts,
-                    shape.lane_bits,
-                    shape.lane_count,
-                ))
+                // Into a vector's lanes, or into a scalar as wide as both: an
+                // x87 extended float of its significand and exponent.
+                match types.reinterpret_shape(target_type)? {
+                    ReinterpretShape::Vector(shape) => vector(VectorConst::concatenate(
+                        &parts,
+                        shape.lane_bits,
+                        shape.lane_count,
+                    )),
+                    ReinterpretShape::Scalar(bits) => {
+                        let whole = VectorConst::concatenate(&parts, bits, 1)?;
+                        ConstValue::of_lane(bits, whole.bits_at(0, bits))
+                    }
+                }
             })(),
             SsaOp::VectorReinterpret {
                 value, target_type, ..
@@ -342,14 +361,23 @@ where
                 mode,
                 ..
             } => (|| {
-                let computed = get_const(*value)?.as_lanes(ptr_size)?.unary(
-                    *kind,
-                    *element,
-                    environment,
-                    rules,
-                )?;
+                let operand = get_const(*value)?.as_lanes(ptr_size)?;
+                let computed = operand.unary(*kind, *element, environment, rules);
                 let governed = Governed::of(get_const, ptr_size, *mask, *passthrough, *mode);
-                vector(governed.merge(&computed, element.bits))
+                let alone = |index| {
+                    let lane = Governed::alone(&operand, index, element.bits)?;
+                    lane.unary(
+                        *kind,
+                        VectorElement {
+                            scalar: false,
+                            ..*element
+                        },
+                        environment,
+                        rules,
+                    )
+                };
+                let alone = (!kind.crosses_lanes()).then_some(alone);
+                vector(governed.merge(computed.as_ref(), &operand, *element, alone))
             })(),
             SsaOp::VectorPredicatedBinary {
                 left,
@@ -362,15 +390,22 @@ where
                 ..
             } => (|| {
                 let right = get_const(*right)?.as_lanes(ptr_size)?;
-                let computed = get_const(*left)?.as_lanes(ptr_size)?.binary(
-                    &right,
-                    *kind,
-                    *element,
-                    environment,
-                    rules,
-                )?;
+                let left = get_const(*left)?.as_lanes(ptr_size)?;
+                let computed = left.binary(&right, *kind, *element, environment, rules);
                 let governed = Governed::of(get_const, ptr_size, *mask, *passthrough, *mode);
-                vector(governed.merge(&computed, element.bits))
+                let alone = |index| {
+                    Governed::alone(&left, index, element.bits)?.binary(
+                        &Governed::alone(&right, index, element.bits)?,
+                        *kind,
+                        VectorElement {
+                            scalar: false,
+                            ..*element
+                        },
+                        environment,
+                        rules,
+                    )
+                };
+                vector(governed.merge(computed.as_ref(), &left, *element, Some(alone)))
             })(),
             SsaOp::VectorPredicatedTernary {
                 first,
@@ -385,16 +420,23 @@ where
             } => (|| {
                 let second = get_const(*second)?.as_lanes(ptr_size)?;
                 let third = get_const(*third)?.as_lanes(ptr_size)?;
-                let computed = get_const(*first)?.as_lanes(ptr_size)?.ternary(
-                    &second,
-                    &third,
-                    *kind,
-                    *element,
-                    environment,
-                    rules,
-                )?;
+                let first = get_const(*first)?.as_lanes(ptr_size)?;
+                let computed = first.ternary(&second, &third, *kind, *element, environment, rules);
                 let governed = Governed::of(get_const, ptr_size, *mask, *passthrough, *mode);
-                vector(governed.merge(&computed, element.bits))
+                let alone = |index| {
+                    Governed::alone(&first, index, element.bits)?.ternary(
+                        &Governed::alone(&second, index, element.bits)?,
+                        &Governed::alone(&third, index, element.bits)?,
+                        *kind,
+                        VectorElement {
+                            scalar: false,
+                            ..*element
+                        },
+                        environment,
+                        rules,
+                    )
+                };
+                vector(governed.merge(computed.as_ref(), &first, *element, Some(alone)))
             })(),
             _ => return None,
         })
@@ -798,27 +840,88 @@ impl Governed {
     }
 
     /// Returns each lane of `computed` the mask makes active, and the inactive
-    /// lanes' value elsewhere, at `lane_bits` (`computed`'s own width for 0).
+    /// lanes' value elsewhere, at the element's width (`computed`'s own for
+    /// 0, else the first operand's), shaped as the first operand `operand`.
     /// Only the lanes chosen are read: an unknown passthrough folds wherever
-    /// the mask makes every lane active. `None` where the mask is not known.
-    fn merge(&self, computed: &VectorConst, lane_bits: u32) -> Option<VectorConst> {
-        let lane_bits = if lane_bits == 0 {
-            computed.lane_bits()
-        } else {
-            lane_bits
+    /// the mask makes every lane active. Where the operation does not fold
+    /// whole (`computed` `None`: a rounding the environment decides, a
+    /// division by zero in some lane), each active lane is computed alone
+    /// (`alone`, a lane-wise operation's one-lane result for a lane), so a
+    /// lane the mask leaves inactive never keeps the others from folding; an
+    /// operation one of whose lanes reads others (`alone` `None`) folds only
+    /// where every lane is inactive. A scalar form's mask governs its lowest
+    /// lane alone, the rest coming from the first operand, as `vaddss
+    /// xmm1{k1}` writes them. `None` where the mask is not known.
+    fn merge(
+        &self,
+        computed: Option<&VectorConst>,
+        operand: &VectorConst,
+        element: VectorElement,
+        alone: Option<impl Fn(u32) -> Option<VectorConst>>,
+    ) -> Option<VectorConst> {
+        // The result's shape is its own; the operand's where the element
+        // states no width.
+        let lane_bits = match (element.bits, computed) {
+            (0, Some(computed)) => computed.lane_bits(),
+            (0, None) => operand.lane_bits(),
+            (bits, _) => bits,
         };
-        let computed = computed.relaned(lane_bits)?;
+        let operand = operand.relaned(lane_bits)?;
+        let computed = match computed {
+            Some(computed) => Some(computed.relaned(lane_bits)?),
+            None => None,
+        };
+        let lanes = computed.as_ref().unwrap_or(&operand).lanes();
         let mask = self.mask.as_ref()?;
-        let mask = if self.bits {
-            mask.lanes_of_bits(computed.lanes(), lane_bits)?
+        let mut mask = if self.bits {
+            mask.lanes_of_bits(lanes, lane_bits)?
         } else {
             mask.relaned(lane_bits)?
         };
+        let all = BitWidth::new(lane_bits).checked_mask_u128()?;
+        if element.scalar {
+            for index in 1..lanes {
+                mask = mask.with_lane(index, all)?;
+            }
+        }
+        let active = |index: u32| (mask.lane(index) >> lane_bits.saturating_sub(1)) & 1 == 1;
+        let computed = match computed {
+            Some(computed) => Some(computed),
+            // Every lane inactive: nothing is computed.
+            None if (0..lanes).all(|index| !active(index)) => None,
+            None => {
+                let alone = alone?;
+                let values = (0..lanes)
+                    .map(|index| {
+                        if active(index) && (index == 0 || !element.scalar) {
+                            let lane = alone(index)?.relaned(lane_bits)?;
+                            (lane.lanes() == 1).then(|| lane.lane(0))
+                        } else {
+                            Some(operand.lane(index))
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(VectorConst::from_lanes(lane_bits, values)?)
+            }
+        };
         let inactive = if self.zeroing {
-            Some(VectorConst::splat(lane_bits, computed.lanes(), 0)?)
+            Some(VectorConst::splat(lane_bits, lanes, 0)?)
         } else {
             self.passthrough.clone()
         };
-        mask.select(inactive.as_ref(), Some(&computed))
+        mask.select(inactive.as_ref(), computed.as_ref())
+    }
+
+    /// Lane `index` of `vector` alone, at `lane_bits` (`vector`'s own for
+    /// 0): the one-lane operand a lane-wise operation computes that lane of.
+    fn alone(vector: &VectorConst, index: u32, lane_bits: u32) -> Option<VectorConst> {
+        let vector = if lane_bits == 0 {
+            vector.clone()
+        } else {
+            vector.relaned(lane_bits)?
+        };
+        (index < vector.lanes())
+            .then(|| VectorConst::from_lanes(vector.lane_bits(), [vector.lane(index)]))
+            .flatten()
     }
 }

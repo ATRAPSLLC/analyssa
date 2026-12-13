@@ -35,6 +35,14 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - run: scripts/check.sh test
 
+  benches:
+    name: Benches
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: scripts/check.sh benches
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
@@ -106,15 +114,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: scripts/check.sh fuzz
 
-  # Running the fuzzers is deliberately not a CI job (the build above is). Coverage-guided fuzzing only pays off
-  # with an accumulated corpus, and a runner starts from an empty one every
-  # time - a cold 60s campaign is little more than random input, at the cost of
-  # a full ASan build per push. Fuzz locally instead:
+  # The fuzzers run in their own workflow, on a schedule (fuzz.yml), with
+  # the corpus each target accumulates carried in the cache; this job only
+  # keeps them building. Fuzz locally with:
   #
-  #   cargo +nightly fuzz run --target x86_64-unknown-linux-gnu <validate|pipeline>
+  #   cargo +nightly fuzz run --target x86_64-unknown-linux-gnu <target>
   #
-  # --target is explicit because cargo-fuzz defaults to the triple it was itself
-  # built for rather than the host, which breaks under a musl-built cargo-fuzz.
+  # for a target in fuzz/Cargo.toml. --target is explicit because cargo-fuzz
+  # defaults to the triple it was itself built for rather than the host, which
+  # breaks under a musl-built cargo-fuzz.
 
   coverage:
     name: Coverage

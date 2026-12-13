@@ -1,17 +1,19 @@
 //! The structure of a function the explorer needs: the order to advance
 //! paths in, its loops, and where a raise in each block may dispatch.
 
+use std::sync::Arc;
+
 use crate::{
     analysis::{
         cfg::SsaCfg,
-        execution::thrown::Thrown,
+        execution::{span::Span, thrown::Thrown},
         loops::{LoopForest, detect_loops},
     },
     graph::{
         NodeId, RootedGraph,
-        algorithms::{compute_dominators, reverse_postorder},
+        algorithms::{DominatorTree, compute_post_dominators, reverse_postorder},
     },
-    ir::{HandlerKind, function::SsaFunction},
+    ir::{HandlerKind, SsaOp, function::SsaFunction},
     target::Target,
 };
 
@@ -26,6 +28,17 @@ pub struct Shape {
     /// Where a raise in each block may dispatch; empty where no clause
     /// protects the block.
     dispatch: Vec<Dispatch>,
+    /// Whether paths may meet on entering each block ([`Self::meets`]).
+    meets: Vec<bool>,
+    /// Each block's immediate post-dominator, where control cannot leave the
+    /// function from it without passing through another block.
+    ends: Vec<Option<usize>>,
+    /// The integer constants the function names and their neighbours,
+    /// ascending: where a span a loop grows widens to
+    /// ([`Self::thresholds`]).
+    thresholds: Vec<i64>,
+    /// Which blocks dominate which ([`Self::dominates`]).
+    dominators: Arc<DominatorTree>,
 }
 
 /// Where a raise in one protected block may dispatch, in its own function.
@@ -108,7 +121,7 @@ impl Dispatch {
                         let takes = match clause.kind() {
                             HandlerKind::Catch => Takes::Catch(
                                 (clause.class_token_or_filter != 0)
-                                    .then_some(u64::from(clause.class_token_or_filter)),
+                                    .then_some(clause.class_token_or_filter),
                             ),
                             _ => Takes::Cleanup,
                         };
@@ -207,8 +220,31 @@ impl Shape {
                 *slot = position;
             }
         }
-        let dominators = compute_dominators(&cfg, cfg.entry());
+        let dominators = cfg.dominators();
         let loops = detect_loops(&cfg, &dominators);
+        let mut incoming = vec![0_usize; ssa.block_count()];
+        for block in 0..ssa.block_count() {
+            for successor in cfg.block_successors(block) {
+                if let Some(count) = incoming.get_mut(*successor) {
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        let meets = incoming
+            .iter()
+            .enumerate()
+            .map(|(block, count)| {
+                *count != 1 || loops.loop_for_header(NodeId::new(block)).is_some()
+            })
+            .collect();
+        let post_dominators = compute_post_dominators(&cfg);
+        let ends = (0..ssa.block_count())
+            .map(|block| {
+                post_dominators
+                    .immediate_post_dominator(NodeId::new(block))
+                    .map(NodeId::index)
+            })
+            .collect();
         let dispatch = if ssa.has_exception_handlers() {
             (0..ssa.block_count())
                 .map(|block| Dispatch::of(ssa, block))
@@ -216,11 +252,63 @@ impl Shape {
         } else {
             Vec::new()
         };
+        let constants = ssa
+            .blocks()
+            .iter()
+            .flat_map(|block| block.instructions())
+            .filter_map(|instruction| match instruction.op() {
+                SsaOp::Const { value, .. } => value.as_i64(),
+                _ => None,
+            });
         Self {
             rank,
             loops,
             dispatch,
+            meets,
+            ends,
+            thresholds: Span::thresholds(constants),
+            dominators,
         }
+    }
+
+    /// Whether every way from the function's entry to `block` passes
+    /// through `dominator`, or the two are one block.
+    pub fn dominates(&self, dominator: usize, block: usize) -> bool {
+        self.dominators
+            .dominates(NodeId::new(dominator), NodeId::new(block))
+    }
+
+    /// The blocks of the loop headed by `header` that branch back to it.
+    pub fn latches(&self, header: usize) -> Vec<usize> {
+        self.loops
+            .loop_for_header(NodeId::new(header))
+            .map(|info| info.latches.iter().map(|latch| latch.index()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The integer constants the function names and the numbers either side
+    /// of each, ascending: a loop's bound among them, a span its rounds grow
+    /// widens to the next of them rather than opening, so the loop's test
+    /// can close it again, whether it tests the value the loop carries round
+    /// or one a step from it ([`Span::thresholds`], [`Span::widen`]).
+    pub fn thresholds(&self) -> &[i64] {
+        &self.thresholds
+    }
+
+    /// The block every way out of the function from `block` passes through
+    /// first, its immediate post-dominator: where the paths a branch ending
+    /// `block` sends apart have all come back together. `None` where control
+    /// may leave the function from `block` without passing through another.
+    pub fn end_of(&self, block: usize) -> Option<usize> {
+        self.ends.get(block).copied().flatten()
+    }
+
+    /// Whether paths may meet on entering `block` by an edge: it has no edge
+    /// into it, or more than one, or heads a loop. A block entered by its
+    /// one edge alone is reached by a path only through the block that edge
+    /// leaves, where any path it could meet stood with it first.
+    pub fn meets(&self, block: usize) -> bool {
+        self.meets.get(block).copied().unwrap_or(true)
     }
 
     /// Where a raise in `block` may dispatch; `None` where no clause
@@ -241,6 +329,23 @@ impl Shape {
         self.loops
             .loop_for_header(NodeId::new(header))
             .is_some_and(|info| info.contains(NodeId::new(block)))
+    }
+
+    /// Whether a branch of the loop headed by `header` to `targets` may
+    /// decide whether the loop makes another round: one of them lies outside
+    /// the loop, or nothing leaves the loop at all, so that how many rounds
+    /// it makes is all its undecided branches say. A branch whose every
+    /// target stays in a loop that something leaves decides only what a
+    /// round does.
+    pub fn decides_rounds(&self, header: usize, targets: &[usize]) -> bool {
+        self.loops
+            .loop_for_header(NodeId::new(header))
+            .is_none_or(|info| {
+                info.exits.is_empty()
+                    || targets
+                        .iter()
+                        .any(|target| !info.contains(NodeId::new(*target)))
+            })
     }
 
     /// Whether `block` heads a loop.

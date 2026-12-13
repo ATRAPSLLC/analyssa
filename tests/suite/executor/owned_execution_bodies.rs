@@ -12,9 +12,9 @@ use analyssa::{
         VerifyLevel,
         context::AnalysisContext,
         execution::{
-            Address, CallModel, CallSite, CodeMemory, Completion, ExecutionHost,
+            Address, CallModel, CallResolver, CallSite, CodeMemory, CodeRelifter, Completion,
             InstructionSourceId, InstructionSources, MemoryRefusal, MemoryWriteGuard, ModelCall,
-            Root, StaticExecution, Value,
+            ProcessEnvironment, Root, StaticExecution, Value,
         },
     },
     ir::{
@@ -124,7 +124,7 @@ impl MemoryWriteGuard for CodeGuard {
     }
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn method_for_call(
         &self,
         site: CallSite<'_, MockTarget>,
@@ -158,6 +158,37 @@ impl ExecutionHost<MockTarget> for Host {
         }
     }
 
+    fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
+        (*method == 2).then_some(&self.wrapper)
+    }
+
+    fn method_at_address(&self, target: Address, _memory: CodeMemory<'_>) -> Option<u32> {
+        if target.offset() != CODE as i64 {
+            return None;
+        }
+        match target.root() {
+            Root::Number => Some(1),
+            Root::Symbol => Some(3),
+            _ => None,
+        }
+    }
+
+    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
+        match *method {
+            99 => Some(self),
+            88 => Some(&TailPatch),
+            _ => None,
+        }
+    }
+
+    fn admit_unevaluated_call(&self, _site: CallSite<'_, MockTarget>) -> bool {
+        false
+    }
+}
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {
     fn admit_code_source(
         &self,
         body: &SsaFunction<MockTarget>,
@@ -195,18 +226,14 @@ impl ExecutionHost<MockTarget> for Host {
         Some(&CodeGuard)
     }
 
-    fn body(&self, method: &u32) -> Option<&SsaFunction<MockTarget>> {
-        (*method == 2).then_some(&self.wrapper)
-    }
-
     fn body_snapshot(
         &self,
         method: &u32,
         memory: CodeMemory<'_>,
     ) -> std::result::Result<Option<Arc<SsaFunction<MockTarget>>>, MemoryRefusal> {
         let root = match *method {
-            1 | 4 => analyssa::analysis::execution::Root::Number,
-            3 => analyssa::analysis::execution::Root::Symbol,
+            1 | 4 => Root::Number,
+            3 => Root::Symbol,
             _ => return Ok(None),
         };
         let address = Address::new(root, CODE as i64, MACHINE.ptr_size);
@@ -226,29 +253,6 @@ impl ExecutionHost<MockTarget> for Host {
             .borrow_mut()
             .push((byte, Arc::downgrade(&body)));
         Ok(Some(body))
-    }
-
-    fn method_at_address(&self, target: Address, _memory: CodeMemory<'_>) -> Option<u32> {
-        if target.offset() != CODE as i64 {
-            return None;
-        }
-        match target.root() {
-            analyssa::analysis::execution::Root::Number => Some(1),
-            analyssa::analysis::execution::Root::Symbol => Some(3),
-            _ => None,
-        }
-    }
-
-    fn model(&self, method: &u32) -> Option<&dyn CallModel<MockTarget>> {
-        match *method {
-            99 => Some(self),
-            88 => Some(&TailPatch),
-            _ => None,
-        }
-    }
-
-    fn admit_unevaluated_call(&self, _site: CallSite<'_, MockTarget>) -> bool {
-        false
     }
 }
 

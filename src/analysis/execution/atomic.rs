@@ -812,7 +812,10 @@ impl<'a> Atomics<'a> {
         )
     }
 
-    /// Decides a relation through the shared comparison semantics.
+    /// Decides a relation through the shared comparison semantics: `<=` as
+    /// `<` or `==`, `>=` as `>` or `==`, which a float with a NaN answers as
+    /// IEEE 754 does (no ordered relation holds, every unordered one does);
+    /// `!=` as the negation of `==`.
     fn relation<T: Target>(
         &self,
         cmp: CmpKind,
@@ -821,46 +824,57 @@ impl<'a> Atomics<'a> {
         right: &Value<T>,
         layout: TypeLayout,
     ) -> Option<bool> {
-        let op = match cmp {
-            CmpKind::Eq | CmpKind::Ne => SsaOp::Ceq {
-                dest: RESULT,
-                left: LEFT,
-                right: RIGHT,
-                signaling: false,
-            },
-            CmpKind::Lt | CmpKind::Ge => SsaOp::Clt {
-                dest: RESULT,
-                left: LEFT,
-                right: RIGHT,
-                unsigned,
-                signaling: false,
-            },
-            CmpKind::Gt | CmpKind::Le => SsaOp::Cgt {
-                dest: RESULT,
-                left: LEFT,
-                right: RIGHT,
-                unsigned,
-                signaling: false,
-            },
+        let compare = |op: SsaOp<T>| {
+            self.scalar
+                .evaluate_with_operand_layouts(
+                    &op,
+                    Destination::default(),
+                    |id| {
+                        if id == LEFT {
+                            left.clone()
+                        } else {
+                            right.clone()
+                        }
+                    },
+                    |_| OperandLayout::from_type_layout(layout),
+                )
+                .constant()?
+                .as_bool()
         };
-        let compared = self.scalar.evaluate_with_operand_layouts(
-            &op,
-            Destination::default(),
-            |id| {
-                if id == LEFT {
-                    left.clone()
-                } else {
-                    right.clone()
-                }
-            },
-            |_| OperandLayout::from_type_layout(layout),
-        );
-        let result = compared.constant()?.as_bool()?;
-        Some(if matches!(cmp, CmpKind::Ne | CmpKind::Ge | CmpKind::Le) {
-            !result
-        } else {
-            result
-        })
+        let equal = || {
+            compare(SsaOp::Ceq {
+                dest: RESULT,
+                left: LEFT,
+                right: RIGHT,
+                signaling: false,
+            })
+        };
+        let less = || {
+            compare(SsaOp::Clt {
+                dest: RESULT,
+                left: LEFT,
+                right: RIGHT,
+                unsigned,
+                signaling: false,
+            })
+        };
+        let greater = || {
+            compare(SsaOp::Cgt {
+                dest: RESULT,
+                left: LEFT,
+                right: RIGHT,
+                unsigned,
+                signaling: false,
+            })
+        };
+        match cmp {
+            CmpKind::Eq => equal(),
+            CmpKind::Ne => equal().map(|equal| !equal),
+            CmpKind::Lt => less(),
+            CmpKind::Gt => greater(),
+            CmpKind::Le => Some(less()? || equal()?),
+            CmpKind::Ge => Some(greater()? || equal()?),
+        }
     }
 
     /// Evaluates subtraction conditions through shared arithmetic, overflow and comparisons.
@@ -1002,7 +1016,7 @@ mod tests {
         analysis::{
             context::AnalysisContext,
             execution::{frame::Frame, value::Root},
-            image::{ImageData, ImageRegion, Mutability},
+            image::Mutability,
         },
         ir::{
             function::SsaFunctionBuilder,
@@ -1010,7 +1024,7 @@ mod tests {
             variable::{DefSite, VariableOrigin},
         },
         pointer::PointerSize,
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{BytesImage, MACHINE, MockTarget, MockType},
     };
 
     const ATOMIC_MACHINE: crate::analysis::Machine = crate::analysis::Machine {
@@ -1556,35 +1570,11 @@ mod tests {
     }
 
     /// Eight read-only bytes at `0x2000` and eight writable ones at `0x3000`.
-    struct Image;
-
-    impl ImageData for Image {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-
-        fn region(&self, address: u64) -> Option<ImageRegion> {
-            let (start, mutability) = match address {
-                0x2000..0x2008 => (0x2000, Mutability::ReadOnly),
-                0x3000..0x3008 => (0x3000, Mutability::Writable),
-                _ => return None,
-            };
-            Some(ImageRegion {
-                start,
-                end: start + 8,
-                mutability,
-            })
-        }
-
-        fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-            const BYTES: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
-            let start = usize::try_from(address.checked_sub(0x2000)?).ok()?;
-            BYTES.get(start..start.checked_add(len)?)
-        }
-
-        fn number_offset(&self) -> Option<i64> {
-            Some(0)
-        }
+    fn image() -> BytesImage {
+        BytesImage::new()
+            .with_span(0x2000, [1, 2, 3, 4, 5, 6, 7, 8], Mutability::ReadOnly)
+            .with_unread_span(0x3000, 8, Mutability::Writable)
+            .with_number_offset(0)
     }
 
     /// An atomic load of memory no observer can write reads what is there:
@@ -1592,7 +1582,8 @@ mod tests {
     /// writable bytes, which another observer may change, stay refused.
     #[test]
     fn an_atomic_load_of_read_only_image_bytes_reads_them() {
-        let context = AnalysisContext::new(ATOMIC_MACHINE).with_image(&Image);
+        let image = image();
+        let context = AnalysisContext::new(ATOMIC_MACHINE).with_image(&image);
         let kernel = Atomics::new(Access::new(&context), Scalar::new(ATOMIC_MACHINE));
         let run = |address: i64, reserves: bool| {
             let mut state = state();

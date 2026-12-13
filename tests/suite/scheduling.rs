@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    process,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -16,6 +15,7 @@ use analyssa::{
     analysis::{
         AnalysisContext, Machine, VerifyLevel,
         budget::{Budget, WorkBudget},
+        cfg::SsaCfg,
     },
     events::{EventKind, EventListener, EventLog, NullListener},
     host::{DirtySet, SsaStore},
@@ -38,11 +38,11 @@ use analyssa::{
         AsGlobalPass, AsSsaPass, FailurePolicy, FunctionPass, ModificationScope, ModulePass,
         PassEnv, PassScheduler, SsaPass, SsaPassHost, Verify,
     },
-    testing::{self, MACHINE, MockTarget},
+    testing::{self, MACHINE, MockTarget, TripsAt},
     world::World,
 };
 
-use crate::common::assert_valid_full;
+use crate::common::{assert_valid_full, err_or_fail, ok_or_fail, some_or_fail};
 
 /// The crate's own passes are [`FunctionPass`]es: they rewrite the function in
 /// front of them and name no host type. These read the declarations the
@@ -69,21 +69,6 @@ fn pass_is_global(pass: &dyn SsaPass<MockTarget, MockHost>) -> bool {
     pass.is_global()
 }
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn result_or_abort<T>(result: Result<T>) -> T {
-    result.unwrap_or_else(|_| process::abort())
-}
-
-fn err_or_abort<T>(result: Result<T>) -> Error {
-    match result {
-        Ok(_) => process::abort(),
-        Err(error) => error,
-    }
-}
-
 #[derive(Default)]
 struct MockHost {
     ssa: Mutex<BTreeMap<u32, SsaFunction<MockTarget>>>,
@@ -99,6 +84,9 @@ struct MockHost {
     invalidated: Mutex<Vec<u32>>,
     /// The work budget the host hands the scheduler and its passes.
     budget: WorkBudget,
+    /// What the scheduler and its passes ask whether to stop, where the host
+    /// has one.
+    interrupt: Option<TripsAt>,
 }
 
 impl MockHost {
@@ -144,28 +132,28 @@ impl SsaStore<MockTarget> for MockHost {
     fn contains(&self, method: &u32) -> bool {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .contains_key(method)
     }
 
     fn take_ssa(&self, method: &u32) -> Option<SsaFunction<MockTarget>> {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .remove(method)
     }
 
     fn insert_ssa(&self, method: u32, ssa: SsaFunction<MockTarget>) {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .insert(method, ssa);
     }
 
     fn clone_ssa(&self, method: &u32) -> Option<SsaFunction<MockTarget>> {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .get(method)
             .cloned()
     }
@@ -173,7 +161,7 @@ impl SsaStore<MockTarget> for MockHost {
     fn iter_methods(&self) -> Vec<u32> {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .keys()
             .copied()
             .collect()
@@ -184,21 +172,21 @@ impl DirtySet<MockTarget> for MockHost {
     fn mark_dirty(&self, method: &u32) {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .insert(*method);
     }
 
     fn is_dirty(&self, method: &u32) -> bool {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .contains(method)
     }
 
     fn dirty_snapshot(&self) -> Vec<u32> {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .iter()
             .copied()
             .collect()
@@ -207,21 +195,21 @@ impl DirtySet<MockTarget> for MockHost {
     fn clear_dirty_for(&self, method: &u32) {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .remove(method);
     }
 
     fn mark_processed(&self, method: &u32) {
         self.processed
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .insert(*method);
     }
 
     fn is_processed(&self, method: &u32) -> bool {
         self.processed
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .contains(method)
     }
 }
@@ -232,13 +220,17 @@ impl SsaPassHost<MockTarget> for MockHost {
     }
 
     fn context(&self) -> AnalysisContext<'_> {
-        AnalysisContext::new(MACHINE).with_budget(self.budget)
+        let context = AnalysisContext::new(MACHINE).with_budget(self.budget);
+        match &self.interrupt {
+            Some(interrupt) => context.with_interrupt(interrupt),
+            None => context,
+        }
     }
 
     fn invalidate_analyses(&self, method: &u32) {
         self.invalidated
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .push(*method);
     }
 }
@@ -292,7 +284,7 @@ fn default_pipeline_config_registers_all_builtin_passes() {
     let scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
 
     assert_eq!(scheduler.normalize_count(), 3);
-    assert_eq!(scheduler.pass_count(), 16);
+    assert_eq!(scheduler.pass_count(), 17);
 
     let without_global = PipelineConfig {
         include_dead_method_elimination: false,
@@ -301,7 +293,7 @@ fn default_pipeline_config_registers_all_builtin_passes() {
     let scheduler = PassScheduler::<MockTarget, MockHost>::new(without_global);
 
     assert_eq!(scheduler.normalize_count(), 3);
-    assert_eq!(scheduler.pass_count(), 15);
+    assert_eq!(scheduler.pass_count(), 16);
 }
 
 #[test]
@@ -319,11 +311,11 @@ fn verify_hard_reports_invalid_pass_output_and_rolls_back() {
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
     scheduler.add_at_layer(Box::new(BreakingPass), 0);
 
-    let error = err_or_abort(scheduler.run_pipeline(&host));
+    let error = err_or_fail(scheduler.run_pipeline(&host));
 
     assert!(error.to_string().contains("breaking"));
     assert!(error.to_string().contains("invalid SSA"));
-    let stored = some_or_abort(host.clone_ssa(&method));
+    let stored = some_or_fail(host.clone_ssa(&method));
     assert_eq!(format!("{stored}"), format!("{original}"));
 }
 
@@ -340,10 +332,32 @@ fn scheduler_propagates_pass_errors() {
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
     scheduler.add_at_layer(Box::new(FailingPass), 0);
 
-    let error = err_or_abort(scheduler.run_pipeline(&host));
+    let error = err_or_fail(scheduler.run_pipeline(&host));
 
     assert!(error.to_string().contains("failing"));
     assert!(error.to_string().contains("pass failed"));
+}
+
+/// **An interrupted pipeline fails, and leaves the function as it was.**
+/// Tripped before the first round, the run takes none and fails with the
+/// interruption, so no partial run passes for a finished one; the stored
+/// function is the one the host gave.
+#[test]
+fn an_interrupted_pipeline_fails_and_keeps_the_function() {
+    let host = MockHost {
+        interrupt: Some(TripsAt::new(1)),
+        ..MockHost::with_rounds(4, None)
+    };
+    let method = 1u32;
+    let original = testing::const_i32_return(7);
+    host.insert_ssa(method, original.clone());
+    let mut scheduler = PassScheduler::<MockTarget, MockHost>::new(PipelineConfig::default());
+
+    let error = err_or_fail(scheduler.run_pipeline(&host));
+
+    assert!(error.to_string().contains("interrupted"), "{error}");
+    let stored = some_or_fail(host.clone_ssa(&method));
+    assert_eq!(format!("{stored}"), format!("{original}"));
 }
 
 /// Folds the diamond's branch by writing the jump straight into the function,
@@ -388,14 +402,14 @@ fn a_graph_change_left_unrepaired_is_refused() {
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::empty(config);
     scheduler.add_at_layer(Box::new(UnrepairedFoldPass), 0);
 
-    let error = err_or_abort(scheduler.run_pipeline(&host));
+    let error = err_or_fail(scheduler.run_pipeline(&host));
 
     assert!(error.to_string().contains("unrepaired-fold"), "{error}");
     assert!(
         error.to_string().contains("did not repair the SSA"),
         "{error}"
     );
-    let stored = some_or_abort(host.clone_ssa(&method));
+    let stored = some_or_fail(host.clone_ssa(&method));
     assert_eq!(format!("{stored:?}"), format!("{original:?}"));
 }
 
@@ -448,10 +462,10 @@ fn a_self_repairing_graph_change_is_kept_when_under_reported() {
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::empty(config);
     scheduler.add_at_layer(Box::new(UnderReportingFoldPass), 0);
 
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
     assert!(host.is_processed(&method));
-    let stored = some_or_abort(host.clone_ssa(&method));
+    let stored = some_or_fail(host.clone_ssa(&method));
     assert!(
         matches!(
             stored.block(0).and_then(|block| block.control_terminator()),
@@ -477,15 +491,16 @@ fn a_failed_pass_is_rolled_back_and_recorded_when_the_run_continues() {
         include_dead_method_elimination: false,
         verify_hard: true,
         on_method_failure: FailurePolicy::RollbackAndContinue,
+        ..PipelineConfig::default()
     };
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
     scheduler.add_at_layer(Box::new(FailingPass), 0);
     scheduler.add_at_layer(Box::new(BreakingPass), 0);
 
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
     for method in [1, 2] {
-        let stored = some_or_abort(host.clone_ssa(&method));
+        let stored = some_or_fail(host.clone_ssa(&method));
         assert_eq!(format!("{stored}"), format!("{original}"));
     }
     let failed: Vec<_> = host.events.filter_kind(EventKind::PassFailed).collect();
@@ -520,11 +535,11 @@ fn default_scheduler_verify_hard_handles_mixed_builder_fixtures() {
     };
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
 
-    let changes = result_or_abort(scheduler.run_pipeline(&host));
+    let changes = ok_or_fail(scheduler.run_pipeline(&host));
     assert!(changes > 0, "mixed fixtures should expose scheduler work");
 
     for method in host.iter_methods() {
-        let ssa = some_or_abort(host.clone_ssa(&method));
+        let ssa = some_or_fail(host.clone_ssa(&method));
         assert_valid_full(&ssa, &format!("method {method} after scheduler"));
     }
 }
@@ -583,7 +598,7 @@ fn built_in_pass_wrappers_report_expected_metadata() {
 
     let licm = LicmPass::new();
     assert_eq!(pass_name(&licm), "licm");
-    assert_eq!(pass_scope(&licm), cfg);
+    assert_eq!(pass_scope(&licm), instructions_only);
     assert!(pass_repairs_ssa(&licm));
 
     let loopcanon = LoopCanonicalizationPass::new();
@@ -637,15 +652,89 @@ fn a_pass_batch_builds_the_call_graph_once() {
     scheduler.add_at_layer(Box::new(CountingPass), 0);
 
     host.topo_calls.store(0, Ordering::Relaxed);
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
-    // This configuration runs two batches. Each must build the call graph once,
-    // for two total rather than four (one per method list per batch).
+    // This configuration runs two batches with no call-graph edits between
+    // them, so the cached method order is built once and reused across batches.
     let calls = host.topo_calls.load(Ordering::Relaxed);
     assert_eq!(
-        calls, 2,
-        "each pass batch must build the call graph once, not once per method list"
+        calls, 1,
+        "unchanged pass batches must build the call graph once and reuse the cached order"
     );
+}
+
+/// A pass that writes its name to a shared order each time it runs.
+struct OrderedPass {
+    /// Its name, written to `order`.
+    name: &'static str,
+    /// The names of the passes in the order they ran.
+    order: Arc<Mutex<Vec<&'static str>>>,
+    /// The capabilities it provides.
+    provides: &'static [()],
+    /// The capabilities it requires.
+    requires: &'static [()],
+}
+
+impl SsaPass<MockTarget, MockHost> for OrderedPass {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn provides(&self) -> &[()] {
+        self.provides
+    }
+
+    fn requires(&self) -> &[()] {
+        self.requires
+    }
+
+    fn modification_scope(&self) -> ModificationScope {
+        ModificationScope::UsesOnly
+    }
+
+    fn run_on_method(
+        &self,
+        _ssa: &mut SsaFunction<MockTarget>,
+        _method: &u32,
+        _host: &MockHost,
+    ) -> Result<bool> {
+        if let Ok(mut order) = self.order.lock() {
+            order.push(self.name);
+        }
+        Ok(false)
+    }
+}
+
+/// The order a pipeline over one method ran `providing` and `requiring` in:
+/// `requiring` registered first, at layer 0, requiring the capability, and
+/// `providing` at layer 1, providing it where `provided`.
+fn capability_order(provided: bool) -> Vec<&'static str> {
+    let host = MockHost::with_rounds(1, None);
+    host.insert_ssa(1, testing::const_i32_return(1));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let mut scheduler = PassScheduler::<MockTarget, MockHost>::empty(PipelineConfig::default());
+    let pass = |name, provides, requires| OrderedPass {
+        name,
+        order: Arc::clone(&order),
+        provides,
+        requires,
+    };
+    scheduler.add_at_layer(Box::new(pass("requiring", &[], &[()])), 0);
+    let provides: &'static [()] = if provided { &[()] } else { &[] };
+    scheduler.add_at_layer(Box::new(pass("providing", provides, &[])), 1);
+    ok_or_fail(scheduler.run_pipeline(&host));
+    order.lock().map(|order| order.clone()).unwrap_or_default()
+}
+
+/// **A required capability orders its pass after the provider, and one no
+/// pass provides leaves the pass at its own layer.** The pass requiring the
+/// capability is registered at layer 0, its provider at layer 1: provided, the
+/// requiring pass runs after the provider; with nothing providing it, there
+/// is nothing to wait for and it runs first, at its fallback layer.
+#[test]
+fn a_required_capability_orders_after_its_provider_only() {
+    assert_eq!(capability_order(true), ["providing", "requiring"]);
+    assert_eq!(capability_order(false), ["requiring", "providing"]);
 }
 
 /// A pass that touches nothing, so the pipeline runs exactly one batch.
@@ -706,7 +795,7 @@ fn a_scheduler_out_of_rounds_reports_its_budgets() {
             ..PipelineConfig::default()
         });
         scheduler.add_at_layer(pass, 0);
-        result_or_abort(scheduler.run_pipeline(&host));
+        ok_or_fail(scheduler.run_pipeline(&host));
         let exhausted: Vec<String> = host
             .events
             .filter_kind(EventKind::BudgetExhausted)
@@ -775,14 +864,14 @@ impl SsaStore<MockTarget> for SilentHost {
     fn take_ssa(&self, method: &u32) -> Option<SsaFunction<MockTarget>> {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .remove(method)
     }
 
     fn clone_ssa(&self, method: &u32) -> Option<SsaFunction<MockTarget>> {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .get(method)
             .cloned()
     }
@@ -790,21 +879,21 @@ impl SsaStore<MockTarget> for SilentHost {
     fn insert_ssa(&self, method: u32, ssa: SsaFunction<MockTarget>) {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .insert(method, ssa);
     }
 
     fn contains(&self, method: &u32) -> bool {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .contains_key(method)
     }
 
     fn iter_methods(&self) -> Vec<u32> {
         self.ssa
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .keys()
             .copied()
             .collect()
@@ -815,14 +904,14 @@ impl DirtySet<MockTarget> for SilentHost {
     fn mark_dirty(&self, method: &u32) {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .insert(*method);
     }
 
     fn is_dirty(&self, method: &u32) -> bool {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .contains(method)
     }
 
@@ -835,7 +924,7 @@ impl DirtySet<MockTarget> for SilentHost {
     fn dirty_snapshot(&self) -> Vec<u32> {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .iter()
             .copied()
             .collect()
@@ -844,7 +933,7 @@ impl DirtySet<MockTarget> for SilentHost {
     fn clear_dirty_for(&self, method: &u32) {
         self.dirty
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .remove(method);
     }
 }
@@ -881,7 +970,7 @@ impl FunctionPass<MockTarget> for MachineProbe {
     ) -> Result<bool> {
         self.0
             .lock()
-            .unwrap_or_else(|_| process::abort())
+            .expect("the test fixture holds")
             .push(env.context().machine());
         Ok(false)
     }
@@ -916,9 +1005,9 @@ fn a_scheduled_pass_computes_on_the_hosts_machine() {
     };
     let mut scheduler = PassScheduler::<MockTarget, SilentHost>::new(config);
     scheduler.add_at_layer(Box::new(AsSsaPass(MachineProbe(Arc::clone(&seen)))), 0);
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
-    let seen = seen.lock().unwrap_or_else(|_| process::abort());
+    let seen = seen.lock().expect("the test fixture holds");
     assert!(!seen.is_empty(), "the probe ran");
     assert!(
         seen.iter()
@@ -938,12 +1027,11 @@ fn a_host_can_discard_events_entirely() {
     let mut scheduler = PassScheduler::<MockTarget, SilentHost>::new(config);
     scheduler.add_at_layer(Box::new(CountingPass2), 0);
 
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
     // A discarding sink reports no history, and the scheduler's debug summary
     // degrades to "no detail" rather than failing to compile or panicking.
-    assert_eq!(host.events().recorded_count(), 0);
-    assert!(host.events().count_by_kind_since(0).is_empty());
+    assert!(host.events().counts().is_empty());
     assert!(!host.events().is_enabled());
 }
 
@@ -1011,7 +1099,7 @@ fn a_panicking_pass_does_not_destroy_the_method() {
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::new(config);
     scheduler.add_at_layer(Box::new(PanickingPass), 0);
 
-    let error = err_or_abort(scheduler.run_pipeline(&host));
+    let error = err_or_fail(scheduler.run_pipeline(&host));
 
     assert!(
         error.to_string().contains("panicked"),
@@ -1022,7 +1110,7 @@ fn a_panicking_pass_does_not_destroy_the_method() {
         "and must name the pass; got {error}"
     );
 
-    let stored = some_or_abort(host.clone_ssa(&method));
+    let stored = some_or_fail(host.clone_ssa(&method));
     assert_eq!(
         format!("{stored}"),
         format!("{original}"),
@@ -1076,13 +1164,13 @@ fn a_pass_that_edits_then_fails_leaves_the_stored_ssa_untouched() {
         let mut scheduler = PassScheduler::<MockTarget, MockHost>::empty(config);
         scheduler.add_at_layer(Box::new(EditThenFailPass { peer }), 0);
 
-        let error = err_or_abort(scheduler.run_pipeline(&host));
+        let error = err_or_fail(scheduler.run_pipeline(&host));
         assert!(
             error.to_string().contains("failed after editing"),
             "the pass error is reported; got {error}"
         );
 
-        let stored = some_or_abort(host.clone_ssa(&method));
+        let stored = some_or_fail(host.clone_ssa(&method));
         assert_eq!(
             format!("{stored}"),
             format!("{original}"),
@@ -1145,20 +1233,20 @@ fn a_pass_that_edits_but_reports_unchanged_is_still_treated_as_changed() {
         0,
     );
 
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
     assert!(
         host.is_processed(&method),
         "the edited method must be marked processed"
     );
-    let mut stored = some_or_abort(host.clone_ssa(&method));
+    let mut stored = some_or_fail(host.clone_ssa(&method));
     assert!(
         !stored.take_edit_dirty(),
         "the edit flag must be consumed, not stored with the function"
     );
     assert_valid_full(&stored, "silent-edit");
     assert_eq!(
-        *host.invalidated.lock().unwrap_or_else(|_| process::abort()),
+        *host.invalidated.lock().expect("the test fixture holds"),
         vec![method]
     );
 }
@@ -1209,10 +1297,10 @@ fn analyses_are_invalidated_exactly_for_changed_methods() {
         0,
     );
 
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
     assert_eq!(
-        *host.invalidated.lock().unwrap_or_else(|_| process::abort()),
+        *host.invalidated.lock().expect("the test fixture holds"),
         vec![2]
     );
 }
@@ -1315,10 +1403,10 @@ fn a_peer_reading_pass_sees_its_peers_as_they_were() {
         }),
         0,
     );
-    result_or_abort(scheduler.run_pipeline(&host));
+    ok_or_fail(scheduler.run_pipeline(&host));
 
     for method in 1..=PEERS {
-        let stored = some_or_abort(host.clone_ssa(&method));
+        let stored = some_or_fail(host.clone_ssa(&method));
         let peer = method % PEERS + 1;
         assert_eq!(
             returned_constant(&stored),
@@ -1369,10 +1457,10 @@ fn verify_hard_checks_a_pass_that_reports_no_change() {
     let mut scheduler = PassScheduler::<MockTarget, MockHost>::empty(config);
     scheduler.add_at_layer(Box::new(SilentBreakingPass), 0);
 
-    let error = err_or_abort(scheduler.run_pipeline(&host));
+    let error = err_or_fail(scheduler.run_pipeline(&host));
 
     assert!(error.to_string().contains("invalid SSA"), "got {error}");
-    let stored = some_or_abort(host.clone_ssa(&method));
+    let stored = some_or_fail(host.clone_ssa(&method));
     assert_eq!(format!("{stored}"), format!("{original}"));
 }
 
@@ -1391,7 +1479,7 @@ fn run_once_runs_a_pass_as_the_scheduler_does_and_reports_a_rejection() {
     type Scheduler = PassScheduler<MockTarget, MockHost>;
 
     let mut ssa = original.clone();
-    let error = err_or_abort(Scheduler::run_once(
+    let error = err_or_fail(Scheduler::run_once(
         &BreakingPass,
         &mut ssa,
         &method,
@@ -1403,7 +1491,7 @@ fn run_once_runs_a_pass_as_the_scheduler_does_and_reports_a_rejection() {
     assert_eq!(format!("{ssa}"), format!("{original}"));
 
     let mut ssa = original.clone();
-    let changed = result_or_abort(Scheduler::run_once(
+    let changed = ok_or_fail(Scheduler::run_once(
         &BreakingPass,
         &mut ssa,
         &method,
@@ -1414,7 +1502,7 @@ fn run_once_runs_a_pass_as_the_scheduler_does_and_reports_a_rejection() {
     assert_ne!(format!("{ssa}"), format!("{original}"));
 
     let mut ssa = original.clone();
-    let error = err_or_abort(Scheduler::run_once(
+    let error = err_or_fail(Scheduler::run_once(
         &FailingPass,
         &mut ssa,
         &method,
@@ -1425,7 +1513,7 @@ fn run_once_runs_a_pass_as_the_scheduler_does_and_reports_a_rejection() {
     assert_eq!(format!("{ssa}"), format!("{original}"));
 
     let mut ssa = original.clone();
-    let error = err_or_abort(Scheduler::run_once(
+    let error = err_or_fail(Scheduler::run_once(
         &PanickingPass,
         &mut ssa,
         &method,
@@ -1436,7 +1524,7 @@ fn run_once_runs_a_pass_as_the_scheduler_does_and_reports_a_rejection() {
     assert_eq!(format!("{ssa}"), format!("{original}"));
 
     let mut ssa = original.clone();
-    let changed = result_or_abort(Scheduler::run_once(
+    let changed = ok_or_fail(Scheduler::run_once(
         &CountingPass,
         &mut ssa,
         &method,
@@ -1456,7 +1544,7 @@ fn run_once_treats_a_silent_edit_as_a_change() {
     let pass = SilentEditPass {
         fired: AtomicBool::new(false),
     };
-    let changed = result_or_abort(PassScheduler::<MockTarget, MockHost>::run_once(
+    let changed = ok_or_fail(PassScheduler::<MockTarget, MockHost>::run_once(
         &pass,
         &mut ssa,
         &1u32,
@@ -1465,4 +1553,84 @@ fn run_once_treats_a_silent_edit_as_a_change() {
     ));
     assert!(changed);
     assert_valid_full(&ssa, "a silently edited function");
+}
+
+/// Consecutive passes scheduled on an unmodified method share both run-scoped
+/// `AnalysisStore` entries (`DominatorsOf`) and `Held`-retained entries
+/// (`DefUseOf`).
+#[test]
+fn scheduler_reuses_run_and_held_analyses_across_passes() {
+    struct CapturePass {
+        name: &'static str,
+        doms: Arc<Mutex<Vec<usize>>>,
+        def_uses: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl FunctionPass<MockTarget> for CapturePass {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn modification_scope(&self) -> ModificationScope {
+            ModificationScope::InstructionsOnly
+        }
+
+        fn run(
+            &self,
+            ssa: &mut SsaFunction<MockTarget>,
+            env: &PassEnv<'_, MockTarget>,
+        ) -> Result<bool> {
+            let cfg = SsaCfg::from_ssa(ssa);
+            let doms = cfg.dominators();
+            let def_use = env.def_use(ssa);
+            if let Ok(mut guard) = self.doms.lock() {
+                guard.push(Arc::as_ptr(&doms) as usize);
+            }
+            if let Ok(mut guard) = self.def_uses.lock() {
+                guard.push(Arc::as_ptr(&def_use) as usize);
+            }
+            Ok(false)
+        }
+    }
+
+    let doms = Arc::new(Mutex::new(Vec::new()));
+    let def_uses = Arc::new(Mutex::new(Vec::new()));
+    let host = MockHost::default();
+    let ssa = testing::const_i32_return(11);
+    host.insert_ssa(1, ssa);
+    host.mark_dirty(&1);
+
+    let mut scheduler = PassScheduler::<MockTarget, MockHost>::empty(PipelineConfig::default());
+    scheduler.add_at_layer(
+        Box::new(AsSsaPass(CapturePass {
+            name: "capture-1",
+            doms: Arc::clone(&doms),
+            def_uses: Arc::clone(&def_uses),
+        })),
+        0,
+    );
+    scheduler.add_at_layer(
+        Box::new(AsSsaPass(CapturePass {
+            name: "capture-2",
+            doms: Arc::clone(&doms),
+            def_uses: Arc::clone(&def_uses),
+        })),
+        0,
+    );
+    ok_or_fail(scheduler.run_pipeline(&host));
+
+    let dom_ptrs = ok_or_fail(doms.lock()).clone();
+    let def_use_ptrs = ok_or_fail(def_uses.lock()).clone();
+    assert_eq!(dom_ptrs.len(), 2);
+    assert_eq!(def_use_ptrs.len(), 2);
+    assert_eq!(
+        dom_ptrs.first(),
+        dom_ptrs.get(1),
+        "PassScheduler must keep AnalysisStore::run() active across passes"
+    );
+    assert_eq!(
+        def_use_ptrs.first(),
+        def_use_ptrs.get(1),
+        "PassScheduler must persist Held across passes on an unmodified method"
+    );
 }

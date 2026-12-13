@@ -2972,6 +2972,8 @@ mod tests {
             (Kernel::PointerAuth(PacKind::Strip), 1, 1),
             (Kernel::PointerAuth(PacKind::GenericMac), 4, 1),
             (Kernel::FloatToIntModular, 1, 1),
+            (Kernel::DecimalToFloat, 1, 1),
+            (Kernel::FloatToDecimal, 1, 1),
             (Kernel::MemoryTag(MemoryTagKind::Random), 4, 2),
             (Kernel::MemoryTag(MemoryTagKind::Add), 4, 1),
             (
@@ -2995,6 +2997,16 @@ mod tests {
                     assert!(!kind.is_valid(), "{kernel:?} {wrong:?}");
                 }
                 kind.element = VectorElement::integer(bits, None);
+            } else if let Some(format) = kernel.fixed_float_format() {
+                // The float the kernel fixes, and no other element.
+                for wrong in [
+                    VectorElement::integer(format.bits(), None),
+                    VectorElement::float(64),
+                ] {
+                    kind.element = wrong;
+                    assert!(!kind.is_valid(), "{kernel:?} {wrong:?}");
+                }
+                kind.element = VectorElement::float(format.bits());
             } else {
                 for bits in [16, 32] {
                     kind.element = VectorElement::integer(bits, None);

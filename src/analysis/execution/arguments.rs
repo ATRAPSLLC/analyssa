@@ -14,7 +14,7 @@ use crate::{
             value::{Address, Value},
         },
     },
-    ir::{StagedValue, variable::SsaVarId},
+    ir::{PointerReach, StagedValue, variable::SsaVarId},
     target::{Target, TypeLayout},
 };
 
@@ -32,6 +32,14 @@ pub struct ArgumentProjection<T: Target> {
     pub values: Option<Vec<Value<T>>>,
     /// Original physical carriers in the same order as the logical arguments.
     pub physical: Vec<PhysicalArgument<T>>,
+    /// The ordinary operand each logical argument views, in the same order:
+    /// `None` for a staged value, a stack word read or an unknown position.
+    pub sources: Vec<Option<usize>>,
+    /// How far the routine the logical arguments are bound for reaches
+    /// through them, by logical position, as the host declares it
+    /// ([`ArgumentBindings::reach`]). A projected call reaches as these
+    /// state, not as its operation states for the operands it views.
+    pub reaches: Vec<PointerReach>,
     /// Complete ABI reads and source-promoted writes performed before transfer.
     pub accesses: Vec<(Address, usize)>,
     /// Staging exhaustion, retained even when a host ignores the return value.
@@ -97,6 +105,8 @@ impl<'a, T: Target> ExecutorArguments<'a, T> for ArgumentBindings<'a, T> {
             projection: ArgumentProjection {
                 values: None,
                 physical: Vec::new(),
+                sources: Vec::new(),
+                reaches: Vec::new(),
                 accesses: Vec::new(),
                 unresolved: false,
                 exhaustion: None,
@@ -118,11 +128,21 @@ impl<'a, T: Target> ArgumentBindings<'a, T> {
     pub fn begin(&mut self) {
         self.projection.values = Some(Vec::new());
         self.projection.physical.clear();
+        self.projection.sources.clear();
+        self.projection.reaches.clear();
+    }
+
+    /// States how far the routine reaches through the logical argument
+    /// `reach.arg`, as its declaration bounds it: `read(fd, buf, count)`
+    /// writes no further into `buf` than `count` counts. A bound the host
+    /// does not state leaves the argument unbounded.
+    pub fn reach(&mut self, reach: PointerReach) {
+        self.projection.reaches.push(reach);
     }
 
     /// Appends an unknown argument while retaining possible private-stack aliases.
     pub fn push_unknown(&mut self) {
-        self.push(Value::StackDerived, None, None);
+        self.push(Value::StackDerived, None, None, None);
     }
 
     /// Appends a typed view of one captured ordinary operand.
@@ -137,7 +157,7 @@ impl<'a, T: Target> ArgumentBindings<'a, T> {
             .get(argument)
             .cloned()
             .unwrap_or(Value::StackDerived);
-        self.push(value, source, Some(target));
+        self.push(value, source, Some(target), Some(argument));
     }
 
     /// Appends a typed view of one uniquely staged stack value.
@@ -151,7 +171,7 @@ impl<'a, T: Target> ArgumentBindings<'a, T> {
             .staged_at(self.staged, offset)
             .cloned()
             .unwrap_or(Value::StackDerived);
-        self.push(value, source, Some(target));
+        self.push(value, source, Some(target), None);
     }
 
     /// Materializes an attested source argument store before observation or transfer.
@@ -251,7 +271,7 @@ impl<'a, T: Target> ArgumentBindings<'a, T> {
                 } else {
                     self.projection.unresolved = true;
                 }
-                self.push(read.value, layout, Some(target));
+                self.push(read.value, layout, Some(target), None);
                 true
             }
             Err(reason) => {
@@ -261,8 +281,15 @@ impl<'a, T: Target> ArgumentBindings<'a, T> {
         }
     }
 
-    /// Adds one carrier and its supported typed view to the explicit list.
-    fn push(&mut self, value: Value<T>, layout: Option<TypeLayout>, target: Option<&T::Type>) {
+    /// Adds one carrier and its supported typed view to the explicit list,
+    /// with the ordinary operand it views, where it views one.
+    fn push(
+        &mut self,
+        value: Value<T>,
+        layout: Option<TypeLayout>,
+        target: Option<&T::Type>,
+        source: Option<usize>,
+    ) {
         let Some(values) = &mut self.projection.values else {
             return;
         };
@@ -278,5 +305,6 @@ impl<'a, T: Target> ArgumentBindings<'a, T> {
         self.projection
             .physical
             .push(PhysicalArgument { value, layout });
+        self.projection.sources.push(source);
     }
 }

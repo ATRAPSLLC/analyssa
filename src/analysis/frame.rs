@@ -1,70 +1,37 @@
-//! The function's own frame: where it is addressed from, and whether it is
-//! private to the function.
+//! The function's own frame: where it is addressed from, and where it stops
+//! being private to the function.
 //!
 //! A cell wholly below the entry stack pointer belongs to the function
-//! ([`FrameAnchors::cell`]), and nothing outside it can name the cell unless
-//! an address derived from that pointer leaves: [`FrameEscape`] follows every
-//! such address and says whether one does.
+//! ([`FrameAnchors::cell`]), and nothing outside it can name the cell until
+//! an address of the frame leaves: [`EscapedFrom`] says where one does, over
+//! every value the points-to relation says may hold one.
+
+use std::{ops::Range, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    analysis::{address::AddressWalk, memory::MemoryLocation},
+    analysis::{
+        address::{AddressWalk, alignment_mask},
+        cfg::SsaCfg,
+        memory::MemoryLocation,
+        pointsto::PointsTo,
+        range::ValueRange,
+    },
+    graph::GraphBase,
     ir::{
-        function::SsaFunction,
-        integer::BitWidth,
+        function::{PartSet, SsaFunction},
+        instruction::{InstructionRole, SsaInstruction},
         ops::{SsaEffectKind, SsaOp},
+        store::Analysis,
         variable::SsaVarId,
     },
     pointer::PointerSize,
     target::Target,
-    vartables::VarBuckets,
 };
 
-/// Where a value is used: an instruction operand, or a phi operand.
-#[derive(Debug, Clone, Copy)]
-enum UseSite {
-    /// An operand of the instruction at `(block, instr)`.
-    Instruction {
-        /// Block of the using instruction.
-        block: usize,
-        /// Position of the using instruction in its block.
-        instr: usize,
-    },
-    /// An operand of the phi at `(block, phi)`.
-    Phi {
-        /// Block of the using phi.
-        block: usize,
-        /// Position of the phi in its block.
-        phi: usize,
-    },
-}
-
-/// Every use of every value, grouped by value.
-///
-/// The placeholder is not a value and has no uses; an id past the function's
-/// variable count is grouped in a map rather than sizing the index.
-struct UseIndex {
-    /// The use sites, grouped by value.
-    sites: VarBuckets<UseSite>,
-}
-
-impl UseIndex {
-    /// Indexes every instruction and phi operand of `ssa`.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The function to index.
-    fn build<T: Target>(ssa: &SsaFunction<T>) -> Self {
-        let pad = UseSite::Instruction { block: 0, instr: 0 };
-        Self {
-            sites: VarBuckets::build(ssa.variable_count(), pad, |emit| visit_uses(ssa, emit)),
-        }
-    }
-}
-
 /// What an operation does with a frame-derived operand.
-enum FrameUse {
+enum OperandFate {
     /// Accesses memory through it, or branches on it: nothing learns the
     /// address.
     Contained,
@@ -74,7 +41,35 @@ enum FrameUse {
     Leaves,
 }
 
-impl FrameUse {
+impl OperandFate {
+    /// Classifies how `instruction` uses the frame-derived `value`: as its
+    /// operation does ([`Self::of`]), but for a store that stages a call's
+    /// stack arguments ([`InstructionRole::Argument`]), which hands the value
+    /// to the call that takes it and is contained: that call names the value
+    /// among its own operands, and its use decides.
+    ///
+    /// # Arguments
+    ///
+    /// * `instruction` - The using instruction.
+    /// * `value` - The frame-derived operand.
+    fn of_instruction<T: Target>(instruction: &SsaInstruction<T>, value: SsaVarId) -> Self {
+        match instruction.op() {
+            // The call that takes what a store staging its stack arguments
+            // writes names the value itself ([`InstructionRole::Argument`]).
+            SsaOp::StoreIndirect {
+                addr,
+                value: stored,
+                ..
+            } if *stored == value
+                && *addr != value
+                && instruction.role() == Some(InstructionRole::Argument) =>
+            {
+                Self::Contained
+            }
+            op => Self::of(op, value),
+        }
+    }
+
     /// Classifies how `op` uses the frame-derived `value`.
     ///
     /// An allow-list: only a memory access's own address operand, a branch
@@ -91,8 +86,11 @@ impl FrameUse {
     /// the accesses it states of it ([`CallLocation::Pointee`]), while it runs:
     /// AAPCS64 hands a `va_list` on as the address of a copy in the caller's
     /// frame, and a callee that only reads it with `va_arg` reads the copy, not
-    /// the frame around it.
+    /// the frame around it. One it returns the address in
+    /// ([`CallEffects::result_into`]) hands it to its result, which then holds
+    /// an address of the frame itself and is asked of in turn.
     ///
+    /// [`CallEffects::result_into`]: crate::ir::ops::CallEffects::result_into
     /// [`Capture::keeps`]: crate::ir::ops::Capture::keeps
     /// [`CallEffects::accesses`]: crate::ir::ops::CallEffects::accesses
     /// [`CallLocation::Pointee`]: crate::ir::ops::CallLocation::Pointee
@@ -113,12 +111,14 @@ impl FrameUse {
             return Self::Carries;
         }
         if let Some(call) = op.as_call() {
-            let mut uses = 0usize;
-            op.for_each_use(|used| {
-                if used == value {
-                    uses = uses.saturating_add(1);
-                }
-            });
+            // Count only values the call actually hands its callee or stages,
+            // excluding the host's call-stack position input (`CallData::handed`),
+            // matching `pointsto.rs`.
+            let uses = call
+                .handed()
+                .chain(call.staged.iter().map(|staged| staged.value))
+                .filter(|used| *used == value)
+                .count();
             let confined = call
                 .effects
                 .as_ref()
@@ -173,144 +173,176 @@ impl FrameUse {
     }
 }
 
-/// The values a function derives from its entry stack pointer, and whether
-/// any address among them leaves the function.
+/// Where an address of a function's frame has left it by.
 ///
 /// **This is the fact that makes a frame cell private to the function's own
 /// pointers.** A cell below the entry stack pointer is the function's own, but
 /// "own" is not the same as "unreachable": the question is whether anything
-/// *else* can name it. A pointer the function was handed cannot, once this
-/// answers `false`: it was formed by the caller, before this frame existed, so
-/// it cannot point into it - the region below the entry stack pointer is dead
-/// stack the ABI gives the caller no way to address.
-/// `IndirectLocation::may_alias` cannot know that: it is a pure function on two
-/// locations, sees two different SSA roots, and must answer "may".
+/// *else* can name it. A pointer the function was handed cannot, before an
+/// address of the frame has left: it was formed by the caller, before this
+/// frame existed, so it cannot point into it - the region below the entry
+/// stack pointer is dead stack the ABI gives the caller no way to address.
+/// `IndirectLocation::may_alias` cannot know that: it is a pure function on
+/// two locations, sees two different SSA roots, and must answer "may".
 ///
 /// A callee is a different matter. It reads its stack arguments out of this
 /// region by convention, without being handed an address, so a call that
 /// does not state its memory stays a barrier to the frame whatever this
 /// answers.
 ///
-/// # What counts as derived, and what counts as leaving
-///
-/// Derived is the closure of the entry stack pointer under phis and under
-/// operations with no effect beyond their results - address arithmetic, casts,
-/// selects, comparisons, vector lane moves. Over-approximating it can only make
-/// more values look like addresses, which makes this answer `true` more often,
-/// which is the safe direction. A value *loaded* from memory is not derived:
-/// for a frame address to be in memory it has to have been stored there as a
-/// value, and that store already counts as leaving.
-///
-/// Leaving is any other use: stored into memory as a value,
-/// written to a field or element, passed to a call or intrinsic, returned or
-/// thrown. Accessing memory *through* a frame address is not leaving - that is
-/// the frame being used - so an access's own address operand is not consulted.
-///
-/// A function that calls one that returns twice lets its frame escape
-/// whatever its addresses do: the second return resumes code no edge leads to
-/// from the call that jumps back, which reads the frame as that call leaves it.
-///
-/// One worklist pass over the def-use index: each derived value's uses are
-/// visited once.
-///
-/// The derived set is held whole whatever the answer, because the frame's
-/// liveness needs both: a base that is *not* in it is a pointer from outside,
-/// or one that reaches the frame only through an escaped address, and a base
-/// that is names the frame whatever route it took there (`PtrToInt` and back
-/// is one, and equality with the entry stack pointer alone would miss it - in
-/// the unsound direction).
-#[derive(Debug, Clone)]
-pub struct FrameEscape {
-    /// Every value derived from the entry stack pointer, itself included.
-    derived: FxHashSet<SsaVarId>,
-    /// Whether any of them may leave the function: the conservative answer
-    /// every unmodelled shape falls to.
-    escapes: bool,
+/// Accessing memory *through* a frame address is not leaving - that is the
+/// frame being used. Leaving is any other use: stored into
+/// memory as a value, written to a field or element, passed to a call or
+/// intrinsic, returned or thrown. A store that stages a call's stack
+/// arguments ([`InstructionRole::Argument`]) is no leaving of its own: the
+/// call that takes the value names it among its operands, and it is that use
+/// that decides, as for a value passed in a register.
+#[derive(Debug, Clone, Default)]
+pub struct EscapedFrom {
+    /// Whether each block is entered with one already out.
+    entered: Vec<bool>,
+    /// The first instruction in each block that hands one out.
+    first: FxHashMap<usize, usize>,
 }
 
-impl FrameEscape {
-    /// Works out which values `ssa` derives from its entry stack pointer and
-    /// whether any of them leaves.
+impl EscapedFrom {
+    /// Where an address of the frame of `ssa` leaves it, over `graph`, the
+    /// exception-aware CFG of `ssa`, as `relation`, its points-to relation,
+    /// places its values.
+    ///
+    /// An address leaves where a value that may hold one
+    /// ([`PointsTo::holds_frame_address`]) is stored as a value, passed to a
+    /// call that may keep it or reach past what it states, returned or
+    /// thrown, over every value that may hold one, whatever route it took
+    /// there (a number, a load, a call's result).
+    /// A function calling one that returns twice, and one whose relation's
+    /// solve stopped short, has its frame escaped from its start.
     ///
     /// # Arguments
     ///
-    /// * `ssa` - The function to examine.
-    /// * `entry_stack_pointer` - The value the host declared the entry stack pointer.
+    /// * `ssa` - The function.
+    /// * `relation` - Its points-to relation.
+    /// * `graph` - Its control flow, its throws to handlers included.
     #[must_use]
-    pub fn of<T: Target>(ssa: &SsaFunction<T>, entry_stack_pointer: SsaVarId) -> Self {
-        let uses = UseIndex::build(ssa);
-        let mut derived: FxHashSet<SsaVarId> = FxHashSet::default();
-        let mut escapes = false;
-        derived.insert(entry_stack_pointer);
-        let mut worklist = vec![entry_stack_pointer];
-        while let Some(value) = worklist.pop() {
-            for site in uses.sites.get(value) {
-                match *site {
-                    UseSite::Phi { block, phi } => {
-                        let Some(node) =
-                            ssa.block(block).and_then(|body| body.phi_nodes().get(phi))
-                        else {
-                            continue;
-                        };
-                        if derived.insert(node.result()) {
-                            worklist.push(node.result());
-                        }
-                    }
-                    UseSite::Instruction { block, instr } => {
-                        let Some(instruction) = ssa
-                            .block(block)
-                            .and_then(|body| body.instructions().get(instr))
-                        else {
-                            continue;
-                        };
-                        match FrameUse::of(instruction.op(), value) {
-                            FrameUse::Contained => {}
-                            FrameUse::Carries => {
-                                for def in instruction.defs() {
-                                    if derived.insert(def) {
-                                        worklist.push(def);
-                                    }
-                                }
-                            }
-                            FrameUse::Leaves => escapes = true,
-                        }
-                    }
-                }
+    pub fn of<T: Target>(ssa: &SsaFunction<T>, relation: &PointsTo, graph: &SsaCfg<'_, T>) -> Self {
+        let mut leaves: Vec<(usize, usize)> = Vec::new();
+        for (block, index, instruction) in ssa.iter_instructions() {
+            let op = instruction.op();
+            let mut leaving = false;
+            op.for_each_use(|used| {
+                leaving = leaving
+                    || (relation.holds_frame_address(used)
+                        && matches!(
+                            OperandFate::of_instruction(instruction, used),
+                            OperandFate::Leaves
+                        ));
+            });
+            if leaving {
+                leaves.push((block, index));
             }
         }
         // A call that returns twice (`setjmp`) comes back a second time from
-        // whichever later call jumps to it, and the code it resumes reads what
-        // the frame holds then: dash's `main` sets `state` before each profile it
-        // reads and reads it where `setjmp` returns again. No edge of the function
-        // leads from those calls to that code, so its frame is as good as escaped
-        // to every call: what each reads is what it may resume.
-        let returns_twice = ssa.iter_blocks().any(|(_, body)| {
-            body.instructions().iter().any(|instruction| {
-                instruction
-                    .op()
-                    .as_call()
-                    .and_then(|call| call.effects.as_ref())
-                    .is_some_and(|effects| effects.returns_twice)
-            })
-        });
-        Self {
-            derived,
-            escapes: escapes || returns_twice,
+        // whichever later call jumps to it, and the code it resumes reads
+        // what the frame holds then: dash's `main` sets `state` before each
+        // profile it reads and reads it where `setjmp` returns again. No edge
+        // of the function leads from those calls to that code, so its frame
+        // is as good as escaped to every call: what each reads is what it
+        // may resume.
+        let from_start = ssa.calls_returning_twice() || relation.unfinished().is_some();
+        Self::spread(&leaves, from_start, graph)
+    }
+
+    /// The blocks entered with an address of the frame out, from the
+    /// instructions `leaves` hands one out at, over `graph`: a block reached
+    /// from one that hands one out, or one entered with one out, is entered
+    /// with one out. Every block is where `from_start`.
+    fn spread<T: Target>(
+        leaves: &[(usize, usize)],
+        from_start: bool,
+        graph: &SsaCfg<'_, T>,
+    ) -> Self {
+        let mut first: FxHashMap<usize, usize> = FxHashMap::default();
+        for &(block, instr) in leaves {
+            first
+                .entry(block)
+                .and_modify(|at| *at = (*at).min(instr))
+                .or_insert(instr);
         }
+        let mut entered = vec![from_start; graph.node_count()];
+        let mut pending: Vec<usize> = first.keys().copied().collect();
+        while let Some(block) = pending.pop() {
+            for &successor in graph.block_successors(block) {
+                if let Some(seen) = entered.get_mut(successor)
+                    && !*seen
+                {
+                    *seen = true;
+                    pending.push(successor);
+                }
+            }
+        }
+        Self { entered, first }
     }
 
-    /// Returns whether any address derived from the entry stack pointer may
-    /// leave the function.
+    /// Whether an address of the frame has left the function by the time
+    /// the instruction at `instr` of `block` runs, it included: a call it is
+    /// handed to reads through it there.
     #[must_use]
-    pub fn escapes(&self) -> bool {
-        self.escapes
+    pub fn at(&self, block: usize, instr: usize) -> bool {
+        self.entered.get(block).copied().unwrap_or(true)
+            || self.first.get(&block).is_some_and(|first| *first <= instr)
     }
 
-    /// Returns every value derived from the entry stack pointer, itself
-    /// included.
+    /// Whether an address of the frame left the function before the
+    /// instruction at `instr` of `block` runs: a store that hands one out
+    /// writes through its own address, which is no address it hands out.
     #[must_use]
-    pub fn derived(&self) -> &FxHashSet<SsaVarId> {
-        &self.derived
+    pub fn before(&self, block: usize, instr: usize) -> bool {
+        self.entered.get(block).copied().unwrap_or(true)
+            || self.first.get(&block).is_some_and(|first| *first < instr)
+    }
+
+    /// The values of `ssa` it defines where no address of its frame has left
+    /// it, where each is defined in it now: an instruction's results where
+    /// none has by the time it runs, it included (a call handed one may
+    /// return it), a phi's where none has entering its block, and each value
+    /// no instruction or phi defines, which the function is entered with,
+    /// where none has at its start. An address such a value holds was formed
+    /// before any address of the frame was out.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The function this was worked out for.
+    #[must_use]
+    pub fn formed_kept<T: Target>(&self, ssa: &SsaFunction<T>) -> FxHashSet<SsaVarId> {
+        let mut kept = FxHashSet::default();
+        let mut defined = FxHashSet::default();
+        for (block, index, instruction) in ssa.iter_instructions() {
+            let out = self.at(block, index);
+            for value in instruction.defs() {
+                defined.insert(value);
+                if !out {
+                    kept.insert(value);
+                }
+            }
+        }
+        for (block, contents) in ssa.blocks().iter().enumerate() {
+            let out = self.before(block, 0);
+            for phi in contents.phi_nodes() {
+                defined.insert(phi.result());
+                if !out {
+                    kept.insert(phi.result());
+                }
+            }
+        }
+        if !self.before(0, 0) {
+            kept.extend(
+                ssa.variables()
+                    .iter()
+                    .map(|variable| variable.id())
+                    .filter(|value| !defined.contains(value)),
+            );
+        }
+        kept
     }
 }
 
@@ -348,6 +380,15 @@ pub struct CellKey {
 /// And each phi that joins addresses of one place on every path: the stack
 /// pointer after an `if` whose arms each made a call, or around a loop that
 /// leaves it where it found it.
+///
+/// And each phi that joins anchors at different places: the stack pointer
+/// after an `if` whose arms leave different depths, as an i386 frame
+/// addressed off its frame pointer leaves the arguments of several calls
+/// pushed until one `add` pops them all. Such a phi lies between the lowest
+/// and the highest place its operands have, and is measured from itself
+/// ([`Self::canonical`]): no one byte of the frame is its offset on every
+/// path. A phi a loop moves further each time round joins its own value,
+/// which is no anchor, and lies nowhere known.
 #[derive(Debug)]
 pub struct FrameAnchors {
     /// Each anchor, with the lowest and the highest place it can have,
@@ -359,9 +400,46 @@ pub struct FrameAnchors {
     rooted: FxHashMap<SsaVarId, (SsaVarId, i64)>,
     /// The entry stack pointer, which an anchor of one place is measured from.
     entry: SsaVarId,
+    /// Each alignment of the frame: the value it gives, and the alignment in
+    /// bytes it rounds down to.
+    alignments: Vec<(SsaVarId, u64)>,
+}
+
+/// A function's [`FrameAnchors`] as the function keeps them
+/// ([`AnalysisStore`](crate::ir::store::AnalysisStore)), by the entry stack
+/// pointer they are measured from and the pointer width an alignment is read
+/// at: found once per state of the function, however many passes, locations
+/// and calls ask.
+struct AnchorsOf;
+
+impl Analysis for AnchorsOf {
+    type Kept = Option<Arc<FrameAnchors>>;
+    type Key = (SsaVarId, PointerSize);
+    const READS: PartSet = PartSet::COMPUTATION;
 }
 
 impl FrameAnchors {
+    /// The anchors of `ssa`'s frame ([`Self::of`]), found once for the
+    /// function as it stands and kept with it.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The SSA function being analyzed.
+    /// * `entry_stack_pointer` - The value the host declared the entry stack pointer.
+    /// * `ptr_size` - The target pointer width, which an alignment mask is read at.
+    pub fn kept<T: Target>(
+        ssa: &SsaFunction<T>,
+        entry_stack_pointer: SsaVarId,
+        ptr_size: PointerSize,
+    ) -> Arc<Self> {
+        ssa.analyses().answer::<AnchorsOf, _>(
+            ssa.state(),
+            (entry_stack_pointer, ptr_size),
+            || Arc::new(Self::of(ssa, entry_stack_pointer, ptr_size)),
+            |_| true,
+        )
+    }
+
     /// Finds the anchors of `ssa`'s frame.
     ///
     /// # Arguments
@@ -374,34 +452,31 @@ impl FrameAnchors {
         entry_stack_pointer: SsaVarId,
         ptr_size: PointerSize,
     ) -> Self {
-        let bits = u32::try_from(ptr_size.bytes())
-            .unwrap_or(8)
-            .saturating_mul(8);
-        let width = BitWidth::new(bits).mask();
-        // An alignment mask is all ones above its alignment and zeros below
-        // it, at the pointer's width: `-16` however wide it was stated. The
-        // bits below the alignment are how far rounding moves an address.
-        let slack_bits = |mask: SsaVarId| {
-            ssa.const_i64(mask).and_then(|mask| {
-                let below = !mask.cast_unsigned() & width;
-                (below != width && below.wrapping_add(1).is_power_of_two())
-                    .then(|| i64::try_from(below).ok()?.checked_mul(8))
-                    .flatten()
-            })
+        // An alignment rounds an address down by less than its alignment
+        // ([`alignment_mask`]): the bits below it are how far it may move.
+        let aligned = |mask: SsaVarId| {
+            let alignment = alignment_mask(ssa.const_i64(mask)?, ptr_size)?;
+            let slack = i64::try_from(alignment.checked_sub(1)?)
+                .ok()?
+                .checked_mul(8)?;
+            Some((slack, alignment))
         };
-        let realignments: Vec<(SsaVarId, SsaVarId, i64)> = ssa
+        let realignments: Vec<(SsaVarId, SsaVarId, i64, u64)> = ssa
             .blocks()
             .iter()
             .flat_map(|block| block.instructions())
             .filter_map(|instruction| match instruction.op() {
                 SsaOp::And {
                     dest, left, right, ..
-                } => slack_bits(*right)
-                    .map(|slack| (*dest, *left, slack))
-                    .or_else(|| slack_bits(*left).map(|slack| (*dest, *right, slack))),
+                } => aligned(*right)
+                    .map(|(slack, alignment)| (*dest, *left, slack, alignment))
+                    .or_else(|| {
+                        aligned(*left).map(|(slack, alignment)| (*dest, *right, slack, alignment))
+                    }),
                 _ => None,
             })
             .collect();
+        let mut alignments = Vec::new();
         let mut anchors: FxHashMap<SsaVarId, (i64, i64)> =
             FxHashMap::from_iter([(entry_stack_pointer, (0, 0))]);
         let mut rooted = FxHashMap::default();
@@ -420,7 +495,7 @@ impl FrameAnchors {
                     rooted.insert(phi, (root, offset_bits));
                 }
             }
-            for &(dest, source, slack) in &realignments {
+            for &(dest, source, slack, alignment) in &realignments {
                 if anchors.contains_key(&dest) {
                     continue;
                 }
@@ -439,16 +514,40 @@ impl FrameAnchors {
                     high.checked_add(address.offset_bits),
                 ) {
                     anchors.insert(dest, (low, high));
+                    alignments.push((dest, alignment));
                 }
             }
-            if anchors.len() == before {
+            if anchors.len() > before {
+                continue;
+            }
+            // Only once nothing more holds one place does a phi of several
+            // become an anchor of its own: one that a later anchor would
+            // place exactly is placed so.
+            let joined = joined_anchors(ssa, &anchors, ptr_size);
+            if joined.is_empty() {
                 break;
             }
+            anchors.extend(joined);
         }
         Self {
             anchors,
             rooted,
             entry: entry_stack_pointer,
+            alignments,
+        }
+    }
+
+    /// The frame's one alignment, by the value it gives and the alignment in
+    /// bytes it rounds down to: the anchor an aligned frame's objects are
+    /// measured from. `None` where nothing aligns the frame, and equally where
+    /// more than one alignment does, of the entry stack pointer or of another
+    /// alignment's result, which is more than one anchor and names no single
+    /// space.
+    #[must_use]
+    pub fn alignment(&self) -> Option<(SsaVarId, u64)> {
+        match self.alignments.as_slice() {
+            [alignment] => Some(*alignment),
+            _ => None,
         }
     }
 
@@ -521,14 +620,21 @@ impl FrameAnchors {
         })
     }
 
-    /// Whether `location` lies within the word at the entry stack pointer, at
+    /// Whether `location` lies within `bits` off the entry stack pointer, at
     /// a fixed offset from an anchor whose every place keeps it there: the
-    /// caller's last stack word, which a stack growing downward holds where
-    /// the function is entered ([`VariableRole::EntryStackPointer`]) - the
-    /// return address an x86 `call` pushes.
+    /// word at the entry stack pointer, which a stack growing downward holds
+    /// the return address an x86 `call` pushes in
+    /// ([`VariableRole::EntryStackPointer`]), or the stack arguments the
+    /// callers pass ([`StackArguments::bits`]).
     ///
     /// [`VariableRole::EntryStackPointer`]: crate::ir::variable::VariableRole::EntryStackPointer
-    pub fn in_entry_word<T: Target>(&self, location: &MemoryLocation<T>, word_bits: i64) -> bool {
+    /// [`StackArguments::bits`]: crate::facts::StackArguments::bits
+    ///
+    /// # Arguments
+    ///
+    /// * `location` - The accessed location.
+    /// * `bits` - The extent, in bits off the entry stack pointer.
+    pub fn always_within<T: Target>(&self, location: &MemoryLocation<T>, bits: Range<i64>) -> bool {
         let MemoryLocation::Indirect(cell) = location else {
             return false;
         };
@@ -541,7 +647,7 @@ impl FrameAnchors {
         };
         let Some(end) = cell
             .size_bits
-            .and_then(|bits| cell.offset_bits.checked_add(i64::from(bits)))
+            .and_then(|size| cell.offset_bits.checked_add(i64::from(size)))
         else {
             return false;
         };
@@ -549,8 +655,8 @@ impl FrameAnchors {
             && cell.address_space.is_none()
             && low
                 .checked_add(cell.offset_bits)
-                .is_some_and(|start| start >= 0)
-            && high.checked_add(end).is_some_and(|end| end <= word_bits)
+                .is_some_and(|start| start >= bits.start)
+            && high.checked_add(end).is_some_and(|end| end <= bits.end)
     }
 
     /// `offset_bits` from `anchor`, measured from the value the anchor is
@@ -590,6 +696,54 @@ impl FrameAnchors {
         Some((anchor, start, end))
     }
 
+    /// The bytes an access to `location` through an index may touch in the
+    /// frame - its anchor and the extent in bits from it, measured as
+    /// [`Self::canonical`] measures - when its base is an anchor and its
+    /// index holds the values in `index`
+    /// ([`IndirectLocation::span_within`](crate::analysis::memory::IndirectLocation::span_within)).
+    ///
+    /// # Arguments
+    ///
+    /// * `location` - The access.
+    /// * `index` - The values its index holds where it is made.
+    pub fn span<T: Target>(
+        &self,
+        location: &MemoryLocation<T>,
+        index: &ValueRange,
+    ) -> Option<(SsaVarId, i64, i64)> {
+        let MemoryLocation::Indirect(access) = location else {
+            return None;
+        };
+        let anchor = access
+            .base
+            .value()
+            .filter(|base| self.contains(*base) && access.index.is_some())?;
+        let (low, high) = access.span_within(Some(index))?;
+        let (low, high) = (i64::try_from(low).ok()?, i64::try_from(high).ok()?);
+        let (anchor, start) = self.canonical(anchor, low)?;
+        let end = start.checked_add(high.checked_sub(low)?)?;
+        Some((anchor, start, end))
+    }
+
+    /// The bytes an access to `location` may touch in the frame - its anchor
+    /// and the extent in bits from it, as [`Self::extent`] measures - when it
+    /// is an access at a fixed offset from an anchor: one of no stated width
+    /// reaches from its offset up without end, never below it.
+    pub fn reach<T: Target>(&self, location: &MemoryLocation<T>) -> Option<(SsaVarId, i64, i64)> {
+        let MemoryLocation::Indirect(access) = location else {
+            return None;
+        };
+        if access.size_bits.is_some() {
+            return self.extent(location);
+        }
+        let anchor = access
+            .base
+            .value()
+            .filter(|base| self.contains(*base) && access.index.is_none())?;
+        let (anchor, start) = self.canonical(anchor, access.offset_bits)?;
+        Some((anchor, start, i64::MAX))
+    }
+
     /// Whether `value` is one of the anchors.
     pub fn contains(&self, value: SsaVarId) -> bool {
         self.anchors.contains_key(&value)
@@ -601,6 +755,20 @@ impl FrameAnchors {
         self.anchors
             .get(&anchor)
             .and_then(|&(low, high)| (low == high).then_some(low))
+    }
+
+    /// The lowest and the highest place of `anchor`, in bits from the entry
+    /// stack pointer: one place where the anchor has one there, the span an
+    /// alignment may leave it in where it was rounded down (`and sp, -16`),
+    /// each alignment of an aligned anchor widening it by its own, and the
+    /// places a phi joining anchors at different places takes from them.
+    ///
+    /// # Arguments
+    ///
+    /// * `anchor` - One of the anchors ([`Self::contains`]).
+    #[must_use]
+    pub fn interval(&self, anchor: SsaVarId) -> Option<(i64, i64)> {
+        self.anchors.get(&anchor).copied()
     }
 
     /// Whether `[start, end)` from `anchor` and `[other_start, other_end)` from
@@ -623,6 +791,50 @@ impl FrameAnchors {
         low.saturating_add(start) < other_high.saturating_add(other_end)
             && other_low.saturating_add(other_start) < high.saturating_add(end)
     }
+}
+
+/// The phis not yet in `anchors` each operand of which is an anchor, or an
+/// offset of one, with no index: each with the lowest and the highest place
+/// its operands give it, in bits from the entry stack pointer.
+///
+/// A phi joining its own value, or a value off it, is left out: its operand
+/// is no anchor while it is none, so a loop that moves the stack pointer each
+/// time round leaves the phi nowhere known rather than over a span that grows
+/// with every turn.
+fn joined_anchors<T: Target>(
+    ssa: &SsaFunction<T>,
+    anchors: &FxHashMap<SsaVarId, (i64, i64)>,
+    ptr_size: PointerSize,
+) -> Vec<(SsaVarId, (i64, i64))> {
+    let walk = AddressWalk::new(ssa, ptr_size);
+    ssa.blocks()
+        .iter()
+        .flat_map(|block| block.phi_nodes())
+        .filter(|phi| !anchors.contains_key(&phi.result()))
+        .filter_map(|phi| {
+            let hull = phi
+                .operands()
+                .iter()
+                .try_fold(None::<(i64, i64)>, |hull, operand| {
+                    let address = walk.normalize(operand.value());
+                    let &(low, high) = address
+                        .base
+                        .value()
+                        .filter(|_| address.index.is_none())
+                        .and_then(|base| anchors.get(&base))?;
+                    let low = low.checked_add(address.offset_bits)?;
+                    let high = high.checked_add(address.offset_bits)?;
+                    Some(Some(
+                        hull.map_or((low, high), |(least, most): (i64, i64)| {
+                            (least.min(low), most.max(high))
+                        }),
+                    ))
+                })??;
+            // One place on every path is the merge's to give, measured from
+            // the value it is rooted at ([`merged_anchors`]).
+            (hull.0 < hull.1).then_some((phi.result(), hull))
+        })
+        .collect()
 }
 
 /// The phis not yet in `anchors` that hold one exact place in the frame
@@ -652,23 +864,30 @@ fn merged_anchors<T: Target>(
                 .map(|&(low, high)| if low == high { (entry, low) } else { (base, 0) })
         })
     };
-    let phis: FxHashMap<SsaVarId, Vec<SsaVarId>> = ssa
+    let walk = AddressWalk::new(ssa, ptr_size);
+    let phis: Vec<_> = ssa
         .blocks()
         .iter()
         .flat_map(|block| block.phi_nodes())
         .filter(|phi| !anchors.contains_key(&phi.result()))
         .map(|phi| {
-            (
-                phi.result(),
-                phi.operands()
-                    .iter()
-                    .map(|operand| operand.value())
-                    .collect(),
-            )
+            let operands: Vec<_> = phi
+                .operands()
+                .iter()
+                .map(|operand| {
+                    let address = walk.normalize(operand.value());
+                    address
+                        .base
+                        .value()
+                        .filter(|_| address.index.is_none())
+                        .map(|base| (base, address.offset_bits))
+                })
+                .collect();
+            (phi.result(), operands)
         })
         .collect();
     let mut candidates: FxHashMap<SsaVarId, Option<(SsaVarId, i64)>> =
-        phis.keys().map(|phi| (*phi, None)).collect();
+        phis.iter().map(|(phi, _)| (*phi, None)).collect();
     loop {
         let mut changed = false;
         for (phi, operands) in &phis {
@@ -678,13 +897,13 @@ fn merged_anchors<T: Target>(
             let mut place: Option<(SsaVarId, i64)> = None;
             let mut placed = true;
             for operand in operands {
-                let address = AddressWalk::new(ssa, ptr_size).normalize(*operand);
-                let base = address.base.value().filter(|_| address.index.is_none());
-                let from = base.and_then(|base| {
-                    placed_at(base)
-                        .map(Some)
-                        .or_else(|| candidates.get(&base).copied())
-                });
+                let Some((base, offset_bits)) = *operand else {
+                    placed = false;
+                    break;
+                };
+                let from = placed_at(base)
+                    .map(Some)
+                    .or_else(|| candidates.get(&base).copied());
                 match from {
                     // Not placed at one point, or through a phi already
                     // dropped.
@@ -694,7 +913,7 @@ fn merged_anchors<T: Target>(
                     }
                     // A phi whose place is not yet known says nothing.
                     Some(None) => {}
-                    Some(Some((root, at))) => match at.checked_add(address.offset_bits) {
+                    Some(Some((root, at))) => match at.checked_add(offset_bits) {
                         Some(at) if place.is_none_or(|known| known == (root, at)) => {
                             place = Some((root, at));
                         }
@@ -722,25 +941,4 @@ fn merged_anchors<T: Target>(
         .into_iter()
         .filter_map(|(phi, place)| Some((phi, place?)))
         .collect()
-}
-
-/// Calls `f` with every used value and the site using it.
-///
-/// # Arguments
-///
-/// * `ssa` - The function to walk.
-/// * `f` - Visitor receiving `(value, site)` per operand.
-fn visit_uses<T: Target>(ssa: &SsaFunction<T>, mut f: impl FnMut(SsaVarId, UseSite)) {
-    for (block, body) in ssa.iter_blocks() {
-        for (phi, node) in body.phi_nodes().iter().enumerate() {
-            for operand in node.operands() {
-                f(operand.value(), UseSite::Phi { block, phi });
-            }
-        }
-        for (instr, instruction) in body.instructions().iter().enumerate() {
-            instruction
-                .op()
-                .for_each_use(|value| f(value, UseSite::Instruction { block, instr }));
-        }
-    }
 }

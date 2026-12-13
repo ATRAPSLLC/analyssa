@@ -44,11 +44,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    iter,
+    iter, mem,
 };
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::{
-    analysis::convert::Readers,
+    analysis::{
+        budget::{Allowance, Budget},
+        convert::Readers,
+    },
     ir::{
         function::SsaFunction,
         integer::BitWidth,
@@ -62,15 +67,6 @@ use crate::{
         Endianness, Target, VectorLaneKind, VectorShape, VectorShuffleLane, VectorShuffleMask,
     },
 };
-
-/// How many definitions one collapse may follow before it treats the value it
-/// reached as an origin.
-///
-/// A shuffle has two inputs, so a walk can fan out; the budget bounds the whole
-/// walk, not its depth, which keeps a collapse constant-time however the chain
-/// is shaped. The chains a register round trip builds are a handful of links
-/// deep.
-const TRACE_BUDGET: usize = 48;
 
 /// A run of bits in a value, read from its low end upward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,23 +456,85 @@ impl Layout {
 }
 
 /// Follows reshapes back to where their bits originate.
+///
+/// Each value is traced once, on a stack of the tracer's own: a value's
+/// definition is read with what the values it reads were traced to, and a
+/// read of one not traced yet is read again once it is. A shuffle has two
+/// inputs, so a walk can fan out; one tracer traces at most
+/// [`Budget::ReshapeTraces`] values, past which a value is an origin of its
+/// own bits, which the tracer's [`Allowance`] records.
 struct Tracer<'a, T: Target> {
     /// The function whose definitions are followed.
     ssa: &'a SsaFunction<T>,
-    /// Definitions still allowed to be followed.
-    budget: usize,
+    /// The values the tracer may trace, and what it was refused.
+    allowance: &'a Allowance,
+    /// The values traced so far.
+    traced: usize,
+    /// Whether the tracer has traced every value it may.
+    spent: bool,
+    /// Where each traced value's bits come from: `None` for a value of no
+    /// width.
+    layouts: FxHashMap<SsaVarId, Option<Layout>>,
+    /// The values a reading of a definition asked of before they were
+    /// traced.
+    missing: Vec<SsaVarId>,
     /// For each origin, the values found to hold exactly its bits, nearest the
     /// origin first.
     aliases: BTreeMap<SsaVarId, Vec<SsaVarId>>,
 }
 
 impl<'a, T: Target> Tracer<'a, T> {
-    /// A tracer over `ssa` with a fresh budget.
-    fn new(ssa: &'a SsaFunction<T>) -> Self {
+    /// A tracer over `ssa`, within `allowance`'s [`Budget::ReshapeTraces`].
+    fn new(ssa: &'a SsaFunction<T>, allowance: &'a Allowance) -> Self {
         Self {
             ssa,
-            budget: TRACE_BUDGET,
+            allowance,
+            traced: 0,
+            spent: false,
+            layouts: FxHashMap::default(),
+            missing: Vec::new(),
             aliases: BTreeMap::new(),
+        }
+    }
+
+    /// Takes one more value of the tracer's [`Budget::ReshapeTraces`],
+    /// returning whether one is left.
+    fn take(&mut self) -> bool {
+        if self.spent {
+            return false;
+        }
+        self.traced = self.traced.saturating_add(1);
+        if !self.allowance.admits(Budget::ReshapeTraces, self.traced) {
+            self.spent = true;
+        }
+        !self.spent
+    }
+
+    /// Where `var`'s bits come from as far as it is traced: `None`, `var`
+    /// added to the values missing, where it is not traced yet.
+    fn traced(&mut self, var: SsaVarId) -> Option<Layout> {
+        match self.layouts.get(&var) {
+            Some(layout) => layout.clone(),
+            None => {
+                self.missing.push(var);
+                None
+            }
+        }
+    }
+
+    /// Where the bits of `op`'s result come from ([`Self::bits_of`]), each
+    /// value it reads traced first.
+    fn layout_of(&mut self, op: &SsaOp<T>) -> Option<Layout> {
+        loop {
+            let saved = mem::take(&mut self.missing);
+            let layout = self.bits_of(op);
+            let missing = mem::replace(&mut self.missing, saved);
+            if missing.is_empty() {
+                return layout;
+            }
+            for var in missing {
+                self.trace(var);
+            }
         }
     }
 
@@ -502,36 +560,63 @@ impl<'a, T: Target> Tracer<'a, T> {
         Some(BitWidth::new(width).low_bits(bits))
     }
 
-    /// Where the bits of `var` come from.
+    /// Where the bits of `var` come from: each value its definition reads
+    /// traced first, on the tracer's stack. A value whose definition moves no
+    /// bits it can name, past the tracer's budget, or whose definition reads
+    /// it back, which no well-formed function holds, is its own bits' origin.
     fn trace(&mut self, var: SsaVarId) -> Option<Layout> {
-        let width = self.width(var)?;
-        let leaf = Layout::of(Bits::From {
-            var,
-            offset: 0,
-            width,
-        });
-        if self.budget == 0 {
-            return Some(leaf);
+        let mut open = vec![var];
+        let mut waiting: FxHashSet<SsaVarId> = FxHashSet::default();
+        while let Some(&next) = open.last() {
+            if self.layouts.contains_key(&next) {
+                open.pop();
+                continue;
+            }
+            let Some(width) = self.width(next) else {
+                self.layouts.insert(next, None);
+                open.pop();
+                continue;
+            };
+            let leaf = Layout::of(Bits::From {
+                var: next,
+                offset: 0,
+                width,
+            });
+            let definition = self.ssa.recorded_definition(next);
+            if definition.is_none() || (!waiting.contains(&next) && !self.take()) {
+                self.layouts.insert(next, Some(leaf));
+                open.pop();
+                continue;
+            }
+            let saved = mem::take(&mut self.missing);
+            let layout = definition
+                .and_then(|definition| self.bits_of(definition.op()))
+                .filter(|layout| layout.width() == width);
+            let missing = mem::replace(&mut self.missing, saved);
+            if !missing.is_empty() && !missing.iter().any(|var| waiting.contains(var)) {
+                waiting.insert(next);
+                open.extend(missing);
+                continue;
+            }
+            let layout = match layout.filter(|_| missing.is_empty()) {
+                Some(layout) => {
+                    // `next` holds exactly another value's bits: it can stand
+                    // in for that value wherever its type fits better.
+                    if let Some((origin, origin_width)) = layout.whole()
+                        && origin_width == width
+                        && origin != next
+                    {
+                        self.aliases.entry(origin).or_default().push(next);
+                    }
+                    layout
+                }
+                None => leaf,
+            };
+            self.layouts.insert(next, Some(layout));
+            waiting.remove(&next);
+            open.pop();
         }
-        self.budget = self.budget.saturating_sub(1);
-        let Some(definition) = self.ssa.recorded_definition(var) else {
-            return Some(leaf);
-        };
-        let Some(layout) = self
-            .bits_of(definition.op())
-            .filter(|layout| layout.width() == width)
-        else {
-            return Some(leaf);
-        };
-        // `var` holds exactly another value's bits: it can stand in for that
-        // value wherever its type fits better.
-        if let Some((origin, origin_width)) = layout.whole()
-            && origin_width == width
-            && origin != var
-        {
-            self.aliases.entry(origin).or_default().push(var);
-        }
-        Some(layout)
+        self.layouts.get(&var).cloned().flatten()
     }
 
     /// Where the bits of `op`'s result come from, or `None` when `op` computes
@@ -540,9 +625,9 @@ impl<'a, T: Target> Tracer<'a, T> {
         let dest = op.dest()?;
         let width = self.width(dest)?;
         match op {
-            SsaOp::Copy { src, .. } => self.trace(*src),
+            SsaOp::Copy { src, .. } => self.traced(*src),
             SsaOp::Bitcast { operand, .. } | SsaOp::VectorReinterpret { value: operand, .. } => {
-                self.trace(*operand)
+                self.traced(*operand)
             }
             // A constant is its own bits up to its highest set bit and zeros
             // above it: the zero high half of a wide constant merges with a
@@ -577,7 +662,7 @@ impl<'a, T: Target> Tracer<'a, T> {
                 unsigned,
                 ..
             } => {
-                let source = self.trace(*operand)?;
+                let source = self.traced(*operand)?;
                 let source_width = source.width();
                 if width <= source_width {
                     source.slice(0, width)
@@ -597,12 +682,12 @@ impl<'a, T: Target> Tracer<'a, T> {
                         (None, Some(mask)) => (mask, *right),
                         (None, None) => return None,
                     };
-                self.trace(other)?.masked(mask)
+                self.traced(other)?.masked(mask)
             }
             // An or of disjoint fields is both of them.
             SsaOp::Or { left, right, .. } => {
-                let left = self.trace(*left)?;
-                let right = self.trace(*right)?;
+                let left = self.traced(*left)?;
+                let right = self.traced(*right)?;
                 left.or(&right)
             }
             // A shift by a constant moves the bits and fills with zeros; an
@@ -612,7 +697,7 @@ impl<'a, T: Target> Tracer<'a, T> {
                 if shift >= width {
                     return Some(Layout::of(Bits::Zero(width)));
                 }
-                let source = self.trace(*value)?;
+                let source = self.traced(*value)?;
                 let mut shifted = Layout::default();
                 shifted.push(Bits::Zero(shift));
                 shifted.extend(&source.slice(0, width.saturating_sub(shift))?);
@@ -635,7 +720,7 @@ impl<'a, T: Target> Tracer<'a, T> {
                 Some(shifted)
             }
             SsaOp::VectorExtract { vector, lane, .. } => {
-                let source = self.trace(*vector)?;
+                let source = self.traced(*vector)?;
                 source.slice(lane.checked_mul(width)?, width)
             }
             // An insert replaces one lane, as wide as the value inserted, and
@@ -646,8 +731,8 @@ impl<'a, T: Target> Tracer<'a, T> {
                 value,
                 ..
             } => {
-                let base = self.trace(*base)?;
-                let inserted = self.trace(*value)?;
+                let base = self.traced(*base)?;
+                let inserted = self.traced(*value)?;
                 let lane_bits = inserted.width();
                 let at = lane.checked_mul(lane_bits)?;
                 let end = at.checked_add(lane_bits)?;
@@ -663,9 +748,9 @@ impl<'a, T: Target> Tracer<'a, T> {
                 ..
             } => {
                 let lane_bits = self.lane_bits(dest)?;
-                let left = self.trace(*left)?;
+                let left = self.traced(*left)?;
                 let right = match right {
-                    Some(right) => Some(self.trace(*right)?),
+                    Some(right) => Some(self.traced(*right)?),
                     None => None,
                 };
                 let mut layout = Layout::default();
@@ -686,6 +771,25 @@ impl<'a, T: Target> Tracer<'a, T> {
             }
             _ => None,
         }
+    }
+
+    /// A value the tracer traced, other than `dest`, whose bits are
+    /// `layout` and whose type is `ty`: the same value. Each traced value
+    /// is an operand of what was traced, or an operand of one, so it is
+    /// defined where `dest` reads it; of several, the lowest.
+    fn holder(&self, layout: &Layout, dest: SsaVarId, ty: &T::Type) -> Option<SsaVarId> {
+        self.layouts
+            .iter()
+            .filter(|(var, traced)| {
+                **var != dest
+                    && traced.as_ref() == Some(layout)
+                    && self
+                        .ssa
+                        .variable(**var)
+                        .is_some_and(|variable| variable.var_type() == ty)
+            })
+            .map(|(var, _)| *var)
+            .min()
     }
 
     /// A value holding exactly `origin`'s bits whose type is a vector of
@@ -780,11 +884,12 @@ pub fn known_slice<T: Target>(
     start: u32,
     width: u32,
     resolve: impl FnMut(SsaVarId, u32, u32) -> Option<u128>,
+    allowance: &Allowance,
 ) -> Option<u128> {
     let dest = op.dest()?;
-    let mut tracer = Tracer::new(ssa);
+    let mut tracer = Tracer::new(ssa, allowance);
     let layout = tracer
-        .bits_of(op)
+        .layout_of(op)
         .filter(|layout| tracer.width(dest) == Some(layout.width()))?
         .slice(start, width)?;
     layout.resolved(resolve)
@@ -808,13 +913,19 @@ pub fn known_slice<T: Target>(
 ///
 /// * `ssa` - The function, for definitions and types.
 /// * `op` - The reshape to collapse.
+/// * `allowance` - The values the trace may follow
+///   ([`Budget::ReshapeTraces`]), and where it ran out of them.
 ///
 /// # Returns
 ///
 /// The replacement op defining `op`'s destination, or `None` when nothing
 /// shorter exists.
 #[must_use]
-pub fn collapse_reshape<T: Target>(ssa: &SsaFunction<T>, op: &SsaOp<T>) -> Option<SsaOp<T>> {
+pub fn collapse_reshape<T: Target>(
+    ssa: &SsaFunction<T>,
+    op: &SsaOp<T>,
+    allowance: &Allowance,
+) -> Option<SsaOp<T>> {
     if !matches!(
         op,
         SsaOp::Bitcast { .. }
@@ -837,9 +948,9 @@ pub fn collapse_reshape<T: Target>(ssa: &SsaFunction<T>, op: &SsaOp<T>) -> Optio
     }
     let dest = op.dest()?;
     let dest_type = ssa.variable(dest)?.var_type().clone();
-    let mut tracer = Tracer::new(ssa);
+    let mut tracer = Tracer::new(ssa, allowance);
     let width = tracer.width(dest)?;
-    let layout = tracer.bits_of(op)?;
+    let layout = tracer.layout_of(op)?;
     if layout.width() != width {
         return None;
     }
@@ -862,6 +973,14 @@ pub fn collapse_reshape<T: Target>(ssa: &SsaFunction<T>, op: &SsaOp<T>) -> Optio
         {
             return None;
         }
+        return (replacement != *op).then_some(replacement);
+    }
+
+    // A value read on the way that holds these bits at this type is this
+    // value: a reshape and its inverse are the value reshaped, though the
+    // bits it holds are not all of the value they come from.
+    if let Some(holder) = tracer.holder(&layout, dest, &dest_type) {
+        let replacement = SsaOp::Copy { dest, src: holder };
         return (replacement != *op).then_some(replacement);
     }
 
@@ -1114,8 +1233,10 @@ impl<T: Target> ReshapedPhis<T> {
     ///
     /// * `ssa` - The function.
     /// * `readers` - Who reads each value of `ssa` ([`Readers::of`]).
+    /// * `allowance` - The values each operand's trace may follow
+    ///   ([`Budget::ReshapeTraces`]), and where it ran out of them.
     #[must_use]
-    pub fn of(ssa: &SsaFunction<T>, readers: &Readers<'_, T>) -> Vec<Self> {
+    pub fn of(ssa: &SsaFunction<T>, readers: &Readers<'_, T>, allowance: &Allowance) -> Vec<Self> {
         let mut phis: BTreeMap<SsaVarId, (usize, &PhiNode)> = BTreeMap::new();
         for (block_idx, block) in ssa.blocks().iter().enumerate() {
             for phi in block.phi_nodes() {
@@ -1147,7 +1268,7 @@ impl<T: Target> ReshapedPhis<T> {
                     }
                 }
             }
-            if let Some(found) = Self::web(ssa, readers, &phis, &web) {
+            if let Some(found) = Self::web(ssa, readers, &phis, &web, allowance) {
                 webs.push(found);
             }
         }
@@ -1190,12 +1311,13 @@ impl<T: Target> ReshapedPhis<T> {
     }
 
     /// The web of the phis `web` names, when they are a reshape of their
-    /// sources' phis.
+    /// sources' phis, each operand traced within `allowance`.
     fn web(
         ssa: &SsaFunction<T>,
         readers: &Readers<'_, T>,
         phis: &BTreeMap<SsaVarId, (usize, &PhiNode)>,
         web: &[SsaVarId],
+        allowance: &Allowance,
     ) -> Option<Self> {
         let joined_type = ssa.variable(*web.first()?)?.var_type().clone();
         let width = T::bit_width(&joined_type)?;
@@ -1232,7 +1354,7 @@ impl<T: Target> ReshapedPhis<T> {
                 let source = if phis.contains_key(&value) {
                     SourceOperand::Phi(value)
                 } else {
-                    let layout = Tracer::new(ssa)
+                    let layout = Tracer::new(ssa, allowance)
                         .trace(value)
                         .filter(|layout| layout.width() == width)?;
                     let sources: BTreeSet<SsaVarId> = layout.sources().collect();
@@ -1294,6 +1416,7 @@ impl<T: Target> ReshapedPhis<T> {
 mod tests {
     use super::*;
     use crate::{
+        analysis::budget::WorkBudget,
         ir::{SsaBlockBuilder, SsaDefSpec, SsaFunctionBuilder},
         testing::{MockTarget, MockType, function_of},
     };
@@ -1342,14 +1465,22 @@ mod tests {
             ]
         });
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[2])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[2]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Copy {
                 dest: vars[2],
                 src: vars[0]
             }),
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[1])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[1]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             None,
             "one reinterpret is already the shortest form",
         );
@@ -1388,7 +1519,11 @@ mod tests {
             },
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[3])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[3]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::VectorShuffle {
                 dest: vars[3],
                 left: vars[0],
@@ -1443,21 +1578,33 @@ mod tests {
             },
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[2])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[2]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Const {
                 dest: vars[2],
                 value: words([4, 0, 2, 1]),
             })
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[3])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[3]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Const {
                 dest: vars[3],
                 value: words([0; 4]),
             })
         );
         assert!(!matches!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[4])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[4]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Const { .. })
         ));
     }
@@ -1503,14 +1650,22 @@ mod tests {
             },
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[2])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[2]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             limbs([5, 6, 7, u128::from(u64::MAX), 0, 0, 0, 0]).map(|value| SsaOp::Const {
                 dest: vars[2],
                 value,
             })
         );
         assert!(!matches!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[3])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[3]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Const { .. })
         ));
     }
@@ -1547,7 +1702,124 @@ mod tests {
                 ]
             },
         );
-        assert_eq!(collapse_reshape(&ssa, &def_of(&ssa, vars[3])), None);
+        assert_eq!(
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[3]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            None
+        );
+    }
+
+    /// **A reshape and its inverse are the value reshaped.** The low lane of
+    /// a wider vector, cast to a scalar and back, is that lane's value,
+    /// though its bits are not all of the vector they come from; cast to a
+    /// type no value on the way has, it stays.
+    #[test]
+    fn a_round_trip_through_part_of_a_value_is_the_part() {
+        let (ssa, vars) = function_of(
+            &[
+                MockType::V2I64,
+                MockType::V1I64,
+                MockType::I64,
+                MockType::V1I64,
+                MockType::F64,
+            ],
+            |v| {
+                vec![
+                    SsaOp::VectorShuffle {
+                        dest: v[1],
+                        left: v[0],
+                        right: None,
+                        selector: VectorShuffleSelector::Mask(mask(&["L0"])),
+                    },
+                    SsaOp::Bitcast {
+                        dest: v[2],
+                        operand: v[1],
+                        target: MockType::I64,
+                    },
+                    SsaOp::Bitcast {
+                        dest: v[3],
+                        operand: v[2],
+                        target: MockType::V1I64,
+                    },
+                    SsaOp::Bitcast {
+                        dest: v[4],
+                        operand: v[2],
+                        target: MockType::F64,
+                    },
+                ]
+            },
+        );
+        let allowance = Allowance::new(WorkBudget::DEFAULT);
+        assert_eq!(
+            collapse_reshape(&ssa, &def_of(&ssa, vars[3]), &allowance),
+            Some(SsaOp::Copy {
+                dest: vars[3],
+                src: vars[1]
+            }),
+        );
+        assert_eq!(
+            collapse_reshape(&ssa, &def_of(&ssa, vars[4]), &allowance),
+            None,
+            "no value on the way is a float",
+        );
+    }
+
+    /// **A shuffle swapped and swapped back is the first shuffle.** A value
+    /// holding a wider value's high lane over zero, its lanes swapped twice,
+    /// is that value, not a third shuffle of the wider one.
+    #[test]
+    fn a_shuffle_round_trip_is_the_value_shuffled() {
+        let (ssa, vars) = function_of(
+            &[
+                MockType::V2I64,
+                MockType::V2I64,
+                MockType::V2I64,
+                MockType::V2I64,
+            ],
+            |v| {
+                vec![
+                    SsaOp::VectorShuffle {
+                        dest: v[1],
+                        left: v[0],
+                        right: None,
+                        selector: VectorShuffleSelector::Mask(mask(&["L1", "Z"])),
+                    },
+                    SsaOp::VectorShuffle {
+                        dest: v[2],
+                        left: v[1],
+                        right: None,
+                        selector: VectorShuffleSelector::Mask(mask(&["L1", "L0"])),
+                    },
+                    SsaOp::VectorShuffle {
+                        dest: v[3],
+                        left: v[2],
+                        right: None,
+                        selector: VectorShuffleSelector::Mask(mask(&["L1", "L0"])),
+                    },
+                ]
+            },
+        );
+        let allowance = Allowance::new(WorkBudget::DEFAULT);
+        assert_eq!(
+            collapse_reshape(&ssa, &def_of(&ssa, vars[3]), &allowance),
+            Some(SsaOp::Copy {
+                dest: vars[3],
+                src: vars[1]
+            }),
+        );
+        assert_eq!(
+            collapse_reshape(&ssa, &def_of(&ssa, vars[2]), &allowance),
+            Some(SsaOp::VectorShuffle {
+                dest: vars[2],
+                left: vars[0],
+                right: None,
+                selector: VectorShuffleSelector::Mask(mask(&["Z", "L1"])),
+            }),
+            "no value on the way holds the swapped lanes: one shuffle of the origin",
+        );
     }
 
     /// **A shuffle of a shuffle is one shuffle.** Reversing the lanes twice
@@ -1571,7 +1843,11 @@ mod tests {
             ]
         });
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[2])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[2]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Copy {
                 dest: vars[2],
                 src: vars[0]
@@ -1619,7 +1895,11 @@ mod tests {
             },
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[4])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[4]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::VectorExtract {
                 dest: vars[4],
                 vector: vars[0],
@@ -1640,7 +1920,14 @@ mod tests {
                 selector: VectorShuffleSelector::Mask(mask(&["L1", "Z", "U", "L0"])),
             }]
         });
-        assert_eq!(collapse_reshape(&ssa, &def_of(&ssa, vars[1])), None);
+        assert_eq!(
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[1]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            None
+        );
     }
 
     /// **A field inserted into a wider value and read back is the field.** The
@@ -1719,25 +2006,92 @@ mod tests {
             },
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[8])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[8]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Copy {
                 dest: vars[8],
                 src: vars[1]
             }),
         );
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[9])),
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[9]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
             Some(SsaOp::Copy {
                 dest: vars[9],
                 src: vars[0]
             }),
         );
-        // `pair >> 32` is the high word zero-extended: one conversion of it.
+        // `pair >> 32` is the high word zero-extended, which the merge read.
         assert_eq!(
-            collapse_reshape(&ssa, &def_of(&ssa, vars[7])),
-            Some(SsaOp::IntConv {
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[7]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Some(SsaOp::Copy {
                 dest: vars[7],
-                operand: vars[1],
+                src: vars[3]
+            }),
+        );
+    }
+
+    /// **A field zero-extended to a type no value on the way has is one
+    /// conversion of it.** `(hi << 32) >> 32`, the shift in a signed word and
+    /// the result unsigned, is `hi` zero-extended to the unsigned word.
+    #[test]
+    fn a_field_read_back_at_a_new_type_is_its_conversion() {
+        let (ssa, vars) = function_of(
+            &[
+                MockType::U32,
+                MockType::I64,
+                MockType::I64,
+                MockType::I64,
+                MockType::U64,
+            ],
+            |v| {
+                vec![
+                    SsaOp::IntConv {
+                        dest: v[1],
+                        operand: v[0],
+                        target: MockType::I64,
+                        overflow_check: false,
+                        unsigned: true,
+                    },
+                    SsaOp::Const {
+                        dest: v[2],
+                        value: ConstValue::I64(32),
+                    },
+                    SsaOp::Shl {
+                        dest: v[3],
+                        value: v[1],
+                        amount: v[2],
+                        flags: None,
+                    },
+                    SsaOp::Shr {
+                        dest: v[4],
+                        value: v[3],
+                        amount: v[2],
+                        unsigned: true,
+                        flags: None,
+                    },
+                ]
+            },
+        );
+        assert_eq!(
+            collapse_reshape(
+                &ssa,
+                &def_of(&ssa, vars[4]),
+                &Allowance::new(WorkBudget::DEFAULT)
+            ),
+            Some(SsaOp::IntConv {
+                dest: vars[4],
+                operand: vars[0],
                 target: MockType::U64,
                 overflow_check: false,
                 unsigned: true,
@@ -1779,7 +2133,10 @@ mod tests {
         // conversion chain's to fold; the layout of the extension itself is
         // opaque above bit 31.
         let widened = def_of(&ssa, vars[1]);
-        assert_eq!(collapse_reshape(&ssa, &widened), None);
+        assert_eq!(
+            collapse_reshape(&ssa, &widened, &Allowance::new(WorkBudget::DEFAULT)),
+            None
+        );
     }
 
     /// One arm of [`diamond`]: emits the value the join takes from it, from
@@ -1924,7 +2281,11 @@ mod tests {
                 })
             },
         );
-        let webs = ReshapedPhis::of(&ssa, &Readers::of(&ssa));
+        let webs = ReshapedPhis::of(
+            &ssa,
+            &Readers::of(&ssa),
+            &Allowance::new(WorkBudget::DEFAULT),
+        );
         let [web] = webs.as_slice() else {
             panic!("one web: {webs:?}");
         };
@@ -1948,7 +2309,11 @@ mod tests {
             |block, args| both_lanes(block, args[0]),
             |block, _| lanes(block, 2.0_f64.to_bits(), 2.0_f64.to_bits()),
         );
-        let webs = ReshapedPhis::of(&ssa, &Readers::of(&ssa));
+        let webs = ReshapedPhis::of(
+            &ssa,
+            &Readers::of(&ssa),
+            &Allowance::new(WorkBudget::DEFAULT),
+        );
         let [web] = webs.as_slice() else {
             panic!("one web: {webs:?}");
         };
@@ -1979,7 +2344,14 @@ mod tests {
             |block, args| both_lanes(block, args[0]),
             |block, _| lanes(block, 2.0_f64.to_bits(), 3.0_f64.to_bits()),
         );
-        assert!(ReshapedPhis::of(&ssa, &Readers::of(&ssa)).is_empty());
+        assert!(
+            ReshapedPhis::of(
+                &ssa,
+                &Readers::of(&ssa),
+                &Allowance::new(WorkBudget::DEFAULT)
+            )
+            .is_empty()
+        );
 
         let ssa = diamond(
             MockType::V2I64,
@@ -1987,7 +2359,14 @@ mod tests {
             |block, args| pair(block, args[0], args[2]),
             |block, args| pair(block, args[1], args[2]),
         );
-        assert!(ReshapedPhis::of(&ssa, &Readers::of(&ssa)).is_empty());
+        assert!(
+            ReshapedPhis::of(
+                &ssa,
+                &Readers::of(&ssa),
+                &Allowance::new(WorkBudget::DEFAULT)
+            )
+            .is_empty()
+        );
     }
 
     /// **A reshape two webs join is released by both.** A branch's two arms
@@ -2054,7 +2433,7 @@ mod tests {
         };
         let (ssa, args, packs) = build(false);
         let readers = Readers::of(&ssa);
-        let webs = ReshapedPhis::of(&ssa, &readers);
+        let webs = ReshapedPhis::of(&ssa, &readers, &Allowance::new(WorkBudget::DEFAULT));
         assert_eq!(webs.len(), 2, "{webs:?}");
         let mut released = ReshapedPhis::released(&webs, &readers);
         released.sort();
@@ -2064,7 +2443,7 @@ mod tests {
 
         let (ssa, args, packs) = build(true);
         let readers = Readers::of(&ssa);
-        let webs = ReshapedPhis::of(&ssa, &readers);
+        let webs = ReshapedPhis::of(&ssa, &readers, &Allowance::new(WorkBudget::DEFAULT));
         assert_eq!(webs.len(), 2, "{webs:?}");
         assert_eq!(
             ReshapedPhis::released(&webs, &readers),

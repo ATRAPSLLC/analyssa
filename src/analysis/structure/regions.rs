@@ -3,10 +3,17 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    mem,
+    fmt, iter, mem,
+    ops::BitOrAssign,
 };
 
+use smallvec::{SmallVec, smallvec};
+
 use crate::{
+    analysis::{
+        budget::Exhaustion,
+        structure::inputs::{STATEMENTS_PER_GOTO, Statements},
+    },
     bitset::BitSet,
     graph::{NodeId, Successors},
     ir::exception::HandlerKind,
@@ -119,14 +126,14 @@ impl BlockSet {
     /// Total: a node outside the domain is not a member.
     #[must_use]
     pub fn contains(&self, node: NodeId) -> bool {
-        self.bits.contains_checked(node.index())
+        self.bits.contains(node.index())
     }
 
     /// Adds `node` and returns whether it was absent.
     ///
     /// A node outside the domain is not added, and the answer is `false`.
     pub fn insert(&mut self, node: NodeId) -> bool {
-        self.bits.insert_checked(node.index())
+        self.bits.insert(node.index())
     }
 
     /// Returns the members in ascending index order.
@@ -167,12 +174,11 @@ pub enum StructuredLoop {
 /// Recovering the condition as a tree removes the cause rather than the
 /// symptom.
 ///
-/// Nesting is bounded. Each fold alternating between [`Predicate::All`] and
-/// [`Predicate::Any`] adds one level, and the recovery performs at most
-/// [`StructureOptions::max_depth`](crate::analysis::structure::StructureOptions::max_depth) folds per condition, so every recursive
-/// traversal of a predicate this module produces - including the derived
-/// `Drop`, `Clone` and `PartialEq` - is bounded by that number.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Each fold alternating between [`Predicate::All`] and [`Predicate::Any`]
+/// adds one level, as many as the recovery folds, so every walk over a
+/// predicate - a copy, a comparison and its `Debug` text among them - keeps
+/// what it has yet to do on a stack of its own.
+#[derive(Eq)]
 pub enum Predicate {
     /// The branch at `block`, negated when its first successor is the arm
     /// *not* taken when the predicate holds.
@@ -222,17 +228,19 @@ impl Predicate {
         Region::sequence(parts)
     }
 
-    /// Calls `visit` for every block that takes part in the condition.
+    /// Calls `visit` for every block that takes part in the condition, in
+    /// evaluation order.
     pub fn for_each_block(&self, visit: &mut impl FnMut(NodeId)) {
-        match self {
-            Predicate::Test { block, .. } => visit(*block),
-            Predicate::Hoisted { block, edge, .. } => {
-                visit(*block);
-                visit(*edge);
-            }
-            Predicate::All(parts) | Predicate::Any(parts) => {
-                for part in parts {
-                    part.for_each_block(visit);
+        let mut pending = vec![self];
+        while let Some(predicate) = pending.pop() {
+            match predicate {
+                Predicate::Test { block, .. } => visit(*block),
+                Predicate::Hoisted { block, edge, .. } => {
+                    visit(*block);
+                    visit(*edge);
+                }
+                Predicate::All(parts) | Predicate::Any(parts) => {
+                    pending.extend(parts.iter().rev());
                 }
             }
         }
@@ -244,23 +252,52 @@ impl Predicate {
     /// `!a || !b` and keeps its short-circuit order.
     #[must_use]
     pub fn negate(&self) -> Self {
-        match self {
-            Predicate::Test { block, negated } => Predicate::Test {
-                block: *block,
-                negated: !negated,
-            },
-            Predicate::Hoisted {
-                block,
-                negated,
-                edge,
-            } => Predicate::Hoisted {
-                block: *block,
-                negated: !negated,
-                edge: *edge,
-            },
-            Predicate::All(parts) => Predicate::Any(parts.iter().map(Predicate::negate).collect()),
-            Predicate::Any(parts) => Predicate::All(parts.iter().map(Predicate::negate).collect()),
+        /// A step of the negation: a part to negate, or a conjunction or
+        /// disjunction of the last `parts` negated, which is its dual.
+        enum Step<'p> {
+            Negate(&'p Predicate),
+            Join { any: bool, parts: usize },
         }
+        let mut steps = vec![Step::Negate(self)];
+        let mut negated: Vec<Predicate> = Vec::new();
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Negate(Predicate::Test {
+                    block,
+                    negated: not,
+                }) => {
+                    negated.push(Predicate::Test {
+                        block: *block,
+                        negated: !not,
+                    });
+                }
+                Step::Negate(Predicate::Hoisted {
+                    block,
+                    negated: not,
+                    edge,
+                }) => negated.push(Predicate::Hoisted {
+                    block: *block,
+                    negated: !not,
+                    edge: *edge,
+                }),
+                Step::Negate(Predicate::All(parts)) | Step::Negate(Predicate::Any(parts)) => {
+                    steps.push(Step::Join {
+                        any: matches!(step, Step::Negate(Predicate::All(_))),
+                        parts: parts.len(),
+                    });
+                    steps.extend(parts.iter().rev().map(Step::Negate));
+                }
+                Step::Join { any, parts } => {
+                    let joined = negated.split_off(negated.len().saturating_sub(parts));
+                    negated.push(if any {
+                        Predicate::Any(joined)
+                    } else {
+                        Predicate::All(joined)
+                    });
+                }
+            }
+        }
+        negated.pop().unwrap_or_else(|| self.clone())
     }
 
     /// Returns the block the condition starts at.
@@ -270,10 +307,13 @@ impl Predicate {
     /// condition turns out to be.
     #[must_use]
     pub fn head(&self) -> Option<NodeId> {
-        match self {
-            Predicate::Test { block, .. } | Predicate::Hoisted { block, .. } => Some(*block),
-            Predicate::All(parts) | Predicate::Any(parts) => {
-                parts.first().and_then(Predicate::head)
+        let mut predicate = self;
+        loop {
+            match predicate {
+                Predicate::Test { block, .. } | Predicate::Hoisted { block, .. } => {
+                    return Some(*block);
+                }
+                Predicate::All(parts) | Predicate::Any(parts) => predicate = parts.first()?,
             }
         }
     }
@@ -305,32 +345,30 @@ impl Predicate {
     /// States this condition in the order given of the blocks the recovery
     /// read the other way round (`flipped`): a test of one of them negated.
     fn reorient(&mut self, flipped: &BlockSet) {
-        match self {
-            Predicate::Test { block, negated } | Predicate::Hoisted { block, negated, .. } => {
-                if flipped.contains(*block) {
-                    *negated = !*negated;
+        let mut pending = vec![self];
+        while let Some(predicate) = pending.pop() {
+            match predicate {
+                Predicate::Test { block, negated } | Predicate::Hoisted { block, negated, .. } => {
+                    if flipped.contains(*block) {
+                        *negated = !*negated;
+                    }
                 }
-            }
-            Predicate::All(parts) | Predicate::Any(parts) => {
-                for part in parts {
-                    part.reorient(flipped);
-                }
+                Predicate::All(parts) | Predicate::Any(parts) => pending.extend(parts.iter_mut()),
             }
         }
     }
 
     /// Replaces every block the condition names by `original` of it.
     fn renumber(&mut self, original: &impl Fn(NodeId) -> NodeId) {
-        match self {
-            Predicate::Test { block, .. } => *block = original(*block),
-            Predicate::Hoisted { block, edge, .. } => {
-                *block = original(*block);
-                *edge = original(*edge);
-            }
-            Predicate::All(parts) | Predicate::Any(parts) => {
-                for part in parts {
-                    part.renumber(original);
+        let mut pending = vec![self];
+        while let Some(predicate) = pending.pop() {
+            match predicate {
+                Predicate::Test { block, .. } => *block = original(*block),
+                Predicate::Hoisted { block, edge, .. } => {
+                    *block = original(*block);
+                    *edge = original(*edge);
                 }
+                Predicate::All(parts) | Predicate::Any(parts) => pending.extend(parts.iter_mut()),
             }
         }
     }
@@ -338,12 +376,17 @@ impl Predicate {
     /// Returns the number of tests the condition performs.
     #[must_use]
     pub fn tests(&self) -> usize {
-        match self {
-            Predicate::Test { .. } | Predicate::Hoisted { .. } => 1,
-            Predicate::All(parts) | Predicate::Any(parts) => {
-                parts.iter().map(Predicate::tests).sum()
+        let mut tests = 0usize;
+        let mut pending = vec![self];
+        while let Some(predicate) = pending.pop() {
+            match predicate {
+                Predicate::Test { .. } | Predicate::Hoisted { .. } => {
+                    tests = tests.saturating_add(1);
+                }
+                Predicate::All(parts) | Predicate::Any(parts) => pending.extend(parts.iter()),
             }
         }
+        tests
     }
 }
 
@@ -768,7 +811,11 @@ pub struct ProtectedRegion {
 }
 
 /// A node of the recovered statement tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A copy, a comparison and its `Debug` text walk the tree on a stack of
+/// their own, so a tree as deep as the graph nests is copied, compared and
+/// printed on any thread's stack.
+#[derive(Eq)]
 pub enum Region {
     /// No statements. Produced by an arm that falls straight to the join.
     Empty,
@@ -811,6 +858,131 @@ pub enum Region {
     SwitchBreak(NodeId),
 }
 
+/// The loops and `switch`es open at a point of a [`Region`] tree, innermost
+/// last: what decides whether a transfer the tree names binds to its
+/// construct as C's bare `break;` or `continue;` does, or is a `goto` to
+/// where that construct resumes ([`Region::jumps`]).
+///
+/// C binds a bare `break` to the innermost enclosing loop or `switch`, and a
+/// bare `continue` to the innermost loop only: tracking loops alone would
+/// print a `break` in a `switch` arm inside a loop bare, which leaves the
+/// `switch`, and `for (;;) { switch (x) { case 0: break; } }` would read as
+/// an infinite loop where the program leaves it.
+///
+/// One answer for every walker of a tree: the labels a tree needs are the
+/// targets of the transfers this says are gotos, and a printer that wrote a
+/// transfer some other way than this decides would name a label nothing
+/// prints.
+#[derive(Debug, Clone, Default)]
+pub struct Nesting(Vec<Open>);
+
+/// A loop or `switch` open at a point of a tree ([`Nesting`]).
+#[derive(Debug, Clone, Copy)]
+enum Open {
+    /// A loop, by the header a [`Region::Break`] or [`Region::Continue`]
+    /// names it by, and where control resumes after it.
+    Loop(NodeId, Option<NodeId>),
+    /// A `switch`, by the block a [`Region::SwitchBreak`] names it by, and
+    /// where control resumes after it.
+    Switch(NodeId, Option<NodeId>),
+}
+
+impl Nesting {
+    /// Opens the loop `header` names, which control leaves for `follow`
+    /// where the recovery found one.
+    pub fn enter_loop(&mut self, header: NodeId, follow: Option<NodeId>) {
+        self.0.push(Open::Loop(header, follow));
+    }
+
+    /// Opens the `switch` `head` names, which captures a bare `break` but
+    /// not a `continue`, and which control leaves for `follow` where its arms
+    /// meet.
+    pub fn enter_switch(&mut self, head: NodeId, follow: Option<NodeId>) {
+        self.0.push(Open::Switch(head, follow));
+    }
+
+    /// Closes the innermost construct.
+    pub fn leave(&mut self) {
+        self.0.pop();
+    }
+
+    /// Whether a bare `break;` here leaves the loop `header` names: it is
+    /// the innermost construct, no `switch` between them capturing the
+    /// `break`.
+    #[must_use]
+    pub fn breaks_here(&self, header: NodeId) -> bool {
+        matches!(self.0.last(), Some(Open::Loop(open, _)) if *open == header)
+    }
+
+    /// Whether a bare `break;` here leaves the `switch` `head` names: it is
+    /// the innermost construct.
+    #[must_use]
+    pub fn breaks_switch_here(&self, head: NodeId) -> bool {
+        matches!(self.0.last(), Some(Open::Switch(open, _)) if *open == head)
+    }
+
+    /// Whether a bare `continue;` here goes on with the loop `header` names:
+    /// it is the innermost loop, whatever `switch` lies between.
+    #[must_use]
+    pub fn continues_here(&self, header: NodeId) -> bool {
+        self.0
+            .iter()
+            .rev()
+            .find_map(|open| match open {
+                Open::Loop(open, _) => Some(*open),
+                Open::Switch(..) => None,
+            })
+            .is_some_and(|open| open == header)
+    }
+
+    /// Where control resumes after the open loop `header` names, the target
+    /// a `break` of it a bare `break;` cannot write goes to. `None` where the
+    /// recovery found none, or no open loop is named so.
+    #[must_use]
+    pub fn follow_of(&self, header: NodeId) -> Option<NodeId> {
+        self.0.iter().rev().find_map(|open| match open {
+            Open::Loop(open, follow) if *open == header => *follow,
+            _ => None,
+        })
+    }
+
+    /// Where control resumes after the open `switch` `head` names. `None`
+    /// where its arms meet nowhere, or no open `switch` is named so.
+    #[must_use]
+    pub fn switch_follow_of(&self, head: NodeId) -> Option<NodeId> {
+        self.0.iter().rev().find_map(|open| match open {
+            Open::Switch(open, follow) if *open == head => *follow,
+            _ => None,
+        })
+    }
+
+    /// Where `region` goes as a `goto`, where C can write it only as one: a
+    /// goto, to its target; a `break` naming a loop other than the innermost
+    /// construct, to that loop's follow; a `switch`'s `break` with another
+    /// construct between, to the switch's follow; and a `continue` naming a
+    /// loop other than the innermost one, to its header. The inner `None` is
+    /// a transfer to a construct the tree names no follow of. `None` for a
+    /// transfer written bare, and for any region but a transfer.
+    #[must_use]
+    pub fn jump(&self, region: &Region) -> Option<Option<NodeId>> {
+        match region {
+            Region::Goto(target) => Some(Some(*target)),
+            Region::Break(header) => (!self.breaks_here(*header)).then(|| self.follow_of(*header)),
+            Region::SwitchBreak(head) => {
+                (!self.breaks_switch_here(*head)).then(|| self.switch_follow_of(*head))
+            }
+            Region::Continue(header) => (!self.continues_here(*header)).then_some(Some(*header)),
+            Region::Empty
+            | Region::Block(_)
+            | Region::Seq(_)
+            | Region::If(_)
+            | Region::Loop(_)
+            | Region::Switch(_)
+            | Region::Try(_) => None,
+        }
+    }
+}
+
 impl Region {
     /// The simplest region equivalent to `sequence` placed in order.
     ///
@@ -841,56 +1013,149 @@ impl Region {
     ///
     /// A [`Region::Goto`] target is not a placement: the block is placed
     /// wherever structuring reached it, and the goto only transfers there.
-    ///
-    /// Recursive, and safely so: a tree this module produces nests no deeper
-    /// than [`StructureOptions::max_depth`](crate::analysis::structure::StructureOptions::max_depth). See [`Structured`].
     pub fn for_each_block(&self, visit: &mut impl FnMut(NodeId)) {
-        match self {
-            Region::Empty
-            | Region::Break(_)
-            | Region::Continue(_)
-            | Region::Goto(_)
-            | Region::SwitchBreak(_) => {}
-            Region::Block(node) => visit(*node),
-            Region::Seq(regions) => {
-                for region in regions {
-                    region.for_each_block(visit);
+        /// What is left to visit, last first.
+        enum Pending<'r> {
+            Region(&'r Region),
+            Predicate(&'r Predicate),
+            Block(NodeId),
+        }
+        let mut pending = vec![Pending::Region(self)];
+        while let Some(next) = pending.pop() {
+            let region = match next {
+                Pending::Block(node) => {
+                    visit(node);
+                    continue;
                 }
-            }
-            Region::If(inner) => {
-                inner.predicate.for_each_block(visit);
-                inner.then_branch.for_each_block(visit);
-                if let Some(other) = &inner.else_branch {
-                    other.for_each_block(visit);
-                }
-            }
-            Region::Loop(inner) => {
-                if inner.kind == StructuredLoop::While
-                    && let Some(predicate) = &inner.predicate
-                {
+                Pending::Predicate(predicate) => {
                     predicate.for_each_block(visit);
+                    continue;
                 }
-                inner.body.for_each_block(visit);
-            }
-            Region::Switch(inner) => {
-                visit(inner.head);
-                for test in &inner.tests {
-                    visit(*test);
+                Pending::Region(region) => region,
+            };
+            match region {
+                Region::Empty
+                | Region::Break(_)
+                | Region::Continue(_)
+                | Region::Goto(_)
+                | Region::SwitchBreak(_) => {}
+                Region::Block(node) => visit(*node),
+                Region::Seq(regions) => pending.extend(regions.iter().rev().map(Pending::Region)),
+                Region::If(inner) => {
+                    pending.extend(inner.else_branch.iter().map(Pending::Region));
+                    pending.push(Pending::Region(&inner.then_branch));
+                    pending.push(Pending::Predicate(&inner.predicate));
                 }
-                for case in &inner.cases {
-                    case.body.for_each_block(visit);
-                }
-            }
-            Region::Try(inner) => {
-                inner.body.for_each_block(visit);
-                for handler in &inner.handlers {
-                    if let Some(filter) = &handler.filter {
-                        filter.for_each_block(visit);
+                Region::Loop(inner) => {
+                    pending.push(Pending::Region(&inner.body));
+                    if inner.kind == StructuredLoop::While
+                        && let Some(predicate) = &inner.predicate
+                    {
+                        pending.push(Pending::Predicate(predicate));
                     }
-                    handler.body.for_each_block(visit);
+                }
+                Region::Switch(inner) => {
+                    pending.extend(
+                        inner
+                            .cases
+                            .iter()
+                            .rev()
+                            .map(|case| Pending::Region(&case.body)),
+                    );
+                    pending.extend(inner.tests.iter().rev().map(|test| Pending::Block(*test)));
+                    pending.push(Pending::Block(inner.head));
+                }
+                Region::Try(inner) => {
+                    for handler in inner.handlers.iter().rev() {
+                        pending.push(Pending::Region(&handler.body));
+                        pending.extend(handler.filter.iter().map(Pending::Region));
+                    }
+                    pending.push(Pending::Region(&inner.body));
                 }
             }
         }
+    }
+
+    /// Returns the block control enters this region at, where it starts with
+    /// one: a block, the block a conditional's test starts at
+    /// ([`Predicate::head`]), a loop's header, a switch's head or the first
+    /// block of a protected body.
+    ///
+    /// An empty region and a transfer start with no block of their own: the
+    /// one runs on to what follows it, the other to where it names.
+    #[must_use]
+    pub fn head(&self) -> Option<NodeId> {
+        let mut region = self;
+        loop {
+            match region {
+                Region::Block(node) => return Some(*node),
+                Region::Seq(parts) => {
+                    region = parts.iter().find(|part| **part != Region::Empty)?;
+                }
+                Region::If(inner) => return inner.predicate.head(),
+                Region::Loop(inner) => return Some(inner.header),
+                Region::Switch(inner) => return Some(inner.head),
+                Region::Try(inner) => return Some(inner.entry),
+                Region::Empty
+                | Region::Goto(_)
+                | Region::Break(_)
+                | Region::Continue(_)
+                | Region::SwitchBreak(_) => return None,
+            }
+        }
+    }
+
+    /// Whether control never runs past the end of this region: every end of
+    /// it is a `break`, a goto, a switch's `break`, a `continue` where
+    /// `continue_leaves` counts one, or a block `ends` says ends the
+    /// function, and a conditional ends where each of its two arms does.
+    ///
+    /// A `continue` is implicit at a loop body's tail, so a caller that
+    /// hoists the code after a conditional out of its `else` by what leaves
+    /// does not count one: the hoisting would leave behind a `continue` that
+    /// is no longer at the tail and can no longer be dropped.
+    ///
+    /// # Arguments
+    ///
+    /// * `ends` - Whether a block ends the function: control leaves it for
+    ///   no other block.
+    /// * `continue_leaves` - Whether a `continue` counts as leaving.
+    #[must_use]
+    pub fn leaves(&self, ends: impl Fn(NodeId) -> bool, continue_leaves: bool) -> bool {
+        self.tails().into_iter().all(|tail| match tail {
+            Region::Break(_) | Region::Goto(_) | Region::SwitchBreak(_) => true,
+            Region::Continue(_) => continue_leaves,
+            Region::Block(node) => ends(*node),
+            Region::Empty
+            | Region::Seq(_)
+            | Region::If(_)
+            | Region::Loop(_)
+            | Region::Switch(_)
+            | Region::Try(_) => false,
+        })
+    }
+
+    /// Returns where this region ends: the last part of a sequence, the end
+    /// of each arm of a conditional with two, whatever the depth. A
+    /// conditional with one arm and an empty sequence end in themselves:
+    /// control runs past them.
+    fn tails(&self) -> SmallVec<[&Region; 4]> {
+        let mut tails = SmallVec::new();
+        let mut pending: SmallVec<[&Region; 4]> = smallvec![self];
+        while let Some(region) = pending.pop() {
+            match region {
+                Region::Seq(parts) => match parts.last() {
+                    Some(last) => pending.push(last),
+                    None => tails.push(region),
+                },
+                Region::If(inner) => match &inner.else_branch {
+                    Some(other) => pending.extend([other, &inner.then_branch]),
+                    None => tails.push(region),
+                },
+                other => tails.push(other),
+            }
+        }
+        tails
     }
 
     /// Returns how many transfers in the tree C can only write as a goto
@@ -911,87 +1176,60 @@ impl Region {
     /// names.
     #[must_use]
     pub fn jumps(&self) -> Vec<Option<NodeId>> {
-        /// A loop or switch the walk is inside, innermost last.
-        #[derive(Clone, Copy)]
-        enum Open {
-            /// A loop, by its header, and its follow.
-            Loop(NodeId, Option<NodeId>),
-            /// A switch, by its head, and its follow.
-            Switch(NodeId, Option<NodeId>),
+        /// What is left to walk, last first: a region, or leaving the loop
+        /// or switch the walk entered.
+        enum Pending<'r> {
+            Region(&'r Region),
+            Leave,
         }
-        fn walk(region: &Region, open: &mut Vec<Open>, jumps: &mut Vec<Option<NodeId>>) {
-            // The innermost loop, and whether a switch is inside it.
-            let innermost_loop = || {
-                open.iter().rev().find_map(|frame| match frame {
-                    Open::Loop(header, _) => Some(*header),
-                    Open::Switch(..) => None,
-                })
+        let mut jumps = Vec::new();
+        let mut nesting = Nesting::default();
+        let mut pending = vec![Pending::Region(self)];
+        while let Some(next) = pending.pop() {
+            let Pending::Region(region) = next else {
+                nesting.leave();
+                continue;
             };
-            let switch_inside = || matches!(open.last(), Some(Open::Switch(..)));
-            let follow_of_loop = |header: NodeId| {
-                open.iter().rev().find_map(|frame| match frame {
-                    Open::Loop(at, follow) if *at == header => Some(*follow),
-                    _ => None,
-                })
-            };
+            if let Some(jump) = nesting.jump(region) {
+                jumps.push(jump);
+            }
             match region {
-                Region::Empty | Region::Block(_) => {}
-                Region::Goto(target) => jumps.push(Some(*target)),
-                Region::Break(header) => {
-                    if innermost_loop() != Some(*header) || switch_inside() {
-                        jumps.push(follow_of_loop(*header).flatten());
-                    }
-                }
-                Region::SwitchBreak(head) => {
-                    if !matches!(open.last(), Some(Open::Switch(at, _)) if at == head) {
-                        let follow = open.iter().rev().find_map(|frame| match frame {
-                            Open::Switch(at, follow) if at == head => Some(*follow),
-                            _ => None,
-                        });
-                        jumps.push(follow.flatten());
-                    }
-                }
-                Region::Continue(header) => {
-                    if innermost_loop() != Some(*header) {
-                        jumps.push(Some(*header));
-                    }
-                }
-                Region::Seq(parts) => {
-                    for part in parts {
-                        walk(part, open, jumps);
-                    }
-                }
+                Region::Empty
+                | Region::Block(_)
+                | Region::Goto(_)
+                | Region::Break(_)
+                | Region::SwitchBreak(_)
+                | Region::Continue(_) => {}
+                Region::Seq(parts) => pending.extend(parts.iter().rev().map(Pending::Region)),
                 Region::If(inner) => {
-                    walk(&inner.then_branch, open, jumps);
-                    if let Some(other) = &inner.else_branch {
-                        walk(other, open, jumps);
-                    }
+                    pending.extend(inner.else_branch.iter().map(Pending::Region));
+                    pending.push(Pending::Region(&inner.then_branch));
                 }
                 Region::Loop(inner) => {
-                    open.push(Open::Loop(inner.header, inner.follow));
-                    walk(&inner.body, open, jumps);
-                    open.pop();
+                    nesting.enter_loop(inner.header, inner.follow);
+                    pending.push(Pending::Leave);
+                    pending.push(Pending::Region(&inner.body));
                 }
                 Region::Switch(inner) => {
-                    open.push(Open::Switch(inner.head, inner.follow));
-                    for case in &inner.cases {
-                        walk(&case.body, open, jumps);
-                    }
-                    open.pop();
+                    nesting.enter_switch(inner.head, inner.follow);
+                    pending.push(Pending::Leave);
+                    pending.extend(
+                        inner
+                            .cases
+                            .iter()
+                            .rev()
+                            .map(|case| Pending::Region(&case.body)),
+                    );
                 }
                 Region::Try(inner) => {
-                    walk(&inner.body, open, jumps);
-                    for handler in &inner.handlers {
-                        if let Some(filter) = &handler.filter {
-                            walk(filter, open, jumps);
-                        }
-                        walk(&handler.body, open, jumps);
+                    for handler in inner.handlers.iter().rev() {
+                        pending.push(Pending::Region(&handler.body));
+                        pending.extend(handler.filter.iter().map(Pending::Region));
                     }
+                    pending.push(Pending::Region(&inner.body));
                 }
             }
         }
-        let mut jumps = Vec::new();
-        walk(self, &mut Vec::new(), &mut jumps);
         jumps
     }
 
@@ -1005,37 +1243,31 @@ impl Region {
     /// header's statements where the header runs them, every iteration.
     #[must_use]
     pub fn statements_in_conditions(&self, condition_only: &BlockSet) -> usize {
-        match self {
-            Region::Empty
-            | Region::Break(_)
-            | Region::Continue(_)
-            | Region::Goto(_)
-            | Region::SwitchBreak(_)
-            | Region::Block(_) => 0,
-            Region::Seq(parts) => parts.iter().fold(0usize, |sum, part| {
-                sum.saturating_add(part.statements_in_conditions(condition_only))
-            }),
-            Region::If(inner) => inner
-                .predicate
-                .statements_said(condition_only)
-                .saturating_add(inner.then_branch.statements_in_conditions(condition_only))
-                .saturating_add(
-                    inner
-                        .else_branch
-                        .as_ref()
-                        .map_or(0, |other| other.statements_in_conditions(condition_only)),
-                ),
-            Region::Loop(inner) => inner.body.statements_in_conditions(condition_only),
-            Region::Switch(inner) => inner.cases.iter().fold(0usize, |sum, case| {
-                sum.saturating_add(case.body.statements_in_conditions(condition_only))
-            }),
-            Region::Try(inner) => inner.handlers.iter().fold(
-                inner.body.statements_in_conditions(condition_only),
-                |sum, handler| {
-                    sum.saturating_add(handler.body.statements_in_conditions(condition_only))
-                },
-            ),
+        let mut said = 0usize;
+        let mut pending = vec![self];
+        while let Some(region) = pending.pop() {
+            match region {
+                Region::Empty
+                | Region::Break(_)
+                | Region::Continue(_)
+                | Region::Goto(_)
+                | Region::SwitchBreak(_)
+                | Region::Block(_) => {}
+                Region::Seq(parts) => pending.extend(parts.iter()),
+                Region::If(inner) => {
+                    said = said.saturating_add(inner.predicate.statements_said(condition_only));
+                    pending.push(&inner.then_branch);
+                    pending.extend(inner.else_branch.iter());
+                }
+                Region::Loop(inner) => pending.push(&inner.body),
+                Region::Switch(inner) => pending.extend(inner.cases.iter().map(|case| &case.body)),
+                Region::Try(inner) => {
+                    pending.push(&inner.body);
+                    pending.extend(inner.handlers.iter().map(|handler| &handler.body));
+                }
+            }
         }
+        said
     }
 
     /// How deep the tree places its blocks, `depth` its own depth: the sum of
@@ -1043,48 +1275,47 @@ impl Region {
     /// that is one conditional as deep as the `if` whose chain it continues
     /// (`} else if (..) {`).
     fn nesting(&self, depth: usize) -> usize {
-        let deeper = depth.saturating_add(1);
-        match self {
-            Region::Empty
-            | Region::Break(_)
-            | Region::Continue(_)
-            | Region::Goto(_)
-            | Region::SwitchBreak(_) => 0,
-            Region::Block(_) => depth,
-            Region::Seq(parts) => parts
-                .iter()
-                .fold(0usize, |sum, part| sum.saturating_add(part.nesting(depth))),
-            Region::If(inner) => {
-                let mut tests = 0usize;
-                inner
-                    .predicate
-                    .for_each_block(&mut |_| tests = tests.saturating_add(depth));
-                let otherwise = match &inner.else_branch {
-                    Some(chained @ Region::If(_)) => chained.nesting(depth),
-                    Some(other) => other.nesting(deeper),
-                    None => 0,
-                };
-                tests
-                    .saturating_add(inner.then_branch.nesting(deeper))
-                    .saturating_add(otherwise)
-            }
-            Region::Loop(inner) => {
-                let mut tests = 0usize;
-                if let Some(predicate) = &inner.predicate {
-                    predicate.for_each_block(&mut |_| tests = tests.saturating_add(depth));
+        let mut sum = 0usize;
+        let mut pending = vec![(self, depth)];
+        while let Some((region, depth)) = pending.pop() {
+            let deeper = depth.saturating_add(1);
+            let mut tested = |predicate: &Predicate| {
+                predicate.for_each_block(&mut |_| sum = sum.saturating_add(depth));
+            };
+            match region {
+                Region::Empty
+                | Region::Break(_)
+                | Region::Continue(_)
+                | Region::Goto(_)
+                | Region::SwitchBreak(_) => {}
+                Region::Block(_) => sum = sum.saturating_add(depth),
+                Region::Seq(parts) => pending.extend(parts.iter().map(|part| (part, depth))),
+                Region::If(inner) => {
+                    tested(&inner.predicate);
+                    pending.push((&inner.then_branch, deeper));
+                    match &inner.else_branch {
+                        Some(chained @ Region::If(_)) => pending.push((chained, depth)),
+                        Some(other) => pending.push((other, deeper)),
+                        None => {}
+                    }
                 }
-                tests.saturating_add(inner.body.nesting(deeper))
+                Region::Loop(inner) => {
+                    if let Some(predicate) = &inner.predicate {
+                        tested(predicate);
+                    }
+                    pending.push((&inner.body, deeper));
+                }
+                Region::Switch(inner) => {
+                    sum = sum.saturating_add(depth);
+                    pending.extend(inner.cases.iter().map(|case| (&case.body, deeper)));
+                }
+                Region::Try(inner) => {
+                    pending.push((&inner.body, deeper));
+                    pending.extend(inner.handlers.iter().map(|handler| (&handler.body, deeper)));
+                }
             }
-            Region::Switch(inner) => inner.cases.iter().fold(depth, |sum, case| {
-                sum.saturating_add(case.body.nesting(deeper))
-            }),
-            Region::Try(inner) => inner
-                .handlers
-                .iter()
-                .fold(inner.body.nesting(deeper), |sum, handler| {
-                    sum.saturating_add(handler.body.nesting(deeper))
-                }),
         }
+        sum
     }
 
     /// States this tree in the order given of the blocks the recovery read
@@ -1092,48 +1323,43 @@ impl Region {
     /// of one of them negated, and a switch headed by one with its two
     /// successor indices exchanged.
     fn reorient(&mut self, flipped: &BlockSet) {
-        match self {
-            Region::Empty
-            | Region::Block(_)
-            | Region::Break(_)
-            | Region::Continue(_)
-            | Region::Goto(_)
-            | Region::SwitchBreak(_) => {}
-            Region::Seq(parts) => {
-                for part in parts {
-                    part.reorient(flipped);
+        let mut pending = vec![self];
+        while let Some(region) = pending.pop() {
+            match region {
+                Region::Empty
+                | Region::Block(_)
+                | Region::Break(_)
+                | Region::Continue(_)
+                | Region::Goto(_)
+                | Region::SwitchBreak(_) => {}
+                Region::Seq(parts) => pending.extend(parts.iter_mut()),
+                Region::If(inner) => {
+                    inner.predicate.reorient(flipped);
+                    pending.push(&mut inner.then_branch);
+                    pending.extend(inner.else_branch.iter_mut());
                 }
-            }
-            Region::If(inner) => {
-                inner.predicate.reorient(flipped);
-                inner.then_branch.reorient(flipped);
-                if let Some(other) = &mut inner.else_branch {
-                    other.reorient(flipped);
+                Region::Loop(inner) => {
+                    if let Some(predicate) = &mut inner.predicate {
+                        predicate.reorient(flipped);
+                    }
+                    pending.push(&mut inner.body);
                 }
-            }
-            Region::Loop(inner) => {
-                if let Some(predicate) = &mut inner.predicate {
-                    predicate.reorient(flipped);
-                }
-                inner.body.reorient(flipped);
-            }
-            Region::Switch(inner) => {
-                let head = flipped.contains(inner.head);
-                for case in &mut inner.cases {
-                    if head {
-                        for selector in &mut case.selectors {
-                            if *selector < 2 {
-                                *selector = usize::from(*selector == 0);
+                Region::Switch(inner) => {
+                    let head = flipped.contains(inner.head);
+                    for case in &mut inner.cases {
+                        if head {
+                            for selector in &mut case.selectors {
+                                if *selector < 2 {
+                                    *selector = usize::from(*selector == 0);
+                                }
                             }
                         }
+                        pending.push(&mut case.body);
                     }
-                    case.body.reorient(flipped);
                 }
-            }
-            Region::Try(inner) => {
-                inner.body.reorient(flipped);
-                for handler in &mut inner.handlers {
-                    handler.body.reorient(flipped);
+                Region::Try(inner) => {
+                    pending.push(&mut inner.body);
+                    pending.extend(inner.handlers.iter_mut().map(|handler| &mut handler.body));
                 }
             }
         }
@@ -1142,68 +1368,98 @@ impl Region {
     /// Replaces every block the tree names - placed, tested, jumped to, or
     /// naming a loop - by `original` of it.
     fn renumber(&mut self, original: &impl Fn(NodeId) -> NodeId) {
-        match self {
-            Region::Empty => {}
-            Region::Block(node)
-            | Region::Break(node)
-            | Region::Continue(node)
-            | Region::Goto(node)
-            | Region::SwitchBreak(node) => {
-                *node = original(*node);
-            }
-            Region::Seq(parts) => {
-                for part in parts {
-                    part.renumber(original);
+        let mut pending = vec![self];
+        while let Some(region) = pending.pop() {
+            match region {
+                Region::Empty => {}
+                Region::Block(node)
+                | Region::Break(node)
+                | Region::Continue(node)
+                | Region::Goto(node)
+                | Region::SwitchBreak(node) => {
+                    *node = original(*node);
                 }
-            }
-            Region::If(inner) => {
-                inner.predicate.renumber(original);
-                inner.then_branch.renumber(original);
-                if let Some(other) = &mut inner.else_branch {
-                    other.renumber(original);
+                Region::Seq(parts) => pending.extend(parts.iter_mut()),
+                Region::If(inner) => {
+                    inner.predicate.renumber(original);
+                    pending.push(&mut inner.then_branch);
+                    pending.extend(inner.else_branch.iter_mut());
                 }
-            }
-            Region::Loop(inner) => {
-                inner.header = original(inner.header);
-                if let Some(predicate) = &mut inner.predicate {
-                    predicate.renumber(original);
-                }
-                inner.body.renumber(original);
-                inner.follow = inner.follow.map(original);
-            }
-            Region::Switch(inner) => {
-                inner.head = original(inner.head);
-                for case in &mut inner.cases {
-                    case.target = original(case.target);
-                    case.body.renumber(original);
-                }
-                inner.follow = inner.follow.map(original);
-                for test in &mut inner.tests {
-                    *test = original(*test);
-                }
-            }
-            Region::Try(inner) => {
-                inner.entry = original(inner.entry);
-                inner.body.renumber(original);
-                for handler in &mut inner.handlers {
-                    handler.entry = original(handler.entry);
-                    if let Some(filter) = &mut handler.filter {
-                        filter.renumber(original);
+                Region::Loop(inner) => {
+                    inner.header = original(inner.header);
+                    if let Some(predicate) = &mut inner.predicate {
+                        predicate.renumber(original);
                     }
-                    handler.body.renumber(original);
+                    inner.follow = inner.follow.map(original);
+                    pending.push(&mut inner.body);
                 }
-                inner.follow = inner.follow.map(original);
+                Region::Switch(inner) => {
+                    inner.head = original(inner.head);
+                    inner.follow = inner.follow.map(original);
+                    for test in &mut inner.tests {
+                        *test = original(*test);
+                    }
+                    for case in &mut inner.cases {
+                        case.target = original(case.target);
+                        pending.push(&mut case.body);
+                    }
+                }
+                Region::Try(inner) => {
+                    inner.entry = original(inner.entry);
+                    inner.follow = inner.follow.map(original);
+                    pending.push(&mut inner.body);
+                    for handler in &mut inner.handlers {
+                        handler.entry = original(handler.entry);
+                        pending.extend(handler.filter.iter_mut());
+                        pending.push(&mut handler.body);
+                    }
+                }
             }
         }
     }
 
-    /// Leaves out each `goto` that only runs on to a `goto` to the same
-    /// block: where the statement after a conditional is `goto L`, an arm of
-    /// it ending in `goto L` reaches that by running on, as an arm of an `if`
-    /// nested at its end does. A loop's body, a switch's cases and a
-    /// protected body are tidied within: their ends do not run on to what
-    /// follows them.
-    fn drop_onward_gotos(&mut self) {
+    /// The parts this region holds, taken out in print order and left
+    /// empty in their places: a sequence's parts, an `if`'s arms, a loop's
+    /// body, each case's body, and a protected body with each handler's
+    /// filter and body. [`Self::put_parts`] puts them back.
+    fn take_parts(&mut self) -> Vec<Region> {
+        let take = |part: &mut Region| mem::replace(part, Region::Empty);
+        match self {
+            Region::Empty
+            | Region::Block(_)
+            | Region::Break(_)
+            | Region::Continue(_)
+            | Region::Goto(_)
+            | Region::SwitchBreak(_) => Vec::new(),
+            Region::Seq(parts) => mem::take(parts),
+            Region::If(inner) => iter::once(take(&mut inner.then_branch))
+                .chain(inner.else_branch.as_mut().map(take))
+                .collect(),
+            Region::Loop(inner) => vec![take(&mut inner.body)],
+            Region::Switch(inner) => inner
+                .cases
+                .iter_mut()
+                .map(|case| take(&mut case.body))
+                .collect(),
+            Region::Try(inner) => {
+                let mut parts = vec![take(&mut inner.body)];
+                for handler in &mut inner.handlers {
+                    parts.extend(handler.filter.as_mut().map(take));
+                    parts.push(take(&mut handler.body));
+                }
+                parts
+            }
+        }
+    }
+
+    /// Puts back `parts`, as [`Self::take_parts`] took them out.
+    fn put_parts(&mut self, parts: Vec<Region>) {
+        let mut parts = parts.into_iter();
+        let mut put = |part: &mut Region| {
+            if let Some(next) = parts.next() {
+                *part = next;
+            }
+        };
         match self {
             Region::Empty
             | Region::Block(_)
@@ -1211,41 +1467,353 @@ impl Region {
             | Region::Continue(_)
             | Region::Goto(_)
             | Region::SwitchBreak(_) => {}
+            Region::Seq(held) => *held = parts.collect(),
+            Region::If(inner) => {
+                put(&mut inner.then_branch);
+                if let Some(other) = &mut inner.else_branch {
+                    put(other);
+                }
+            }
+            Region::Loop(inner) => put(&mut inner.body),
+            Region::Switch(inner) => {
+                for case in &mut inner.cases {
+                    put(&mut case.body);
+                }
+            }
+            Region::Try(inner) => {
+                put(&mut inner.body);
+                for handler in &mut inner.handlers {
+                    if let Some(filter) = &mut handler.filter {
+                        put(filter);
+                    }
+                    put(&mut handler.body);
+                }
+            }
+        }
+    }
+
+    /// The parts this region holds, in the order [`Self::take_parts`] takes
+    /// them out.
+    fn parts(&self) -> Vec<&Region> {
+        match self {
+            Region::Empty
+            | Region::Block(_)
+            | Region::Break(_)
+            | Region::Continue(_)
+            | Region::Goto(_)
+            | Region::SwitchBreak(_) => Vec::new(),
+            Region::Seq(parts) => parts.iter().collect(),
+            Region::If(inner) => iter::once(&inner.then_branch)
+                .chain(inner.else_branch.as_ref())
+                .collect(),
+            Region::Loop(inner) => vec![&inner.body],
+            Region::Switch(inner) => inner.cases.iter().map(|case| &case.body).collect(),
+            Region::Try(inner) => iter::once(&inner.body)
+                .chain(
+                    inner
+                        .handlers
+                        .iter()
+                        .flat_map(|handler| handler.filter.iter().chain(iter::once(&handler.body))),
+                )
+                .collect(),
+        }
+    }
+
+    /// A copy of this region with every part it holds left empty: what a
+    /// copy of the whole tree fills in ([`Clone`]).
+    fn shell(&self) -> Region {
+        match self {
+            Region::Empty => Region::Empty,
+            Region::Block(node) => Region::Block(*node),
+            Region::Break(node) => Region::Break(*node),
+            Region::Continue(node) => Region::Continue(*node),
+            Region::Goto(node) => Region::Goto(*node),
+            Region::SwitchBreak(node) => Region::SwitchBreak(*node),
+            Region::Seq(_) => Region::Seq(Vec::new()),
+            Region::If(inner) => Region::If(Box::new(IfRegion {
+                predicate: inner.predicate.clone(),
+                then_branch: Region::Empty,
+                else_branch: inner.else_branch.as_ref().map(|_| Region::Empty),
+            })),
+            Region::Loop(inner) => Region::Loop(Box::new(LoopRegion {
+                header: inner.header,
+                kind: inner.kind,
+                predicate: inner.predicate.clone(),
+                body: Region::Empty,
+                follow: inner.follow,
+            })),
+            Region::Switch(inner) => Region::Switch(Box::new(SwitchRegion {
+                head: inner.head,
+                cases: inner
+                    .cases
+                    .iter()
+                    .map(|case| SwitchCase {
+                        selectors: case.selectors.clone(),
+                        target: case.target,
+                        body: Region::Empty,
+                        values: case.values.clone(),
+                        default: case.default,
+                        falls_through: case.falls_through,
+                    })
+                    .collect(),
+                follow: inner.follow,
+                tests: inner.tests.clone(),
+            })),
+            Region::Try(inner) => Region::Try(Box::new(TryRegion {
+                entry: inner.entry,
+                body: Region::Empty,
+                handlers: inner
+                    .handlers
+                    .iter()
+                    .map(|handler| HandlerRegion {
+                        kind: handler.kind,
+                        entry: handler.entry,
+                        filter: handler.filter.as_ref().map(|_| Region::Empty),
+                        body: Region::Empty,
+                    })
+                    .collect(),
+                follow: inner.follow,
+            })),
+        }
+    }
+
+    /// Whether this region and `other` are alike but for the parts each
+    /// holds: the same kind, naming the same blocks, with the same number of
+    /// parts in the same places.
+    fn alike(&self, other: &Region) -> bool {
+        match (self, other) {
+            (Region::Empty, Region::Empty) => true,
+            (Region::Block(left), Region::Block(right))
+            | (Region::Break(left), Region::Break(right))
+            | (Region::Continue(left), Region::Continue(right))
+            | (Region::Goto(left), Region::Goto(right))
+            | (Region::SwitchBreak(left), Region::SwitchBreak(right)) => left == right,
+            (Region::Seq(left), Region::Seq(right)) => left.len() == right.len(),
+            (Region::If(left), Region::If(right)) => {
+                left.predicate == right.predicate
+                    && left.else_branch.is_some() == right.else_branch.is_some()
+            }
+            (Region::Loop(left), Region::Loop(right)) => {
+                left.header == right.header
+                    && left.kind == right.kind
+                    && left.predicate == right.predicate
+                    && left.follow == right.follow
+            }
+            (Region::Switch(left), Region::Switch(right)) => {
+                left.head == right.head
+                    && left.follow == right.follow
+                    && left.tests == right.tests
+                    && left.cases.len() == right.cases.len()
+                    && left.cases.iter().zip(&right.cases).all(|(left, right)| {
+                        left.selectors == right.selectors
+                            && left.target == right.target
+                            && left.values == right.values
+                            && left.default == right.default
+                            && left.falls_through == right.falls_through
+                    })
+            }
+            (Region::Try(left), Region::Try(right)) => {
+                left.entry == right.entry
+                    && left.follow == right.follow
+                    && left.handlers.len() == right.handlers.len()
+                    && left
+                        .handlers
+                        .iter()
+                        .zip(&right.handlers)
+                        .all(|(left, right)| {
+                            left.kind == right.kind
+                                && left.entry == right.entry
+                                && left.filter.is_some() == right.filter.is_some()
+                        })
+            }
+            _ => false,
+        }
+    }
+
+    /// This region rebuilt from the bottom up: every part rebuilt first, in
+    /// print order, and then the region holding them handed to `rebuild`,
+    /// whatever the depth of the tree.
+    ///
+    /// # Arguments
+    ///
+    /// * `rebuild` - What a region becomes once its parts are rebuilt.
+    #[must_use]
+    pub fn rebuilt(self, rebuild: &mut impl FnMut(Region) -> Region) -> Region {
+        /// What is left to do, last first: a region to take apart, or one
+        /// taken apart to put back together from the last `parts` rebuilt.
+        enum Step {
+            Visit(Region),
+            Assemble { shell: Region, parts: usize },
+        }
+        let mut steps = vec![Step::Visit(self)];
+        let mut rebuilt: Vec<Region> = Vec::new();
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Visit(mut region) => {
+                    let parts = region.take_parts();
+                    steps.push(Step::Assemble {
+                        shell: region,
+                        parts: parts.len(),
+                    });
+                    steps.extend(parts.into_iter().rev().map(Step::Visit));
+                }
+                Step::Assemble { mut shell, parts } => {
+                    let held = rebuilt.split_off(rebuilt.len().saturating_sub(parts));
+                    shell.put_parts(held);
+                    rebuilt.push(rebuild(shell));
+                }
+            }
+        }
+        rebuilt.pop().unwrap_or(Region::Empty)
+    }
+
+    /// Leaves out each `goto` that only runs on to the block it names: where
+    /// the statement after a conditional is `goto L`, or starts at `L`
+    /// ([`Self::head`]), an arm of it ending in `goto L` reaches `L` by
+    /// running on, as an arm of an `if` nested at its end does. A loop's
+    /// body, a switch's cases and a protected body are tidied within: their
+    /// ends do not run on to what follows them.
+    fn drop_onward_gotos(&mut self) {
+        let region = mem::replace(self, Region::Empty);
+        *self = region.rebuilt(&mut |region| match region {
             Region::Seq(parts) => {
                 let mut kept: Vec<Region> = Vec::with_capacity(parts.len());
-                for mut part in mem::take(parts) {
-                    part.drop_onward_gotos();
-                    if let Region::Goto(target) = part
+                for part in parts {
+                    let onward = match &part {
+                        Region::Goto(target) => Some(*target),
+                        other => other.head(),
+                    };
+                    if let Some(target) = onward
                         && let Some(before) = kept.pop()
                     {
                         kept.push(before.ending_without(target));
                     }
                     kept.push(part);
                 }
-                *self = Region::sequence(kept);
+                Region::sequence(kept)
             }
-            Region::If(inner) => {
-                inner.then_branch.drop_onward_gotos();
-                if let Some(other) = &mut inner.else_branch {
-                    other.drop_onward_gotos();
-                }
-            }
-            Region::Loop(inner) => inner.body.drop_onward_gotos(),
-            Region::Switch(inner) => {
-                for case in &mut inner.cases {
-                    case.body.drop_onward_gotos();
-                }
-            }
-            Region::Try(inner) => {
-                inner.body.drop_onward_gotos();
-                for handler in &mut inner.handlers {
-                    if let Some(filter) = &mut handler.filter {
-                        filter.drop_onward_gotos();
+            other => other,
+        });
+    }
+
+    /// Moves the code between a conditional and a block one of its arms
+    /// jumps to into the other arm, where that arm leaves on every path and
+    /// some by `goto` the block: `if (c) { a; goto L; } b; L: ..` is
+    /// `if (c) { a; } else { b; } L: ..`, the jump become running on, and
+    /// likewise with the arms the other way round. Code a jump lands in is
+    /// left where it is: moved, the jump would enter an arm. Returns whether
+    /// it moved any.
+    ///
+    /// # Arguments
+    ///
+    /// * `labels` - The blocks the tree's jumps land at.
+    fn sink_into_arms(&mut self, labels: &BTreeSet<NodeId>) -> bool {
+        let mut moved = false;
+        let region = mem::replace(self, Region::Empty);
+        *self = region.rebuilt(&mut |region| {
+            let Region::Seq(mut parts) = region else {
+                return region;
+            };
+            let mut at = 0;
+            while at < parts.len() {
+                let Some((home, into_else)) = Self::sinks_to(&parts, at, labels) else {
+                    at = at.saturating_add(1);
+                    continue;
+                };
+                let between: Vec<Region> = parts.drain(at.saturating_add(1)..home).collect();
+                let Some(slot) = parts.get_mut(at) else {
+                    break;
+                };
+                let inner = match mem::replace(slot, Region::Empty) {
+                    Region::If(inner) => inner,
+                    other => {
+                        *slot = other;
+                        break;
                     }
-                    handler.body.drop_onward_gotos();
+                };
+                let IfRegion {
+                    predicate,
+                    then_branch,
+                    else_branch,
+                } = *inner;
+                let sunk = if into_else {
+                    let mut otherwise: Vec<Region> = else_branch.into_iter().collect();
+                    otherwise.extend(between);
+                    IfRegion {
+                        predicate,
+                        then_branch,
+                        else_branch: Some(Region::sequence(otherwise)),
+                    }
+                } else {
+                    let mut taken = vec![then_branch];
+                    taken.extend(between);
+                    IfRegion {
+                        predicate,
+                        then_branch: Region::sequence(taken),
+                        else_branch,
+                    }
+                };
+                let target = parts.get(at.saturating_add(1)).and_then(Region::head);
+                let sunk = Region::If(Box::new(sunk));
+                let sunk = match target {
+                    Some(target) => sunk.ending_without(target),
+                    None => sunk,
+                };
+                if let Some(slot) = parts.get_mut(at) {
+                    *slot = sunk;
                 }
+                moved = true;
             }
+            Region::sequence(parts)
+        });
+        moved
+    }
+
+    /// Where the conditional at `at` in `parts` has an arm whose code after
+    /// it [`Self::sink_into_arms`] moves into its other arm: the index of the
+    /// part that arm jumps to, and whether the code goes into the `else`.
+    fn sinks_to(parts: &[Region], at: usize, labels: &BTreeSet<NodeId>) -> Option<(usize, bool)> {
+        let Some(Region::If(inner)) = parts.get(at) else {
+            return None;
+        };
+        // The blocks an arm that leaves on every path ends in a goto to.
+        let jumped_to = |arm: &Region| -> BTreeSet<NodeId> {
+            if !arm.leaves(|_| false, true) {
+                return BTreeSet::new();
+            }
+            arm.tails()
+                .into_iter()
+                .filter_map(|tail| match tail {
+                    Region::Goto(target) => Some(*target),
+                    _ => None,
+                })
+                .collect()
+        };
+        let from_then = jumped_to(&inner.then_branch);
+        let from_else = inner
+            .else_branch
+            .as_ref()
+            .map(jumped_to)
+            .unwrap_or_default();
+        if from_then.is_empty() && from_else.is_empty() {
+            return None;
         }
+        let after = at.saturating_add(1);
+        for (home, part) in parts.iter().enumerate().skip(after.saturating_add(1)) {
+            let Some(target) = part.head() else {
+                continue;
+            };
+            let into_else = from_then.contains(&target);
+            if !into_else && !from_else.contains(&target) {
+                continue;
+            }
+            let mut landed = false;
+            for between in parts.get(after..home).unwrap_or_default() {
+                between.for_each_block(&mut |node| landed |= labels.contains(&node));
+            }
+            return (!landed).then_some((home, into_else));
+        }
+        None
     }
 
     /// This region with a `goto target` it ends in left out, where it ends
@@ -1253,45 +1821,614 @@ impl Region {
     /// whose arms are left with nothing keeps its test and the one `goto`; one
     /// whose taken arm is left with nothing asks the other way round.
     fn ending_without(self, target: NodeId) -> Self {
-        match self {
-            Region::Goto(to) if to == target => Region::Empty,
-            Region::Seq(mut parts) => {
-                if let Some(last) = parts.pop() {
-                    parts.push(last.ending_without(target));
-                }
-                Region::sequence(parts)
-            }
-            Region::If(inner) => {
-                let IfRegion {
-                    predicate,
-                    then_branch,
-                    else_branch,
-                } = *inner;
-                let then_branch = then_branch.ending_without(target);
-                let else_branch = else_branch
-                    .map(|other| other.ending_without(target))
-                    .filter(|other| *other != Region::Empty);
-                let kept = match (then_branch, else_branch) {
-                    (Region::Empty, None) => IfRegion {
-                        predicate,
-                        then_branch: Region::Goto(target),
-                        else_branch: None,
-                    },
-                    (Region::Empty, Some(other)) => IfRegion {
-                        predicate: predicate.negate(),
-                        then_branch: other,
-                        else_branch: None,
-                    },
-                    (then_branch, else_branch) => IfRegion {
+        /// What is left to do, last first: a region whose end to tidy, or a
+        /// sequence or an `if` to put back together from what its end, or
+        /// its arms, became.
+        enum Step {
+            Visit(Region),
+            Sequence(Vec<Region>),
+            If {
+                predicate: Predicate,
+                otherwise: bool,
+            },
+        }
+        let mut steps = vec![Step::Visit(self)];
+        let mut ended: Vec<Region> = Vec::new();
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Visit(Region::Goto(to)) if to == target => ended.push(Region::Empty),
+                Step::Visit(Region::Seq(mut parts)) => match parts.pop() {
+                    Some(last) => {
+                        steps.push(Step::Sequence(parts));
+                        steps.push(Step::Visit(last));
+                    }
+                    None => ended.push(Region::sequence(parts)),
+                },
+                Step::Visit(Region::If(inner)) => {
+                    let IfRegion {
                         predicate,
                         then_branch,
                         else_branch,
-                    },
-                };
-                Region::If(Box::new(kept))
+                    } = *inner;
+                    steps.push(Step::If {
+                        predicate,
+                        otherwise: else_branch.is_some(),
+                    });
+                    steps.extend(else_branch.map(Step::Visit));
+                    steps.push(Step::Visit(then_branch));
+                }
+                Step::Visit(other) => ended.push(other),
+                Step::Sequence(mut parts) => {
+                    parts.extend(ended.pop());
+                    ended.push(Region::sequence(parts));
+                }
+                Step::If {
+                    predicate,
+                    otherwise,
+                } => {
+                    let else_branch = if otherwise { ended.pop() } else { None }
+                        .filter(|other| *other != Region::Empty);
+                    let then_branch = ended.pop().unwrap_or(Region::Empty);
+                    let kept = match (then_branch, else_branch) {
+                        (Region::Empty, None) => IfRegion {
+                            predicate,
+                            then_branch: Region::Goto(target),
+                            else_branch: None,
+                        },
+                        (Region::Empty, Some(other)) => IfRegion {
+                            predicate: predicate.negate(),
+                            then_branch: other,
+                            else_branch: None,
+                        },
+                        (then_branch, else_branch) => IfRegion {
+                            predicate,
+                            then_branch,
+                            else_branch,
+                        },
+                    };
+                    ended.push(Region::If(Box::new(kept)));
+                }
             }
-            other => other,
         }
+        ended.pop().unwrap_or(Region::Empty)
+    }
+}
+
+impl Clone for Predicate {
+    fn clone(&self) -> Self {
+        /// What is left to copy, last first: a part, or a conjunction or
+        /// disjunction of the last `parts` copied.
+        enum Step<'p> {
+            Visit(&'p Predicate),
+            Join { any: bool, parts: usize },
+        }
+        let mut steps = vec![Step::Visit(self)];
+        let mut copied: Vec<Predicate> = Vec::new();
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Visit(Predicate::Test { block, negated }) => copied.push(Predicate::Test {
+                    block: *block,
+                    negated: *negated,
+                }),
+                Step::Visit(Predicate::Hoisted {
+                    block,
+                    negated,
+                    edge,
+                }) => copied.push(Predicate::Hoisted {
+                    block: *block,
+                    negated: *negated,
+                    edge: *edge,
+                }),
+                Step::Visit(Predicate::All(parts)) => {
+                    steps.push(Step::Join {
+                        any: false,
+                        parts: parts.len(),
+                    });
+                    steps.extend(parts.iter().rev().map(Step::Visit));
+                }
+                Step::Visit(Predicate::Any(parts)) => {
+                    steps.push(Step::Join {
+                        any: true,
+                        parts: parts.len(),
+                    });
+                    steps.extend(parts.iter().rev().map(Step::Visit));
+                }
+                Step::Join { any, parts } => {
+                    let joined = copied.split_off(copied.len().saturating_sub(parts));
+                    copied.push(if any {
+                        Predicate::Any(joined)
+                    } else {
+                        Predicate::All(joined)
+                    });
+                }
+            }
+        }
+        copied.pop().unwrap_or(Predicate::All(Vec::new()))
+    }
+}
+
+impl PartialEq for Predicate {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some(pair) = pending.pop() {
+            match pair {
+                (
+                    Predicate::Test { block, negated },
+                    Predicate::Test {
+                        block: other_block,
+                        negated: other_negated,
+                    },
+                ) => {
+                    if block != other_block || negated != other_negated {
+                        return false;
+                    }
+                }
+                (
+                    Predicate::Hoisted {
+                        block,
+                        negated,
+                        edge,
+                    },
+                    Predicate::Hoisted {
+                        block: other_block,
+                        negated: other_negated,
+                        edge: other_edge,
+                    },
+                ) => {
+                    if block != other_block || negated != other_negated || edge != other_edge {
+                        return false;
+                    }
+                }
+                (Predicate::All(parts), Predicate::All(others))
+                | (Predicate::Any(parts), Predicate::Any(others)) => {
+                    if parts.len() != others.len() {
+                        return false;
+                    }
+                    pending.extend(parts.iter().zip(others));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// A piece of a tree's `Debug` text ([`write_tree`]), written in order: text,
+/// a line break to a depth of indentation, a field formatted by its own
+/// `Debug`, or a region or a predicate laid out when it is reached.
+enum Piece<'r> {
+    Text(&'static str),
+    Line(usize),
+    Field(&'r dyn fmt::Debug, usize),
+    Region(&'r Region, usize),
+    Predicate(&'r Predicate, usize),
+}
+
+/// The pieces of a value written as `#[derive(Debug)]` writes one: `name`,
+/// then `fields` between `open` and `close` (`(`/`)`, ` {`/`}` or `[`/`]`),
+/// each named where its name is given, at `depth`.
+fn composite<'r>(
+    name: &'static str,
+    (open, close): (&'static str, &'static str),
+    fields: Vec<(Option<&'static str>, Vec<Piece<'r>>)>,
+    depth: usize,
+    pretty: bool,
+) -> Vec<Piece<'r>> {
+    let mut pieces = vec![Piece::Text(name)];
+    if fields.is_empty() {
+        if open == "[" {
+            pieces.push(Piece::Text("[]"));
+        }
+        return pieces;
+    }
+    let named = open == " {";
+    pieces.push(Piece::Text(match (pretty, named) {
+        (false, true) => " { ",
+        _ => open,
+    }));
+    let count = fields.len();
+    for (index, (field, value)) in fields.into_iter().enumerate() {
+        if pretty {
+            pieces.push(Piece::Line(depth.saturating_add(1)));
+        } else if index > 0 {
+            pieces.push(Piece::Text(", "));
+        }
+        if let Some(field) = field {
+            pieces.push(Piece::Text(field));
+            pieces.push(Piece::Text(": "));
+        }
+        pieces.extend(value);
+        if pretty {
+            pieces.push(Piece::Text(","));
+        }
+        if !pretty && index.saturating_add(1) == count && named {
+            pieces.push(Piece::Text(" "));
+        }
+    }
+    if pretty {
+        pieces.push(Piece::Line(depth));
+    }
+    pieces.push(Piece::Text(close));
+    pieces
+}
+
+/// The pieces of `region` at `depth`, its parts laid out when reached.
+fn region_pieces<'r>(region: &'r Region, depth: usize, pretty: bool) -> Vec<Piece<'r>> {
+    let inner = depth.saturating_add(1);
+    let field = |value: &'r dyn fmt::Debug| vec![Piece::Field(value, inner)];
+    let tuple = |name, value: Vec<Piece<'r>>| {
+        composite(name, ("(", ")"), vec![(None, value)], depth, pretty)
+    };
+    let optional = |value: Option<&'r Region>, at: usize| match value {
+        Some(part) => composite(
+            "Some",
+            ("(", ")"),
+            vec![(None, vec![Piece::Region(part, at.saturating_add(1))])],
+            at,
+            pretty,
+        ),
+        None => vec![Piece::Text("None")],
+    };
+    match region {
+        Region::Empty => vec![Piece::Text("Empty")],
+        Region::Block(node) => tuple("Block", field(node)),
+        Region::Break(node) => tuple("Break", field(node)),
+        Region::Continue(node) => tuple("Continue", field(node)),
+        Region::Goto(node) => tuple("Goto", field(node)),
+        Region::SwitchBreak(node) => tuple("SwitchBreak", field(node)),
+        Region::Seq(parts) => tuple(
+            "Seq",
+            composite(
+                "",
+                ("[", "]"),
+                parts
+                    .iter()
+                    .map(|part| (None, vec![Piece::Region(part, inner.saturating_add(1))]))
+                    .collect(),
+                inner,
+                pretty,
+            ),
+        ),
+        Region::If(branch) => tuple(
+            "If",
+            composite(
+                "IfRegion",
+                (" {", "}"),
+                vec![
+                    (
+                        Some("predicate"),
+                        vec![Piece::Predicate(&branch.predicate, inner.saturating_add(1))],
+                    ),
+                    (
+                        Some("then_branch"),
+                        vec![Piece::Region(&branch.then_branch, inner.saturating_add(1))],
+                    ),
+                    (
+                        Some("else_branch"),
+                        optional(branch.else_branch.as_ref(), inner.saturating_add(1)),
+                    ),
+                ],
+                inner,
+                pretty,
+            ),
+        ),
+        Region::Loop(looped) => tuple(
+            "Loop",
+            composite(
+                "LoopRegion",
+                (" {", "}"),
+                vec![
+                    (
+                        Some("header"),
+                        vec![Piece::Field(&looped.header, inner.saturating_add(1))],
+                    ),
+                    (
+                        Some("kind"),
+                        vec![Piece::Field(&looped.kind, inner.saturating_add(1))],
+                    ),
+                    (
+                        Some("predicate"),
+                        match &looped.predicate {
+                            Some(predicate) => composite(
+                                "Some",
+                                ("(", ")"),
+                                vec![(
+                                    None,
+                                    vec![Piece::Predicate(predicate, inner.saturating_add(2))],
+                                )],
+                                inner.saturating_add(1),
+                                pretty,
+                            ),
+                            None => vec![Piece::Text("None")],
+                        },
+                    ),
+                    (
+                        Some("body"),
+                        vec![Piece::Region(&looped.body, inner.saturating_add(1))],
+                    ),
+                    (
+                        Some("follow"),
+                        vec![Piece::Field(&looped.follow, inner.saturating_add(1))],
+                    ),
+                ],
+                inner,
+                pretty,
+            ),
+        ),
+        Region::Switch(switch) => {
+            let cases = composite(
+                "",
+                ("[", "]"),
+                switch
+                    .cases
+                    .iter()
+                    .map(|case| {
+                        let at = inner.saturating_add(2);
+                        let here = |value: &'r dyn fmt::Debug| {
+                            vec![Piece::Field(value, at.saturating_add(1))]
+                        };
+                        (
+                            None,
+                            composite(
+                                "SwitchCase",
+                                (" {", "}"),
+                                vec![
+                                    (Some("selectors"), here(&case.selectors)),
+                                    (Some("target"), here(&case.target)),
+                                    (
+                                        Some("body"),
+                                        vec![Piece::Region(&case.body, at.saturating_add(1))],
+                                    ),
+                                    (Some("values"), here(&case.values)),
+                                    (Some("default"), here(&case.default)),
+                                    (Some("falls_through"), here(&case.falls_through)),
+                                ],
+                                at,
+                                pretty,
+                            ),
+                        )
+                    })
+                    .collect(),
+                inner.saturating_add(1),
+                pretty,
+            );
+            tuple(
+                "Switch",
+                composite(
+                    "SwitchRegion",
+                    (" {", "}"),
+                    vec![
+                        (
+                            Some("head"),
+                            vec![Piece::Field(&switch.head, inner.saturating_add(1))],
+                        ),
+                        (Some("cases"), cases),
+                        (
+                            Some("follow"),
+                            vec![Piece::Field(&switch.follow, inner.saturating_add(1))],
+                        ),
+                        (
+                            Some("tests"),
+                            vec![Piece::Field(&switch.tests, inner.saturating_add(1))],
+                        ),
+                    ],
+                    inner,
+                    pretty,
+                ),
+            )
+        }
+        Region::Try(protected) => {
+            let handlers = composite(
+                "",
+                ("[", "]"),
+                protected
+                    .handlers
+                    .iter()
+                    .map(|handler| {
+                        let at = inner.saturating_add(2);
+                        (
+                            None,
+                            composite(
+                                "HandlerRegion",
+                                (" {", "}"),
+                                vec![
+                                    (
+                                        Some("kind"),
+                                        vec![Piece::Field(&handler.kind, at.saturating_add(1))],
+                                    ),
+                                    (
+                                        Some("entry"),
+                                        vec![Piece::Field(&handler.entry, at.saturating_add(1))],
+                                    ),
+                                    (
+                                        Some("filter"),
+                                        optional(handler.filter.as_ref(), at.saturating_add(1)),
+                                    ),
+                                    (
+                                        Some("body"),
+                                        vec![Piece::Region(&handler.body, at.saturating_add(1))],
+                                    ),
+                                ],
+                                at,
+                                pretty,
+                            ),
+                        )
+                    })
+                    .collect(),
+                inner.saturating_add(1),
+                pretty,
+            );
+            tuple(
+                "Try",
+                composite(
+                    "TryRegion",
+                    (" {", "}"),
+                    vec![
+                        (
+                            Some("entry"),
+                            vec![Piece::Field(&protected.entry, inner.saturating_add(1))],
+                        ),
+                        (
+                            Some("body"),
+                            vec![Piece::Region(&protected.body, inner.saturating_add(1))],
+                        ),
+                        (Some("handlers"), handlers),
+                        (
+                            Some("follow"),
+                            vec![Piece::Field(&protected.follow, inner.saturating_add(1))],
+                        ),
+                    ],
+                    inner,
+                    pretty,
+                ),
+            )
+        }
+    }
+}
+
+/// The pieces of `predicate` at `depth`, its parts laid out when reached.
+fn predicate_pieces<'r>(predicate: &'r Predicate, depth: usize, pretty: bool) -> Vec<Piece<'r>> {
+    let inner = depth.saturating_add(1);
+    let parts = |name, parts: &'r [Predicate]| {
+        composite(
+            name,
+            ("(", ")"),
+            vec![(
+                None,
+                composite(
+                    "",
+                    ("[", "]"),
+                    parts
+                        .iter()
+                        .map(|part| (None, vec![Piece::Predicate(part, inner.saturating_add(1))]))
+                        .collect(),
+                    inner,
+                    pretty,
+                ),
+            )],
+            depth,
+            pretty,
+        )
+    };
+    match predicate {
+        Predicate::Test { block, negated } => composite(
+            "Test",
+            (" {", "}"),
+            vec![
+                (Some("block"), vec![Piece::Field(block, inner)]),
+                (Some("negated"), vec![Piece::Field(negated, inner)]),
+            ],
+            depth,
+            pretty,
+        ),
+        Predicate::Hoisted {
+            block,
+            negated,
+            edge,
+        } => composite(
+            "Hoisted",
+            (" {", "}"),
+            vec![
+                (Some("block"), vec![Piece::Field(block, inner)]),
+                (Some("negated"), vec![Piece::Field(negated, inner)]),
+                (Some("edge"), vec![Piece::Field(edge, inner)]),
+            ],
+            depth,
+            pretty,
+        ),
+        Predicate::All(all) => parts("All", all),
+        Predicate::Any(any) => parts("Any", any),
+    }
+}
+
+/// Writes `first` as `#[derive(Debug)]` would, `{:#?}` laid out over lines,
+/// keeping the regions and predicates it has yet to write on a stack of its
+/// own.
+fn write_tree(f: &mut fmt::Formatter<'_>, first: Piece<'_>) -> fmt::Result {
+    let pretty = f.alternate();
+    let mut pending = vec![first];
+    while let Some(piece) = pending.pop() {
+        match piece {
+            Piece::Text(text) => f.write_str(text)?,
+            Piece::Line(depth) => {
+                f.write_str("\n")?;
+                for _ in 0..depth {
+                    f.write_str("    ")?;
+                }
+            }
+            Piece::Field(value, depth) => {
+                if pretty {
+                    let text = format!("{value:#?}");
+                    let indent = "    ".repeat(depth);
+                    f.write_str(&text.replace('\n', &format!("\n{indent}")))?;
+                } else {
+                    write!(f, "{value:?}")?;
+                }
+            }
+            Piece::Region(region, depth) => {
+                pending.extend(region_pieces(region, depth, pretty).into_iter().rev());
+            }
+            Piece::Predicate(predicate, depth) => {
+                pending.extend(predicate_pieces(predicate, depth, pretty).into_iter().rev());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl fmt::Debug for Region {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_tree(f, Piece::Region(self, 0))
+    }
+}
+
+impl fmt::Debug for Predicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_tree(f, Piece::Predicate(self, 0))
+    }
+}
+
+impl Clone for Region {
+    fn clone(&self) -> Self {
+        /// What is left to copy, last first: a region, or a copy of one
+        /// waiting for the last `parts` copied.
+        enum Step<'r> {
+            Visit(&'r Region),
+            Assemble { shell: Region, parts: usize },
+        }
+        let mut steps = vec![Step::Visit(self)];
+        let mut copied: Vec<Region> = Vec::new();
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Visit(region) => {
+                    let parts = region.parts();
+                    steps.push(Step::Assemble {
+                        shell: region.shell(),
+                        parts: parts.len(),
+                    });
+                    steps.extend(parts.into_iter().rev().map(Step::Visit));
+                }
+                Step::Assemble { mut shell, parts } => {
+                    let held = copied.split_off(copied.len().saturating_sub(parts));
+                    shell.put_parts(held);
+                    copied.push(shell);
+                }
+            }
+        }
+        copied.pop().unwrap_or(Region::Empty)
+    }
+}
+
+impl PartialEq for Region {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some((left, right)) = pending.pop() {
+            if !left.alike(right) {
+                return false;
+            }
+            pending.extend(left.parts().into_iter().zip(right.parts()));
+        }
+        true
     }
 }
 
@@ -1385,6 +2522,22 @@ pub struct StructureMetrics {
     /// leaves its blocks reachable by goto or flattened inside their protected
     /// region - and a condition whose folding stopped at the limit.
     pub depth_limited: usize,
+
+    /// Whole recoveries the search made, its first included
+    /// ([`Budget::StructureRecoveries`](crate::analysis::budget::Budget::StructureRecoveries)).
+    pub recoveries: usize,
+
+    /// The budget the search ran out of before it was done, where it did:
+    /// the recovery is the best one made, as total as any.
+    pub exhausted: Option<Exhaustion>,
+
+    /// Whether the search stopped at the interrupt
+    /// ([`StructureOptions::interrupt`](crate::analysis::structure::StructureOptions::interrupt))
+    /// before it was done: the recovery is the best one made so far, as
+    /// total as any, and is no answer of the search. The interrupt is the
+    /// host's, the run it stopped fails, and the caller discards the
+    /// recovery with it.
+    pub interrupted: bool,
 }
 
 /// A structured control-flow recovery.
@@ -1447,9 +2600,10 @@ impl Structured {
         }
     }
 
-    /// Leaves out each `goto` that only runs on to a `goto` to the same
-    /// block, and states the gotos and labels left: `if (c) { b; goto L; }
-    /// goto L;` is `if (c) b; goto L;`, inside nested `if` arms too. A loop's
+    /// Leaves out each `goto` that only runs on to the block it names, and
+    /// states the gotos and labels left: `if (c) { b; goto L; } goto L;` is
+    /// `if (c) b; goto L;`, and `if (c) { b; goto L; } L: ..` is
+    /// `if (c) b; L: ..`, inside nested `if` arms too. A loop's
     /// body, a switch's cases and a protected body keep a `goto` they end in,
     /// since their ends do not run on to what follows them.
     ///
@@ -1458,6 +2612,27 @@ impl Structured {
     /// compared as the walk wrote them.
     pub fn drop_onward_gotos(&mut self) {
         self.root.drop_onward_gotos();
+        let jumps = self.root.jumps();
+        self.labels = jumps.iter().flatten().copied().collect();
+        self.metrics.gotos = jumps.len();
+    }
+
+    /// Moves the code between a conditional and a block one of its arms
+    /// jumps to into the other arm, wherever that arm leaves on every path
+    /// and some by `goto` the block, until none is left to move, and states
+    /// the gotos and labels left: `if (c) { a; goto L; } b; L: ..` is
+    /// `if (c) { a; } else { b; } L: ..`. Code a jump lands in stays where it
+    /// is, so that no jump enters an arm.
+    ///
+    /// [`structure`](crate::analysis::structure::structure) does this to the
+    /// recovery it keeps, before [`Self::drop_onward_gotos`].
+    pub fn sink_into_arms(&mut self) {
+        loop {
+            let labels: BTreeSet<NodeId> = self.root.jumps().iter().flatten().copied().collect();
+            if !self.root.sink_into_arms(&labels) {
+                break;
+            }
+        }
         let jumps = self.root.jumps();
         self.labels = jumps.iter().flatten().copied().collect();
         self.metrics.gotos = jumps.len();
@@ -1496,10 +2671,35 @@ pub struct Attempt {
     /// tree's labels: taken there, the code is placed once.
     pub rejoining_tails: BTreeSet<NodeId>,
 
-    /// Whether the recovery kept a block out of a condition only because
-    /// statements were not to be folded into conditions. Where none was, the
-    /// recovery that folds them makes every choice this one made.
-    pub declined_fold: bool,
+    /// The settings the recovery ran without that would have chosen
+    /// otherwise somewhere in it.
+    pub untried: Untried,
+}
+
+/// The settings a recovery, or every recovery of a search, ran without that
+/// would have chosen otherwise somewhere in it. Where one would not, the
+/// recovery with it on makes every choice this one made, on every graph it
+/// was made of, and is not made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Untried {
+    /// A block was kept out of a condition only because statements were not
+    /// to be folded into conditions
+    /// ([`Inputs::fold_statements`](crate::analysis::structure::inputs::Inputs::fold_statements)).
+    pub fold: bool,
+
+    /// A branch's arms met only where the function ends while an arm ran on
+    /// to the end of the region the branch is in, where a recovery rejoining
+    /// them there ([`Inputs::fall_out`](crate::analysis::structure::inputs::Inputs::fall_out))
+    /// takes that end as their join. Said with the setting on as well.
+    pub fall_out: bool,
+}
+
+impl BitOrAssign for Untried {
+    /// Joins what another recovery of the same search said.
+    fn bitor_assign(&mut self, other: Self) {
+        self.fold |= other.fold;
+        self.fall_out |= other.fall_out;
+    }
 }
 
 impl Attempt {
@@ -1517,7 +2717,7 @@ impl Attempt {
                 repeats: BTreeMap::new(),
             },
             rejoining_tails: BTreeSet::new(),
-            declined_fold: false,
+            untried: Untried::default(),
         }
     }
 
@@ -1526,13 +2726,37 @@ impl Attempt {
         self.structured.root.gotos()
     }
 
-    /// What the recovery costs a reader, least first: the gotos it writes,
-    /// then the blocks it places more than once, as a tail placed in each
-    /// arm or as a copy a split made.
-    pub fn cost(&self) -> (usize, usize) {
+    /// The statements the tree prints more than once, as `statements` counts
+    /// them per block: each placement of a block after its first, as a tail
+    /// placed in each arm, a latch's statements before a `continue`, or a
+    /// copy a split made ([`Structured::blocks`]).
+    pub fn repeated_statements(&self, statements: &Statements) -> usize {
+        let mut placed = BTreeSet::new();
+        self.structured
+            .blocks()
+            .into_iter()
+            .filter(|node| !placed.insert(*node))
+            .map(|node| statements.of(node))
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// What the recovery costs a reader, least first: each goto it writes at
+    /// [`STATEMENTS_PER_GOTO`] statements plus the statements it prints more
+    /// than once ([`Self::repeated_statements`]), then the gotos alone, then
+    /// the blocks it places more than once.
+    ///
+    /// Code placed again is worth the gotos it saves at that rate wherever
+    /// it is placed, so two finished recoveries are weighed as a split or a
+    /// tail is: one that needs no goto only for copies printing more than
+    /// the gotos they removed costs more than the one that writes them.
+    pub fn cost(&self, statements: &Statements) -> (usize, usize, usize) {
         let metrics = &self.structured.metrics;
+        let gotos = self.gotos();
         (
-            self.gotos(),
+            gotos
+                .saturating_mul(STATEMENTS_PER_GOTO)
+                .saturating_add(self.repeated_statements(statements)),
+            gotos,
             metrics
                 .replicated_tails
                 .saturating_add(metrics.split_blocks),
@@ -1540,7 +2764,8 @@ impl Attempt {
     }
 
     /// How the recovery ranks against another of the same graph, least
-    /// first: its cost, then how many blocks its conditions say the
+    /// first: its cost with blocks printing `statements` ([`Self::cost`]),
+    /// then how many blocks its conditions say the
     /// statements of ([`Region::statements_in_conditions`], over the blocks
     /// computing only their test, `condition_only`), then how deep it places
     /// its blocks, then how often it places a block after one the code lays
@@ -1552,9 +2777,13 @@ impl Attempt {
     /// trial put them in the other's conditions (folding a block, or
     /// hoisting an edge's). Returned as the cost and the tie-breaks after
     /// it, so a caller can weigh a choice of its own between the two.
-    pub fn rank(&self, condition_only: &BlockSet) -> ((usize, usize), (usize, usize, usize)) {
+    pub fn rank(
+        &self,
+        condition_only: &BlockSet,
+        statements: &Statements,
+    ) -> ((usize, usize, usize), (usize, usize, usize)) {
         (
-            self.cost(),
+            self.cost(statements),
             (
                 self.structured
                     .root
@@ -1601,5 +2830,278 @@ impl Attempt {
     /// reversed back.
     pub fn reorient(&mut self, flipped: &BlockSet) {
         self.structured.root.reorient(flipped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The region tree's types as `#[derive(Debug)]` writes them: the text
+    /// [`write_tree`] is to match.
+    mod derived {
+        use crate::{
+            analysis::structure::StructuredLoop, graph::NodeId, ir::exception::HandlerKind,
+        };
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub enum Region {
+            Empty,
+            Block(NodeId),
+            Seq(Vec<Region>),
+            If(Box<IfRegion>),
+            Loop(Box<LoopRegion>),
+            Switch(Box<SwitchRegion>),
+            Try(Box<TryRegion>),
+            Break(NodeId),
+            Continue(NodeId),
+            Goto(NodeId),
+            SwitchBreak(NodeId),
+        }
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub enum Predicate {
+            Test {
+                block: NodeId,
+                negated: bool,
+            },
+            Hoisted {
+                block: NodeId,
+                negated: bool,
+                edge: NodeId,
+            },
+            All(Vec<Predicate>),
+            Any(Vec<Predicate>),
+        }
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub struct IfRegion {
+            pub predicate: Predicate,
+            pub then_branch: Region,
+            pub else_branch: Option<Region>,
+        }
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub struct LoopRegion {
+            pub header: NodeId,
+            pub kind: StructuredLoop,
+            pub predicate: Option<Predicate>,
+            pub body: Region,
+            pub follow: Option<NodeId>,
+        }
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub struct SwitchRegion {
+            pub head: NodeId,
+            pub cases: Vec<SwitchCase>,
+            pub follow: Option<NodeId>,
+            pub tests: Vec<NodeId>,
+        }
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub struct SwitchCase {
+            pub selectors: Vec<usize>,
+            pub target: NodeId,
+            pub body: Region,
+            pub values: Vec<i64>,
+            pub default: bool,
+            pub falls_through: bool,
+        }
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub struct TryRegion {
+            pub entry: NodeId,
+            pub body: Region,
+            pub handlers: Vec<HandlerRegion>,
+            pub follow: Option<NodeId>,
+        }
+
+        #[derive(Debug)]
+        #[expect(dead_code, reason = "their derived `Debug` is all that reads them")]
+        pub struct HandlerRegion {
+            pub kind: HandlerKind,
+            pub entry: NodeId,
+            pub filter: Option<Region>,
+            pub body: Region,
+        }
+    }
+
+    fn mirror_predicate(predicate: &Predicate) -> derived::Predicate {
+        match predicate {
+            Predicate::Test { block, negated } => derived::Predicate::Test {
+                block: *block,
+                negated: *negated,
+            },
+            Predicate::Hoisted {
+                block,
+                negated,
+                edge,
+            } => derived::Predicate::Hoisted {
+                block: *block,
+                negated: *negated,
+                edge: *edge,
+            },
+            Predicate::All(parts) => {
+                derived::Predicate::All(parts.iter().map(mirror_predicate).collect())
+            }
+            Predicate::Any(parts) => {
+                derived::Predicate::Any(parts.iter().map(mirror_predicate).collect())
+            }
+        }
+    }
+
+    fn mirror(region: &Region) -> derived::Region {
+        match region {
+            Region::Empty => derived::Region::Empty,
+            Region::Block(node) => derived::Region::Block(*node),
+            Region::Break(node) => derived::Region::Break(*node),
+            Region::Continue(node) => derived::Region::Continue(*node),
+            Region::Goto(node) => derived::Region::Goto(*node),
+            Region::SwitchBreak(node) => derived::Region::SwitchBreak(*node),
+            Region::Seq(parts) => derived::Region::Seq(parts.iter().map(mirror).collect()),
+            Region::If(inner) => derived::Region::If(Box::new(derived::IfRegion {
+                predicate: mirror_predicate(&inner.predicate),
+                then_branch: mirror(&inner.then_branch),
+                else_branch: inner.else_branch.as_ref().map(mirror),
+            })),
+            Region::Loop(inner) => derived::Region::Loop(Box::new(derived::LoopRegion {
+                header: inner.header,
+                kind: inner.kind,
+                predicate: inner.predicate.as_ref().map(mirror_predicate),
+                body: mirror(&inner.body),
+                follow: inner.follow,
+            })),
+            Region::Switch(inner) => derived::Region::Switch(Box::new(derived::SwitchRegion {
+                head: inner.head,
+                cases: inner
+                    .cases
+                    .iter()
+                    .map(|case| derived::SwitchCase {
+                        selectors: case.selectors.clone(),
+                        target: case.target,
+                        body: mirror(&case.body),
+                        values: case.values.clone(),
+                        default: case.default,
+                        falls_through: case.falls_through,
+                    })
+                    .collect(),
+                follow: inner.follow,
+                tests: inner.tests.clone(),
+            })),
+            Region::Try(inner) => derived::Region::Try(Box::new(derived::TryRegion {
+                entry: inner.entry,
+                body: mirror(&inner.body),
+                handlers: inner
+                    .handlers
+                    .iter()
+                    .map(|handler| derived::HandlerRegion {
+                        kind: handler.kind,
+                        entry: handler.entry,
+                        filter: handler.filter.as_ref().map(mirror),
+                        body: mirror(&handler.body),
+                    })
+                    .collect(),
+                follow: inner.follow,
+            })),
+        }
+    }
+
+    /// **A region tree's `Debug` text is the one `#[derive(Debug)]` writes.**
+    /// A tree holding every kind of region and predicate - an empty
+    /// sequence, an `if` with and without an `else`, nested conditions, a
+    /// loop with and without a test, a switch with an empty arm list and one
+    /// with values, a protected region with a filter - prints, compact and
+    /// laid out over lines, as the same tree of types deriving `Debug` does;
+    /// and a copy of it compares equal to it, and unequal once one block
+    /// in it changes.
+    #[test]
+    fn a_region_trees_debug_text_is_the_derived_one() {
+        let node = NodeId::new;
+        let test = |block, negated| Predicate::Test {
+            block: node(block),
+            negated,
+        };
+        let tree = Region::Seq(vec![
+            Region::Empty,
+            Region::Seq(Vec::new()),
+            Region::If(Box::new(IfRegion {
+                predicate: Predicate::All(vec![
+                    test(1, false),
+                    Predicate::Any(vec![
+                        test(2, true),
+                        Predicate::Hoisted {
+                            block: node(3),
+                            negated: false,
+                            edge: node(4),
+                        },
+                    ]),
+                ]),
+                then_branch: Region::Block(node(5)),
+                else_branch: Some(Region::Goto(node(6))),
+            })),
+            Region::Loop(Box::new(LoopRegion {
+                header: node(7),
+                kind: StructuredLoop::While,
+                predicate: Some(test(7, false)),
+                body: Region::Seq(vec![Region::Break(node(7)), Region::Continue(node(7))]),
+                follow: Some(node(8)),
+            })),
+            Region::Loop(Box::new(LoopRegion {
+                header: node(9),
+                kind: StructuredLoop::Endless,
+                predicate: None,
+                body: Region::Empty,
+                follow: None,
+            })),
+            Region::Switch(Box::new(SwitchRegion {
+                head: node(10),
+                cases: vec![SwitchCase {
+                    selectors: vec![0, 2],
+                    target: node(11),
+                    body: Region::SwitchBreak(node(10)),
+                    values: vec![-1, 3],
+                    default: false,
+                    falls_through: true,
+                }],
+                follow: Some(node(12)),
+                tests: vec![node(13)],
+            })),
+            Region::Switch(Box::new(SwitchRegion {
+                head: node(14),
+                cases: Vec::new(),
+                follow: None,
+                tests: Vec::new(),
+            })),
+            Region::Try(Box::new(TryRegion {
+                entry: node(15),
+                body: Region::If(Box::new(IfRegion {
+                    predicate: test(15, true),
+                    then_branch: Region::Empty,
+                    else_branch: None,
+                })),
+                handlers: vec![HandlerRegion {
+                    kind: HandlerKind::Catch,
+                    entry: node(16),
+                    filter: Some(Region::Block(node(17))),
+                    body: Region::Block(node(16)),
+                }],
+                follow: Some(node(18)),
+            })),
+        ]);
+        let mirrored = mirror(&tree);
+        assert_eq!(format!("{tree:?}"), format!("{mirrored:?}"));
+        assert_eq!(format!("{tree:#?}"), format!("{mirrored:#?}"));
+        let copy = tree.clone();
+        assert_eq!(copy, tree);
+        let mut changed = tree.clone();
+        changed.renumber(&|block| if block == node(17) { node(19) } else { block });
+        assert_ne!(changed, tree);
     }
 }

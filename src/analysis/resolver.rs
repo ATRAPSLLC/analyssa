@@ -1,7 +1,7 @@
 //! Unified constant resolution for SSA variables.
 //!
 //! The [`ValueResolver`] composes [`ConstEvaluator`], [`PhiAnalyzer`], and optionally
-//! [`SsaEvaluator`] into a single reusable entry point for demand-driven constant
+//! [`ConcreteStepper`] into a single reusable entry point for demand-driven constant
 //! resolution.
 //!
 //! # Three-Tier Fallback Strategy
@@ -14,16 +14,16 @@
 //!    value. This catches cases where control flow merges values from different paths
 //!    that happen to be the same constant.
 //!
-//! 3. **SsaEvaluator** (path-aware fallback, optional) - Uses `resolve_with_trace`
+//! 3. **ConcreteStepper** (path-aware fallback, optional) - Uses `resolve_with_trace`
 //!    for instruction-defined variables that `ConstEvaluator` couldn't fold
 //!    (e.g., XOR where one operand comes from a Call instruction). This is disabled
 //!    by default and must be enabled via `with_path_aware_fallback()`.
 //!
 //! # Complexity
 //!
-//! Resolution is O(d) where d is the definition chain depth (bounded by
-//! ConstEvaluator's max_depth). Results are cached, so repeated resolution of
-//! the same variable is O(1).
+//! Resolution visits each definition the value is computed from once, however
+//! deep the chain: neither tier recurses or cuts a chain short. Results are
+//! cached, so repeated resolution of the same variable is O(1).
 //!
 //! # Example
 //!
@@ -47,11 +47,13 @@
 //! assert_eq!(resolver.resolve(SsaVarId::from_index(0)), value);
 //! ```
 
+use rustc_hash::FxHashSet;
+
 use crate::{
     analysis::{
         consts::{ConstEvaluator, Machine},
-        evaluator::SsaEvaluator,
         phis::PhiAnalyzer,
+        stepper::ConcreteStepper,
     },
     ir::{function::SsaFunction, value::ConstValue, variable::SsaVarId},
     target::Target,
@@ -61,7 +63,7 @@ use crate::{
 ///
 /// Provides a unified API for resolving SSA variables to constant values,
 /// combining the strengths of [`ConstEvaluator`] (instruction folding),
-/// [`PhiAnalyzer`] (uniform PHI detection), and optionally [`SsaEvaluator`]
+/// [`PhiAnalyzer`] (uniform PHI detection), and optionally [`ConcreteStepper`]
 /// (path-aware tracing for variables that pure constant folding can't handle).
 pub struct ValueResolver<'a, T: Target> {
     /// Reference to the SSA function being analyzed.
@@ -72,10 +74,12 @@ pub struct ValueResolver<'a, T: Target> {
     phi: PhiAnalyzer<'a, T>,
     /// Whether PHI uniform constant detection is enabled (default: true).
     resolve_phis: bool,
-    /// Whether path-aware fallback via SsaEvaluator is enabled (default: false).
+    /// Whether path-aware fallback via `ConcreteStepper` is enabled (default: false).
     path_aware_fallback: bool,
     /// The machine the function computes on.
     machine: Machine,
+    /// Negative cache of variables already proved unresolvable under the current bindings.
+    unresolved: FxHashSet<SsaVarId>,
 }
 
 impl<'a, T: Target> ValueResolver<'a, T> {
@@ -90,10 +94,11 @@ impl<'a, T: Target> ValueResolver<'a, T> {
             resolve_phis: true,
             path_aware_fallback: false,
             machine,
+            unresolved: FxHashSet::default(),
         }
     }
 
-    /// Enables the path-aware fallback via [`SsaEvaluator`].
+    /// Enables the path-aware fallback via [`ConcreteStepper`].
     ///
     /// When enabled, variables that `ConstEvaluator` can't fold (e.g., XOR where
     /// one operand comes from a Call) will be attempted via `resolve_with_trace`.
@@ -111,6 +116,7 @@ impl<'a, T: Target> ValueResolver<'a, T> {
 
     /// Injects a single known value into the resolver.
     pub fn set_known(&mut self, var: SsaVarId, value: ConstValue<T>) {
+        self.unresolved.clear();
         self.evaluator.set_known(var, value);
     }
 
@@ -118,12 +124,14 @@ impl<'a, T: Target> ValueResolver<'a, T> {
     ///
     /// 1. Try [`ConstEvaluator`] (all instruction-defined ops).
     /// 2. If PHI-defined, check for uniform constant via [`PhiAnalyzer`].
-    /// 3. If path-aware fallback is enabled, try [`SsaEvaluator::resolve_with_trace`].
+    /// 3. If path-aware fallback is enabled, try [`ConcreteStepper::resolve_with_trace`].
     ///
     /// The tiers are ordered cheapest-first: the cached constant evaluator
     /// answers most queries, and a value it folds is also cached on the
     /// evaluator when the path-aware tier produces it, so a later resolve of
-    /// the same variable short-circuits at tier 1.
+    /// the same variable short-circuits at tier 1. Unresolvable variables are
+    /// recorded in a negative cache so repeated queries do not re-run the
+    /// fallback stepper.
     ///
     /// # Arguments
     ///
@@ -133,6 +141,10 @@ impl<'a, T: Target> ValueResolver<'a, T> {
     ///
     /// The constant value if any tier resolves it, otherwise `None`.
     pub fn resolve(&mut self, var: SsaVarId) -> Option<ConstValue<T>> {
+        if self.unresolved.contains(&var) {
+            return None;
+        }
+
         // 1. Try ConstEvaluator (handles Const, arithmetic, bitwise, etc. with caching)
         if let Some(val) = self.evaluator.evaluate_var(var) {
             return Some(val);
@@ -148,18 +160,17 @@ impl<'a, T: Target> ValueResolver<'a, T> {
             }
         }
 
-        // 3. Path-aware fallback via SsaEvaluator (for instruction-defined vars
+        // 3. Path-aware fallback via ConcreteStepper (for instruction-defined vars
         //    that ConstEvaluator couldn't fold, e.g. XOR with a Call operand)
         if self.path_aware_fallback && self.ssa.get_definition(var).is_some() {
-            let mut eval = SsaEvaluator::new(self.ssa, self.machine);
-            if let Some(resolved) = eval.resolve_with_trace(var, 15)
-                && let Some(c) = resolved.as_constant()
-            {
+            let mut eval = ConcreteStepper::new(self.ssa, self.machine);
+            if let Some(c) = eval.resolve_with_trace(var) {
                 self.evaluator.set_known(var, c.clone());
-                return Some(c.clone());
+                return Some(c);
             }
         }
 
+        self.unresolved.insert(var);
         None
     }
 

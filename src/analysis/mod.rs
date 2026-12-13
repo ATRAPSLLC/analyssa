@@ -41,13 +41,12 @@
 //!
 //! ## Evaluation
 //!
-//! - **`evaluator`**: Hybrid concrete/symbolic SSA interpreter that computes values
-//!   for arithmetic and logical operations given known inputs. Supports path-aware
-//!   phi evaluation, constraint tracking, and fixed-point loop iteration.
+//! - **`stepper`**: Lightweight concrete single-path SSA stepper ([`ConcreteStepper`])
+//!   backed by `consts::Machine` and dense `VarMap`s for bounded concrete evaluation.
 //! - **`consts`**: Constant folding engine with caching and cycle detection. Used by
 //!   multiple passes (unflattening, decryption, SCCP). Depth-limited recursive evaluation.
 //! - **`resolver`**: Three-tier constant resolver composing ConstEvaluator, PhiAnalyzer,
-//!   and optionally SsaEvaluator for demand-driven constant resolution.
+//!   and optionally `ConcreteStepper` for demand-driven constant resolution.
 //!
 //! ## Symbolic Execution
 //!
@@ -84,8 +83,6 @@
 //!   and how far past, from the (width, signedness) pair at each link. Walks the
 //!   chain through the guarded def-site lookup, so a stale site costs the
 //!   optimization rather than the answer.
-//! - **`patterns`**: Obfuscation pattern detection (control flow flattening dispatchers,
-//!   opaque predicates, source block identification).
 //! - **`taint`**: Generic forward/backward taint propagation with configurable PHI
 //!   handling modes. Used for CFF state tracking and cleanup neutralization.
 //! - **`recovery`**: The bridge from an `SsaFunction` to `structure`. Reads the
@@ -124,6 +121,9 @@
 //! - **`execution`**: Static execution. Evaluates what the program alone fixes:
 //!   constants, the read-only image, and memory addressed as a root plus an
 //!   offset. Everything else is carried as unknown.
+//! - **`faultless`**: Which loads no execution can fault on (a frame slot, a
+//!   bound symbol's first word, a cell the image maps), and so are their
+//!   result alone: the memory pass removes those nothing reads.
 //!
 //! ## Context and Budgets
 //!
@@ -162,7 +162,7 @@ pub mod address;
 pub mod algebraic;
 pub mod bindingtime;
 pub mod bits;
-pub mod budget;
+pub use crate::budget;
 pub mod byteswap;
 pub mod cache;
 mod cells;
@@ -174,29 +174,37 @@ pub mod context;
 pub mod convert;
 pub mod copies;
 pub mod dataflow;
+pub mod decide;
 pub mod defuse;
 pub mod demand;
 pub mod distribute;
 pub mod doubleword;
-pub mod evaluator;
+pub mod everyway;
 pub mod exceptions;
 pub mod execution;
+pub mod faultless;
 pub mod flags;
 pub mod folding;
 pub mod frame;
+pub mod guarded;
 pub mod guards;
-pub mod image;
+pub mod handed;
+pub use crate::image;
 mod inactive;
+pub mod initializers;
+pub mod joined;
 pub mod liveness;
 pub mod loopanalyzer;
 pub mod loops;
 pub mod mba;
 pub mod memory;
+pub mod numbering;
 mod operands;
-pub mod patterns;
+pub mod order;
 pub mod phis;
 pub mod pointsto;
 pub mod range;
+pub mod ranges;
 pub mod reach;
 pub mod records;
 pub mod recovery;
@@ -204,9 +212,11 @@ pub mod reshape;
 pub mod resolver;
 pub mod rotate;
 pub mod select;
+pub mod stepper;
 pub mod structure;
 pub mod symbolic;
 pub mod taint;
+pub mod variadic;
 pub mod verifier;
 pub mod webs;
 
@@ -216,27 +226,34 @@ pub use address::{
 };
 pub use algebraic::{SimplifyResult, executing_nothing, simplify_op};
 pub use bindingtime::{BindingTime, BindingTimes};
-pub use budget::{Budget, Exhaustion, Rounds, WorkBudget};
+pub use budget::{Allowance, Budget, Exhaustion, Rounds, Unfinished, WorkBudget};
 pub use cfg::SsaCfg;
 pub use congruence::Congruence;
 pub use consts::{ConstEvaluator, Destination, FoldedResults, Machine, MisalignedAccess};
-pub use context::{AnalysisContext, CallModels};
+pub use context::{AnalysisContext, CallModels, ContextKey};
 pub use convert::collapse_conversion_chain;
 pub use copies::ParallelCopy;
 pub use defuse::{DefUseIndex, Location};
-pub use evaluator::{ControlFlow, EvaluatorMark, SsaEvaluator};
 pub use exceptions::{EhDominance, ExceptionRoot, FunctionRoots, RootKind};
-pub use execution::{StaticExecution, StaticFacts};
+pub use execution::{
+    SpecializationConfig, SpecializationMetrics, SpecializationOutcome, SpecializationRefusal,
+    SpecializedFunction, Specializer, StaticExecution, StaticFacts,
+};
+pub use faultless::{Faultless, FaultlessReads};
 pub use folding::{FoldForest, FoldPolicy};
-pub use image::{ImageData, ImageRegion, Mutability, ReadOnlyExtents, ReadOnlyOverlay};
+pub use image::{
+    ImageData, ImageRegion, InstructionRun, Mutability, ReadOnlyExtents, ReadOnlyOverlay,
+};
+pub use initializers::Initializers;
 pub use loopanalyzer::{LoopAnalyzer, SsaLoopAnalysis};
-pub use loops::{InductionVar, LoopForest, LoopInfo, LoopType, detect_loops};
-pub use patterns::PatternDetector;
-pub use phis::{PhiAnalyzer, place_pruned_phis};
-pub use pointsto::{CallEscape, Constraint, PointsTo};
+pub use loops::{Cycles, InductionVar, LoopForest, LoopInfo, LoopType, detect_loops};
+pub use numbering::{ConstantNumbers, ValueKey};
+pub use order::DefinitionOrder;
+pub use phis::PhiAnalyzer;
+pub use pointsto::{AliasOracle, CallEscape, Constraint, PointsTo};
 pub use range::ValueRange;
 pub use reach::{
-    AddressOrigin, IndexBounds, LoadedValues, Reach, address_origins, for_each_reach,
+    AddressOrigin, CountedRuns, CountedWalk, IndexBounds, LoadedValues, Reach, Reaches,
     greatest_common_step,
 };
 pub use recovery::{
@@ -244,11 +261,13 @@ pub use recovery::{
     structure_ssa,
 };
 pub use resolver::ValueResolver;
+pub use stepper::{ConcreteStepper, ControlFlow, ExecutionTrace};
 pub use structure::{
     BlockSet, DEFAULT_MAX_DEPTH, HandlerFilter, HandlerKind, HandlerRegion, ProtectedHandler,
     ProtectedHandlerKind, ProtectedRegion, Region, StructureMetrics, StructureOptions, Structured,
     structure,
 };
 pub use symbolic::{SymbolicEvaluator, SymbolicExpr};
+pub use variadic::{ArgReads, ArgSegment};
 pub use verifier::{SsaVerifier, VerifierError, VerifyLevel};
-pub use webs::{Conflicts, Gathered, Gathering, Group, first_fit_partition};
+pub use webs::{Conflicts, Gathered, Gathering, Group, exceptional_shares, first_fit_partition};

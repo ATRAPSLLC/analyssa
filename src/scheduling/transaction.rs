@@ -1,15 +1,12 @@
-//! Transactional pass execution - run a group of passes under one reusable
-//! snapshot, verify once, and roll back on failure.
+//! Transactional pass execution - run a group of passes under one snapshot,
+//! verify once, and roll back on failure.
 //!
 //! # Why a group and not a pass
 //!
-//! Snapshotting before *every* pass so a verifier rejection can be undone costs
-//! one whole-IR deep copy per pass per fixpoint iteration, and the terminating
-//! iteration - by definition the one where nothing changes - pays all of them
-//! for no output.
-//!
-//! Running a whole group against a single snapshot and verifying once at the end
-//! costs one copy instead of N. On the rare failure the snapshot is restored and
+//! A snapshot copies the function's block and variable headers, sharing what
+//! they hold until the function writes it, and the verification that judges
+//! the group walks the whole function. Running a whole group against a single
+//! snapshot and verifying once at the end costs one of each instead of N. On the rare failure the snapshot is restored and
 //! the group re-runs pass-by-pass, so a single bad pass is still isolated and the
 //! innocent ones still land: the failure path is no worse than per-pass
 //! snapshotting, and the common path is N× cheaper.
@@ -19,18 +16,10 @@
 //! invalid IR pays for the group and then for each pass again, and per-pass
 //! snapshotting would be the better choice for it.
 //!
-//! # Why the buffer is owned rather than thread-local
-//!
-//! The snapshot buffer is reused across functions, which is where the allocation
-//! saving comes from - [`SsaFunction`]'s `clone_from` reuses capacity all the way
-//! into the per-block instruction vectors and per-variable use lists. A
-//! thread-local cannot hold a `SsaFunction<T>` without erasing `T`, so the buffer
-//! is owned by [`PassTransaction`] and the caller keeps one per worker (rayon's
-//! `for_each_init` supplies exactly that shape).
 
 use std::{
     convert::Infallible,
-    mem,
+    marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -42,7 +31,8 @@ use crate::{
     target::Target,
 };
 
-/// Verification level used after a group runs.
+/// The level a pipeline verifies a changed group at unless its spec states
+/// another ([`PipelineSpec::verifying`](crate::scheduling::PipelineSpec::verifying)).
 ///
 /// [`VerifyLevel::Quick`] is an O(n) tripwire, enough to catch a pass that
 /// corrupted the graph - including a dangling read, a definition deleted while
@@ -70,18 +60,13 @@ use crate::{
 /// in that corpus is rejected by a `Standard`-only check - the release output
 /// is byte-identical with it turned on.
 ///
-/// Deliberately **not** [`VerifyLevel::Full`]. `Full` adds a dominance check
-/// that does not hold for lifted native code: on real binaries it rejects the
-/// output of five unrelated passes (dead-code, GVN, LICM, copy propagation,
-/// block merging) hundreds of times. A defect that uniform across unrelated
-/// passes is structural rather than per-pass - the likely cause is that
-/// dominators are computed from the CFG entry while reachability also admits
-/// exception-handler entries, so a block reached only via a handler edge is
-/// dominated by nothing. Turning it on before that is understood would strip
-/// optimization from every build.
-const fn post_group_verify_level() -> VerifyLevel {
-    VerifyLevel::Standard
-}
+/// Verification level applied at group commit boundaries.
+///
+/// Uses [`VerifyLevel::Full`] (including exception-aware SSA dominance and
+/// instruction-identity assignment checks) so any pass corrupting dominance
+/// or leaving instructions unstamped is caught and rolled back at the group
+/// boundary.
+pub const GROUP_VERIFY_LEVEL: VerifyLevel = VerifyLevel::Full;
 
 /// How a transactional group ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +83,31 @@ pub enum GroupOutcome {
 }
 
 impl GroupOutcome {
+    /// How a guarded group ended, and its error where it returned one: an
+    /// error, a panic and a verifier rejection each restored the function, and
+    /// a panic or a rejection is logged, so a failure never reads as a group
+    /// that simply did nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `guarded` - What [`PassTransaction::run_guarded`] returned.
+    #[must_use]
+    pub fn of<E>(guarded: Guarded<E>) -> (Self, Option<E>) {
+        match guarded {
+            Guarded::Unchanged => (Self::Unchanged, None),
+            Guarded::Applied => (Self::Applied, None),
+            Guarded::Failed(error) => (Self::RolledBack, Some(error)),
+            Guarded::Panicked(detail) => {
+                warn!("pass group panicked ({detail}); rolling back");
+                (Self::RolledBack, None)
+            }
+            Guarded::Invalid(_) => {
+                warn!("pass group left the SSA verifier-invalid; rolling back");
+                (Self::RolledBack, None)
+            }
+        }
+    }
+
     /// Returns `true` when the IR was rewritten and kept.
     ///
     /// Only [`Applied`](Self::Applied) counts. [`Unchanged`](Self::Unchanged)
@@ -147,15 +157,14 @@ pub enum Verify {
     Always(VerifyLevel),
 }
 
-/// Reusable snapshot buffer for transactional pass execution.
-///
-/// Hold one per worker thread and reuse it across functions; the capacity it
-/// accumulates is the point.
+/// Transactional pass execution: a group runs against a snapshot of the
+/// function taken before it, which the function is restored from when the
+/// group fails and dropped when it is kept, so nothing the function holds
+/// stays shared with it.
 #[derive(Debug)]
 pub struct PassTransaction<T: Target> {
-    /// Reused snapshot buffer. Starts empty and grows to the largest function
-    /// this worker has seen.
-    snapshot: SsaFunction<T>,
+    /// The functions the transaction runs groups on.
+    target: PhantomData<fn(&mut SsaFunction<T>)>,
 }
 
 impl<T: Target> Default for PassTransaction<T> {
@@ -165,22 +174,11 @@ impl<T: Target> Default for PassTransaction<T> {
 }
 
 impl<T: Target> PassTransaction<T> {
-    /// Creates a transaction with an empty buffer.
-    ///
-    /// The snapshot starts at zero capacity and grows on its first
-    /// [`run_group`](Self::run_group) to fit the function being copied;
-    /// thereafter `clone_from` reuses that capacity. A fresh transaction
-    /// therefore pays one allocation on its first real function and none after,
-    /// which is why a worker holds one for its whole run rather than making one
-    /// per function.
-    ///
-    /// # Returns
-    ///
-    /// A transaction whose reusable snapshot buffer is empty.
+    /// Creates a transaction.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            snapshot: SsaFunction::with_capacity(0, 0, 0, 0),
+            target: PhantomData,
         }
     }
 
@@ -215,31 +213,22 @@ impl<T: Target> PassTransaction<T> {
     /// hot path and neither crate builds with LTO; without it the pass loop
     /// stays behind a call boundary.
     #[inline]
-    pub fn run_group<F>(&mut self, ssa: &mut SsaFunction<T>, group: F) -> GroupOutcome
+    pub fn run_group<F>(
+        &mut self,
+        ssa: &mut SsaFunction<T>,
+        verify: Option<VerifyLevel>,
+        group: F,
+    ) -> GroupOutcome
     where
         F: FnOnce(&mut SsaFunction<T>) -> bool,
     {
-        let guarded = self.run_guarded::<Infallible, _>(
-            ssa,
-            Verify::Changed(post_group_verify_level()),
-            |ssa| Ok(group(ssa)),
-        );
-        match guarded {
-            Guarded::Unchanged => GroupOutcome::Unchanged,
-            Guarded::Applied => GroupOutcome::Applied,
-            Guarded::Failed(never) => match never {},
-            Guarded::Panicked(detail) => {
-                // Surface the panic rather than discarding it. Rolling back
-                // silently makes a panicking pass look like a pass that simply
-                // did nothing, which is the hardest possible failure to trace.
-                warn!("pass group panicked ({detail}); rolling back");
-                GroupOutcome::RolledBack
-            }
-            Guarded::Invalid(_) => {
-                warn!("pass group left the SSA verifier-invalid; rolling back");
-                GroupOutcome::RolledBack
-            }
+        let verify = verify.map_or(Verify::Never, Verify::Changed);
+        let (outcome, failure) =
+            GroupOutcome::of(self.run_guarded::<Infallible, _>(ssa, verify, |ssa| Ok(group(ssa))));
+        if let Some(never) = failure {
+            match never {}
         }
+        outcome
     }
 
     /// Runs a fallible `group` against `ssa` under one snapshot, rolling back
@@ -281,20 +270,15 @@ impl<T: Target> PassTransaction<T> {
         // look changed; clear it so the snapshot and the check below see only
         // what the group does.
         let _ = ssa.take_edit_dirty();
-        let _ = ssa.take_edit_failure();
-        // Capacity-reusing copy: `clone_from` propagates into the per-block and
-        // per-variable buffers rather than reallocating them.
-        self.snapshot.clone_from(ssa);
+        let snapshot = ssa.clone();
 
         let guarded = match catch_unwind(AssertUnwindSafe(|| group(ssa))) {
             Ok(Ok(changed)) => {
-                // `changed` is what the group *claims*. A pass whose edit
-                // session ran under `SsaRollbackPolicy::Never` and whose
-                // boundary repair failed has left its edits applied, and a pass
-                // can report "unchanged" in exactly that case - which would skip
-                // both verification and rollback, keeping damaged IR unchecked.
-                // `take_edit_dirty` reports what actually happened to the
-                // function, so the claim cannot suppress the check.
+                // `changed` is what the group *claims*. A pass can change the
+                // function through a kept session and report "unchanged",
+                // which would skip verification; `take_edit_dirty` reports what
+                // actually happened to the function, so the claim cannot
+                // suppress the check.
                 let changed = ssa.take_edit_dirty() || changed;
                 let level = match verify {
                     Verify::Always(level) => Some(level),
@@ -322,10 +306,8 @@ impl<T: Target> PassTransaction<T> {
             ),
         };
 
-        // The group failed, panicked, or left the IR invalid. Swap rather than
-        // assign so the rejected IR becomes the reusable buffer and neither
-        // allocation is freed.
-        mem::swap(ssa, &mut self.snapshot);
+        // The group failed, panicked, or left the IR invalid.
+        *ssa = snapshot;
         guarded
     }
 }
@@ -355,7 +337,7 @@ mod tests {
         let before = ssa.block_count();
         let mut transaction = PassTransaction::<MockTarget>::new();
 
-        let outcome = transaction.run_group(&mut ssa, |_| false);
+        let outcome = transaction.run_group(&mut ssa, Some(GROUP_VERIFY_LEVEL), |_| false);
 
         assert_eq!(outcome, GroupOutcome::Unchanged);
         assert!(!outcome.changed());
@@ -372,7 +354,7 @@ mod tests {
         // Reports a rewrite without corrupting anything. What is under test is
         // the transaction's handling of a changed-and-valid group, not any
         // particular pass's edit.
-        let outcome = transaction.run_group(&mut ssa, |_| true);
+        let outcome = transaction.run_group(&mut ssa, Some(GROUP_VERIFY_LEVEL), |_| true);
 
         assert_eq!(outcome, GroupOutcome::Applied);
         assert!(outcome.changed());
@@ -382,18 +364,16 @@ mod tests {
     /// A pass that mutates through a checked edit and then reports "unchanged"
     /// must not escape verification.
     ///
-    /// `SsaEditOptions::new()` defaults to `SsaRollbackPolicy::Never`, so the
-    /// edits stay applied when the session fails. A pass that returns `false`
-    /// in that case would take the `Unchanged` path and keep the damaged IR
-    /// unverified if the transaction trusted the claim instead of the
-    /// function's own edit flag.
+    /// A pass that returns `false` after a kept session would take the
+    /// `Unchanged` path and keep its result unverified if the transaction
+    /// trusted the claim instead of the function's own edit flag.
     #[test]
     fn a_pass_that_mutates_then_claims_unchanged_is_still_verified() {
         let mut ssa = testing::const_i32_return(7);
         let original_blocks = ssa.block_count();
         let mut transaction = PassTransaction::<MockTarget>::new();
 
-        let outcome = transaction.run_group(&mut ssa, |ssa| {
+        let outcome = transaction.run_group(&mut ssa, Some(GROUP_VERIFY_LEVEL), |ssa| {
             let _ = ssa.edit(SsaEditOptions::new(), |editor| {
                 editor.insert_before_terminator(0, SsaInstruction::new((), SsaOp::Nop))?;
                 Ok(())
@@ -418,7 +398,7 @@ mod tests {
         let original_blocks = ssa.block_count();
         let mut transaction = PassTransaction::<MockTarget>::new();
 
-        let outcome = transaction.run_group(&mut ssa, corrupt);
+        let outcome = transaction.run_group(&mut ssa, Some(GROUP_VERIFY_LEVEL), corrupt);
 
         assert_eq!(outcome, GroupOutcome::RolledBack);
         assert!(!outcome.changed());
@@ -441,7 +421,7 @@ mod tests {
         // The panic hook is process-global and other tests run concurrently,
         // so it is left alone: the expected panic message appears in the
         // captured output of this test only.
-        let outcome = transaction.run_group(&mut ssa, |_| {
+        let outcome = transaction.run_group(&mut ssa, Some(GROUP_VERIFY_LEVEL), |_| {
             panic!("pass exploded");
         });
 
@@ -458,13 +438,13 @@ mod tests {
 
         let mut small = testing::const_i32_return(1);
         assert_eq!(
-            transaction.run_group(&mut small, |_| false),
+            transaction.run_group(&mut small, Some(GROUP_VERIFY_LEVEL), |_| false),
             GroupOutcome::Unchanged
         );
 
         let mut larger = testing::diamond_phi_fixture();
         let blocks = larger.block_count();
-        let outcome = transaction.run_group(&mut larger, corrupt);
+        let outcome = transaction.run_group(&mut larger, Some(GROUP_VERIFY_LEVEL), corrupt);
 
         assert_eq!(outcome, GroupOutcome::RolledBack);
         assert_eq!(larger.block_count(), blocks, "restored after reuse");

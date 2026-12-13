@@ -17,7 +17,7 @@ use analyssa::{
     testing::MACHINE,
 };
 
-use crate::common::{DecoderFrame, Image, decoder};
+use crate::common::{DecoderFrame, decoder, image};
 
 /// Checks exact bytes and nonzero snapshots, then times complete executions.
 fn main() -> Result<(), Box<dyn Error>> {
@@ -38,7 +38,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             for count in [64usize, 512, 2048, 8192] {
                 let ssa = decoder(count, aligned, 4, Some((stride, disagree)))?;
                 let frame = DecoderFrame::new(count, Some((stride, disagree)));
-                let image = Image((0..count).map(|index| index as u8).collect());
+                let contents: Vec<u8> = (0..count).map(|index| index as u8).collect();
+                let image = image(contents.clone());
                 let context = AnalysisContext::new(MACHINE).with_image(&image);
                 let facts = StaticExecution::new(&ssa, &context).with_host(&frame).run();
                 if !facts.is_complete() {
@@ -58,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .iter()
                     .flat_map(|(_, bytes)| bytes.iter().copied())
                     .collect();
-                let expected: Vec<_> = image.0.iter().map(|byte| byte ^ 0x5a).collect();
+                let expected: Vec<_> = contents.iter().map(|byte| byte ^ 0x5a).collect();
                 if bytes != expected {
                     return Err(io::Error::other("snapshot output differs from XOR oracle").into());
                 }

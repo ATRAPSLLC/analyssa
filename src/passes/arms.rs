@@ -29,14 +29,14 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Result,
+    PointerSize, Result,
     analysis::cfg::SsaCfg,
-    events::EventKind,
     ir::{
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{SsaEditOptions, SsaFunction},
         ops::{OperandRole, SsaOp},
         variable::SsaVarId,
     },
+    passes::declines::Declines,
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -53,15 +53,27 @@ struct Arms {
 }
 
 impl Arms {
-    /// The first branch of `ssa` whose arms compute the same thing.
-    fn find<T: Target>(ssa: &SsaFunction<T>) -> Option<Self> {
+    /// The first branch of `ssa` whose arms compute the same thing, past
+    /// the tests `declined` names.
+    fn find<T: Target>(
+        ssa: &SsaFunction<T>,
+        declined: &Declines<usize>,
+        ptr_size: PointerSize,
+    ) -> Option<Self> {
         let cfg = SsaCfg::from_ssa(ssa);
-        (0..ssa.block_count()).find_map(|test| Self::at(ssa, &cfg, test))
+        (0..ssa.block_count())
+            .filter(|test| !declined.contains(test))
+            .find_map(|test| Self::at(ssa, &cfg, test, ptr_size))
     }
 
     /// The arms of the branch ending `test`, where they compute the same
     /// thing (the module's rules).
-    fn at<T: Target>(ssa: &SsaFunction<T>, cfg: &SsaCfg<'_, T>, test: usize) -> Option<Self> {
+    fn at<T: Target>(
+        ssa: &SsaFunction<T>,
+        cfg: &SsaCfg<'_, T>,
+        test: usize,
+        ptr_size: PointerSize,
+    ) -> Option<Self> {
         let (kept, dropped) = match ssa.block(test)?.control_terminator()? {
             SsaOp::Branch {
                 true_target,
@@ -111,7 +123,7 @@ impl Arms {
                 return None;
             }
         }
-        if !leave_alike(last.op(), other_last.op(), |mine, theirs| {
+        if !leave_alike(ssa, ptr_size, last.op(), other_last.op(), |mine, theirs| {
             same(&defined, mine, theirs)
         }) {
             return None;
@@ -163,11 +175,26 @@ fn equal_constants<T: Target>(ssa: &SsaFunction<T>, mine: SsaVarId, theirs: SsaV
     matches!((constant(mine), constant(theirs)), (Some(first), Some(second)) if first == second)
 }
 
+/// Whether `var` has a declared non-floating layout, so negating a `BranchCmp`
+/// relation is exact (`!(a < b) == (a >= b)` fails on IEEE NaNs).
+fn is_total_order_operand<T: Target>(
+    ssa: &SsaFunction<T>,
+    var: SsaVarId,
+    ptr_size: PointerSize,
+) -> bool {
+    ssa.variable(var)
+        .and_then(|v| T::type_layout(v.var_type(), ptr_size))
+        .is_some_and(|layout| !layout.is_floating())
+}
+
 /// Whether the arms' last operations `mine` and `theirs` leave alike: one
 /// jump to one block, or one test sending each block what the other sends
 /// it, its comparison the same, its operands swapped, or the negation with
-/// the targets swapped. `same` says whether two operands are one.
+/// the targets swapped (only for totally ordered non-floating operands).
+/// `same` says whether two operands are one.
 fn leave_alike<T: Target>(
+    ssa: &SsaFunction<T>,
+    ptr_size: PointerSize,
     mine: &SsaOp<T>,
     theirs: &SsaOp<T>,
     same: impl Fn(SsaVarId, SsaVarId) -> bool,
@@ -211,6 +238,15 @@ fn leave_alike<T: Target>(
             let cmp_for_ours = if (true_target, false_target) == (other_true, other_false) {
                 *other_cmp
             } else if (true_target, false_target) == (other_false, other_true) {
+                // IEEE-754 comparisons are partial orders when NaN is possible:
+                // `!(x < y)` is true for NaN whereas `x >= y` is false.
+                if !is_total_order_operand(ssa, *left, ptr_size)
+                    || !is_total_order_operand(ssa, *right, ptr_size)
+                    || !is_total_order_operand(ssa, *other_left, ptr_size)
+                    || !is_total_order_operand(ssa, *other_right, ptr_size)
+                {
+                    return false;
+                }
                 other_cmp.negated()
             } else {
                 return false;
@@ -284,48 +320,50 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if an edit session fails.
+    /// None: an edit the verifier refuses is undone and its branch passed
+    /// over (the pass's declines).
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let mut merged = false;
+        let mut declined = Declines::new();
         // Each merge leaves a block unreached, so there are at most as many as
-        // blocks.
-        for _ in 0..ssa.block_count() {
-            let Some(arms) = Arms::find(ssa) else {
+        // blocks; between two, each branch is declined at most once. Each
+        // search reads the whole function, so the interrupt is asked before
+        // each: what a stopped run left is discarded with it.
+        let ptr_size = env.context().machine().ptr_size;
+        let mut merges = ssa.block_count();
+        while merges > 0 && !env.context().interrupted() {
+            let Some(arms) = Arms::find(ssa, &declined, ptr_size) else {
                 break;
             };
-            ssa.edit(
-                SsaEditOptions::new()
-                    .with_verify(true)
-                    .with_rollback(SsaRollbackPolicy::OnFailure),
-                |editor| {
-                    editor.replace_terminator_op(arms.test, SsaOp::Jump { target: arms.kept })?;
-                    // The kept arm's rows stand for the dropped arm's, one for one.
-                    let gone: Vec<_> = editor
-                        .function()
-                        .block(arms.dropped)
-                        .map(|block| {
-                            block
-                                .instructions()
-                                .iter()
-                                .map(|row| row.facts().clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for (row, facts) in gone.iter().enumerate() {
-                        editor.absorb_twin_facts(arms.kept, row, facts)?;
-                    }
-                    editor.remove_unreached_block(arms.dropped)?;
-                    editor.declare_repaired();
-                    Ok(())
-                },
-            )?;
-            env.record(EventKind::ControlFlowRestructured)
-                .location(arms.test)
-                .message(format!(
-                    "merged arms: B{}'s arms B{} and B{} compute the same, B{} goes",
-                    arms.test, arms.kept, arms.dropped, arms.dropped
-                ));
-            merged = true;
+            let outcome = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+                editor.replace_terminator_op(arms.test, SsaOp::Jump { target: arms.kept })?;
+                // The kept arm's rows stand for the dropped arm's, one for one.
+                let gone: Vec<_> = editor
+                    .function()
+                    .block(arms.dropped)
+                    .map(|block| {
+                        block
+                            .instructions()
+                            .iter()
+                            .map(|row| row.facts().clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (row, facts) in gone.iter().enumerate() {
+                    editor.absorb_twin_facts(arms.kept, row, facts)?;
+                }
+                editor.remove_unreached_block(arms.dropped)?;
+                editor.declare_repaired();
+                Ok(())
+            });
+            let message = format!(
+                "merged arms: B{}'s arms B{} and B{} compute the same, B{} goes",
+                arms.test, arms.kept, arms.dropped, arms.dropped
+            );
+            if declined.settle(env, outcome, Some(arms.test), arms.test, message) {
+                merged = true;
+                merges = merges.saturating_sub(1);
+            }
         }
         Ok(merged)
     }

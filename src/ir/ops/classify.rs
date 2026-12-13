@@ -10,6 +10,8 @@
 
 use std::borrow::Cow;
 
+use smallvec::{SmallVec, smallvec};
+
 use crate::{
     ir::{
         ops::{
@@ -17,11 +19,10 @@ use crate::{
             def::SsaOp,
             execution::Kernel,
             kinds::{
-                CmpKind, FloatFunctionKind, MemoryTagKind, RuntimeValueKind, Signedness,
-                SsaFeatureToken, SsaOpClass, SsaSimilarityClass,
+                CmpKind, FloatFunctionKind, MemoryTagKind, OperandRole, RuntimeValueKind,
+                Signedness, SsaFeatureToken, SsaOpClass, SsaSimilarityClass,
             },
             native::{BinaryOpInfo, BinaryOpKind, UnaryOpInfo, UnaryOpKind},
-            operands::KindedOperands,
             vector::{
                 ControlledKind, VectorBinaryKind, VectorCompareKind, VectorElement,
                 VectorElementKind, VectorReduceKind, VectorShuffleSelector, VectorTernaryKind,
@@ -34,6 +35,41 @@ use crate::{
 };
 
 impl<T: Target> SsaOp<T> {
+    /// The operands the operation takes only as integers: what arithmetic no
+    /// pointer, float or vector takes computes with. A product, a quotient, a
+    /// remainder, an exclusive or, a negation or a complement, a shift or a
+    /// rotate and its count, a byte swap or bit reversal, a population count,
+    /// a parity or a bit scan, the halves of a wide product or quotient, and a
+    /// switch's selector. An addition, a subtraction and a mask are absent:
+    /// address arithmetic computes with them.
+    #[must_use]
+    pub fn integer_operands(&self) -> SmallVec<[SsaVarId; 3]> {
+        match self {
+            Self::Xor { left, right, .. }
+            | Self::Mul { left, right, .. }
+            | Self::MulOvf { left, right, .. }
+            | Self::Div { left, right, .. }
+            | Self::Rem { left, right, .. }
+            | Self::WideMul { left, right, .. } => smallvec![*left, *right],
+            Self::Neg { operand, .. } | Self::Not { operand, .. } => smallvec![*operand],
+            Self::Shl { value, amount, .. }
+            | Self::Shr { value, amount, .. }
+            | Self::Rol { value, amount, .. }
+            | Self::Ror { value, amount, .. } => smallvec![*value, *amount],
+            Self::BSwap { src, .. }
+            | Self::BRev { src, .. }
+            | Self::Popcount { src, .. }
+            | Self::Parity { src, .. }
+            | Self::BitScanForward { src, .. }
+            | Self::BitScanReverse { src, .. } => smallvec![*src],
+            Self::WideDiv {
+                high, low, divisor, ..
+            } => smallvec![*high, *low, *divisor],
+            Self::Switch { value, .. } => smallvec![*value],
+            _ => SmallVec::new(),
+        }
+    }
+
     /// Whether the operation may compute on floats in a way that raises an
     /// exception, and so is what a [`Self::FloatRaise`] of an instruction is
     /// of: float arithmetic and its square root, rounds, estimates, compares,
@@ -163,7 +199,7 @@ impl<T: Target> SsaOp<T> {
             Self::Contract(data) => data.kind.raises_float_exceptions(),
             // A lane computation reports what it raises in its status result.
             Self::Compute(data) => match data.kind.kernel {
-                Kernel::FloatHelper(_) => true,
+                Kernel::FloatHelper(_) | Kernel::FloatToIntModular | Kernel::FloatToDecimal => true,
                 Kernel::FloatControlled { kind, .. } => kind != ControlledKind::Classify,
                 _ => false,
             },
@@ -180,11 +216,16 @@ impl<T: Target> SsaOp<T> {
     /// name alone: flag-producing arithmetic (an `Add`/`Sub`/`Shl`/... whose
     /// `flags` field is `Some`) classifies as [`SsaOpClass::Flags`], while the
     /// same opcode without a flags destination is [`SsaOpClass::Scalar`].
+    ///
+    /// [`Self::is_terminator`] decides `Control` first, so neither
+    /// classification can place a terminator anywhere else.
     #[must_use]
     pub const fn class(&self) -> SsaOpClass {
+        if self.is_terminator() {
+            return SsaOpClass::Control;
+        }
         match self {
             Self::Nop
-            | Self::Phi { .. }
             | Self::Copy { .. }
             | Self::Pop { .. }
             | Self::RuntimeValue { .. }
@@ -196,10 +237,9 @@ impl<T: Target> SsaOp<T> {
             | Self::BoolNot { .. } => SsaOpClass::Boolean,
 
             Self::FloatRaise { .. } => SsaOpClass::Flags,
-            Self::ReadFlags { .. }
-            | Self::BranchFlags { .. }
-            | Self::MergeFlags { .. }
-            | Self::InsertFlag { .. } => SsaOpClass::Flags,
+            Self::ReadFlags { .. } | Self::MergeFlags { .. } | Self::InsertFlag { .. } => {
+                SsaOpClass::Flags
+            }
 
             Self::VectorUnary { .. }
             | Self::VectorBinary { .. }
@@ -250,6 +290,8 @@ impl<T: Target> SsaOp<T> {
             | Self::StoreIndirect { .. }
             | Self::NewObj { .. }
             | Self::NewArr { .. }
+            | Self::AllocObj { .. }
+            | Self::ArrayFill { .. }
             | Self::Box { .. }
             | Self::Unbox { .. }
             | Self::UnboxAny { .. }
@@ -277,7 +319,9 @@ impl<T: Target> SsaOp<T> {
             | Self::AtomicCmpXchg { .. }
             | Self::AtomicPairCmpXchg { .. }
             | Self::AtomicPairRmw { .. }
-            | Self::AtomicCheckedRmw { .. } => SsaOpClass::Atomic,
+            | Self::AtomicCheckedRmw { .. }
+            | Self::MonitorEnter { .. }
+            | Self::MonitorExit { .. } => SsaOpClass::Atomic,
 
             Self::Call(_) | Self::LoadFunctionPtr { .. } | Self::LoadVirtFunctionPtr { .. } => {
                 SsaOpClass::Call
@@ -286,6 +330,7 @@ impl<T: Target> SsaOp<T> {
             Self::Jump { .. }
             | Self::Branch { .. }
             | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
             | Self::IndirectBranch { .. }
             | Self::Switch { .. }
             | Self::Return { .. }
@@ -482,12 +527,17 @@ impl<T: Target> SsaOp<T> {
     /// and separates memory reads, writes, read-write operations, calls,
     /// atomics, fences, native opaque side effects, and vector instructions.
     /// Host crates can use this for deterministic feature extraction without
-    /// relying on formatted opcode text.
+    /// relying on formatted opcode text. [`Self::is_terminator`] decides
+    /// `Control` first, as for [`Self::class`], and the memory families follow
+    /// [`SsaOp::effects`]' kinds, which the operation tests check for every
+    /// variant.
     #[must_use]
-    pub const fn similarity_class(&self) -> SsaSimilarityClass {
+    pub fn similarity_class(&self) -> SsaSimilarityClass {
+        if self.is_terminator() {
+            return SsaSimilarityClass::Control;
+        }
         match self {
             Self::Nop
-            | Self::Phi { .. }
             | Self::Copy { .. }
             | Self::Pop { .. }
             | Self::RuntimeValue { .. }
@@ -513,7 +563,6 @@ impl<T: Target> SsaOp<T> {
             | Self::Shl { flags: Some(_), .. }
             | Self::Shr { flags: Some(_), .. }
             | Self::ReadFlags { .. }
-            | Self::BranchFlags { .. }
             | Self::MergeFlags { .. }
             | Self::InsertFlag { .. }
             | Self::FloatRaise { .. } => SsaSimilarityClass::Flags,
@@ -579,6 +628,16 @@ impl<T: Target> SsaOp<T> {
             | Self::LoadFunctionPtr { .. }
             | Self::LoadVirtFunctionPtr { .. } => SsaSimilarityClass::TypeFlow,
 
+            // A static access that may run its type's initializer runs code
+            // that may read and write memory ([`Self::runs_initializer`]).
+            Self::LoadStaticField { .. }
+            | Self::StoreStaticField { .. }
+            | Self::LoadStaticFieldAddr { .. }
+                if self.runs_initializer() =>
+            {
+                SsaSimilarityClass::MemoryReadWrite
+            }
+
             Self::LoadField { .. }
             | Self::LoadStaticField { .. }
             | Self::LoadFieldAddr { .. }
@@ -597,6 +656,7 @@ impl<T: Target> SsaOp<T> {
             | Self::VectorFaultingLoad { .. }
             | Self::VectorSegmentLoad { .. }
             | Self::VectorPackLoad { .. }
+            | Self::VectorStructLoadReplicate(_)
             | Self::CompareBlk(_)
             | Self::ScanBlk { .. }
             | Self::LoadBlk { .. } => SsaSimilarityClass::MemoryRead,
@@ -607,6 +667,7 @@ impl<T: Target> SsaOp<T> {
             | Self::StoreIndirect { .. }
             | Self::StoreObj { .. }
             | Self::InitObj { .. }
+            | Self::ArrayFill { .. }
             | Self::VectorStore { .. }
             | Self::VectorMaskedStore { .. }
             | Self::VectorScatter { .. }
@@ -619,9 +680,10 @@ impl<T: Target> SsaOp<T> {
             | Self::ArgNext { .. }
             | Self::CopyObj { .. } => SsaSimilarityClass::MemoryReadWrite,
 
-            Self::NewObj { .. } | Self::NewArr { .. } | Self::LocalAlloc { .. } => {
-                SsaSimilarityClass::Allocation
-            }
+            Self::NewObj { .. }
+            | Self::NewArr { .. }
+            | Self::AllocObj { .. }
+            | Self::LocalAlloc { .. } => SsaSimilarityClass::Allocation,
 
             Self::AtomicCondRmw { .. }
             | Self::AtomicLoad { .. }
@@ -634,7 +696,9 @@ impl<T: Target> SsaOp<T> {
             | Self::AtomicCmpXchg { .. }
             | Self::AtomicPairCmpXchg { .. }
             | Self::AtomicPairRmw { .. }
-            | Self::AtomicCheckedRmw { .. } => SsaSimilarityClass::Atomic,
+            | Self::AtomicCheckedRmw { .. }
+            | Self::MonitorEnter { .. }
+            | Self::MonitorExit { .. } => SsaSimilarityClass::Atomic,
 
             Self::Fence { .. } => SsaSimilarityClass::Fence,
 
@@ -643,6 +707,7 @@ impl<T: Target> SsaOp<T> {
             Self::Jump { .. }
             | Self::Branch { .. }
             | Self::BranchCmp { .. }
+            | Self::BranchFlags { .. }
             | Self::IndirectBranch { .. }
             | Self::Switch { .. }
             | Self::Return { .. }
@@ -677,7 +742,6 @@ impl<T: Target> SsaOp<T> {
             | Self::VectorPredicateWhile(_)
             | Self::VectorExtendInLane(_)
             | Self::VectorElementCount(_)
-            | Self::VectorStructLoadReplicate(_)
             | Self::VectorSveCompute(_)
             | Self::VectorBitmask { .. } => SsaSimilarityClass::Vector,
 
@@ -703,7 +767,9 @@ impl<T: Target> SsaOp<T> {
                 | Kernel::VectorFloatSupported
                 | Kernel::VectorCryptoSupported
                 | Kernel::DecimalAdjust { .. } => SsaSimilarityClass::Arithmetic,
-                Kernel::FloatToIntModular => SsaSimilarityClass::Conversion,
+                Kernel::FloatToIntModular | Kernel::DecimalToFloat | Kernel::FloatToDecimal => {
+                    SsaSimilarityClass::Conversion
+                }
                 Kernel::Random { .. } | Kernel::MemoryTag(MemoryTagKind::Random) => {
                     SsaSimilarityClass::Call
                 }
@@ -768,7 +834,14 @@ impl<T: Target> SsaOp<T> {
             Self::MergeFlags { .. } => "flags.merge",
             Self::FloatRaise { .. } => "float.raise",
             Self::InsertFlag { .. } => "flags.insert",
-            Self::CallClobber { .. } => "call.clobber",
+            Self::CallClobber {
+                callee_defined: false,
+                ..
+            } => "call.clobber",
+            Self::CallClobber {
+                callee_defined: true,
+                ..
+            } => "call.clobber.callee",
             Self::VectorUnary { .. } => "vector.unary",
             Self::VectorBinary { .. } => "vector.binary",
             Self::VectorTernary { .. } => "vector.ternary",
@@ -829,6 +902,10 @@ impl<T: Target> SsaOp<T> {
             Self::StoreIndirect { .. } => "store.indirect",
             Self::NewObj { .. } => "new.obj",
             Self::NewArr { .. } => "new.arr",
+            Self::AllocObj { .. } => "alloc.obj",
+            Self::ArrayFill { .. } => "array.fill",
+            Self::MonitorEnter { .. } => "monitor.enter",
+            Self::MonitorExit { .. } => "monitor.exit",
             Self::CastClass { .. } => "cast.class",
             Self::IsInst { .. } => "is.inst",
             Self::Box { .. } => "box",
@@ -911,7 +988,6 @@ impl<T: Target> SsaOp<T> {
             Self::Ckfinite { .. } => "ckfinite",
             Self::FpClassify { .. } => "fpclassify",
             Self::LocalAlloc { .. } => "local.alloc",
-            Self::Phi { .. } => "phi",
             Self::RuntimeValue {
                 kind: RuntimeValueKind::ExceptionObject,
                 ..
@@ -986,7 +1062,6 @@ impl<T: Target> SsaOp<T> {
             Self::FloatRaise { .. } => Cow::Borrowed("float.raise"),
             Self::CallClobber { .. } => Cow::Borrowed("nop"),
             Self::Select { .. } => Cow::Borrowed("select"),
-            Self::Phi { .. } => Cow::Borrowed("phi"),
             Self::BoolAnd { .. } => Cow::Borrowed("booland"),
             Self::BoolOr { .. } => Cow::Borrowed("boolor"),
             Self::BoolXor { .. } => Cow::Borrowed("boolxor"),
@@ -1096,6 +1171,10 @@ impl<T: Target> SsaOp<T> {
             | Self::ArrayLength { .. }
             | Self::NewObj { .. }
             | Self::NewArr { .. }
+            | Self::AllocObj { .. }
+            | Self::ArrayFill { .. }
+            | Self::MonitorEnter { .. }
+            | Self::MonitorExit { .. }
             | Self::CastClass { .. }
             | Self::IsInst { .. }
             | Self::Box { .. }
@@ -1179,6 +1258,22 @@ impl<T: Target> SsaOp<T> {
         self.as_call().filter(|call| call.callee.method().is_some())
     }
 
+    /// The method this operation runs by name and the arguments it passes
+    /// it: a named call's callee ([`Self::as_named_call`]), and the
+    /// constructor an object allocation ([`SsaOp::NewObj`]) runs on the
+    /// object it creates, which it passes no receiver; `None` for a call
+    /// through a pointer and every other operation.
+    #[must_use]
+    pub fn invoked(&self) -> Option<(&T::MethodRef, &[SsaVarId])> {
+        match self {
+            Self::NewObj { ctor, args, .. } => Some((ctor, args)),
+            _ => {
+                let call = self.as_call()?;
+                Some((call.callee.method()?, &call.args))
+            }
+        }
+    }
+
     /// The call this operation is, to rewrite in place; `None` for every
     /// other operation.
     #[must_use]
@@ -1201,19 +1296,20 @@ impl<T: Target> SsaOp<T> {
     /// alone, so that two such operations of one kind over the same values
     /// compute one value: it is pure, defines one value, and is none of the
     /// pure operations whose result depends on more than its operands
-    /// (`Const` holds its own value, `CallClobber` defines a fresh unknown,
-    /// `Phi` reads the edge control arrived by).
+    /// (`Const` holds its own value, `CallClobber` defines a fresh unknown).
     #[must_use]
     pub fn computes_from_operands(&self) -> bool {
-        !matches!(self, Self::Const { .. } | Self::Phi { .. })
-            && !self.defines_undefined()
+        !matches!(self, Self::Const { .. } | Self::CallClobber { .. })
             && self.effects().is_pure()
             && self.defs().count() == 1
     }
 
     /// Whether every value the operation defines is undefined: fresh, with
-    /// nothing in the program deciding it - the registers a call leaves
-    /// holding whatever it left (`CallClobber`).
+    /// nothing in the program deciding it - the caller-saved registers a call
+    /// made under a convention destroys (`CallClobber`). What a call from code
+    /// that follows no convention leaves in a register is the callee's, and
+    /// the program may rely on it
+    /// ([`CallClobber::callee_defined`](Self::CallClobber::callee_defined)).
     ///
     /// A path that reads such a value relies on nothing it holds, so a phi
     /// operand that is one may be any value available on its edge. Every other
@@ -1221,7 +1317,13 @@ impl<T: Target> SsaOp<T> {
     /// it is evidence of its own.
     #[must_use]
     pub const fn defines_undefined(&self) -> bool {
-        matches!(self, Self::CallClobber { .. })
+        matches!(
+            self,
+            Self::CallClobber {
+                callee_defined: false,
+                ..
+            }
+        )
     }
 
     /// Extracts binary operation information if this is a binary operation.
@@ -1596,356 +1698,45 @@ impl<T: Target> SsaOp<T> {
         }
     }
 
-    /// Returns the stack effect (pops, pushes) for this SSA operation.
-    ///
-    /// This represents the net effect on the evaluation stack when the operation
-    /// is executed, assuming operands have already been loaded. The effect is:
-    /// - pops: number of values consumed from the stack
-    /// - pushes: number of values produced to the stack
-    ///
-    /// Note: This tracks the operation's own effect, not the loading of operands
-    /// (which is tracked separately during codegen). The environment's
-    /// rounding mode an operation reads ([`Self::environment`]) is one more
-    /// value consumed.
+    /// The operand of an operation that is its own inverse: a negation, a
+    /// complement, a byte swap and a bit reversal give their operand back
+    /// when applied to their own result, and so does a logical not where its
+    /// operand holds nothing but `0` and one other value (`!!5` is `1`).
+    /// `None` for every other operation.
     #[must_use]
-    pub fn stack_effect(&self) -> (u32, u32) {
-        let (pops, pushes) = self.operand_effect();
-        (
-            pops.saturating_add(u32::from(self.environment().is_some())),
-            pushes,
-        )
+    pub fn self_inverse_operand(&self) -> Option<SsaVarId> {
+        match *self {
+            Self::Neg { operand, .. } | Self::Not { operand, .. } => Some(operand),
+            Self::BoolNot { value, .. } => Some(value),
+            Self::BSwap { src, .. } | Self::BRev { src, .. } => Some(src),
+            _ => None,
+        }
     }
 
-    /// The stack effect of the operation's own operands
-    /// ([`Self::stack_effect`]), the environment's mode aside.
-    fn operand_effect(&self) -> (u32, u32) {
-        match self {
-            Self::VectorSlice { .. } => (3, 1),
-            Self::VectorInsertSlice { .. } => (3, 1),
-            Self::VectorConcat { .. } => (2, 1),
-
-            // Address computation pops the base and its optional index, pushes
-            // the address. (A native-only op; never on the CIL eval stack.)
-            Self::PtrAdd { index, .. } => (1u32.saturating_add(u32::from(index.is_some())), 1),
-            // Call-clobber defines N caller-saved registers - pop 0, push N.
-            // A raise reads the operands of the operation it is of.
-            Self::FloatRaise { op, .. } => {
-                let mut operation = op.as_ref();
-                while let Self::FloatRaise { op, .. } = operation {
-                    operation = op;
-                }
-                (operation.stack_effect().0, 1)
-            }
-            Self::CallClobber { outputs, .. } => {
-                #[allow(clippy::cast_possible_truncation)]
-                let pushes = outputs.len() as u32;
-                (0, pushes)
-            }
-            // Binary arithmetic, comparisons, and array access - pop 2, push 1
-            Self::MergeFlags { .. }
-            | Self::InsertFlag { .. }
-            | Self::Add { .. }
-            | Self::Sub { .. }
-            | Self::Mul { .. }
-            | Self::Div { .. }
-            | Self::Rem { .. }
-            | Self::AddOvf { .. }
-            | Self::SubOvf { .. }
-            | Self::MulOvf { .. }
-            | Self::FloatCompareFlags { .. }
-            | Self::And { .. }
-            | Self::Or { .. }
-            | Self::Xor { .. }
-            | Self::Shl { .. }
-            | Self::Shr { .. }
-            | Self::Rol { .. }
-            | Self::Ror { .. }
-            | Self::Ceq { .. }
-            | Self::Clt { .. }
-            | Self::Cgt { .. }
-            | Self::BoolAnd { .. }
-            | Self::BoolOr { .. }
-            | Self::BoolXor { .. }
-            | Self::LoadElement { .. }
-            | Self::LoadElementAddr { .. }
-            | Self::VectorBinary { .. }
-            | Self::VectorCompare { .. }
-            | Self::VectorPredicatedUnary {
-                passthrough: None, ..
-            }
-            | Self::VectorPack {
-                passthrough: None, ..
-            }
-            | Self::VectorPackLoad {
-                passthrough: None, ..
-            } => (2, 1),
-
-            // Pop 3, push 1 (Select, AtomicCondRmw)
-            Self::Select { .. }
-            | Self::AtomicCondRmw { .. }
-            | Self::VectorTernary { .. }
-            | Self::VectorPredicatedUnary {
-                passthrough: Some(_),
-                ..
-            }
-            | Self::VectorPredicatedBinary {
-                passthrough: None, ..
-            }
-            | Self::VectorPack {
-                passthrough: Some(_),
-                ..
-            }
-            | Self::VectorPackLoad {
-                passthrough: Some(_),
-                ..
-            } => (3, 1),
-
-            Self::VectorPredicatedBinary {
-                passthrough: Some(_),
-                ..
-            }
-            | Self::VectorPredicatedTernary {
-                passthrough: None, ..
-            } => (4, 1),
-
-            Self::VectorPredicatedTernary {
-                passthrough: Some(_),
-                ..
-            } => (5, 1),
-
-            Self::AtomicCmpXchg { success, .. } => {
-                (3, 1_u32.saturating_add(u32::from(success.is_some())))
-            }
-            Self::AtomicPairCmpXchg { .. } => (5, 2),
-            Self::AtomicPairRmw { .. } => (3, 2),
-            // The address, the operand and the mask, then the compared value
-            // and the soft mask where the form has them; the old value and
-            // the status.
-            Self::AtomicCheckedRmw {
-                compare, rcws_mask, ..
-            } => (
-                3u32.saturating_add(u32::from(compare.is_some()))
-                    .saturating_add(u32::from(rcws_mask.is_some())),
-                2,
-            ),
-            Self::WideMul { .. } => (2, 2),
-            Self::WideDiv { .. } => (3, 2),
-
-            Self::AtomicExchange { .. }
-            | Self::AtomicLockRmw { .. }
-            | Self::AtomicStoreConditional { .. } => (2, 1),
-            Self::AtomicPairStoreConditional { .. } => (3, 1),
-
-            // Control flow
-            Self::Return { value, .. } => {
-                if value.is_some() {
-                    (1, 0) // pop return value
-                } else {
-                    (0, 0) // void return
-                }
-            }
-            // No stack effect (0, 0)
-            Self::Jump { .. }
-            | Self::Rethrow
-            | Self::Leave { .. }
-            | Self::EndFinally
-            | Self::Copy { .. }
-            | Self::Nop
-            | Self::Break(_)
-            | Self::Phi { .. }
-            | Self::Fence { .. }
-            | Self::InterruptReturn
-            | Self::Unreachable => (0, 0),
-
-            // Pop 1, push 0 (1, 0)
-            Self::Branch { .. }
-            | Self::IndirectBranch { .. }
-            | Self::Switch { .. }
-            | Self::Throw { .. }
-            | Self::EndFilter { .. }
-            | Self::Pop { .. }
-            | Self::StoreStaticField { .. }
-            | Self::InitObj { .. }
-            | Self::BranchFlags { .. } => (1, 0),
-
-            // Pop 2, push 0 (2, 0)
-            Self::BranchCmp { .. }
-            | Self::StoreField { .. }
-            | Self::StoreIndirect { .. }
-            | Self::AtomicStore { .. }
-            | Self::StoreObj { .. }
-            | Self::CopyObj { .. }
-            | Self::VectorStore { .. } => (2, 0),
-
-            Self::VectorMaskedStore { .. } | Self::VectorPackStore { .. } => (3, 0),
-            Self::VectorScatter { .. } => (4, 0),
-            Self::VectorSegmentStore { values, mask, .. } => {
-                #[allow(clippy::cast_possible_truncation)]
-                let pops = values.len() as u32;
-                (
-                    pops.saturating_add(1_u32.saturating_add(u32::from(mask.is_some()))),
-                    0,
-                )
-            }
-
-            // Pop 3, push 0 (3, 0); a block that reads a direction flag pops it too
-            Self::StoreElement { .. } | Self::MoveBlk { .. } => (3, 0),
-            Self::InitBlk { backward, .. } | Self::CopyBlk { backward, .. } => {
-                (3_u32.saturating_add(u32::from(backward.is_some())), 0)
-            }
-            Self::CompareBlk(data) => (4_u32.saturating_add(u32::from(data.backward.is_some())), 4),
-            Self::ScanBlk { backward, .. } => {
-                (4_u32.saturating_add(u32::from(backward.is_some())), 3)
-            }
-            Self::LoadBlk { backward, .. } => {
-                (3_u32.saturating_add(u32::from(backward.is_some())), 2)
-            }
-
-            Self::ArgStep { .. } => (1, 2),
-
-            // Pop 0, push 1 (0, 1)
-            Self::LoadStaticField { .. }
-            | Self::LoadStaticFieldAddr { .. }
-            | Self::SizeOf { .. }
-            | Self::LoadToken { .. }
-            | Self::ArgList { .. }
-            | Self::LoadArg { .. }
-            | Self::LoadLocal { .. }
-            | Self::LoadArgAddr { .. }
-            | Self::LoadLocalAddr { .. }
-            | Self::LoadFunctionPtr { .. }
-            | Self::RuntimeValue { .. }
-            | Self::Const { .. } => (0, 1),
-
-            // Pop 1, push 1 (1, 1)
-            Self::Neg { .. }
-            | Self::Not { .. }
-            | Self::IntConv { .. }
-            | Self::IntToPtr { .. }
-            | Self::PtrToInt { .. }
-            | Self::IntToFloat { .. }
-            | Self::FloatToInt { .. }
-            | Self::FloatConv { .. }
-            | Self::Bitcast { .. }
-            | Self::Ckfinite { .. }
-            | Self::FpClassify { .. }
-            | Self::BSwap { .. }
-            | Self::BRev { .. }
-            | Self::BitScanForward { .. }
-            | Self::BitScanReverse { .. }
-            | Self::Popcount { .. }
-            | Self::Parity { .. }
-            | Self::LoadField { .. }
-            | Self::LoadFieldAddr { .. }
-            | Self::ArrayLength { .. }
-            | Self::NewArr { .. }
-            | Self::LoadIndirect { .. }
-            | Self::ArgNext { .. }
-            | Self::AtomicLoad { .. }
-            | Self::LoadObj { .. }
-            | Self::Box { .. }
-            | Self::Unbox { .. }
-            | Self::UnboxAny { .. }
-            | Self::CastClass { .. }
-            | Self::IsInst { .. }
-            | Self::MakeTypedRef { .. }
-            | Self::TypedRefValue { .. }
-            | Self::TypedRefType { .. }
-            | Self::LoadVirtFunctionPtr { .. }
-            | Self::LocalAlloc { .. }
-            | Self::ReadFlags { .. }
-            | Self::BoolNot { .. }
-            | Self::VectorUnary { .. }
-            | Self::VectorLoad { .. }
-            | Self::VectorBroadcastLoad { .. }
-            | Self::VectorExtract { .. }
-            | Self::VectorSplat { .. }
-            | Self::VectorShuffle {
-                right: None,
-                selector: VectorShuffleSelector::Mask(_),
-                ..
-            }
-            | Self::VectorCast { .. }
-            | Self::VectorReinterpret { .. }
-            | Self::VectorReduce { .. }
-            | Self::VectorBitmask { .. } => (1, 1),
-
-            Self::AtomicPairLoad { .. } => (1, 2),
-
-            Self::VectorInsert { .. }
-            | Self::VectorShuffle {
-                right: Some(_),
-                selector: VectorShuffleSelector::Mask(_),
-                ..
-            }
-            | Self::VectorShuffle {
-                right: None,
-                selector: VectorShuffleSelector::Index(_),
-                ..
-            } => (2, 1),
-            Self::VectorShuffle {
-                right: Some(_),
-                selector: VectorShuffleSelector::Index(_),
-                ..
-            } => (3, 1),
-            Self::VectorMaskedLoad {
-                passthrough: None, ..
-            } => (2, 1),
-            Self::VectorMaskedLoad {
-                passthrough: Some(_),
-                ..
-            } => (3, 1),
-            Self::VectorGather {
-                passthrough: None, ..
-            } => (3, 1),
-            Self::VectorGather {
-                passthrough: Some(_),
-                ..
-            } => (4, 1),
-            Self::VectorFaultingLoad {
-                mask, passthrough, ..
-            } => (
-                1_u32
-                    .saturating_add(u32::from(mask.is_some()))
-                    .saturating_add(u32::from(passthrough.is_some())),
-                1,
-            ),
-            Self::VectorSegmentLoad { dests, mask, .. } => {
-                #[allow(clippy::cast_possible_truncation)]
-                let pushes = dests.len() as u32;
-                (1_u32.saturating_add(u32::from(mask.is_some())), pushes)
-            }
-
-            // Call operations - stack effect depends on args and return type
-            // A call pops its arguments, and an indirect one its function
-            // pointer too, and pushes its result. `args.len()` never exceeds
-            // u32 for a CIL method.
-            Self::Call(call) => {
-                #[allow(clippy::cast_possible_truncation)]
-                let pops = (call.args.len() as u32)
-                    .saturating_add(u32::from(call.callee.fptr().is_some()));
-                (pops, u32::from(call.dest.is_some()))
-            }
-            Self::NewObj { args, .. } => {
-                // newobj pops constructor args, always pushes new instance
-                // args.len() will never exceed u32 for CIL methods
-                #[allow(clippy::cast_possible_truncation)]
-                let pops = args.len() as u32;
-                (pops, 1)
-            }
-            // A boxed payload pops one operand per input and pushes one per
-            // output; the count lives once, in `KindedOperands`.
-            Self::SystemOp(data) => data.operand_counts(),
-            Self::Compute(data) => data.operand_counts(),
-            Self::Contract(data) => data.operand_counts(),
-            Self::VectorPredicateWhile(data) => data.operand_counts(),
-            Self::VectorExtendInLane(data) => data.operand_counts(),
-            Self::VectorElementCount(data) => data.operand_counts(),
-            Self::VectorStructLoadReplicate(data) => data.operand_counts(),
-            Self::VectorSveCompute(data) => data.operand_counts(),
-            Self::FloatFunction(data) => data.operand_counts(),
-            Self::FpuControl(data) => data.operand_counts(),
+    /// Returns the stack effect (pops, pushes) for this SSA operation.
+    ///
+    /// The effect on an evaluation stack when the operation runs, its
+    /// operands already loaded: it pops every value it reads
+    /// ([`Self::uses`], the environment's rounding mode among them) and pushes
+    /// every value it defines, a flags bundle only where it is the
+    /// operation's one result (`fcmp.flags`); the flags an arithmetic
+    /// operation sets alongside its result are no stack value. A copy and a
+    /// phi move a value without touching the stack.
+    ///
+    /// The counts are the operand walk's ([`Self::visit_operands`]), so an
+    /// operand the operation gains is counted where it is visited.
+    #[must_use]
+    pub fn stack_effect(&self) -> (u32, u32) {
+        if matches!(self, Self::Copy { .. }) {
+            return (0, 0);
         }
+        let (mut pops, mut values, mut flags) = (0u32, 0u32, 0u32);
+        self.visit_operands(|role, _| match role {
+            OperandRole::Use => pops = pops.saturating_add(1),
+            OperandRole::Def => values = values.saturating_add(1),
+            OperandRole::FlagsDef => flags = flags.saturating_add(1),
+        });
+        (pops, if values == 0 { flags.min(1) } else { values })
     }
 
     /// Drops the signedness a vector operation's element states where its
@@ -2042,6 +1833,7 @@ impl<T: Target> SsaOp<T> {
             Self::Box { .. }
             | Self::NewObj { .. }
             | Self::NewArr { .. }
+            | Self::AllocObj { .. }
             | Self::CastClass { .. }
             | Self::IsInst { .. } => T::object_result_type(),
             Self::ArrayLength { .. }

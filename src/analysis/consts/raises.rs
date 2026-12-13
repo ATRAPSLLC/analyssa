@@ -16,7 +16,7 @@ use crate::{
         },
         integer::{BitWidth, IntegerType},
         lanes::VectorConst,
-        ops::{SsaOp, VectorElement, VectorElementKind},
+        ops::{Kernel, SsaOp, VectorElement, VectorElementKind},
         value::ConstValue,
         variable::SsaVarId,
     },
@@ -187,6 +187,23 @@ impl Computation {
                     [Some(*operand), None, None],
                     RaisingArithmetic::Convert(types.float_format(target)?),
                 )
+            }
+            // The whole-value kernels that convert a float: JavaScript's
+            // `ToInt32` raises as the truncated signed conversion to its width
+            // does, and the packed-decimal one as its own rule states.
+            SsaOp::Compute(data) if data.kind.lanes.is_none() => {
+                let [operand] = data.inputs.as_slice() else {
+                    return None;
+                };
+                let arithmetic = match data.kind.kernel {
+                    Kernel::FloatToIntModular => RaisingArithmetic::ToInteger {
+                        width: data.kind.kernel.fixed_integer_bits()?,
+                        signed: true,
+                    },
+                    Kernel::FloatToDecimal => RaisingArithmetic::ToDecimal,
+                    _ => return None,
+                };
+                ([Some(*operand), None, None], arithmetic)
             }
             _ => return None,
         };

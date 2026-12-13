@@ -1,14 +1,18 @@
 //! What the walk reads of the function and never changes: the graph, its
 //! dominance and loops, and what the caller said of its blocks.
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+use smallvec::{SmallVec, smallvec};
 
 use crate::{
     analysis::{
         loops::LoopForest,
         structure::{
-            BlockSet, CaseRelation, CaseTest, ProtectedRegion, Region, convergence::Convergence,
-            endings::Endings, inputs::Statements,
+            BlockSet, CaseRelation, CaseTest, ProtectedRegion,
+            convergence::{Continuations, Convergence},
+            endings::Endings,
+            inputs::Statements,
         },
     },
     graph::{
@@ -16,6 +20,14 @@ use crate::{
         algorithms::{DominatorTree, PostDominatorTree},
     },
 };
+
+/// One of a block's distinct successors with the selector indices that reach
+/// it ([`Facts::arms`]).
+pub type Arm = (NodeId, SmallVec<[usize; 1]>);
+
+/// A block's arms ([`Facts::arms`]): held inline for a branch's two arms of one
+/// selector each.
+pub type Arms = SmallVec<[Arm; 2]>;
 
 /// What a walk reads of the function it structures, decided before the walk
 /// begins and never changed by it.
@@ -27,26 +39,29 @@ pub struct Facts<'a, G> {
     /// [`BlockSet`] here shares.
     pub node_count: usize,
 
+    /// The loop convergences the structuring keeps across its recoveries.
+    pub continuations: &'a Continuations,
+
     /// The blocks that begin code ending the function, which a walk places
     /// again wherever a path runs into it.
     pub endings: Endings,
 
     /// Dominance from the entry.
-    pub dominators: DominatorTree,
+    pub dominators: &'a DominatorTree,
 
     /// Post-dominance over every path, used to find conditional joins where
     /// [`Self::returning`] has no answer.
-    pub post_dominators: PostDominatorTree,
+    pub post_dominators: &'a PostDominatorTree,
 
     /// Post-dominance over the paths that return, when some block ends the
     /// function without returning ([`StructureOptions::no_return`](crate::analysis::structure::StructureOptions::no_return)).
-    pub returning: Option<Convergence>,
+    pub returning: Option<Rc<Convergence>>,
 
     /// Natural loops of the graph.
     pub loops: &'a LoopForest,
 
     /// Loop header to its index in [`LoopForest::loops`].
-    pub headers: BTreeMap<NodeId, usize>,
+    pub headers: &'a BTreeMap<NodeId, usize>,
 
     /// Protected regions to recover, normalised to [`Self::node_count`].
     pub regions: &'a [ProtectedRegion],
@@ -56,18 +71,18 @@ pub struct Facts<'a, G> {
     pub guarded: BlockSet,
 
     /// Blocks that compute only their own branch condition.
-    pub condition_only: BlockSet,
+    pub condition_only: &'a BlockSet,
 
     /// Blocks whose statements the caller renders inside a condition; see
     /// [`StructureOptions::condition_expressible`](crate::analysis::structure::StructureOptions::condition_expressible).
-    pub condition_expressible: BlockSet,
+    pub condition_expressible: &'a BlockSet,
 
     /// Blocks whose one statement is the operand of their own test; see
     /// [`StructureOptions::condition_operand`](crate::analysis::structure::StructureOptions::condition_operand).
-    pub condition_operand: BlockSet,
+    pub condition_operand: &'a BlockSet,
 
     /// See [`StructureOptions::edge_blocks`](crate::analysis::structure::StructureOptions::edge_blocks).
-    pub edge_blocks: BlockSet,
+    pub edge_blocks: &'a BlockSet,
 
     /// See [`Inputs::fold_statements`](crate::analysis::structure::inputs::Inputs::fold_statements).
     pub fold_statements: bool,
@@ -80,17 +95,21 @@ pub struct Facts<'a, G> {
 
     /// The value test each block's branch makes; see
     /// [`StructureOptions::case_tests`](crate::analysis::structure::StructureOptions::case_tests).
-    pub case_tests: BTreeMap<NodeId, CaseTest>,
+    pub case_tests: &'a BTreeMap<NodeId, CaseTest>,
 
     /// Tails to take as joins where this walk can; see
     /// [`Inputs::preferred_joins`](crate::analysis::structure::inputs::Inputs::preferred_joins).
-    pub preferred_joins: BlockSet,
+    pub preferred_joins: &'a BlockSet,
 
     /// The nesting bound, clamped to at least 1.
     pub max_depth: usize,
 
     /// See [`StructureOptions::statements`](crate::analysis::structure::StructureOptions::statements).
-    pub statements: Statements,
+    pub statements: &'a Statements,
+
+    /// The blocks that reach each block [`Self::reaches`] was asked about,
+    /// filled as it is asked.
+    pub reaching: RefCell<BTreeMap<NodeId, BlockSet>>,
 }
 
 impl<G> Facts<'_, G>
@@ -159,68 +178,64 @@ where
         seen
     }
 
+    /// Whether a path runs from `node` to `target`; every block reaches itself.
+    ///
+    /// Answered from the blocks that reach `target`, walked back from it once
+    /// and kept: a walk asks about few targets from many blocks.
+    pub fn reaches(&self, node: NodeId, target: NodeId) -> bool {
+        let mut reaching = self.reaching.borrow_mut();
+        let blocks = reaching.entry(target).or_insert_with(|| {
+            let limit = self.node_count;
+            let mut seen = BlockSet::new(limit);
+            let mut stack = vec![target];
+            while let Some(block) = stack.pop() {
+                if block.index() < limit && seen.insert(block) {
+                    stack.extend(self.graph.predecessors(block));
+                }
+            }
+            seen
+        });
+        blocks.contains(node)
+    }
+
+    /// Whether `node` ends in a two-way test: exactly two edges, to two
+    /// different blocks. Only such a branch has a condition to state; a
+    /// dispatch that reaches two blocks by more edges is a `switch`, which no
+    /// `if`'s test states, and a branch whose two edges reach one block is no
+    /// choice at all.
+    pub fn tests_two_ways(&self, node: NodeId) -> bool {
+        let mut successors = self.successors(node);
+        match (successors.next(), successors.next(), successors.next()) {
+            (Some(first), Some(second), None) => first != second,
+            _ => false,
+        }
+    }
+
     /// Returns the distinct successors of `node` with the selector indices that
     /// reach each, in first-selector order.
     ///
     /// Collapsing duplicates is what keeps a branch whose arms both target one
     /// block from reading as a conditional with two identical arms.
-    pub fn arms(&self, node: NodeId) -> Vec<(NodeId, Vec<usize>)> {
-        let mut arms: Vec<(NodeId, Vec<usize>)> = Vec::new();
-        for (index, successor) in self.successors(node).enumerate() {
-            match arms.iter_mut().find(|(target, _)| *target == successor) {
-                Some((_, selectors)) => selectors.push(index),
-                None => arms.push((successor, vec![index])),
-            }
-        }
-        arms
-    }
-
-    /// Whether control never runs past the end of `region`: it ends in a
-    /// `break`, `continue` or goto, in a block that ends the function, or in a
-    /// conditional both of whose arms leave.
-    pub fn leaves(&self, region: &Region) -> bool {
-        match region {
-            Region::Break(_) | Region::Continue(_) | Region::Goto(_) | Region::SwitchBreak(_) => {
-                true
-            }
-            Region::Block(node) => self.successors(*node).next().is_none(),
-            Region::Seq(parts) => parts.last().is_some_and(|last| self.leaves(last)),
-            Region::If(inner) => {
-                self.leaves(&inner.then_branch)
-                    && inner
-                        .else_branch
-                        .as_ref()
-                        .is_some_and(|other| self.leaves(other))
-            }
-            _ => false,
-        }
-    }
-
-    /// Returns whether control can reach the statement after `region`.
     ///
-    /// A `continue` is deliberately not an exit here. It is implicit at a loop
-    /// body's tail, so treating it as one would hoist the other arm out of the
-    /// `else` and leave behind a `continue` that is no longer in tail position
-    /// and can no longer be dropped - longer output, for nothing.
-    pub fn leaves_the_sequence(&self, region: &Region) -> bool {
-        match region {
-            Region::Break(_) | Region::Goto(_) | Region::SwitchBreak(_) => true,
-            Region::Block(node) => self.successors(*node).next().is_none(),
-            Region::Empty
-            | Region::Continue(_)
-            | Region::Loop(_)
-            | Region::Switch(_)
-            | Region::Try(_) => false,
-            Region::Seq(parts) => parts
-                .last()
-                .is_some_and(|last| self.leaves_the_sequence(last)),
-            Region::If(inner) => match &inner.else_branch {
-                Some(other) => {
-                    self.leaves_the_sequence(&inner.then_branch) && self.leaves_the_sequence(other)
-                }
-                None => false,
-            },
+    /// The selectors are sorted by their target and gathered in one pass, and
+    /// the arms then put in the order of their first selector: a dispatch of
+    /// many selectors groups them without comparing each with every arm.
+    pub fn arms(&self, node: NodeId) -> Arms {
+        let mut selected: SmallVec<[(NodeId, usize); 2]> = self
+            .successors(node)
+            .enumerate()
+            .map(|(index, successor)| (successor, index))
+            .collect();
+        selected.sort_unstable();
+        let mut arms = Arms::new();
+        for (successor, index) in selected {
+            match arms.last_mut() {
+                Some((target, selectors)) if *target == successor => selectors.push(index),
+                _ => arms.push((successor, smallvec![index])),
+            }
         }
+        arms.sort_unstable_by_key(|(_, selectors)| selectors.first().copied());
+        arms
     }
 
     /// Returns where control goes on from `node`: the block a block standing
@@ -248,10 +263,10 @@ where
         if !self.condition_only.contains(header) && !self.condition_expressible.contains(header) {
             return None;
         }
-        let arms = self.arms(header);
-        if arms.len() != 2 {
+        if !self.tests_two_ways(header) {
             return None;
         }
+        let arms = self.arms(header);
         arms.iter()
             .find(|(target, _)| !inside(*target))
             .map(|(target, _)| *target)

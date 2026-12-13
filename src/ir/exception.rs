@@ -231,7 +231,7 @@ impl BlockRange {
         }
         let mut bits = BitSet::new(width);
         for block in self.iter() {
-            bits.insert_checked(block);
+            bits.insert(block);
         }
         Some(bits)
     }
@@ -449,10 +449,13 @@ pub struct SsaExceptionHandler<T: Target> {
     /// Length of the handler code in IL bytes.
     pub handler_length: u32,
 
-    /// Dual-purpose field: for EXCEPTION handlers this is the metadata token
-    /// of the caught exception type; for FILTER handlers this is the IL offset
-    /// of the filter expression.
-    pub class_token_or_filter: u32,
+    /// Dual-purpose field, read as [`kind`](Self::kind) says: for EXCEPTION
+    /// handlers the caught exception type (a metadata token, or the module
+    /// address a native frontend states it at), zero for every type; for
+    /// FILTER handlers the offset or address of the filter expression. Wide
+    /// enough for any of them, so a frontend never drops a value into the
+    /// zero that means every type.
+    pub class_token_or_filter: u64,
 
     /// SSA blocks of the protected try region.
     ///
@@ -489,6 +492,19 @@ pub struct SsaExceptionHandler<T: Target> {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub selector: Option<i64>,
+
+    /// Whether the handler may be code the clause itself protects, so that a
+    /// throw there is the clause's again: ART lets a try item cover its own
+    /// handler, which d8 and javac emit for every `synchronized` block, and
+    /// a continuation the runtime resumes the function at (MSVC x64) lies in
+    /// the IP-to-state range that still guards the code after it. `false`
+    /// for the CLR, whose handlers are blocks of their own outside every
+    /// range they guard ([`Self::layout`] refuses the overlap).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub guards_itself: bool,
 }
 
 impl<T: Target> SsaExceptionHandler<T> {
@@ -510,7 +526,7 @@ impl<T: Target> SsaExceptionHandler<T> {
     /// Gated on [`kind`](Self::kind), so `class_token_or_filter` is read as an
     /// IL offset only where it is one.
     #[must_use]
-    pub fn filter_offset(&self) -> Option<u32> {
+    pub fn filter_offset(&self) -> Option<u64> {
         if self.kind() == HandlerKind::Filter {
             Some(self.class_token_or_filter)
         } else {
@@ -592,15 +608,12 @@ impl<T: Target> SsaExceptionHandler<T> {
             (HandlerKind::Fault, None) => LaidOutHandler::Fault,
         };
 
-        // A resumption entry may be code the clause still protects
-        // ([`Target::handler_resumes_protected`]): it is entered once the
-        // exception is dealt with elsewhere, and a throw there is the
-        // clause's again.
-        let resumes = T::handler_resumes_protected(&self.flags);
+        // A handler the clause guards may be code it protects
+        // ([`Self::guards_itself`]): a throw there is the clause's again.
         let mapped: Vec<(ClausePart, BlockRange)> = self.parts().collect();
         for (index, (first, first_range)) in mapped.iter().enumerate() {
             for (second, second_range) in mapped.iter().skip(index.saturating_add(1)) {
-                let resumed = resumes
+                let resumed = self.guards_itself
                     && matches!(
                         (first, second),
                         (ClausePart::Protected, ClausePart::Handler)
@@ -831,6 +844,7 @@ mod tests {
             handler_range: BlockRange::new(3, 5),
             filter_range: BlockRange::new(5, 6),
             selector: None,
+            guards_itself: false,
         }
     }
 
@@ -1018,24 +1032,29 @@ mod tests {
         );
     }
 
-    /// A resumption entry may lie in the range it guards; any other handler
-    /// overlapping its protected range is malformed.
+    /// **A handler the clause guards may lie in the range it guards**
+    /// ([`SsaExceptionHandler::guards_itself`]): a catch whose try item
+    /// covers it, as ART allows and d8 emits for every `synchronized` block,
+    /// and a continuation the runtime resumes the function at. The control:
+    /// the same catch not guarding itself overlaps its own range, which is
+    /// malformed, as the CLR's clauses are.
     #[test]
-    fn a_resumption_entry_may_lie_in_the_range_it_guards() {
-        let mut resumed = handler(4);
-        resumed.protected_range = BlockRange::new(0, 3);
-        resumed.handler_range = BlockRange::new(1, 2);
-        resumed.filter_range = None;
+    fn a_handler_the_clause_guards_may_lie_in_its_range() {
+        let mut guarded = handler(0);
+        guarded.protected_range = BlockRange::new(0, 3);
+        guarded.handler_range = BlockRange::new(1, 2);
+        guarded.filter_range = None;
+        guarded.guards_itself = true;
         assert_eq!(
-            resumed.layout(4),
+            guarded.layout(4),
             Ok(Some(ClauseLayout {
                 kind: LaidOutHandler::Catch,
                 protected: BlockRange { start: 0, end: 3 },
                 handler: BlockRange { start: 1, end: 2 },
             }))
         );
-        let mut caught = resumed.clone();
-        caught.flags = 0;
+        let mut caught = guarded.clone();
+        caught.guards_itself = false;
         assert_eq!(
             caught.layout(4),
             Err(ExceptionTableError::OverlappingParts {

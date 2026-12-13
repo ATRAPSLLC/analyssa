@@ -7,24 +7,28 @@
 //! substitution - plus the two where a table would simply be wrong: a rollback
 //! and a round trip.
 
-use std::process;
+use std::collections::BTreeSet;
 
 use analyssa::{
-    Endianness, PointerSize, Target,
+    Endianness, PointerSize,
     analysis::{
         Machine,
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
+        pointsto::{Object, UNKNOWN_LOC, analyze_function},
     },
     events::NullListener,
-    facts::{Derivation, Join, Substitution},
+    facts::{Derivation, FrameObject, Join, Substitution},
     ir::{
         block::SsaBlock,
         function::{
             SsaConstructOptions, SsaDefSpec, SsaEditOptions, SsaFunction, SsaFunctionBuilder,
         },
         instruction::SsaInstruction,
-        ops::{AccessQualifiers, CmpKind, SsaOp},
+        ops::{
+            AccessMode, AccessQualifiers, CallAccess, CallData, CallEffects, CallLocation,
+            CallMemory, Callee, CmpKind, PointeeExtent, SsaOp,
+        },
         phi::{PhiNode, PhiOperand},
         value::ConstValue,
         variable::{DefSite, SsaVarId, VariableOrigin, VariableRole},
@@ -33,7 +37,8 @@ use analyssa::{
         AlgebraicSimplificationPass, CopyPropagationPass, DeadCodeEliminationPass,
         EqualityPropagationPass, GlobalValueNumberingPass, MemoryOptimizationPass,
     },
-    scheduling::{FunctionPass, PassEnv, PassTransaction},
+    scheduling::{FunctionPass, GROUP_VERIFY_LEVEL, PassEnv, PassTransaction},
+    target::TargetTypes,
     testing::{
         FactfulTarget, MACHINE, MockOrigin, MockSource, MockTarget, MockType, diamond_phi_fixture,
     },
@@ -41,13 +46,7 @@ use analyssa::{
 #[cfg(feature = "serde")]
 use serde_json::{from_str, to_string};
 
-fn some_or_abort<T>(value: Option<T>) -> T {
-    value.unwrap_or_else(|| process::abort())
-}
-
-fn result_or_abort<T, E>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|_| process::abort())
-}
+use crate::common::{ok_or_fail, some_or_fail};
 
 /// The origin recorded for `var`, or `None` when the function has no such
 /// variable.
@@ -182,7 +181,7 @@ fn a_renamed_value_keeps_what_the_host_knew_about_it() {
     assert_eq!(before, Some(MockOrigin(Some(4))));
 
     // Reconstruction versions the slot, minting a fresh id per definition.
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     let carrying = ssa
         .variables()
@@ -205,7 +204,7 @@ fn a_renamed_value_keeps_what_the_host_knew_about_it() {
 #[test]
 fn a_phi_placed_again_is_the_phi_it_replaces() {
     let (mut ssa, first) = two_definitions_of_one_slot();
-    let second = some_or_abort(
+    let second = some_or_fail(
         ssa.variables()
             .iter()
             .map(|var| var.id())
@@ -230,9 +229,9 @@ fn a_phi_placed_again_is_the_phi_it_replaces() {
     }
     ssa.recompute_uses();
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
-    let placed = some_or_abort(
+    let placed = some_or_fail(
         ssa.block(3)
             .and_then(|exit| exit.phi_nodes().first())
             .map(|phi| phi.result()),
@@ -252,7 +251,7 @@ fn a_declared_role_survives_reconstruction() {
     }
     assert!(ssa.entry_stack_pointer().is_some());
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
 
     assert!(
         ssa.entry_stack_pointer().is_some(),
@@ -321,7 +320,7 @@ fn a_substitution_folds_the_replaced_value_into_the_survivor() {
     ssa.recompute_uses();
 
     // The survivor knows nothing; the value it replaces does.
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let _ = editor.replace_uses_checked_with(known, unknown, None, Substitution::Gvn);
         Ok(())
     }));
@@ -402,7 +401,7 @@ fn copy_propagation_carries_the_origin_of_a_copy_nothing_reads() {
 #[test]
 fn every_substitution_of_an_unread_value_carries_its_facts() {
     let (mut ssa, source, copy) = unread_copy();
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let _ = editor.replace_uses_checked_with(copy, source, None, Substitution::Gvn);
         Ok(())
     }));
@@ -419,6 +418,92 @@ fn every_substitution_of_an_unread_value_carries_its_facts() {
         Some(MockOrigin(Some(7))),
         "resolved"
     );
+}
+
+/// **A reader taking in a computation takes in all of it.** A hundred
+/// complements of a constant, each read only by the next, go with the
+/// last once the add reading it reads another constant instead: the add
+/// absorbs every one of their instructions, however long the computation.
+#[test]
+fn a_reader_takes_in_every_definition_of_the_computation_it_replaces() {
+    const LINKS: u16 = 100;
+    let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, usize::from(LINKS) + 4);
+    let mut block = SsaBlock::new(0);
+    let mut define = |ssa: &mut SsaFunction<FactfulTarget>,
+                      index: u16,
+                      op: &dyn Fn(SsaVarId) -> SsaOp<FactfulTarget>,
+                      at: u64| {
+        let dest = ssa.create_variable(
+            VariableOrigin::Local(index),
+            0,
+            DefSite::instruction(0, usize::from(index)),
+            MockType::I32,
+        );
+        let mut instruction = SsaInstruction::synthetic(op(dest));
+        instruction.set_facts(MockSource::at(at));
+        block.add_instruction(instruction);
+        dest
+    };
+    let mut last = define(
+        &mut ssa,
+        0,
+        &|dest| SsaOp::Const {
+            dest,
+            value: ConstValue::I32(5),
+        },
+        0x1000,
+    );
+    for link in 1..=LINKS {
+        let operand = last;
+        last = define(
+            &mut ssa,
+            link,
+            &|dest| SsaOp::Not {
+                dest,
+                operand,
+                flags: None,
+            },
+            0x1000 + u64::from(link),
+        );
+    }
+    let other = define(
+        &mut ssa,
+        LINKS + 1,
+        &|dest| SsaOp::Const {
+            dest,
+            value: ConstValue::I32(7),
+        },
+        0x2000,
+    );
+    let replaced = last;
+    let sum = define(
+        &mut ssa,
+        LINKS + 2,
+        &|dest| SsaOp::Add {
+            dest,
+            left: replaced,
+            right: other,
+            flags: None,
+        },
+        0x3000,
+    );
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(sum))));
+    ssa.add_block(block);
+    ssa.recompute_uses();
+
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
+        let _ = editor.replace_uses_checked_with(replaced, other, None, Substitution::Algebraic);
+        Ok(())
+    }));
+    let absorbed = some_or_fail(ssa.blocks().iter().find_map(|block| {
+        block
+            .instructions()
+            .iter()
+            .find(|instruction| instruction.facts().at == 0x3000)
+            .map(|instruction| instruction.facts().absorbed.clone())
+    }));
+    let expected: BTreeSet<u64> = (0..=LINKS).map(|link| 0x1000 + u64::from(link)).collect();
+    assert_eq!(absorbed, expected);
 }
 
 /// A substitution refused at every use is none: `v1 = v0 + 1` cannot read
@@ -455,7 +540,7 @@ fn a_rolled_back_edit_restores_the_facts_too() {
     let (mut ssa, source, _) = copy_chain();
     let mut transaction: PassTransaction<FactfulTarget> = PassTransaction::new();
 
-    let outcome = transaction.run_group(&mut ssa, |ssa| {
+    let outcome = transaction.run_group(&mut ssa, Some(GROUP_VERIFY_LEVEL), |ssa| {
         if let Some(var) = ssa.variable_mut(source) {
             var.set_facts(MockOrigin(Some(99)));
         }
@@ -489,14 +574,14 @@ fn an_instruction_fact_travels_with_a_move_and_not_with_a_copy() {
     // address.
     let copy_id = {
         let mut id = None;
-        result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+        ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
             id = Some(editor.duplicate_instruction((0, 0), (0, 1))?);
             Ok(())
         }));
-        some_or_abort(id)
+        some_or_fail(id)
     };
-    let copy_at = some_or_abort(ssa.locate_instruction(copy_id));
-    let copy_facts = some_or_abort(
+    let copy_at = some_or_fail(ssa.locate_instruction(copy_id));
+    let copy_facts = some_or_fail(
         ssa.block(copy_at.0)
             .and_then(|block| block.instructions().get(copy_at.1))
             .map(|instr| instr.facts().clone()),
@@ -508,13 +593,13 @@ fn an_instruction_fact_travels_with_a_move_and_not_with_a_copy() {
     );
 
     // A move is the same instruction elsewhere, so it keeps the address.
-    let source_at = some_or_abort(ssa.blocks().iter().enumerate().find_map(|(block, b)| {
+    let source_at = some_or_fail(ssa.blocks().iter().enumerate().find_map(|(block, b)| {
         b.instructions()
             .iter()
             .position(|instr| *instr.facts() == MockSource::at(0x401000))
             .map(|idx| (block, idx))
     }));
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let taken = editor.detach_instruction(source_at.0, source_at.1)?;
         editor.insert_instruction(0, 0, taken)?;
         Ok(())
@@ -578,7 +663,7 @@ fn a_function_fact_is_part_of_the_function() {
     let clone = ssa.clone();
     assert_eq!(clone.facts().name, "decrypt");
 
-    result_or_abort(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
+    ok_or_fail(ssa.construct_ssa(&SsaConstructOptions::renaming_only()));
     assert_eq!(
         ssa.facts().name,
         "decrypt",
@@ -665,8 +750,8 @@ fn a_loop_phi_takes_the_facts_of_what_enters_it() {
 fn facts_round_trip() {
     let (mut ssa, source, _) = copy_chain();
     ssa.facts_mut().name = "round".to_string();
-    let encoded = result_or_abort(to_string(&ssa));
-    let decoded: SsaFunction<FactfulTarget> = result_or_abort(from_str(&encoded));
+    let encoded = ok_or_fail(to_string(&ssa));
+    let decoded: SsaFunction<FactfulTarget> = ok_or_fail(from_str(&encoded));
 
     assert_eq!(decoded.facts().name, "round");
     assert_eq!(origin_of(&decoded, source), Some(MockOrigin(Some(7))));
@@ -676,7 +761,7 @@ fn facts_round_trip() {
 fn a_host_that_carries_nothing_pays_nothing() {
     // The unit fact type is zero-sized, so the fields cost no memory and the
     // phi-join walk is skipped outright.
-    assert_eq!(size_of::<<MockTarget as Target>::VariableFacts>(), 0);
+    assert_eq!(size_of::<<MockTarget as TargetTypes>::VariableFacts>(), 0);
     let mut ssa = diamond_phi_fixture();
     assert_eq!(ssa.refresh_phi_facts(), 0);
 }
@@ -1072,12 +1157,12 @@ fn each_sum_of_a_chain_kept_in_halves_is_kept_where_they_were() {
         summed(sum).is_some(),
         "the chain folds to a double-width sum\n{ssa}"
     );
-    let (partial, _) = some_or_abort(summed(sum));
+    let (partial, _) = some_or_fail(summed(sum));
     assert!(
         summed(partial).is_some(),
         "the first two operands are summed first\n{ssa}"
     );
-    let (first, second) = some_or_abort(summed(partial));
+    let (first, second) = some_or_fail(summed(partial));
     assert_eq!(origin_of(&ssa, partial), Some(MockOrigin(Some(5))), "{ssa}");
     assert_eq!(origin_of(&ssa, first), Some(MockOrigin(Some(7))), "{ssa}");
     assert_eq!(origin_of(&ssa, second), Some(MockOrigin(None)), "{ssa}");
@@ -1258,7 +1343,7 @@ fn absorbed_at(ssa: &SsaFunction<FactfulTarget>, at: u64) -> Vec<u64> {
         .flat_map(|block| block.instructions())
         .map(|instruction| instruction.facts())
         .find(|facts| facts.at == at);
-    some_or_abort(facts).absorbed.iter().copied().collect()
+    some_or_fail(facts).absorbed.iter().copied().collect()
 }
 
 /// **An instruction rewritten to stop reading an operand holds the
@@ -1278,7 +1363,7 @@ fn an_instruction_that_stops_reading_an_operand_absorbs_its_computation() {
     assert!(ssa.replace_instruction_op(0, 2, folded(v2)));
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "the function's rewrite");
     let (mut ssa, [_, _, v2, _, _]) = sourced_chain(false);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.replace_instruction_op(0, 2, folded(v2))
     }));
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "the editor's rewrite");
@@ -1319,13 +1404,13 @@ fn a_reader_an_edit_already_rewrote_away_is_no_reader() {
         value: ConstValue::I32(value),
     };
     let (mut ssa, [_, _, v2, _, v4]) = sourced_chain(true);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.replace_instruction_op(0, 4, constant(v4, 4))?;
         editor.replace_instruction_op(0, 2, constant(v2, 16))
     }));
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "v4 no longer reads v1");
     let (mut ssa, [_, _, v2, _, _]) = sourced_chain(true);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         editor.replace_instruction_op(0, 2, constant(v2, 16))
     }));
     assert_eq!(
@@ -1353,7 +1438,7 @@ fn a_reader_of_a_replaced_value_absorbs_its_computation() {
     let _ = ssa.replace_uses_resolved(&[(v1, v0)]);
     assert_eq!(absorbed_at(&ssa, 0x18), [0x14], "replace_uses_resolved");
     let (mut ssa, [v0, v1, _, _, _]) = sourced_chain(false);
-    result_or_abort(ssa.edit(SsaEditOptions::new(), |editor| {
+    ok_or_fail(ssa.edit(SsaEditOptions::new(), |editor| {
         let _ = editor.replace_uses_checked(v1, v0);
         Ok(())
     }));
@@ -1395,38 +1480,38 @@ fn a_narrowed_phi_keeps_what_the_host_knew_of_the_wide_one() {
     let wide_spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I64);
     let narrow_spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I32);
     let mut builder = SsaFunctionBuilder::<FactfulTarget>::new(3, 0);
-    result_or_abort(builder.in_block(0, |block| {
+    ok_or_fail(builder.in_block(0, |block| {
         let flag = block.load_arg(narrow_spec(), 1)?;
         block.branch(flag, 1, 2)
     }));
     let mut extension = None;
     let mut extended = None;
-    result_or_abort(builder.in_block(1, |block| {
+    ok_or_fail(builder.in_block(1, |block| {
         let x = block.load_arg(narrow_spec(), 0)?;
         extended = Some(x);
         extension = Some(block.conv(wide_spec(), x, MockType::I64, false, false)?);
         block.jump(3)
     }));
     let mut whole = None;
-    result_or_abort(builder.in_block(2, |block| {
+    ok_or_fail(builder.in_block(2, |block| {
         whole = Some(block.load_arg(wide_spec(), 2)?);
         block.jump(3)
     }));
     let mut joined = None;
-    result_or_abort(builder.in_block(3, |block| {
+    ok_or_fail(builder.in_block(3, |block| {
         let phi = block.phi(
             wide_spec(),
-            [(1, some_or_abort(extension)), (2, some_or_abort(whole))],
+            [(1, some_or_fail(extension)), (2, some_or_fail(whole))],
         )?;
         joined = Some(phi);
         let low = block.conv(narrow_spec(), phi, MockType::I32, false, true)?;
         block.ret(Some(low))
     }));
-    let mut ssa = result_or_abort(builder.finish());
-    if let Some(variable) = ssa.variable_mut(some_or_abort(joined)) {
+    let mut ssa = ok_or_fail(builder.finish());
+    if let Some(variable) = ssa.variable_mut(some_or_fail(joined)) {
         variable.set_facts(MockOrigin(Some(9)));
     }
-    if let Some(variable) = ssa.variable_mut(some_or_abort(extension)) {
+    if let Some(variable) = ssa.variable_mut(some_or_fail(extension)) {
         variable.set_facts(MockOrigin(Some(4)));
     }
     let _ = AlgebraicSimplificationPass.run(
@@ -1441,14 +1526,14 @@ fn a_narrowed_phi_keeps_what_the_host_knew_of_the_wide_one() {
         .map(PhiNode::result)
         .find(|phi| ssa.bit_width(*phi) == Some(32));
     assert!(narrowed.is_some(), "the phi narrows\n{ssa}");
-    let narrowed = some_or_abort(narrowed);
+    let narrowed = some_or_fail(narrowed);
     assert_eq!(
         origin_of(&ssa, narrowed),
         Some(MockOrigin(Some(9))),
         "{ssa}"
     );
     assert_eq!(
-        origin_of(&ssa, some_or_abort(extended)),
+        origin_of(&ssa, some_or_fail(extended)),
         Some(MockOrigin(Some(4))),
         "{ssa}"
     );
@@ -1469,13 +1554,13 @@ fn a_value_equal_past_an_edge_takes_nothing_of_the_other() {
     let spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I32);
     for read_past in [true, false] {
         let mut builder = SsaFunctionBuilder::<FactfulTarget>::new(3, 0);
-        let (kept, later) = result_or_abort(builder.in_block(0, |block| {
+        let (kept, later) = ok_or_fail(builder.in_block(0, |block| {
             let kept = block.load_arg(spec(), 0)?;
             let later = block.load_arg(spec(), 1)?;
             block.branch_cmp(kept, later, CmpKind::Eq, false, 1, 2)?;
             Ok((kept, later))
         }));
-        result_or_abort(builder.in_block(1, |block| {
+        ok_or_fail(builder.in_block(1, |block| {
             if read_past {
                 let doubled = block.add(spec(), later, later)?;
                 block.ret(Some(doubled))
@@ -1483,8 +1568,8 @@ fn a_value_equal_past_an_edge_takes_nothing_of_the_other() {
                 block.ret(None)
             }
         }));
-        result_or_abort(builder.in_block(2, |block| block.ret(Some(later))));
-        let mut ssa = result_or_abort(builder.finish());
+        ok_or_fail(builder.in_block(2, |block| block.ret(Some(later))));
+        let mut ssa = ok_or_fail(builder.finish());
         if let Some(variable) = ssa.variable_mut(later) {
             variable.set_facts(MockOrigin(Some(7)));
         }
@@ -1499,4 +1584,611 @@ fn a_value_equal_past_an_edge_takes_nothing_of_the_other() {
         assert_eq!(ssa.rename_group(kept), group, "{ssa}");
         assert_eq!(origin_of(&ssa, later), Some(MockOrigin(Some(7))), "{ssa}");
     }
+}
+
+/// **A record the host declares is one object to the points-to solve.** A
+/// function stores a table's address in `s.a`, the first word of the
+/// sixteen-byte record at frame byte `-16`, and hands `&s.b` at `-8` to a
+/// call: with the record declared in its facts, the call may reach `s.a`, so
+/// the frame from `-16` up has escaped and the value read back may be
+/// anything. The control: with nothing declared, `s.a` is a local of its own
+/// below the escape and keeps the table's address.
+#[test]
+fn a_record_the_host_declares_escapes_whole() {
+    let solved = |declared: bool| {
+        let mut ir: SsaFunction<FactfulTarget> = SsaFunction::new(0, 4);
+        let pointer = |ir: &mut SsaFunction<FactfulTarget>, index: u16, at: usize| {
+            ir.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, at),
+                MockType::Ptr,
+            )
+        };
+        let stack = ir.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::Ptr);
+        if let Some(variable) = ir.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let first = pointer(&mut ir, 0, 0);
+        let member = pointer(&mut ir, 1, 1);
+        let table = pointer(&mut ir, 2, 2);
+        let read = pointer(&mut ir, 3, 5);
+        let mut block = SsaBlock::new(0);
+        for (dest, offset) in [(first, -16), (member, -8)] {
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+                dest,
+                base: stack,
+                index: None,
+                stride: 1,
+                offset,
+                result_type: MockType::Ptr,
+            }));
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: table,
+            value: ConstValue::Symbol(0x1000),
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::StoreIndirect {
+            addr: first,
+            value: table,
+            value_type: MockType::I64,
+            access: AccessQualifiers::FLAT,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::from(CallData::new(
+            None,
+            Callee::Direct(7),
+            vec![member],
+        ))));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::LoadIndirect {
+            dest: read,
+            addr: first,
+            value_type: MockType::I64,
+            access: AccessQualifiers::FLAT,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ir.add_block(block);
+        ir.recompute_uses();
+        if declared {
+            ir.facts_mut().frame_objects.push(FrameObject {
+                first: -16,
+                bytes: 16,
+                ends: false,
+            });
+        }
+        let relation = analyze_function(&ir, &AnalysisContext::new(MACHINE));
+        (
+            relation.has_escaped(Object::Frame, Some(-16)),
+            relation.get(read.as_u32()).contains(&UNKNOWN_LOC),
+        )
+    };
+    assert_eq!(solved(true), (true, true), "the record escapes whole");
+    assert_eq!(
+        solved(false),
+        (false, false),
+        "the control: nothing declared, s.a is apart"
+    );
+}
+
+/// **An index scaled onto a displacement is in the object the
+/// displacement names.** The host knows a record at frame byte `-144` and
+/// `int pip[2]` at `-128`; `pip[i]` is `sp + i * 4 - 128`, one address: it
+/// may be `pip[1]`, the word at `-124`, and is no byte of the record at
+/// `-140`. The control: `sp + i * 4 - 144`, in the record and not in `pip`.
+#[test]
+fn an_index_on_a_displacement_is_in_the_object_it_names() {
+    let placed = |offset: i64| {
+        let mut ir: SsaFunction<FactfulTarget> = SsaFunction::new(0, 4);
+        let pointer = |ir: &mut SsaFunction<FactfulTarget>, index: u16, at: usize| {
+            ir.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, at),
+                MockType::Ptr,
+            )
+        };
+        let stack = ir.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::Ptr);
+        if let Some(variable) = ir.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let index = ir.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I64,
+        );
+        let element = pointer(&mut ir, 0, 0);
+        let second = pointer(&mut ir, 1, 1);
+        let record = pointer(&mut ir, 2, 2);
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+            dest: element,
+            base: stack,
+            index: Some(index),
+            stride: 4,
+            offset,
+            result_type: MockType::Ptr,
+        }));
+        for (dest, offset) in [(second, -124), (record, -140)] {
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+                dest,
+                base: stack,
+                index: None,
+                stride: 1,
+                offset,
+                result_type: MockType::Ptr,
+            }));
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ir.add_block(block);
+        ir.recompute_uses();
+        for (first, bytes) in [(-144, 16), (-128, 8)] {
+            ir.facts_mut().frame_objects.push(FrameObject {
+                first,
+                bytes,
+                ends: true,
+            });
+        }
+        let relation = analyze_function(&ir, &AnalysisContext::new(MACHINE));
+        let word = |value: SsaVarId| relation.footprint(value, 0, Some(4), PointerSize::Bit64);
+        (
+            word(element).overlaps(&word(second), true),
+            word(element).overlaps(&word(record), true),
+        )
+    };
+    assert_eq!(placed(-128), (true, false), "in pip");
+    assert_eq!(placed(-144), (false, true), "the control: in the record");
+}
+
+/// **A declaration bounding what a call reaches through an argument says
+/// the object it points into runs that far.** The host knows the eight bytes
+/// at frame byte `-24` as one object, and the word at `-16` above it holds a
+/// table's address; a call is handed the object's address, its declaration
+/// bounding what it reaches through it at sixteen bytes, as `stat`'s does a
+/// `struct stat` the caller's own accesses spanned only part of. The word is
+/// then part of the object the call reaches, so the value read back after
+/// the call may be anything, whether the call lists its memory or says
+/// nothing of it. The control: with no bound declared, the call reaches the
+/// object alone and the word keeps the table's address.
+#[test]
+fn a_declared_reach_runs_the_object_it_points_into_that_far() {
+    let solved = |declared: bool, listed: bool| {
+        let mut ir: SsaFunction<FactfulTarget> = SsaFunction::new(0, 4);
+        let pointer = |ir: &mut SsaFunction<FactfulTarget>, index: u16, at: usize| {
+            ir.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, at),
+                MockType::Ptr,
+            )
+        };
+        let stack = ir.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::Ptr);
+        if let Some(variable) = ir.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let buffer = pointer(&mut ir, 0, 0);
+        let word = pointer(&mut ir, 1, 1);
+        let table = pointer(&mut ir, 2, 2);
+        let read = pointer(&mut ir, 3, 5);
+        let mut block = SsaBlock::new(0);
+        for (dest, offset) in [(buffer, -24), (word, -16)] {
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+                dest,
+                base: stack,
+                index: None,
+                stride: 1,
+                offset,
+                result_type: MockType::Ptr,
+            }));
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: table,
+            value: ConstValue::Symbol(0x1000),
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::StoreIndirect {
+            addr: word,
+            value: table,
+            value_type: MockType::I64,
+            access: AccessQualifiers::FLAT,
+        }));
+        let effects = CallEffects {
+            memory: if listed {
+                CallMemory::Only(Vec::new())
+            } else {
+                CallMemory::Unknown
+            },
+            ..CallEffects::unknown()
+        };
+        let effects = if declared {
+            effects.with_reach(0, PointeeExtent::Object { bytes: 16 })
+        } else {
+            effects
+        };
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::from(
+            CallData::new(None, Callee::Direct(7), vec![buffer]).with_effects(effects),
+        )));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::LoadIndirect {
+            dest: read,
+            addr: word,
+            value_type: MockType::I64,
+            access: AccessQualifiers::FLAT,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ir.add_block(block);
+        ir.recompute_uses();
+        ir.facts_mut().frame_objects.push(FrameObject {
+            first: -24,
+            bytes: 8,
+            ends: true,
+        });
+        let relation = analyze_function(&ir, &AnalysisContext::new(MACHINE));
+        (
+            relation.has_escaped(Object::Frame, Some(-16)),
+            relation.get(read.as_u32()).contains(&UNKNOWN_LOC),
+        )
+    };
+    for listed in [false, true] {
+        assert_eq!(
+            solved(true, listed),
+            (true, true),
+            "declared, memory listed: {listed}"
+        );
+        assert_eq!(
+            solved(false, listed),
+            (false, false),
+            "the control, memory listed: {listed}"
+        );
+    }
+}
+
+/// **A call reading a string from a known object of the frame reads that
+/// object alone.** The host knows 16 bytes at frame byte `-32` as one object;
+/// a local at `-8` above it is stored and never read again; a call then reads
+/// a string through the object's address, as far as its terminator. The read
+/// stays in the object, as an escape of its address would, so the local's
+/// store is dead when the function returns. The control knows no object:
+/// the read runs from the buffer up over the local, which keeps its store.
+#[test]
+fn a_string_read_from_a_known_object_stays_in_it() {
+    let stores = |known: bool| {
+        let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, 4);
+        let stack = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::Ptr);
+        if let Some(variable) = ssa.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let pointer = |ssa: &mut SsaFunction<FactfulTarget>, index: u16, at: usize| {
+            ssa.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, at),
+                MockType::Ptr,
+            )
+        };
+        let buffer = pointer(&mut ssa, 0, 0);
+        let slot = pointer(&mut ssa, 1, 1);
+        let value = ssa.create_variable(
+            VariableOrigin::Local(2),
+            0,
+            DefSite::instruction(0, 2),
+            MockType::I32,
+        );
+        let mut block = SsaBlock::new(0);
+        for (dest, offset) in [(buffer, -32), (slot, -8)] {
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+                dest,
+                base: stack,
+                index: None,
+                stride: 1,
+                offset,
+                result_type: MockType::Ptr,
+            }));
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: value,
+            value: ConstValue::I32(7),
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::StoreIndirect {
+            addr: slot,
+            value,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        }));
+        let effects = CallEffects {
+            memory: CallMemory::Only(vec![CallAccess {
+                location: CallLocation::Pointee {
+                    arg: 0,
+                    extent: PointeeExtent::Unbounded,
+                },
+                access: AccessMode::Read,
+            }]),
+            calls_back: false,
+            ..CallEffects::unknown()
+        };
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::from(
+            CallData::new(None, Callee::Direct(7), vec![buffer]).with_effects(effects),
+        )));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        if known {
+            ssa.facts_mut().frame_objects.push(FrameObject {
+                first: -32,
+                bytes: 16,
+                ends: true,
+            });
+        }
+        let result = MemoryOptimizationPass.run(
+            &mut ssa,
+            &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+        );
+        assert!(result.is_ok(), "{ssa}");
+        ssa.iter_instructions()
+            .filter(|(_, _, instruction)| matches!(instruction.op(), SsaOp::StoreIndirect { .. }))
+            .count()
+    };
+    assert_eq!(stores(true), 0, "the object alone");
+    assert_eq!(stores(false), 1, "the control: from the buffer up");
+}
+
+/// **A call handed the object next to a known one writes it.** dash's
+/// `evalpipe`: the stack pointer rests on a 16-byte record the host knows
+/// ends at `-128` (`struct cmdentry`); `pip[1] = -1` at `sp + 20`, then
+/// `pipe(pip)` handed `sp + 16`, which updates escaped memory, then
+/// `pip[1]` read back. `sp + 16` is the next object's address, not a step
+/// past the record, so the call may have written `pip[1]` and the read
+/// stays a read. The control hands the call nothing: no address of the
+/// frame leaves, and the stored `-1` answers the read.
+#[test]
+fn a_call_handed_the_object_next_to_a_known_one_writes_it() {
+    let loads = |handed: bool| {
+        let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, 6);
+        let stack = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::Ptr);
+        if let Some(variable) = ssa.variable_mut(stack) {
+            variable.set_role(VariableRole::EntryStackPointer);
+        }
+        let pointer = |ssa: &mut SsaFunction<FactfulTarget>, index: u16, at: usize| {
+            ssa.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, at),
+                MockType::Ptr,
+            )
+        };
+        let sp = pointer(&mut ssa, 0, 0);
+        let pip = pointer(&mut ssa, 1, 1);
+        let second = pointer(&mut ssa, 2, 2);
+        let closed = ssa.create_variable(
+            VariableOrigin::Local(3),
+            0,
+            DefSite::instruction(0, 3),
+            MockType::I32,
+        );
+        let read = ssa.create_variable(
+            VariableOrigin::Local(4),
+            0,
+            DefSite::instruction(0, 6),
+            MockType::I32,
+        );
+        let mut block = SsaBlock::new(0);
+        for (dest, base, offset) in [(sp, stack, -144), (pip, sp, 16), (second, sp, 20)] {
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+                dest,
+                base,
+                index: None,
+                stride: 1,
+                offset,
+                result_type: MockType::Ptr,
+            }));
+        }
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: closed,
+            value: ConstValue::I32(-1),
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::StoreIndirect {
+            addr: second,
+            value: closed,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        }));
+        let effects = CallEffects {
+            memory: CallMemory::Only(vec![CallAccess {
+                location: CallLocation::Escaped,
+                access: AccessMode::Update,
+            }]),
+            ..CallEffects::unknown()
+        };
+        let args = if handed { vec![pip] } else { Vec::new() };
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::from(
+            CallData::new(None, Callee::Direct(7), args).with_effects(effects),
+        )));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::LoadIndirect {
+            dest: read,
+            addr: second,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(read))));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        ssa.facts_mut().frame_objects.push(FrameObject {
+            first: -144,
+            bytes: 16,
+            ends: true,
+        });
+        let result = MemoryOptimizationPass.run(
+            &mut ssa,
+            &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+        );
+        assert!(result.is_ok(), "{ssa}");
+        ssa.iter_instructions()
+            .filter(|(_, _, instruction)| matches!(instruction.op(), SsaOp::LoadIndirect { .. }))
+            .count()
+    };
+    assert_eq!(loads(true), 1, "the call may have written pip[1]");
+    assert_eq!(
+        loads(false),
+        0,
+        "the control: the stored -1 answers the read"
+    );
+}
+
+/// **A value forwarded to a load of a frame cell is what the cell holds, and
+/// takes the storage the load knew.** `v1 = 5; [sp - 8] = v1; v2 = [sp - 8];
+/// return v2`: the load (`v2`, 7) knows the cell it reads, the stored value
+/// knows nothing. The memory pass forwards the stored value to the return,
+/// and the value then knows the cell, as a read of the variable the cell is.
+/// The control: before the pass, the stored value knows nothing.
+#[test]
+fn a_forwarded_store_takes_the_storage_of_the_load_it_answers() {
+    let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, 4);
+    let stack = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::Ptr);
+    if let Some(variable) = ssa.variable_mut(stack) {
+        variable.set_role(VariableRole::EntryStackPointer);
+    }
+    let cell = ssa.create_variable(
+        VariableOrigin::Local(0),
+        0,
+        DefSite::instruction(0, 0),
+        MockType::Ptr,
+    );
+    let stored = ssa.create_variable(
+        VariableOrigin::Local(1),
+        0,
+        DefSite::instruction(0, 1),
+        MockType::I32,
+    );
+    let loaded = local(&mut ssa, 2, DefSite::instruction(0, 3), 7);
+    let mut block = SsaBlock::new(0);
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+        dest: cell,
+        base: stack,
+        index: None,
+        stride: 1,
+        offset: -8,
+        result_type: MockType::Ptr,
+    }));
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+        dest: stored,
+        value: ConstValue::I32(5),
+    }));
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::StoreIndirect {
+        addr: cell,
+        value: stored,
+        value_type: MockType::I32,
+        access: AccessQualifiers::FLAT,
+    }));
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::LoadIndirect {
+        dest: loaded,
+        addr: cell,
+        value_type: MockType::I32,
+        access: AccessQualifiers::FLAT,
+    }));
+    block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(loaded))));
+    ssa.add_block(block);
+    ssa.recompute_uses();
+    assert_eq!(
+        origin_of(&ssa, stored),
+        Some(MockOrigin(None)),
+        "the control: before the pass"
+    );
+    let rewritten = MemoryOptimizationPass.run(
+        &mut ssa,
+        &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+    ) == Ok(true);
+    assert!(rewritten, "{ssa}");
+    assert_eq!(origin_of(&ssa, stored), Some(MockOrigin(Some(7))), "{ssa}");
+}
+
+/// **A phi a promotion places for a frame cell stands for the cell's loads.**
+/// Both arms of a diamond store a value that knows nothing into the cell at
+/// `-8`; the join loads it (`v`, 7, knowing the cell) and returns it. The
+/// memory pass answers the load with a phi of the two stores, which knows
+/// the cell as the load did. The control: the stored values know nothing.
+#[test]
+fn a_promoted_phi_stands_for_the_loads_it_answers() {
+    let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(0, 4);
+    let stack = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::entry(), MockType::Ptr);
+    if let Some(variable) = ssa.variable_mut(stack) {
+        variable.set_role(VariableRole::EntryStackPointer);
+    }
+    let cell = ssa.create_variable(
+        VariableOrigin::Local(0),
+        0,
+        DefSite::instruction(0, 0),
+        MockType::Ptr,
+    );
+    let cond = ssa.create_variable(
+        VariableOrigin::Local(1),
+        0,
+        DefSite::instruction(0, 1),
+        MockType::I32,
+    );
+    let left = ssa.create_variable(
+        VariableOrigin::Local(2),
+        0,
+        DefSite::instruction(1, 0),
+        MockType::I32,
+    );
+    let right = ssa.create_variable(
+        VariableOrigin::Local(3),
+        0,
+        DefSite::instruction(2, 0),
+        MockType::I32,
+    );
+    let loaded = local(&mut ssa, 4, DefSite::instruction(3, 0), 7);
+    let mut entry = SsaBlock::new(0);
+    entry.add_instruction(SsaInstruction::synthetic(SsaOp::PtrAdd {
+        dest: cell,
+        base: stack,
+        index: None,
+        stride: 1,
+        offset: -8,
+        result_type: MockType::Ptr,
+    }));
+    entry.add_instruction(SsaInstruction::synthetic(SsaOp::LoadArg {
+        dest: cond,
+        arg_index: 0,
+    }));
+    entry.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+        condition: cond,
+        true_target: 1,
+        false_target: 2,
+    }));
+    ssa.add_block(entry);
+    for (block_idx, dest, value) in [(1, left, 10), (2, right, 20)] {
+        let mut block = SsaBlock::new(block_idx);
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest,
+            value: ConstValue::I32(value),
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::StoreIndirect {
+            addr: cell,
+            value: dest,
+            value_type: MockType::I32,
+            access: AccessQualifiers::FLAT,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 3 }));
+        ssa.add_block(block);
+    }
+    let mut join = SsaBlock::new(3);
+    join.add_instruction(SsaInstruction::synthetic(SsaOp::LoadIndirect {
+        dest: loaded,
+        addr: cell,
+        value_type: MockType::I32,
+        access: AccessQualifiers::FLAT,
+    }));
+    join.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(loaded))));
+    ssa.add_block(join);
+    ssa.recompute_uses();
+    assert_eq!(origin_of(&ssa, left), Some(MockOrigin(None)), "the control");
+    let rewritten = MemoryOptimizationPass.run(
+        &mut ssa,
+        &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+    ) == Ok(true);
+    assert!(rewritten, "{ssa}");
+    let merged = ssa
+        .block(3)
+        .and_then(|join| join.phi_nodes().first())
+        .map(PhiNode::result)
+        .unwrap_or_else(|| panic!("a phi answers the load:\n{ssa}"));
+    assert_eq!(origin_of(&ssa, merged), Some(MockOrigin(Some(7))), "{ssa}");
 }

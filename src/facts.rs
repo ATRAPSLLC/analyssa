@@ -26,7 +26,7 @@
 //! `()`, which implements all three and costs nothing: the calls monomorphize
 //! away and the fields are zero-sized.
 
-use std::fmt::Debug;
+use std::{fmt::Debug, ops::Range};
 
 /// Why a value was derived from another.
 ///
@@ -115,7 +115,12 @@ pub enum Rewrite {
 /// guessing which operand to believe, and a substitution leaves the survivor's
 /// facts alone. A host overrides whichever of the three its facts have a better
 /// answer for.
-pub trait VariableFacts: Clone + Debug + Default {
+///
+/// Facts compare, so recording what a value already carries is no change of
+/// its function ([`SsaFunction::update_variable_facts`]).
+///
+/// [`SsaFunction::update_variable_facts`]: crate::ir::function::SsaFunction::update_variable_facts
+pub trait VariableFacts: Clone + Debug + Default + PartialEq {
     /// The facts a value minted to stand for `parent` starts with.
     ///
     /// # Arguments
@@ -259,7 +264,114 @@ pub trait InstructionFacts: Clone + Debug + Default {
 ///
 /// Cloned, rolled back and serialized with the function, which is what
 /// distinguishes it from a table the host keeps beside one.
-pub trait FunctionFacts: Clone + Debug + Default {}
+pub trait FunctionFacts: Clone + Debug + Default {
+    /// The objects of the function's frame the host knows, each bytes of
+    /// one record or array: an address into one is an address of all of it,
+    /// so a call handed `&s.b` may reach `s.a` below it, and one handed
+    /// `&a[2]` may reach `a[0]`. Where the host knows an object ends
+    /// ([`FrameObject::ends`]), an address into it reaches no byte past it:
+    /// an access past it is an overrun. None by default.
+    fn frame_objects(&self) -> &[FrameObject] {
+        &[]
+    }
+
+    /// The words of the function's frame it saves a register in. A call
+    /// handed an address of a local reaches that local's bytes, and no saved
+    /// register: an address of a local let go lets go of no word above it
+    /// the function saves a register in. An index the function applies
+    /// itself is not bounded by them, as its own code addresses its saves
+    /// and its locals off one base, the stack or the frame pointer. None by
+    /// default.
+    fn frame_saves(&self) -> &[FrameSave] {
+        &[]
+    }
+
+    /// The stack the function's callers pass its arguments in, which the
+    /// function owns while it runs: no caller reads it back, and nothing
+    /// reaches it but through an address the function forms from its stack
+    /// pointer. Memory SSA keeps its cells as private as the frame's
+    /// ([`crate::analysis::memory::MemorySsa::may_alias`]), and a cell of it
+    /// the function stores is no longer the caller's once the function
+    /// leaves: MSVC keeps a loop counter in a parameter's slot. Only the
+    /// bytes the callers pass: a helper that writes its caller's frame at a
+    /// fixed offset from its own stack pointer, as `__SEH_prolog` does,
+    /// owns none above them. `None` by default, which keeps every cell
+    /// above the entry stack pointer the caller's.
+    fn stack_arguments(&self) -> Option<StackArguments> {
+        None
+    }
+
+    /// How many bytes below the stack pointer the function was entered with
+    /// the bytes of its frame go at most: no object of its frame lies
+    /// deeper, but in the red zone a convention lets a function keep below
+    /// its stack pointer
+    /// ([`Machine::red_zone`](crate::analysis::Machine::red_zone)). What
+    /// the function allocates as it runs, an `alloca`'s bytes
+    /// ([`SsaOp::LocalAlloc`](crate::ir::ops::SsaOp::LocalAlloc)), are
+    /// objects of their own below every byte of the frame, and bound it
+    /// no deeper. `None` by default, and where a write the host cannot
+    /// place moves the stack pointer: the frame's own bytes then run on
+    /// down past any byte the function names, with nothing to bound them.
+    fn stack_depth(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// The stack a function's callers pass its arguments in
+/// ([`FunctionFacts::stack_arguments`]), measured from the stack pointer the
+/// function was entered with: on a stack growing downward, from above the
+/// return address a call pushed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StackArguments {
+    /// Its first byte, off the entry stack pointer.
+    pub first: i64,
+    /// How many bytes from [`Self::first`] it holds.
+    pub bytes: u64,
+}
+
+impl StackArguments {
+    /// Its extent in bits off the entry stack pointer.
+    #[must_use]
+    pub fn bits(&self) -> Option<Range<i64>> {
+        let start = self.first.checked_mul(8)?;
+        let end = start.checked_add(i64::try_from(self.bytes).ok()?.checked_mul(8)?)?;
+        Some(start..end)
+    }
+}
+
+/// One object of a function's frame the host knows
+/// ([`FunctionFacts::frame_objects`]): bytes it holds, measured from the
+/// stack pointer the function was entered with, and whether it ends there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FrameObject {
+    /// Its first byte, off the entry stack pointer.
+    pub first: i64,
+    /// How many bytes from [`Self::first`] it holds at least.
+    pub bytes: u64,
+    /// Whether it holds no byte past them, and no pointer into another
+    /// object runs into them: something states the whole object, as a
+    /// declared variable's type does. Where nothing does, the object may run
+    /// past its bytes, as a record known only by the members the function
+    /// touches, or a buffer only by its widest access, does. What a call or
+    /// a copy states it reaches from an address bounds those bytes, not the
+    /// object: they may be members of a record that holds more, as a
+    /// `memset` of all of a record but its first member is.
+    pub ends: bool,
+}
+
+/// A word of a function's frame it saves a register in
+/// ([`FunctionFacts::frame_saves`]), measured from the stack pointer the
+/// function was entered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FrameSave {
+    /// Its first byte, off the entry stack pointer.
+    pub first: i64,
+    /// How many bytes from [`Self::first`] it holds.
+    pub bytes: u64,
+}
 
 impl VariableFacts for () {}
 impl InstructionFacts for () {}

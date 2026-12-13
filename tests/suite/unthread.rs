@@ -6,14 +6,16 @@
 
 use analyssa::{
     analysis::{
-        AnalysisContext, SsaCfg, SsaEvaluator, SsaVerifier, VerifyLevel, WorkBudget,
+        AnalysisContext, Budget, ConcreteStepper, SsaCfg, SsaVerifier, VerifyLevel, WorkBudget,
         guards::{Definitions, GuardFacts, Question},
         memory::MemorySsa,
     },
-    events::NullListener,
+    events::{EventKind, EventLog, NullListener},
+    interrupt::{Interrupt, NeverInterrupted},
     ir::{
         CallData, Callee,
         block::{BlockProvenance, SsaBlock},
+        exception::{BlockRange, SsaExceptionHandler},
         function::{SsaEditOptions, SsaFunction},
         instruction::SsaInstruction,
         ops::{AccessQualifiers, SsaOp, kinds::CmpKind},
@@ -23,7 +25,7 @@ use analyssa::{
     },
     passes::{DuplicateMergingPass, JumpThreadingPass},
     scheduling::{FunctionPass, PassEnv},
-    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType},
+    testing::{FactfulTarget, MACHINE, MockSource, MockTarget, MockType, TripsAt},
 };
 
 /// Declares a variable defined at `(block, instr)`, as the first version of
@@ -255,6 +257,30 @@ fn merge(ssa: &mut SsaFunction<MockTarget>) -> analyssa::Result<bool> {
     )
 }
 
+/// **A stopped merge merges nothing**: the copied test ahead of a loop
+/// stays where its interrupt has tripped, which ends the search before a
+/// view is read, and merges into the test run to the end.
+#[test]
+fn a_stopped_merge_merges_nothing() {
+    let mut ssa = rotated(1, true, Ahead::Test);
+    let before = format!("{ssa:?}");
+    let run = |ssa: &mut SsaFunction<MockTarget>, interrupt: &dyn Interrupt| {
+        DuplicateMergingPass.run(
+            ssa,
+            &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE))
+                .with_interrupt(interrupt),
+        )
+    };
+    let stopped = run(&mut ssa, &TripsAt::new(1));
+    assert!(matches!(stopped, Ok(false)), "{stopped:?}");
+    assert_eq!(format!("{ssa:?}"), before, "the function is as it was");
+    let ran = run(&mut ssa, &NeverInterrupted);
+    assert!(
+        matches!(ran, Ok(true)),
+        "run to the end, it merges: {ran:?}"
+    );
+}
+
 /// The loop's phi in `2`.
 fn header(ssa: &SsaFunction<MockTarget>) -> Option<&PhiNode> {
     ssa.block(2).and_then(|block| block.phi_nodes().first())
@@ -312,6 +338,37 @@ fn a_copied_test_ahead_of_a_loop_merges_into_the_test() {
     );
     assert_merged(&ssa, 0);
     assert_eq!(header(&ssa).map(PhiNode::operand_count), Some(2), "{ssa:?}");
+}
+
+/// **A merge the verifier refuses is declined, not an error.** The copy of
+/// [`a_copied_test_ahead_of_a_loop_merges_into_the_test`] in a function whose
+/// entry also reads the exit's value, defined where the entry does not reach
+/// first, which the verifier rejects and the merge leaves alone: the merge's
+/// verified edit is undone, so the pass records it declined, passes over it,
+/// and returns having changed nothing, where it failed and discarded its
+/// group.
+#[test]
+fn a_merge_the_verifier_refuses_is_declined() {
+    let mut ssa = rotated(1, true, Ahead::Test);
+    let exit = ssa
+        .block(4)
+        .and_then(|block| block.phi_nodes().first())
+        .map(PhiNode::result);
+    // After the entry's constants and load, ahead of its jump.
+    let early = var(&mut ssa, 30, 0, 5);
+    if let (Some(exit), Some(entry)) = (exit, ssa.block_mut(0)) {
+        entry.instructions_mut().insert(5, add(early, exit, exit));
+    }
+    ssa.recompute_uses();
+    let before = format!("{ssa:?}");
+    let log: EventLog<MockTarget> = EventLog::new();
+    let merged = DuplicateMergingPass.run(
+        &mut ssa,
+        &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
+    );
+    assert!(matches!(merged, Ok(false)), "{merged:?}");
+    assert!(log.has(EventKind::EditDeclined), "the refusal is recorded");
+    assert_eq!(format!("{ssa:?}"), before, "the function is as it was");
 }
 
 /// **A block that computes something else is no copy.** The control of
@@ -1274,6 +1331,40 @@ fn copies_of_a_join_sent_past_its_next_test_merge_into_it() {
     );
 }
 
+/// **A copy under a handler its original is not under stays.** As
+/// [`copies_of_a_join_sent_past_its_next_test_merge_into_it`], but `7` lies
+/// in a protected range of its own: its call to `f` may throw to the range's
+/// handler, and merged into `6`, outside the range, it would throw past it.
+/// Without the range both copies merge (the control is that test).
+#[test]
+fn a_copy_under_a_handler_its_original_is_not_under_stays() {
+    let mut ssa = tail_copies(TailCopies::Copied);
+    let handler = ssa.block_count();
+    let mut catch = SsaBlock::new(handler);
+    catch.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+    ssa.add_block(catch);
+    ssa.set_exception_handlers(vec![SsaExceptionHandler {
+        flags: 0,
+        try_offset: 0,
+        try_length: 0,
+        handler_offset: 0,
+        handler_length: 0,
+        class_token_or_filter: 0,
+        protected_range: BlockRange::new(7, 8),
+        handler_range: BlockRange::new(handler, handler + 1),
+        filter_range: None,
+        selector: None,
+        guards_itself: false,
+    }]);
+    ssa.recompute_uses();
+    while matches!(merge(&mut ssa), Ok(true)) {}
+    assert_eq!(
+        jumps_to(&ssa, 7),
+        None,
+        "the call keeps its handler: {ssa:?}"
+    );
+}
+
 /// **A copy whose way decides nothing stays.** The control of
 /// [`copies_of_a_join_sent_past_its_next_test_merge_into_it`]: `1` asks
 /// `lim < s`, so neither copy knows where `9` would go.
@@ -1480,17 +1571,20 @@ fn merged_record(keeps: bool, at: usize) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u
     )
 }
 
-/// **A merged copy's ways out run nothing of its own.** `1` keeps its first
+/// **A merged copy's ways out are passed on its jump.** `1` keeps its first
 /// call, and what it holds for it, `0x0c`, and what every edge out of it
-/// runs through, `0x08`; the code its edge to `3` ran after the copy,
-/// `0x18`, runs on no way now, its jump to `2` included. The control is `2`,
-/// which keeps its own exit.
+/// runs through, `0x08`; the code its edge to `3` ran past after the copy,
+/// `0x18`, still ran on the way from `1`, which goes on to `2` now: it is
+/// passed on that jump, and on no edge to `3`, which `1` no longer has.
+/// Forgotten, `0x18` was code no block ran, and its references were the
+/// dead code's. The control is `2`, which keeps its own exit.
 #[test]
-fn a_merged_copys_ways_out_run_nothing_of_its_own() {
+fn a_merged_copys_ways_out_are_passed_on_its_jump() {
     let (carried, everywhere, to_exit, to_original) = merged_record(true, 1);
     assert_eq!(carried, [0x0c, 0x10]);
     assert_eq!(everywhere, [0x08]);
-    assert!(!to_exit.contains(&0x18) && !to_original.contains(&0x18));
+    assert_eq!(to_original, [0x08, 0x18]);
+    assert_eq!(to_exit, [0x08]);
     let ssa = arms_holding_code(true);
     assert_eq!(
         ssa.block(2).map(|block| block.provenance().passed_on(3)),
@@ -1499,14 +1593,21 @@ fn a_merged_copys_ways_out_run_nothing_of_its_own() {
     );
 }
 
-/// **A copy that was the whole block leaves it standing for nothing.** Its
-/// rows live on as the original's twins, so the jump left in its place
-/// holds and passes nothing, and an edge sent past it later runs past
-/// nothing either.
+/// **A copy that was the whole block passes what it held on its jump.** Its
+/// surviving rows live on as the original's twins, but its host blocks still
+/// ran, at their own addresses, whether or not a row of them is left: a
+/// reload the analysis proved redundant still read its cell. The jump left
+/// in its place holds nothing and passes, on its way to `2`, the host block
+/// it held, `0x10`, and what its way out ran past, `0x18`, beside what
+/// every edge out of it runs through, `0x08`; an edge sent past it later
+/// runs past them too.
 #[test]
-fn a_whole_block_copy_leaves_its_block_standing_for_nothing() {
-    let (carried, _, to_exit, to_original) = merged_record(false, 0);
-    assert!(carried.is_empty() && to_exit.is_empty() && to_original.is_empty());
+fn a_whole_block_copy_passes_what_it_held_on_its_jump() {
+    let (carried, everywhere, to_exit, to_original) = merged_record(false, 0);
+    assert!(carried.is_empty());
+    assert_eq!(everywhere, [0x08]);
+    assert_eq!(to_exit, [0x08]);
+    assert_eq!(to_original, [0x08, 0x10, 0x18]);
 }
 
 /// **A copy that was the whole block leaves it holding no code.** The
@@ -2989,6 +3090,9 @@ enum Joined {
     /// As [`Self::Copied`], each copy branching on a comparison of its own:
     /// `c = n == zero; if (c) ...`.
     OwnConditions,
+    /// As [`Self::Loaded`], each way adding one to what it loaded this many
+    /// times over before the join.
+    DeepLoaded(u16),
 }
 
 /// A test copied into both ways into a join, as `binop2` in dash computes
@@ -3010,7 +3114,14 @@ enum Joined {
 /// `n != 0` goes straight to where `4` would send it, and `2` likewise.
 /// Returns the function with `n`, `k` and `x`.
 fn joined(shape: Joined) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
-    let loaded = matches!(shape, Joined::Loaded | Joined::Stored);
+    let loaded = matches!(
+        shape,
+        Joined::Loaded | Joined::Stored | Joined::DeepLoaded(_)
+    );
+    let depth = match shape {
+        Joined::DeepLoaded(depth) => depth,
+        _ => 0,
+    };
     let mut ssa = SsaFunction::new(3, 8);
     let argument = |ssa: &mut SsaFunction<MockTarget>, index: u16| {
         ssa.create_variable(
@@ -3069,10 +3180,38 @@ fn joined(shape: Joined) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
             }
         }
     };
+    // Each way's sums over what it loaded: the entry's and the onward way's.
+    let mut entry_sums = Vec::new();
+    let mut way_sums = Vec::new();
+    for step in 0..depth {
+        let at = usize::from(step);
+        entry_sums.push(var(
+            &mut ssa,
+            step.saturating_add(20),
+            0,
+            at.saturating_add(5),
+        ));
+        way_sums.push(var(
+            &mut ssa,
+            step.saturating_add(depth).saturating_add(20),
+            7,
+            at.saturating_add(1),
+        ));
+    }
+    let summed = |sums: &[SsaVarId], from: SsaVarId| {
+        sums.iter()
+            .scan(from, |last, sum| {
+                let row = add(*sum, *last, one);
+                *last = *sum;
+                Some(row)
+            })
+            .collect::<Vec<_>>()
+    };
     let mut entry = vec![constant(zero, 0), constant(one, 1), constant(ten, 10)];
     if let Some((cell, m0)) = entry_read {
         entry.push(constant(cell, 0x1000));
         entry.push(load(m0, cell));
+        entry.extend(summed(&entry_sums, m0));
     }
     entry.push(compare(k, ten, CmpKind::Lt, (1, 2)));
     fill(0, entry);
@@ -3130,7 +3269,10 @@ fn joined(shape: Joined) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
         )],
     );
     if let (Some((m7, m, u)), Some((cell, _))) = (read, entry_read) {
-        fill(7, vec![load(m7, cell), instr(SsaOp::Jump { target: 5 })]);
+        let mut way = vec![load(m7, cell)];
+        way.extend(summed(&way_sums, m7));
+        way.push(instr(SsaOp::Jump { target: 5 }));
+        fill(7, way);
         fill(5, vec![add(u, r, m), instr(SsaOp::returns(Some(u)))]);
     } else {
         fill(5, vec![instr(SsaOp::returns(Some(r)))]);
@@ -3157,7 +3299,9 @@ fn joined(shape: Joined) -> (SsaFunction<MockTarget>, [SsaVarId; 3]) {
     if let Some(block) = blocks.get_mut(5) {
         block.add_phi(phi(r, 8, &into_five));
         if let (Some((m7, m, _)), Some((_, m0))) = (read, entry_read) {
-            block.add_phi(phi(m, 9, &[(m7, 7), (m0, 1)]));
+            let onward = way_sums.last().copied().unwrap_or(m7);
+            let entered = entry_sums.last().copied().unwrap_or(m0);
+            block.add_phi(phi(m, 9, &[(onward, 7), (entered, 1)]));
         }
     }
     if let Some(block) = blocks.get_mut(6) {
@@ -3187,7 +3331,7 @@ fn joined_returns(
     inputs: [SsaVarId; 3],
     values: [i32; 3],
 ) -> Option<i64> {
-    let mut eval = SsaEvaluator::new(ssa, MACHINE);
+    let mut eval = ConcreteStepper::new(ssa, MACHINE);
     for (input, value) in inputs.into_iter().zip(values) {
         eval.set_concrete(input, ConstValue::I32(value));
     }
@@ -3277,6 +3421,41 @@ fn a_load_on_the_way_merges_only_where_the_cell_is_unchanged() {
     let (mut stored, inputs) = joined(Joined::Stored);
     assert!(merge(&mut stored).is_ok(), "{stored:?}");
     assert_eq!(tests_of(&stored, inputs[0]), 2, "{stored:?}");
+}
+
+/// **A way computing as deep as it likes merges, within the values its
+/// question may read.** Each way adds one to what it loaded twelve times
+/// over: the onward way's sum is the copy's, read an add at a time on a
+/// stack of the question's own, and the copies merge. Allowed to read four
+/// values, the question takes the way to carry something else, nothing
+/// merges, and the pass says which budget it ran out of.
+#[test]
+fn a_way_computing_as_deep_as_it_likes_merges_within_its_budget() {
+    let (mut ssa, inputs) = joined(Joined::DeepLoaded(12));
+    assert!(matches!(merge(&mut ssa), Ok(true)), "{ssa:?}");
+    assert_eq!(tests_of(&ssa, inputs[0]), 1, "{ssa:?}");
+    assert_eq!(
+        SsaVerifier::new(&ssa).verify(VerifyLevel::Standard),
+        Vec::new(),
+        "{ssa:?}"
+    );
+    let (mut tight, inputs) = joined(Joined::DeepLoaded(12));
+    let log = EventLog::<MockTarget>::new();
+    let four = WorkBudget::DEFAULT.with_limit(Budget::UnthreadCarriedSteps, 4);
+    let outcome = DuplicateMergingPass.run(
+        &mut tight,
+        &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE).with_budget(four)),
+    );
+    assert!(matches!(outcome, Ok(false)), "{outcome:?}: {tight:?}");
+    assert_eq!(tests_of(&tight, inputs[0]), 2, "{tight:?}");
+    assert!(
+        log.iter()
+            .any(|event| event.kind == EventKind::BudgetExhausted
+                && event
+                    .message
+                    .contains(&Budget::UnthreadCarriedSteps.to_string())),
+        "the pass says what it ran out of"
+    );
 }
 
 /// **Copies asking another question, or sending an answer elsewhere, stay.**
@@ -3460,7 +3639,7 @@ fn guarded(shape: Guarded) -> SsaFunction<MockTarget> {
 
 /// What [`guarded`] returns for the byte `c`, run by the evaluator.
 fn guarded_returns(ssa: &SsaFunction<MockTarget>, c: u8) -> Option<i64> {
-    let mut eval = SsaEvaluator::new(ssa, MACHINE);
+    let mut eval = ConcreteStepper::new(ssa, MACHINE);
     let input = ssa
         .variables()
         .iter()
@@ -3478,6 +3657,39 @@ fn guarded_returns(ssa: &SsaFunction<MockTarget>, c: u8) -> Option<i64> {
             _ => None,
         })?;
     eval.get_concrete(returned).and_then(ConstValue::as_i64)
+}
+
+/// **What a rotated loop's guard ran past on its ways out still ran.** The
+/// guard `0` of [`guarded`] passes host code `0x58` on its way past the loop
+/// to `6` and `0x18` on its way into it through `1`; merged into the loop's
+/// test, `0` jumps to `1`, and both are passed on that jump, the way past
+/// the loop now running through the loop's test. Forgotten, they were code
+/// no block ran, and the references they made were the dead code's.
+#[test]
+fn a_rotated_loops_guard_passes_its_ways_out_on_its_jump() {
+    let mut ssa = guarded(Guarded::Copy);
+    let hosting = |host: u64| {
+        let mut held = BlockProvenance::default();
+        held.carry(host);
+        held
+    };
+    if let Some(guard) = ssa.block_mut(0) {
+        guard.provenance_mut().carry(0x00);
+        guard.provenance_mut().pass_through_on(6, &hosting(0x58));
+        guard.provenance_mut().pass_through_on(1, &hosting(0x18));
+    }
+    let outcome = merge(&mut ssa);
+    assert!(matches!(outcome, Ok(true)), "{outcome:?}");
+    let guard = ssa.block(0).map(SsaBlock::provenance);
+    assert_eq!(
+        guard.map(|record| record.carried().to_vec()),
+        Some(vec![0x00])
+    );
+    assert_eq!(
+        guard.map(|record| record.passed_on(1)),
+        Some(vec![0x18, 0x58]),
+        "{ssa:?}"
+    );
 }
 
 /// **A test copied ahead of a loop a compiler rotated is the loop's test.**

@@ -39,7 +39,7 @@
 //!   (shared with the control flow pass).
 
 use std::{
-    cmp::Reverse,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet, VecDeque},
 };
 
@@ -109,10 +109,64 @@ pub fn find_dead_tails<T: Target>(ssa: &SsaFunction<T>) -> Vec<(usize, usize)> {
 /// A [`VarSet`] of every live variable.
 #[must_use]
 pub fn live_values<T: Target>(ssa: &SsaFunction<T>) -> VarSet {
+    reachable_live_values(ssa).1
+}
+
+/// How many times each value is read by what the function does: the
+/// operands of every reader [`live_values`] keeps, a phi whose result is live,
+/// and an instruction with an effect, a return, a throw, or a definition that
+/// is live, in a block execution reaches. A read by code dead code
+/// elimination removes is none: the phi construction places where a register
+/// merges and nothing after reads it, and an operation whose result nothing
+/// reads. Counted as [`SsaFunction::count_uses`] counts, once per operand.
+///
+/// # Arguments
+///
+/// * `ssa` - The SSA function to scan.
+///
+/// # Returns
+///
+/// The number of live reads of each value read at all.
+#[must_use]
+pub fn live_use_counts<T: Target>(ssa: &SsaFunction<T>) -> BTreeMap<SsaVarId, usize> {
+    let (reachable, live) = reachable_live_values(ssa);
+    let mut counts: BTreeMap<SsaVarId, usize> = BTreeMap::new();
+    let mut read = |var: SsaVarId| {
+        let count = counts.entry(var).or_insert(0);
+        *count = count.saturating_add(1);
+    };
+    for (block_idx, block) in ssa.blocks().iter().enumerate() {
+        if !reachable.contains(block_idx) {
+            continue;
+        }
+        for phi in block.phi_nodes() {
+            if live.contains(phi.result()) {
+                for operand in phi.operands() {
+                    read(operand.value());
+                }
+            }
+        }
+        for instr in block.instructions() {
+            let op = instr.op();
+            if !op.effects().is_pure()
+                || matches!(op, SsaOp::Return { .. } | SsaOp::Throw { .. })
+                || op.defs().any(|def| live.contains(def))
+            {
+                op.for_each_use(&mut read);
+            }
+        }
+    }
+    counts
+}
+
+/// The blocks execution reaches and the values live in them
+/// ([`live_values`]).
+fn reachable_live_values<T: Target>(ssa: &SsaFunction<T>) -> (BitSet, VarSet) {
     let cfg = SsaCfg::from_ssa(ssa);
-    let reachable = FunctionRoots::of(ssa).live_blocks(&cfg);
+    let reachable = FunctionRoots::kept(ssa).live_blocks(&cfg);
     let rpo = compute_reverse_postorder(ssa, &reachable, &cfg);
-    compute_live_variables(ssa, &reachable, &rpo)
+    let live = compute_live_variables(ssa, &reachable, &rpo);
+    (reachable, live)
 }
 
 /// Order the reachable blocks in reverse postorder for the liveness sweep.
@@ -430,6 +484,51 @@ fn find_dead_definitions<T: Target>(
     dead
 }
 
+/// Locate the instructions that stay but define flags nothing reads.
+///
+/// A lift states the flags of nearly every arithmetic instruction for
+/// whatever may read the status it leaves, and only a few feed a branch: an
+/// instruction whose value is read keeps its flags output while nothing
+/// reads that, and every consumer would have to tell the two definitions
+/// apart. The flags go ([`SsaOp::drop_flags`]); an instruction `dead_defs`
+/// removes whole is not listed again.
+///
+/// # Arguments
+///
+/// * `ssa` - The SSA function being analyzed.
+/// * `reachable` - The set of reachable blocks to scan.
+/// * `live` - The live-variable set from [`compute_live_variables`].
+/// * `dead_defs` - The instructions removed whole ([`find_dead_definitions`]).
+///
+/// # Returns
+///
+/// `(block_idx, instr_idx)` pairs identifying the instructions whose flags go.
+fn find_unread_flags<T: Target>(
+    ssa: &SsaFunction<T>,
+    reachable: &BitSet,
+    live: &VarSet,
+    dead_defs: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    let removed: BTreeSet<(usize, usize)> = dead_defs.iter().copied().collect();
+    let mut unread = Vec::new();
+    for block_idx in reachable.iter() {
+        let Some(block) = ssa.block(block_idx) else {
+            continue;
+        };
+        for (instr_idx, instr) in block.instructions().iter().enumerate() {
+            let op = instr.op();
+            // An operation defining flags alone goes whole or not at all.
+            if op.defs().count() < 2 || removed.contains(&(block_idx, instr_idx)) {
+                continue;
+            }
+            if op.flags_dest().is_some_and(|flags| !live.contains(flags)) {
+                unread.push((block_idx, instr_idx));
+            }
+        }
+    }
+    unread
+}
+
 /// Locate phi nodes whose results are dead.
 ///
 /// A phi is dead when its result variable is not in `live`. Only reachable
@@ -465,7 +564,8 @@ fn find_dead_phis<T: Target>(
     dead
 }
 
-/// Removes dead phi nodes and dead pure definitions in a **single** edit session.
+/// Removes dead phi nodes, dead pure definitions and unread flags in a
+/// **single** edit session.
 ///
 /// Both sets are computed from one liveness snapshot before any mutation. They
 /// must also be *applied* together: an edit session's boundary repair renumbers
@@ -483,11 +583,13 @@ fn find_dead_phis<T: Target>(
 /// * `ssa` - The SSA function to mutate in place.
 /// * `dead_phis` - `(block_idx, phi_idx)` pairs from [`find_dead_phis`].
 /// * `dead_defs` - `(block_idx, instr_idx)` pairs from [`find_dead_definitions`].
+/// * `unread_flags` - `(block_idx, instr_idx)` pairs from [`find_unread_flags`].
 /// * `env` - The pass environment: where events are recorded, naming the method.
 fn remove_dead_phis_and_definitions<T>(
     ssa: &mut SsaFunction<T>,
     dead_phis: &[(usize, usize)],
     dead_defs: &[(usize, usize)],
+    unread_flags: &[(usize, usize)],
     env: &PassEnv<'_, T>,
 ) where
     T: Target,
@@ -504,7 +606,7 @@ fn remove_dead_phis_and_definitions<T>(
         phis_by_block.entry(block_idx).or_default().push(phi_idx);
     }
 
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for (block_idx, mut indices) in instructions_by_block {
             indices.sort_by(|a, b| b.cmp(a));
             for instr_idx in indices {
@@ -530,6 +632,26 @@ fn remove_dead_phis_and_definitions<T>(
                     .message(message);
             }
         }
+        // An instruction keeps its place when its flags go, so these indices
+        // stay valid beside the removals above, which leave a `Nop` behind.
+        for &(block_idx, instr_idx) in unread_flags {
+            let Some(mut op) = editor
+                .function()
+                .block(block_idx)
+                .and_then(|block| block.instructions().get(instr_idx))
+                .map(|instr| instr.op().clone())
+            else {
+                continue;
+            };
+            let Some(flags) = op.drop_flags() else {
+                continue;
+            };
+            editor.replace_instruction_op(block_idx, instr_idx, op)?;
+            let location = block_idx.saturating_mul(1000).saturating_add(instr_idx);
+            env.record(EventKind::OutputRemoved)
+                .location(location)
+                .message(format!("unread flags {flags:?}"));
+        }
         for (block_idx, mut indices) in phis_by_block {
             indices.sort_by(|a, b| b.cmp(a));
             for phi_idx in indices {
@@ -542,6 +664,7 @@ fn remove_dead_phis_and_definitions<T>(
         }
         Ok(())
     });
+    env.settle(outcome, "removing dead definitions", ());
 }
 
 /// Gives each phi operand whose value is undefined ([`SsaOp::defines_undefined`])
@@ -550,11 +673,15 @@ fn remove_dead_phis_and_definitions<T>(
 /// The path that brings an undefined value into a phi relies on nothing it
 /// holds, so the operand may be any value the edge can carry: one whose
 /// definition dominates the end of the edge's predecessor, or that the
-/// function is entered with. Of several such siblings the lowest value id
-/// is taken, whatever order the phi lists them in. A phi whose defined
-/// operands then agree is trivial, and the copies its edges would carry
-/// agree too. Only the phi operand changes: every other read of the value
-/// keeps it.
+/// function is entered with. Of several such siblings the one the path held
+/// last is taken: their definitions all dominate the edge, so they lie on
+/// one path of the dominator tree, and the deepest - within one block, the
+/// later - is what the variable held when the edge's predecessor left the
+/// others behind. A register a call clobbers keeps, so, the value it held
+/// before the call, whatever order the phi lists its siblings in and however
+/// the values happen to be numbered. A phi whose defined operands then agree
+/// is trivial, and the copies its edges would carry agree too. Only the phi
+/// operand changes: every other read of the value keeps it.
 ///
 /// # Arguments
 ///
@@ -578,11 +705,49 @@ where
     if undefined.is_empty() || ssa.block_count() == 0 {
         return 0;
     }
-    let dominators = algorithms::compute_dominators(&SsaCfg::from_ssa(ssa), NodeId::new(0));
+    let dominators = SsaCfg::from_ssa(ssa).dominators();
     let available = |value: SsaVarId, at: usize| {
         ssa.variable(value).is_some_and(|variable| {
             dominators.dominates(NodeId::new(variable.def_site().block()), NodeId::new(at))
         })
+    };
+    // Where a value is defined: its block, and where in the block - the
+    // function's entry first, then the block's phis in order, then its
+    // instructions.
+    let place = |value: SsaVarId| -> (usize, (u8, usize)) {
+        let Some(variable) = ssa.variable(value) else {
+            return (0, (0, 0));
+        };
+        let site = variable.def_site();
+        let within = match site.index() {
+            Some(at) => (2, at),
+            None if variable.is_entry_definition() => (0, 0),
+            None => (
+                1,
+                ssa.block(site.block())
+                    .and_then(|block| {
+                        block
+                            .phi_nodes()
+                            .iter()
+                            .position(|phi| phi.result() == value)
+                    })
+                    .unwrap_or(0),
+            ),
+        };
+        (site.block(), within)
+    };
+    // Which of two values available at one edge the path held later: the
+    // one whose block the other's dominates, or the later in one block.
+    let held_later = |left: &SsaVarId, right: &SsaVarId| {
+        let (left_block, left_within) = place(*left);
+        let (right_block, right_within) = place(*right);
+        if left_block == right_block {
+            left_within.cmp(&right_within)
+        } else if dominators.dominates(NodeId::new(left_block), NodeId::new(right_block)) {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
     };
     // (block, phi, edge, value) for every operand to fill.
     let mut fills: Vec<(usize, usize, usize, SsaVarId)> = Vec::new();
@@ -602,7 +767,7 @@ where
                     .iter()
                     .copied()
                     .filter(|value| available(*value, edge))
-                    .min()
+                    .max_by(held_later)
                 {
                     fills.push((block.id(), phi_idx, edge, value));
                 }
@@ -612,23 +777,16 @@ where
     if fills.is_empty() {
         return 0;
     }
-    let mut filled = 0usize;
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for &(block_idx, phi_idx, edge, value) in &fills {
             editor.set_phi_operand(block_idx, phi_idx, edge, value)?;
-            filled = filled.saturating_add(1);
+            env.record(EventKind::PhiSimplified)
+                .location(block_idx)
+                .message(format!("undefined operand from B{edge} given {value}"));
         }
-        Ok(())
+        Ok(fills.len())
     });
-    if result.is_err() {
-        return 0;
-    }
-    for &(block_idx, _, edge, value) in &fills {
-        env.record(EventKind::PhiSimplified)
-            .location(block_idx)
-            .message(format!("undefined operand from B{edge} given {value}"));
-    }
-    filled
+    env.settle(outcome, "filling undefined phi operands", 0)
 }
 
 /// Replace or remove trivial phi nodes.
@@ -658,8 +816,6 @@ fn simplify_trivial_phis<T>(
 where
     T: Target,
 {
-    let mut simplified: usize = 0;
-
     // A replacement can be the result of another phi this batch removes: a
     // phi trivial to a phi that is trivial in turn. Each is followed through
     // the batch to the value the chain ends at, so no use is rewritten to a
@@ -699,7 +855,8 @@ where
             .push((phi_idx, replacement));
     }
 
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut simplified = 0usize;
         for (block_idx, mut phis) in by_block {
             phis.sort_by_key(|p| Reverse(p.0));
             for (phi_idx, replacement) in phis {
@@ -721,10 +878,9 @@ where
                 }
             }
         }
-        Ok(())
+        Ok(simplified)
     });
-
-    simplified
+    env.settle(outcome, "simplifying trivial phis", 0)
 }
 
 /// Clear the contents of every block not in the reachable set.
@@ -752,13 +908,10 @@ fn clear_unreachable_blocks<T>(
 where
     T: Target,
 {
-    let mut cleared: Vec<usize> = Vec::new();
-    // A failure is recorded on the function for the pass's runner (see
-    // `SsaFunction::take_edit_failure`).
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
-        cleared = editor.clear_unreached_blocks(reachable);
-        Ok(())
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        Ok(editor.clear_unreached_blocks(reachable))
     });
+    let cleared = env.settle(outcome, "clearing unreachable blocks", Vec::new());
     for &block_idx in &cleared {
         env.record(EventKind::BlockRemoved)
             .location(block_idx)
@@ -808,15 +961,16 @@ where
         return 0;
     }
 
-    let mut removed = 0usize;
-    let _ = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut removed = 0usize;
         for (block_idx, instr_idx) in &nops {
             if editor.nop_instruction(*block_idx, *instr_idx).is_ok() {
                 removed = removed.saturating_add(1);
             }
         }
-        Ok(())
+        Ok(removed)
     });
+    let removed = env.settle(outcome, "removing nops", 0);
 
     if removed > 0 {
         let mut per_block: BTreeMap<usize, usize> = BTreeMap::new();
@@ -889,7 +1043,7 @@ where
     /// `true` if anything was removed.
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let mut changed = false;
-        let mut rounds = env.context().budget().rounds(Budget::DeadCodeRounds);
+        let mut rounds = env.context().rounds(Budget::DeadCodeRounds);
         while rounds.next_round() {
             if self.run_iteration(ssa, env) == 0 {
                 rounds.settle();
@@ -909,7 +1063,8 @@ impl DeadCodeEliminationPass {
     ///
     /// Performs reachability analysis, removes unreachable blocks, strips
     /// nops, prunes phi operands, simplifies trivial
-    /// phis, computes liveness, and removes dead phis and definitions.
+    /// phis, computes liveness, and removes dead phis and definitions and
+    /// the flags nothing reads of the instructions that stay.
     ///
     /// # Arguments
     ///
@@ -939,7 +1094,7 @@ impl DeadCodeEliminationPass {
         // clause. Pass robustness and IR validity must not be one condition: a pass
         // that refused to run on a table the verifier dislikes could not be run to
         // fix it.
-        let reachable = FunctionRoots::of(ssa).live_blocks(&SsaCfg::from_ssa(ssa));
+        let reachable = FunctionRoots::kept(ssa).live_blocks(&SsaCfg::from_ssa(ssa));
 
         // Step 2: clear unreachable blocks.
         total_changes =
@@ -950,11 +1105,10 @@ impl DeadCodeEliminationPass {
         total_changes = total_changes.saturating_add(remove_nop_instructions(ssa, &reachable, env));
 
         // Step 4: prune phi operands from unreachable predecessors.
-        let mut pruned = 0usize;
-        let _ = ssa.edit(SsaEditOptions::new(), |editor| {
-            pruned = editor.prune_phi_operands(&reachable);
-            Ok(())
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+            Ok(editor.prune_phi_operands(&reachable))
         });
+        let pruned = env.settle(outcome, "pruning unreachable phi operands", 0);
         total_changes = total_changes.saturating_add(pruned);
         let reachable_set: BTreeSet<usize> = reachable.iter().collect();
 
@@ -979,11 +1133,11 @@ impl DeadCodeEliminationPass {
         // genuinely stale and reusing it would rest on that coincidence rather than
         // on an invariant.
         let cfg = SsaCfg::from_ssa(ssa);
-        let reachable = FunctionRoots::of(ssa).live_blocks(&cfg);
+        let reachable = FunctionRoots::kept(ssa).live_blocks(&cfg);
         let rpo = compute_reverse_postorder(ssa, &reachable, &cfg);
         let live = compute_live_variables(ssa, &reachable, &rpo);
 
-        // Steps 8+9: dead phis and dead pure definitions.
+        // Steps 8+9: dead phis, dead pure definitions and unread flags.
         //
         // Both sets are derived from `live`, which - like `dead_phi_results` - is a
         // `BitSet` indexed by `SsaVarId`. Closing an edit session runs the boundary
@@ -1005,10 +1159,12 @@ impl DeadCodeEliminationPass {
             }
         }
         let dead_defs = find_dead_definitions(ssa, &reachable, &live, &dead_phi_results);
+        let unread_flags = find_unread_flags(ssa, &reachable, &live, &dead_defs);
         total_changes = total_changes
             .saturating_add(dead_phis.len())
-            .saturating_add(dead_defs.len());
-        remove_dead_phis_and_definitions(ssa, &dead_phis, &dead_defs, env);
+            .saturating_add(dead_defs.len())
+            .saturating_add(unread_flags.len());
+        remove_dead_phis_and_definitions(ssa, &dead_phis, &dead_defs, &unread_flags, env);
 
         total_changes
     }
@@ -1084,9 +1240,13 @@ where
 mod tests {
     use super::*;
     use crate::{
-        analysis::context::AnalysisContext,
+        analysis::{
+            context::AnalysisContext,
+            verifier::{SsaVerifier, VerifyLevel},
+        },
         events::EventLog,
         ir::{
+            FlagsMask, SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             function::SsaFunction,
@@ -1132,6 +1292,7 @@ mod tests {
             handler_range: BlockRange::new(2, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa
     }
@@ -1254,6 +1415,82 @@ mod tests {
         assert!(!accrued(false), "an accrual nothing reads stayed");
     }
 
+    /// **Flags nothing reads go; the value stays.** `v2 = v0 + v1` with flags
+    /// `v3`, the sum returned: the add stays and defines no flags, and the
+    /// function still verifies. The control reads the flags (`v4 =
+    /// readflags v3`, returned beside the sum), and they stay.
+    #[test]
+    fn unread_flags_go_and_the_value_stays() {
+        let flags_after = |read: bool| {
+            let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 0);
+            // The sum and its flags are both the add's; the read is the next row.
+            let rows = if read { 5 } else { 4 };
+            for (index, row) in [0u16, 1, 2, 3, 4]
+                .into_iter()
+                .zip([0, 1, 2, 2, 3])
+                .take(rows)
+            {
+                ssa.create_variable(
+                    VariableOrigin::Local(index),
+                    0,
+                    DefSite::instruction(0, row),
+                    MockType::I32,
+                );
+            }
+            let var = SsaVarId::from_index;
+            let mut block: SsaBlock<MockTarget> = SsaBlock::new(0);
+            for (dest, value) in [(0, 1), (1, 0x10)] {
+                block.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                    dest: var(dest),
+                    value: ConstValue::I32(value),
+                }));
+            }
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::Add {
+                dest: var(2),
+                left: var(0),
+                right: var(1),
+                flags: Some(var(3)),
+            }));
+            let mut state = vec![var(2)];
+            if read {
+                block.add_instruction(SsaInstruction::synthetic(SsaOp::ReadFlags {
+                    dest: var(4),
+                    flags: var(3),
+                    mask: FlagsMask::ZERO,
+                }));
+                state.push(var(4));
+            }
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::returns_with(None, state)));
+            ssa.add_block(block);
+            ssa.recompute_uses();
+            let log: EventLog<MockTarget> = EventLog::new();
+            assert!(
+                DeadCodeEliminationPass
+                    .run(
+                        &mut ssa,
+                        &PassEnv::new(&0, &log, AnalysisContext::new(MACHINE))
+                    )
+                    .is_ok()
+            );
+            let errors = SsaVerifier::new(&ssa).verify(VerifyLevel::Standard);
+            assert!(errors.is_empty(), "{errors:?}");
+            let add = ssa
+                .blocks()
+                .iter()
+                .flat_map(|block| block.instructions())
+                .find(|instruction| matches!(instruction.op(), SsaOp::Add { .. }))
+                .map(|instruction| instruction.op().clone());
+            let removed = log.count_by_kind().get(&EventKind::OutputRemoved).copied();
+            (add.map(|op| op.flags_dest().is_some()), removed)
+        };
+        assert_eq!(
+            flags_after(false),
+            (Some(false), Some(1)),
+            "the unread flags stayed"
+        );
+        assert_eq!(flags_after(true), (Some(true), None), "the flags read went");
+    }
+
     /// A `Nop` following a `Return` is reported as a dead tail at index 1.
     #[test]
     fn find_dead_tails_after_terminator() {
@@ -1336,7 +1573,7 @@ mod tests {
     #[test]
     fn successor_extraction() {
         let op: SsaOp<MockTarget> = SsaOp::Jump { target: 5 };
-        assert_eq!(op.successors(), vec![5]);
+        assert_eq!(op.successors()[..], [5]);
 
         let cond = SsaVarId::from_index(0);
         let op: SsaOp<MockTarget> = SsaOp::Branch {
@@ -1344,21 +1581,21 @@ mod tests {
             true_target: 1,
             false_target: 2,
         };
-        assert_eq!(op.successors(), vec![1, 2]);
+        assert_eq!(op.successors()[..], [1, 2]);
 
         let val = SsaVarId::from_index(1);
         let op: SsaOp<MockTarget> = SsaOp::Switch {
             value: val,
-            targets: vec![1, 2, 3],
+            cases: SwitchCases::dense(vec![1, 2, 3]),
             default: 4,
         };
-        assert_eq!(op.successors(), vec![1, 2, 3, 4]);
+        assert_eq!(op.successors()[..], [1, 2, 3, 4]);
 
         let op: SsaOp<MockTarget> = SsaOp::returns(None);
         assert!(op.successors().is_empty());
 
         let op: SsaOp<MockTarget> = SsaOp::Leave { target: 3 };
-        assert_eq!(op.successors(), vec![3]);
+        assert_eq!(op.successors()[..], [3]);
     }
 
     /// A function with no blocks should be a no-op for DCE.
@@ -1501,6 +1738,69 @@ mod tests {
         });
         assert!(changed, "unused pure instruction should be removed");
         assert!(log.has(EventKind::InstructionRemoved));
+    }
+
+    /// **A read by dead code is no live read.** `v1` is returned and merged
+    /// by a phi nothing reads; `v0` is read twice by a subtraction whose
+    /// result nothing reads. Each live read counts once: `v1` once, `v0`
+    /// never. The control: [`SsaFunction::count_uses`] counts every read.
+    #[test]
+    fn a_read_by_dead_code_is_no_live_read() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 4);
+        let [v0, v1, unread, merged] = [0, 1, 2, 3].map(SsaVarId::from_index);
+        for (index, site) in [
+            DefSite::instruction(0, 0),
+            DefSite::instruction(1, 0),
+            DefSite::instruction(0, 1),
+            DefSite::phi(2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ssa.create_variable(
+                VariableOrigin::Local(u16::try_from(index).expect("few locals")),
+                0,
+                site,
+                MockType::I32,
+            );
+        }
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: v0,
+            value: ConstValue::I32(1),
+        }));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Sub {
+            dest: unread,
+            left: v0,
+            right: v0,
+            flags: None,
+        }));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+        let mut b1 = SsaBlock::new(1);
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: v1,
+            value: ConstValue::I32(2),
+        }));
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
+        ssa.add_block(b1);
+        let mut b2 = SsaBlock::new(2);
+        let mut phi = PhiNode::new(merged, VariableOrigin::Local(3));
+        phi.add_operand(PhiOperand::new(v1, 1));
+        b2.add_phi(phi);
+        b2.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(v1))));
+        ssa.add_block(b2);
+        ssa.recompute_uses();
+
+        let live = live_use_counts(&ssa);
+        assert_eq!(live.get(&v1), Some(&1), "{live:?}");
+        assert_eq!(live.get(&v0), None, "{live:?}");
+        let all = ssa.count_uses();
+        assert_eq!(
+            (all.get(&v1), all.get(&v0)),
+            (Some(&2), Some(&2)),
+            "control: every read counts"
+        );
     }
 
     /// A phi whose result is never used is removed.
@@ -1961,11 +2261,15 @@ mod tests {
         }
     }
 
-    /// A join `B2` of a branch at `B0`: `B1` brings in a register a call left
-    /// undefined, and the other edge `kept`, a value defined in `B0` where
-    /// `dominating`, in `B3`, which `B0` branches to instead of straight to
-    /// `B2`, otherwise. Returns the function and the kept value.
-    fn clobbered_join(dominating: bool) -> (SsaFunction<MockTarget>, SsaVarId) {
+    /// A join `B2` of a branch at `B0`: `B1` brings in a register a call
+    /// clobbered, which holds what the callee left where `callee_defined` and
+    /// is undefined otherwise, and the other edge `kept`, a value defined in
+    /// `B0` where `dominating`, in `B3`, which `B0` branches to instead of
+    /// straight to `B2`, otherwise. Returns the function and the kept value.
+    fn clobbered_join(
+        dominating: bool,
+        callee_defined: bool,
+    ) -> (SsaFunction<MockTarget>, SsaVarId) {
         let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 4);
         let kept_block = if dominating { 0 } else { 3 };
         let condition = ssa.create_variable(
@@ -2008,6 +2312,7 @@ mod tests {
         b1.add_instruction(SsaInstruction::synthetic(SsaOp::CallClobber {
             outputs: vec![clobbered],
             machine: None,
+            callee_defined,
         }));
         b1.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
         let mut b2 = SsaBlock::new(2);
@@ -2037,7 +2342,7 @@ mod tests {
     #[test]
     fn an_undefined_phi_operand_takes_a_siblings_value_available_on_its_edge() {
         let log: EventLog<MockTarget> = EventLog::new();
-        let (mut ssa, kept) = clobbered_join(true);
+        let (mut ssa, kept) = clobbered_join(true, false);
         assert_eq!(
             fill_undefined_phi_operands(
                 &mut ssa,
@@ -2052,7 +2357,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(operands, vec![kept, kept]);
 
-        let (mut ssa, _) = clobbered_join(false);
+        let (mut ssa, _) = clobbered_join(false, false);
         assert_eq!(
             fill_undefined_phi_operands(
                 &mut ssa,
@@ -2060,6 +2365,127 @@ mod tests {
             ),
             0
         );
+    }
+
+    /// **An undefined phi operand takes the sibling its path held last.**
+    /// `B0` is entered with an argument and defines `kept` before branching;
+    /// `B1` loses the register to a call, and the join `B2` takes the argument
+    /// from `B3`, the clobber from `B1` and `kept` from `B4`. Both siblings are
+    /// available at the end of `B1`, and `kept`, defined in `B0` after the
+    /// function was entered, is what the path through `B1` held when the call
+    /// clobbered it. The argument, numbered first, was taken by its lower id.
+    #[test]
+    fn an_undefined_phi_operand_takes_the_sibling_its_path_held_last() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 0);
+        let argument = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let condition = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let kept = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(0, 1),
+            MockType::I32,
+        );
+        let clobbered = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(1, 0),
+            MockType::I32,
+        );
+        let merged = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(2), MockType::I32);
+        let constant = |dest, value| {
+            SsaInstruction::synthetic(SsaOp::Const {
+                dest,
+                value: ConstValue::I32(value),
+            })
+        };
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(constant(condition, 1));
+        b0.add_instruction(constant(kept, 7));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+            condition,
+            true_target: 1,
+            false_target: 3,
+        }));
+        let mut b1 = SsaBlock::new(1);
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::CallClobber {
+            outputs: vec![clobbered],
+            machine: None,
+            callee_defined: false,
+        }));
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::Branch {
+            condition,
+            true_target: 2,
+            false_target: 4,
+        }));
+        let mut b2 = SsaBlock::new(2);
+        let mut phi = PhiNode::new(merged, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(argument, 3));
+        phi.add_operand(PhiOperand::new(clobbered, 1));
+        phi.add_operand(PhiOperand::new(kept, 4));
+        b2.add_phi(phi);
+        b2.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(merged))));
+        let mut b3 = SsaBlock::new(3);
+        b3.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
+        let mut b4 = SsaBlock::new(4);
+        b4.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 2 }));
+        for block in [b0, b1, b2, b3, b4] {
+            ssa.add_block(block);
+        }
+        ssa.recompute_uses();
+        assert!(argument < kept, "the argument is numbered first");
+
+        let log: EventLog<MockTarget> = EventLog::new();
+        assert_eq!(
+            fill_undefined_phi_operands(
+                &mut ssa,
+                &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE))
+            ),
+            1
+        );
+        let from_call = ssa
+            .block(2)
+            .and_then(|block| block.phi_nodes().first())
+            .and_then(|phi| phi.operand_from(1))
+            .map(PhiOperand::value);
+        assert_eq!(from_call, Some(kept));
+    }
+
+    /// **What a call from code that follows no convention leaves in a
+    /// register is no undefined phi operand.** The callee hands its caller
+    /// every register and may give one back as it found it, so the path the
+    /// clobber's output arrives by relies on what it holds: UPX's
+    /// decompressor reads the `rdi` its bit reader kept to measure what it
+    /// wrote, and given the other edge's value it measured nothing. The
+    /// operand keeps the clobber, where a convention's undefined one takes the
+    /// sibling's value.
+    #[test]
+    fn a_callee_defined_phi_operand_keeps_its_value() {
+        let log: EventLog<MockTarget> = EventLog::new();
+        let (mut ssa, kept) = clobbered_join(true, true);
+        assert_eq!(
+            fill_undefined_phi_operands(
+                &mut ssa,
+                &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE))
+            ),
+            0
+        );
+        let operands: Vec<SsaVarId> = ssa
+            .block(2)
+            .and_then(|block| block.phi_nodes().first())
+            .map(|phi| phi.operands().iter().map(PhiOperand::value).collect())
+            .unwrap_or_default();
+        assert_eq!(operands.first(), Some(&kept));
+        assert_ne!(operands.get(1), Some(&kept));
     }
 
     /// **A phi trivial to a phi that is trivial in turn takes the value the

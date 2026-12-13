@@ -4,8 +4,8 @@ use std::{error::Error, io, ops::Range};
 
 use analyssa::{
     analysis::{
-        execution::{ExecutionHost, RealignedExtent},
-        image::{ImageData, ImageRegion, Mutability},
+        execution::{CallResolver, CodeRelifter, ProcessEnvironment, RealignedExtent},
+        image::Mutability,
     },
     ir::{
         function::{SsaDefSpec, SsaFunction, SsaFunctionBuilder},
@@ -13,35 +13,14 @@ use analyssa::{
         value::ConstValue,
         variable::{DefSite, VariableOrigin, VariableRole},
     },
-    target::Endianness,
-    testing::{MockTarget, MockType},
+    testing::{BytesImage, MockTarget, MockType},
 };
 
 /// An immutable source whose byte at index `i` is `i mod 256`.
-pub struct Image(
-    /// The immutable source contents, indexed from module address `0x1000`.
-    pub Vec<u8>,
-);
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        let end = 0x1000u64.saturating_add(self.0.len() as u64);
-        (0x1000..end).contains(&address).then_some(ImageRegion {
-            start: 0x1000,
-            end,
-            mutability: Mutability::ReadOnly,
-        })
-    }
-    fn bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
-        let start = usize::try_from(address.checked_sub(0x1000)?).ok()?;
-        self.0.get(start..start.checked_add(len)?)
-    }
+pub fn image(contents: Vec<u8>) -> BytesImage {
+    BytesImage::new()
+        .with_span(0x1000, contents, Mutability::ReadOnly)
+        .with_number_offset(0)
 }
 
 /// How far below the stack the decoder's output begins: room for every
@@ -70,7 +49,9 @@ impl DecoderFrame {
     }
 }
 
-impl ExecutionHost<MockTarget> for DecoderFrame {
+impl CallResolver<MockTarget> for DecoderFrame {}
+
+impl ProcessEnvironment<MockTarget> for DecoderFrame {
     fn stack_extent(
         &self,
         _body: &SsaFunction<MockTarget>,
@@ -90,6 +71,8 @@ impl ExecutionHost<MockTarget> for DecoderFrame {
         })
     }
 }
+
+impl CodeRelifter<MockTarget> for DecoderFrame {}
 
 /// Builds byte decoding followed by optional independent-bit branches and a join.
 pub fn decoder(

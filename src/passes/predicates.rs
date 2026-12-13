@@ -45,7 +45,7 @@
 //! jump B1
 //! ```
 
-use std::{collections::BTreeMap, marker::PhantomData, ops::Deref};
+use std::{cmp::Reverse, collections::BTreeMap, marker::PhantomData, ops::Deref, sync::Arc};
 
 use crate::{
     Result,
@@ -53,14 +53,15 @@ use crate::{
         SsaCfg,
         address::AddressWalk,
         congruence::Congruence,
+        consts::ConstEvaluator,
+        decide::{Known, decide_operands},
         defuse::DefUseIndex,
-        evaluator::SsaEvaluator,
         guards::{Definitions, GuardFacts, JoinSelect},
         range::ValueRange,
     },
-    events::{EventKind, EventLog},
+    events::EventKind,
     ir::{
-        function::{SsaEditOptions, SsaFunction, SsaRollbackPolicy},
+        function::{Restating, SsaEditOptions, SsaFunction},
         instruction::SsaInstruction,
         ops::{SsaOp, kinds::CmpKind, native::FlagCondition},
         phi::{PhiNode, PhiOperand},
@@ -68,7 +69,6 @@ use crate::{
         variable::{DefSite, SsaVarId, VariableOrigin},
         varstore::VarSet,
     },
-    passes::decide::{Known, decide_operands},
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -147,8 +147,8 @@ struct DefinitionCache<T: Target> {
     phi_defs: VarSet,
     /// Variables known to be non-null (produced by `NewObj`, `NewArr`, `Box`,
     /// `LoadToken`, or an image object's address, a symbol constant the
-    /// target places, [`Target::symbol_address`], or one the host proves
-    /// bound, [`Target::symbol_bound`]).
+    /// target places, [`TargetSymbols::symbol_address`](crate::target::TargetSymbols::symbol_address), or one the host proves
+    /// bound, [`TargetSymbols::symbol_bound`](crate::target::TargetSymbols::symbol_bound)).
     non_null_vars: VarSet,
     /// Computed [`ValueRange`]s for each variable. Constants get exact
     /// ranges, array lengths get non-negative ranges.
@@ -177,12 +177,15 @@ impl<T: Target> DefinitionCache<T> {
     /// # Arguments
     ///
     /// * `ssa` - The SSA function to build the cache from.
+    /// * `index` - `ssa`'s definitions and uses with each value's defining
+    ///   operation ([`DefUseIndex::build_with_ops`]), shared with the pass's
+    ///   other readers.
     ///
     /// # Returns
     ///
     /// A fully populated `DefinitionCache` with definition index, phi-def tracking,
     /// non-null provenance, value ranges, and the possibly-float set.
-    fn build(ssa: &SsaFunction<T>) -> Self {
+    fn build(ssa: &SsaFunction<T>, index: Arc<DefUseIndex<T>>) -> Self {
         // Every set here is indexed by an id read out of the IR, and a pass is
         // not the place a malformed one is discovered. `VarSet` and `VarMap`
         // are total over any id: one past the bound costs an entry, not a table.
@@ -205,6 +208,7 @@ impl<T: Target> DefinitionCache<T> {
                     match op {
                         SsaOp::NewObj { .. }
                         | SsaOp::NewArr { .. }
+                        | SsaOp::AllocObj { .. }
                         | SsaOp::Box { .. }
                         | SsaOp::LoadToken { .. } => {
                             // Non-null tracked separately (not a numeric range)
@@ -238,7 +242,7 @@ impl<T: Target> DefinitionCache<T> {
         }
 
         Self {
-            definitions: Definitions::of(ssa),
+            definitions: Definitions::over(ssa, index),
             phi_defs,
             non_null_vars,
             ranges,
@@ -264,7 +268,8 @@ impl<T: Target> DefinitionCache<T> {
     /// depends on the bits above bit 0.
     fn peeled(&self, var: SsaVarId) -> SsaVarId {
         let mut var = var;
-        for _ in 0..8 {
+        // Each step is a definition of the value before ([`Definitions::values`]).
+        for _ in 0..self.values() {
             match self.get_definition(var) {
                 Some(SsaOp::Copy { src, .. }) => var = *src,
                 Some(SsaOp::IntConv {
@@ -338,13 +343,20 @@ impl<T: Target> OpaquePredicatePass<T> {
     }
 }
 
-/// Maximum recursion depth for nested predicate analysis.
-///
-/// Each level corresponds to one SSA instruction defining a comparison result
-/// that feeds into another comparison. 16 levels handles deeply nested opaque
-/// predicates from advanced obfuscators (e.g., PureLogs multi-level chains)
-/// while preventing stack overflow on pathological inputs.
-const MAX_PREDICATE_DEPTH: usize = 16;
+/// One link of a predicate's analysis
+/// ([`PredicateAnalyzer::analyze_predicate_with_cache`]).
+enum Step<'o, T: Target> {
+    /// The link decides the predicate, or that nothing does.
+    Decided(PredicateResult),
+    /// The link holds as `inner` does, or, where it `negates`, as `inner`
+    /// does not.
+    Through {
+        /// The predicate the link passes on.
+        inner: &'o SsaOp<T>,
+        /// Whether the link holds where `inner` does not.
+        negates: bool,
+    },
+}
 
 /// The predicate analysis of one function: what its definitions, phis,
 /// non-null values and constant ranges ([`DefinitionCache`]) prove about a
@@ -368,32 +380,59 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     ///    result only becomes meaningful when used in a comparison (handled at that level).
     /// 5. **Remainder / Multiplication / And**: delegates to specialized analyzers.
     ///
-    /// Supports recursion up to [`MAX_PREDICATE_DEPTH`] for nested
-    /// predicates (e.g., `ceq(ceq(x, x), 1)`).
+    /// A predicate nested in an equality with `1` or `0`, `ceq(ceq(x, x), 1)`,
+    /// is read through, as deep as the chain goes: each link passes the
+    /// inner result on or negates it ([`Self::nested_equality`]), so the walk
+    /// is a loop, not a recursion a chain the binary makes as long as it
+    /// likes could exhaust the stack with. Each link is a definition of the
+    /// one before, so in a well-formed function no link is met twice and the
+    /// walk takes at most as many steps as the function has values; in a
+    /// malformed one it still ends.
     ///
     /// # Arguments
     ///
     /// * `op` - The SSA operation to analyze (typically a comparison or arithmetic op).
-    /// * `depth` - Current recursion depth (0 at the top level).
     ///
     /// # Returns
     ///
     /// [`PredicateResult::AlwaysTrue`] or [`AlwaysFalse`](PredicateResult::AlwaysFalse) if the
     /// predicate can be statically determined, [`Unknown`](PredicateResult::Unknown) otherwise.
-    fn analyze_predicate_with_cache(&self, op: &SsaOp<T>, depth: usize) -> PredicateResult {
-        if depth > MAX_PREDICATE_DEPTH {
-            return PredicateResult::Unknown;
+    fn analyze_predicate_with_cache(&self, op: &SsaOp<T>) -> PredicateResult {
+        let mut op = op;
+        let mut negated = false;
+        for _ in 0..=self.cache.values() {
+            match self.decide(op) {
+                Step::Decided(result) => {
+                    return if negated { result.negate() } else { result };
+                }
+                Step::Through { inner, negates } => {
+                    op = inner;
+                    negated ^= negates;
+                }
+            }
         }
+        PredicateResult::Unknown
+    }
 
-        match op {
+    /// One link of [`Self::analyze_predicate_with_cache`]: what `op` decides
+    /// by itself, or the predicate it passes on.
+    fn decide<'o>(&'o self, op: &'o SsaOp<T>) -> Step<'o, T> {
+        Step::Decided(match op {
             // Self-comparison patterns
             SsaOp::Ceq { left, right, .. } => {
                 // `x == x` is *false* when `x` is NaN, so this identity needs the
                 // operand to be provably non-float.
                 if left == right && !self.cache.maybe_float(*left) {
-                    return PredicateResult::AlwaysTrue;
+                    return Step::Decided(PredicateResult::AlwaysTrue);
                 }
-                self.analyze_equality(*left, *right, depth)
+                let direct = self.analyze_equality(*left, *right);
+                if direct != PredicateResult::Unknown {
+                    return Step::Decided(direct);
+                }
+                match self.nested_equality(*left, *right) {
+                    Some((inner, negates)) => return Step::Through { inner, negates },
+                    None => PredicateResult::Unknown,
+                }
             }
 
             // `x < x` and `x > x` are false for an integer and for an ordered
@@ -406,9 +445,9 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
                 ..
             } => {
                 if left == right && !(*unsigned && self.cache.maybe_float(*left)) {
-                    return PredicateResult::AlwaysFalse;
+                    return Step::Decided(PredicateResult::AlwaysFalse);
                 }
-                self.analyze_less_than(*left, *right, *unsigned, depth)
+                self.analyze_less_than(*left, *right, *unsigned)
             }
 
             SsaOp::Cgt {
@@ -418,9 +457,9 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
                 ..
             } => {
                 if left == right && !(*unsigned && self.cache.maybe_float(*left)) {
-                    return PredicateResult::AlwaysFalse;
+                    return Step::Decided(PredicateResult::AlwaysFalse);
                 }
-                self.analyze_greater_than(*left, *right, *unsigned, depth)
+                self.analyze_greater_than(*left, *right, *unsigned)
             }
 
             // Operations that produce zero
@@ -434,9 +473,9 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
                 PredicateResult::Unknown
             }
 
-            SsaOp::Rem { left, right, .. } => self.analyze_remainder(*left, *right, depth),
+            SsaOp::Rem { left, right, .. } => self.analyze_remainder(*left, *right),
 
-            SsaOp::Mul { left, right, .. } => self.analyze_multiplication(*left, *right, depth),
+            SsaOp::Mul { left, right, .. } => self.analyze_multiplication(*left, *right),
 
             // `And` is deliberately not analysed here. This function is called
             // both on branch conditions and on ordinary instructions, and a
@@ -448,7 +487,7 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
             // and the low-bit tests `even & 1 == 0` / `odd & 1 == 1` in
             // `analyze_equality`, where the comparison fixes the question.
             _ => PredicateResult::Unknown,
-        }
+        })
     }
 
     /// Decides a flag-tested branch whose flags come from an `and`.
@@ -533,7 +572,7 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     /// variable, so nothing in this pass ever saw it - yet it is the same
     /// question `Ceq`/`Clt`/`Cgt` ask, and the same three analyses answer it.
     /// `Le` and `Ge` have no analysis of their own and are the negations of
-    /// `Gt` and `Lt`, the framing `analysis::evaluator::evaluate_comparison`
+    /// `Gt` and `Lt`, the framing `ConstValue::relation`
     /// already uses.
     ///
     /// A value compared with itself is decided by the relation alone, as the
@@ -560,39 +599,15 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
             };
         }
         match cmp {
-            CmpKind::Eq => self.analyze_equality(left, right, 0),
-            CmpKind::Ne => self.analyze_equality(left, right, 0).negate(),
-            CmpKind::Lt => self.analyze_less_than(left, right, unsigned, 0),
-            CmpKind::Ge => self.analyze_less_than(left, right, unsigned, 0).negate(),
-            CmpKind::Gt => self.analyze_greater_than(left, right, unsigned, 0),
-            CmpKind::Le => self.analyze_greater_than(left, right, unsigned, 0).negate(),
+            CmpKind::Eq => self.equality(left, right),
+            CmpKind::Ne => self.equality(left, right).negate(),
+            CmpKind::Lt => self.analyze_less_than(left, right, unsigned),
+            CmpKind::Ge => self.analyze_less_than(left, right, unsigned).negate(),
+            CmpKind::Gt => self.analyze_greater_than(left, right, unsigned),
+            CmpKind::Le => self.analyze_greater_than(left, right, unsigned).negate(),
         }
     }
 
-    /// Analyzes an equality comparison (`Ceq`) for opaque predicate patterns.
-    ///
-    /// Checks the following patterns (each with symmetric left/right variants):
-    /// - `(x ^ x) == 0` -- XOR self-cancellation, always true.
-    /// - `(x - x) == 0` -- subtraction self-cancellation, always true.
-    /// - `(x * 0) == 0` or `(0 * x) == 0` -- zero-producing multiplication, always true.
-    /// - `(x & 0) == 0` or `(0 & x) == 0` -- zero-producing AND, always true.
-    /// - Number-theoretic: `(x*(x+1)) % 2 == 0` and factored forms, always true.
-    /// - Constant equality: both sides are constants with known values.
-    /// - Null checks: non-null variable (from `NewObj` etc.) compared to null, always false.
-    /// - **Nested analysis fallback**: if the left operand is itself a predicate (comparison),
-    ///   recursively analyzes it. If the result is known and compared to 1, returns that result;
-    ///   if compared to 0, returns the negation.
-    ///
-    /// # Arguments
-    ///
-    /// * `left` - Left operand of the `Ceq`.
-    /// * `right` - Right operand of the `Ceq`.
-    /// * `depth` - Current recursion depth for nested predicate analysis.
-    ///
-    /// # Returns
-    ///
-    /// [`PredicateResult::AlwaysTrue`] or [`AlwaysFalse`](PredicateResult::AlwaysFalse) if the
-    /// equality can be statically determined, [`Unknown`](PredicateResult::Unknown) otherwise.
     /// `left cmp right` decided from what is known of both operands - a constant's own
     /// value, or a proved range - read as the comparison reads them ([`decide_operands`]): in its
     /// signed or unsigned window at the operands' width. A value's range is held in its own
@@ -633,7 +648,27 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
         }
     }
 
-    fn analyze_equality(&self, left: SsaVarId, right: SsaVarId, depth: usize) -> PredicateResult {
+    /// Whether `left == right` holds by itself, for opaque predicate
+    /// patterns (each with its operands either way round):
+    /// - `(x ^ x) == 0` and `(x - x) == 0`: self-cancellation, always true.
+    /// - `(x * 0) == 0` and `(x & 0) == 0`: a zero product, always true.
+    /// - `(x * (x + 1)) % 2 == 0` and its factored forms, and the low bit of
+    ///   an odd value equal to one: number-theoretic, always true, read
+    ///   through the conversions between the test and its comparison.
+    /// - What is known of both operands, read as the comparison reads them
+    ///   ([`Self::decided`]).
+    /// - A value known not null compared with null or zero: always false.
+    ///
+    /// # Arguments
+    ///
+    /// * `left` - Left operand of the comparison.
+    /// * `right` - Right operand of the comparison.
+    ///
+    /// # Returns
+    ///
+    /// [`PredicateResult::AlwaysTrue`] or [`AlwaysFalse`](PredicateResult::AlwaysFalse) if the
+    /// equality can be statically determined, [`Unknown`](PredicateResult::Unknown) otherwise.
+    fn analyze_equality(&self, left: SsaVarId, right: SsaVarId) -> PredicateResult {
         let left_def = self.cache.get_definition(left);
         let right_def = self.cache.get_definition(right);
 
@@ -766,22 +801,40 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
             return PredicateResult::AlwaysFalse;
         }
 
-        // Nested analysis
-        if let Some(left_op) = left_def {
-            let left_result = self.analyze_predicate_with_cache(left_op, depth.saturating_add(1));
-            if left_result != PredicateResult::Unknown
-                && let Some(r) = self.const_of(right)
-            {
-                if r.is_one() {
-                    return left_result;
-                }
-                if r.is_zero() {
-                    return left_result.negate();
-                }
-            }
-        }
-
         PredicateResult::Unknown
+    }
+
+    /// Whether `left == right` holds: what the comparison decides by itself
+    /// ([`Self::analyze_equality`]), else what the predicate it passes on
+    /// decides ([`Self::nested_equality`]).
+    fn equality(&self, left: SsaVarId, right: SsaVarId) -> PredicateResult {
+        let direct = self.analyze_equality(left, right);
+        if direct != PredicateResult::Unknown {
+            return direct;
+        }
+        match self.nested_equality(left, right) {
+            Some((inner, negates)) => {
+                let inner = self.analyze_predicate_with_cache(inner);
+                if negates { inner.negate() } else { inner }
+            }
+            None => PredicateResult::Unknown,
+        }
+    }
+
+    /// The predicate `left == right` passes on: `left`'s definition, compared
+    /// with `1`, which holds as it does, or with `0`, which holds as it does
+    /// not (the `bool` reports whether it negates); `None` for any other
+    /// right operand.
+    fn nested_equality(&self, left: SsaVarId, right: SsaVarId) -> Option<(&SsaOp<T>, bool)> {
+        let inner = self.cache.get_definition(left)?;
+        let right = self.const_of(right)?;
+        if right.is_one() {
+            Some((inner, false))
+        } else if right.is_zero() {
+            Some((inner, true))
+        } else {
+            None
+        }
     }
 
     /// Analyzes a less-than comparison (`Clt`) for opaque predicate patterns.
@@ -803,7 +856,6 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     /// * `left` - Left operand of the comparison.
     /// * `right` - Right operand of the comparison.
     /// * `unsigned` - Whether this is an unsigned comparison (`clt.un`).
-    /// * `_depth` - Unused (less-than analysis is non-recursive).
     ///
     /// # Returns
     ///
@@ -815,7 +867,6 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
         left: SsaVarId,
         right: SsaVarId,
         unsigned: bool,
-        _depth: usize,
     ) -> PredicateResult {
         let right_def = self.cache.get_definition(right);
 
@@ -855,7 +906,6 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     /// * `left` - Left operand of the comparison.
     /// * `right` - Right operand of the comparison.
     /// * `unsigned` - Whether this is an unsigned comparison (`cgt.un`).
-    /// * `_depth` - Unused (greater-than analysis is non-recursive).
     ///
     /// # Returns
     ///
@@ -867,7 +917,6 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
         left: SsaVarId,
         right: SsaVarId,
         unsigned: bool,
-        _depth: usize,
     ) -> PredicateResult {
         let left_def = self.cache.get_definition(left);
 
@@ -897,18 +946,12 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     ///
     /// * `_left` - Left operand of the remainder (unused; any value mod 1 is zero).
     /// * `right` - Right operand of the remainder (checked for constant 1).
-    /// * `_depth` - Unused (remainder analysis is non-recursive).
     ///
     /// # Returns
     ///
     /// Always returns [`PredicateResult::Unknown`] because the zero result is only
     /// meaningful when used in a subsequent comparison.
-    fn analyze_remainder(
-        &self,
-        _left: SsaVarId,
-        right: SsaVarId,
-        _depth: usize,
-    ) -> PredicateResult {
+    fn analyze_remainder(&self, _left: SsaVarId, right: SsaVarId) -> PredicateResult {
         // x % 1 == 0 is always true
         if let Some(SsaOp::Const { value: rval, .. }) = self.cache.get_definition(right)
             && rval.as_i64() == Some(1)
@@ -928,18 +971,12 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     ///
     /// * `left` - Left operand of the multiplication.
     /// * `right` - Right operand of the multiplication.
-    /// * `_depth` - Unused (multiplication analysis is non-recursive).
     ///
     /// # Returns
     ///
     /// Always returns [`PredicateResult::Unknown`] because the zero result is only
     /// meaningful when used in a subsequent comparison.
-    fn analyze_multiplication(
-        &self,
-        left: SsaVarId,
-        right: SsaVarId,
-        _depth: usize,
-    ) -> PredicateResult {
+    fn analyze_multiplication(&self, left: SsaVarId, right: SsaVarId) -> PredicateResult {
         // x * 0 = 0
         if let Some(SsaOp::Const { value: lval, .. }) = self.cache.get_definition(left)
             && lval.is_zero()
@@ -1146,7 +1183,8 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
     /// the operand the instruction reads.
     fn const_of(&self, var: SsaVarId) -> Option<&ConstValue<T>> {
         let mut var = var;
-        for _ in 0..8 {
+        // Each step is a definition of the value before ([`Definitions::values`]).
+        for _ in 0..self.cache.values() {
             match self.cache.get_definition(var)? {
                 SsaOp::Copy { src, .. } => var = *src,
                 SsaOp::Const { value, .. } => return Some(value),
@@ -1324,7 +1362,7 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
             };
 
             // First, check if it's a direct comparison predicate
-            let predicate_result = self.analyze_predicate_with_cache(cond_op, 0);
+            let predicate_result = self.analyze_predicate_with_cache(cond_op);
             if predicate_result != PredicateResult::Unknown {
                 return predicate_result;
             }
@@ -1585,16 +1623,18 @@ impl<T: Target> PredicateAnalyzer<'_, T> {
 /// # Arguments
 ///
 /// * `ssa` - The SSA function whose phi nodes are analyzed.
+/// * `index` - `ssa`'s definitions and uses with each value's defining
+///   operation ([`DefUseIndex::build_with_ops`]): O(1) lookups rather than
+///   `get_definition` per phi operand, whose slow path is a full-function scan
+///   when def-sites are stale.
 ///
 /// # Returns
 ///
 /// A map from phi result variable to the constant every path gives it.
-fn analyze_phi_constants<T: Target>(ssa: &SsaFunction<T>) -> BTreeMap<SsaVarId, ConstValue<T>> {
-    // Index defining ops once (O(1) lookups) rather than calling
-    // `get_definition` per phi operand, whose slow path is a full-function
-    // scan when def-sites are stale.
-    let index = DefUseIndex::build_with_ops(ssa);
-
+fn analyze_phi_constants<T: Target>(
+    ssa: &SsaFunction<T>,
+    index: &DefUseIndex<T>,
+) -> BTreeMap<SsaVarId, ConstValue<T>> {
     // Each phi's operands that are other phis' results, and the constant
     // its `Const` operands agree on (`None` while it has seen none).
     let phi_results: VarSet = {
@@ -1720,9 +1760,7 @@ where
     /// read-only pass over every block to *collect* (never apply during the walk)
     /// four kinds of rewrite: branch simplifications from resolved conditions,
     /// comparison replacements for opaque predicates that fold to a constant,
-    /// algebraic comparison simplifications, and phi-to-constant replacements. An
-    /// unresolved branch condition falls back to a symbolic [`SsaEvaluator`] that
-    /// is built and fully evaluated exactly once, then reused across branches.
+    /// algebraic comparison simplifications, and phi-to-constant replacements.
     /// Because a CFG-changing branch simplification invalidates the instruction
     /// and phi indices gathered from the pre-edit graph, any collected comparison
     /// and phi rewrites are dropped whenever branch simplifications exist, to be
@@ -1743,17 +1781,15 @@ where
     /// constant.
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let machine = env.context().machine();
-        // Per-pass internal event collector. Flushed to `events` at the end
-        // so the caller still gets every record in invocation order.
-        let changes: EventLog<T> = EventLog::new();
-        let method_token = env.method();
 
-        // Build definition cache for efficient lookup
-        let cache = DefinitionCache::build(ssa);
+        // Build definition cache for efficient lookup, over the definitions
+        // the passes before this one left true.
+        let index = env.def_use_with_ops(ssa);
+        let cache = DefinitionCache::build(ssa, Arc::clone(&index));
         let analyzer = PredicateAnalyzer { ssa, cache: &cache };
 
         // Analyze phi nodes for constant values
-        let phi_constants = analyze_phi_constants(ssa);
+        let phi_constants = analyze_phi_constants(ssa, &index);
 
         // Collect branches to simplify
         let mut branch_simplifications: Vec<(usize, usize, bool)> = Vec::new();
@@ -1768,12 +1804,9 @@ where
         // Collect phi replacements
         let mut phi_replacements: Vec<(usize, SsaVarId, ConstValue<T>)> = Vec::new();
 
-        // Symbolic evaluator for branch conditions, built lazily and evaluated
-        // over every block exactly once. A fresh evaluator per unresolved branch,
-        // re-evaluating blocks `0..=block_idx`, would be O(branches * blocks);
-        // one forward pass suffices because SSA values are single-assignment, so
-        // evaluating later blocks never changes an earlier branch condition.
-        let mut branch_evaluator = None;
+        // Demand-driven constant & known-bits evaluator for unresolved branch
+        // conditions, built lazily and shared across branches.
+        let mut const_eval: Option<ConstEvaluator<'_, T>> = None;
 
         // Predecessor relation and the facts guards give the blocks they enter,
         // for the correlated-condition rule below. Built once: it is a CSR pair
@@ -1863,36 +1896,29 @@ where
             {
                 // Check phi constants first
                 if let Some(const_val) = phi_constants.get(condition) {
-                    let is_true = const_val.as_bool().unwrap_or(false)
-                        || const_val.as_i64().is_some_and(|v| v != 0);
-                    if is_true {
-                        branch_simplifications.push((block_idx, *true_target, true));
-                    } else {
-                        branch_simplifications.push((block_idx, *false_target, false));
+                    match const_val.as_bool() {
+                        Some(true) => {
+                            branch_simplifications.push((block_idx, *true_target, true));
+                        }
+                        Some(false) => {
+                            branch_simplifications.push((block_idx, *false_target, false));
+                        }
+                        None => {}
                     }
                     // Can't use continue with iter_blocks in a for loop, collect the data
                 } else {
                     let mut result = analyzer.analyze_branch(*condition, &mut visited);
 
-                    // If pattern matching couldn't determine the result, try the
-                    // shared symbolic evaluator (built and fully evaluated once).
                     if result == PredicateResult::Unknown {
-                        let evaluator = branch_evaluator.get_or_insert_with(|| {
-                            let mut e = SsaEvaluator::new(ssa, machine);
-                            for idx in 0..ssa.block_count() {
-                                e.evaluate_block(idx);
-                            }
-                            e
-                        });
-                        result = match evaluator.get(*condition) {
-                            Some(expr) if expr.is_constant() => {
-                                if expr.as_constant().is_some_and(ConstValue::is_zero) {
-                                    PredicateResult::AlwaysFalse
-                                } else {
-                                    PredicateResult::AlwaysTrue
-                                }
-                            }
-                            Some(_) | None => PredicateResult::Unknown,
+                        let evaluator =
+                            const_eval.get_or_insert_with(|| ConstEvaluator::new(ssa, machine));
+                        result = match evaluator
+                            .evaluate_var(*condition)
+                            .and_then(|value| value.as_bool())
+                        {
+                            Some(true) => PredicateResult::AlwaysTrue,
+                            Some(false) => PredicateResult::AlwaysFalse,
+                            None => PredicateResult::Unknown,
                         };
                     }
 
@@ -1912,7 +1938,7 @@ where
             for (instr_idx, instr) in block.instructions().iter().enumerate() {
                 let op = instr.op();
                 // First check for opaque predicates (constant true/false)
-                let result = analyzer.analyze_predicate_with_cache(op, 0);
+                let result = analyzer.analyze_predicate_with_cache(op);
                 if let Some(value) = result.as_bool()
                     && let Some(dest) = op.dest()
                 {
@@ -2016,302 +2042,283 @@ where
             || !select_reads.is_empty()
             || !join_selects.is_empty()
             || !decided_operands.is_empty();
+        if !has_changes {
+            return Ok(false);
+        }
 
-        let edit_result = ssa.edit(
-            SsaEditOptions::new()
-                .with_verify(true)
-                .with_rollback(SsaRollbackPolicy::OnFailure),
-            |editor| {
-                // Apply branch simplifications
-                for (block_idx, target, is_true) in branch_simplifications {
-                    let Some(_) = editor.function().block(block_idx) else {
-                        continue;
-                    };
-                    // See `ranges`: an edge removal cannot require a new phi, so
-                    // the cheap repair suffices.
-                    editor.fold_terminator_pruning_phis(block_idx, SsaOp::Jump { target })?;
-                    changes
-                        .record(EventKind::OpaquePredicateRemoved)
-                        .at(method_token.clone(), block_idx)
+        let edit_result = env.edit(ssa, SsaEditOptions::new().with_verify(true), |editor| {
+            // Apply branch simplifications
+            for (block_idx, target, is_true) in branch_simplifications {
+                let Some(_) = editor.function().block(block_idx) else {
+                    continue;
+                };
+                // See `ranges`: an edge removal cannot require a new phi, so
+                // the cheap repair suffices.
+                editor.fold_terminator_pruning_phis(block_idx, SsaOp::Jump { target })?;
+                env.record(EventKind::OpaquePredicateRemoved)
+                    .location(block_idx)
+                    .message(format!(
+                        "removed opaque predicate (always {})",
+                        if is_true { "true" } else { "false" }
+                    ));
+                env.record(EventKind::BranchSimplified)
+                    .location(block_idx)
+                    .message(format!("simplified to unconditional branch to {target}"));
+            }
+
+            for (block_idx, phi_idx, predecessor, chosen) in decided_operands {
+                if editor.set_phi_operand(block_idx, phi_idx, predecessor, chosen)? {
+                    env.record(EventKind::ConstantFolded)
+                        .location(block_idx)
                         .message(format!(
-                            "removed opaque predicate (always {})",
-                            if is_true { "true" } else { "false" }
+                            "select on the edge from B{predecessor} decided by its branch"
                         ));
-                    changes
-                        .record(EventKind::BranchSimplified)
-                        .at(method_token.clone(), block_idx)
-                        .message(format!("simplified to unconditional branch to {target}"));
                 }
+            }
 
-                for (block_idx, phi_idx, predecessor, chosen) in decided_operands {
-                    if editor.set_phi_operand(block_idx, phi_idx, predecessor, chosen)? {
-                        changes
-                            .record(EventKind::ConstantFolded)
-                            .at(method_token.clone(), block_idx)
-                            .message(format!(
-                                "select on the edge from B{predecessor} decided by its branch"
-                            ));
-                    }
+            // Apply comparison replacements (opaque predicates → constant true/false)
+            for (block_idx, instr_idx, dest, value) in comparison_replacements {
+                if editor
+                    .function()
+                    .block(block_idx)
+                    .and_then(|block| block.instruction(instr_idx))
+                    .is_none()
+                {
+                    continue;
                 }
+                let const_value = ConstValue::from_bool(value);
+                editor.replace_instruction_op(
+                    block_idx,
+                    instr_idx,
+                    SsaOp::Const {
+                        dest,
+                        value: const_value,
+                    },
+                )?;
+                env.record(EventKind::ConstantFolded)
+                    .location(instr_idx)
+                    .message(format!("opaque predicate → {value}"));
+            }
 
-                // Apply comparison replacements (opaque predicates → constant true/false)
-                for (block_idx, instr_idx, dest, value) in comparison_replacements {
-                    if editor
-                        .function()
-                        .block(block_idx)
-                        .and_then(|block| block.instruction(instr_idx))
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    let const_value = ConstValue::from_bool(value);
-                    editor.replace_instruction_op(
-                        block_idx,
-                        instr_idx,
-                        SsaOp::Const {
-                            dest,
-                            value: const_value,
-                        },
-                    )?;
-                    changes
-                        .record(EventKind::ConstantFolded)
-                        .at(method_token.clone(), instr_idx)
-                        .message(format!("opaque predicate → {value}"));
+            // Apply comparison simplifications (algebraic transformations)
+            for (block_idx, instr_idx, simplification) in comparison_simplifications {
+                if editor
+                    .function()
+                    .block(block_idx)
+                    .and_then(|block| block.instruction(instr_idx))
+                    .is_none()
+                {
+                    continue;
                 }
-
-                // Apply comparison simplifications (algebraic transformations)
-                for (block_idx, instr_idx, simplification) in comparison_simplifications {
-                    if editor
-                        .function()
-                        .block(block_idx)
-                        .and_then(|block| block.instruction(instr_idx))
-                        .is_none()
-                    {
-                        continue;
+                match simplification {
+                    ComparisonSimplification::SimplerOp { new_op, reason } => {
+                        editor.replace_instruction_op(block_idx, instr_idx, new_op)?;
+                        env.record(EventKind::ConstantFolded)
+                            .location(instr_idx)
+                            .message(reason);
                     }
-                    match simplification {
-                        ComparisonSimplification::SimplerOp { new_op, reason } => {
-                            editor.replace_instruction_op(block_idx, instr_idx, new_op)?;
-                            changes
-                                .record(EventKind::ConstantFolded)
-                                .at(method_token.clone(), instr_idx)
-                                .message(reason);
-                        }
-                        ComparisonSimplification::Copy { dest, src, reason } => {
-                            editor.replace_instruction_op(
-                                block_idx,
-                                instr_idx,
-                                SsaOp::Copy { dest, src },
-                            )?;
-                            changes
-                                .record(EventKind::ConstantFolded)
-                                .at(method_token.clone(), instr_idx)
-                                .message(reason);
-                        }
-                    }
-                }
-
-                // A read of a decided select reads the arm chosen. Before the
-                // constants below, which insert rows and move the positions.
-                for (block_idx, instr_idx, select, chosen) in select_reads {
-                    let Some(mut op) = editor
-                        .function()
-                        .block(block_idx)
-                        .and_then(|block| block.instruction(instr_idx))
-                        .map(|instruction| instruction.op().clone())
-                    else {
-                        continue;
-                    };
-                    op.replace_uses(select, chosen);
-                    editor.replace_instruction_op(block_idx, instr_idx, op)?;
-                    changes
-                        .record(EventKind::ConstantFolded)
-                        .at(method_token.clone(), block_idx)
-                        .message("a select its guard decides read as the arm chosen");
-                }
-
-                // A read of a decided value reads its constant, materialised just
-                // before the reader. Last in each block first, so the positions
-                // still to come stand.
-                let mut readers = decided_reads;
-                readers.sort_by_key(|reader| core::cmp::Reverse((reader.0, reader.1)));
-                let mut at = 0usize;
-                while let Some(&(block_idx, instr_idx, ..)) = readers.get(at) {
-                    let reads: Vec<(SsaVarId, ConstValue<T>)> = readers
-                        .iter()
-                        .skip(at)
-                        .take_while(|(block, instr, ..)| (*block, *instr) == (block_idx, instr_idx))
-                        .map(|(_, _, value, constant)| (*value, constant.clone()))
-                        .collect();
-                    at = at.saturating_add(reads.len());
-                    let Some(mut op) = editor
-                        .function()
-                        .block(block_idx)
-                        .and_then(|block| block.instruction(instr_idx))
-                        .map(|instruction| instruction.op().clone())
-                    else {
-                        continue;
-                    };
-                    let mut constants = Vec::new();
-                    for (value, constant) in reads {
-                        let var_type = editor
-                            .function()
-                            .variable(value)
-                            .map_or_else(T::unknown_type, |var| var.var_type().clone());
-                        let dest = editor.create_fresh_variable(
-                            VariableOrigin::Phi,
-                            0,
-                            DefSite::instruction(block_idx, instr_idx),
-                            var_type,
-                        );
-                        op.replace_uses(value, dest);
-                        constants.push(SsaOp::Const {
-                            dest,
-                            value: constant,
-                        });
-                    }
-                    editor.replace_instruction_op(block_idx, instr_idx, op)?;
-                    for constant in constants.into_iter().rev() {
-                        editor.insert_instruction(
+                    ComparisonSimplification::Copy { dest, src, reason } => {
+                        editor.replace_instruction_op(
                             block_idx,
                             instr_idx,
-                            SsaInstruction::synthetic(constant),
+                            SsaOp::Copy { dest, src },
                         )?;
+                        env.record(EventKind::ConstantFolded)
+                            .location(instr_idx)
+                            .message(reason);
                     }
-                    changes
-                        .record(EventKind::ConstantFolded)
-                        .at(method_token.clone(), block_idx)
-                        .message("a value its guard decides read as its constant");
                 }
+            }
 
-                // A select a join's ways in decide becomes the phi of their arms,
-                // found by what it defines: the constants above may have moved
-                // it. An arm the join defines as a constant is stated again at the
-                // end of the way that chooses it, ahead of its terminator.
-                for join in join_selects {
-                    let Some(position) = editor.function().block(join.block).and_then(|block| {
-                        block
-                            .instructions()
-                            .iter()
-                            .position(|instruction| instruction.op().dest() == Some(join.dest))
-                    }) else {
-                        continue;
-                    };
-                    let origin = editor
-                        .function()
-                        .variable(join.dest)
-                        .map_or(VariableOrigin::Phi, |var| var.origin());
-                    let mut phi = PhiNode::new(join.dest, origin);
-                    for (pred, value) in join.arms {
-                        let restated = editor
-                            .function()
-                            .recorded_definition(value)
-                            .filter(|definition| definition.block_index() == join.block)
-                            .and_then(|definition| match definition.op() {
-                                SsaOp::Const {
-                                    value: constant, ..
-                                } => Some(constant.clone()),
-                                _ => None,
-                            });
-                        let value = match restated {
-                            Some(constant) => {
-                                let at = editor.function().block(pred).map_or(0, |block| {
-                                    block.instructions().len().saturating_sub(1)
-                                });
-                                let var_type = editor
-                                    .function()
-                                    .variable(value)
-                                    .map_or_else(T::unknown_type, |var| var.var_type().clone());
-                                let dest = editor.create_fresh_variable(
-                                    VariableOrigin::Phi,
-                                    0,
-                                    DefSite::instruction(pred, at),
-                                    var_type,
-                                );
-                                editor.insert_instruction(
-                                    pred,
-                                    at,
-                                    SsaInstruction::synthetic(SsaOp::Const {
-                                        dest,
-                                        value: constant,
-                                    }),
-                                )?;
-                                dest
-                            }
-                            None => value,
-                        };
-                        phi.add_operand(PhiOperand::new(value, pred));
-                    }
-                    editor.nop_instruction(join.block, position)?;
-                    editor.add_phi(join.block, phi)?;
-                    changes
-                        .record(EventKind::ConstantFolded)
-                        .at(method_token.clone(), join.block)
-                        .message(
-                            "a select each way into its join decides joined as the arms chosen",
-                        );
-                }
+            // A read of a decided select reads the arm chosen. Before the
+            // constants below, which insert rows and move the positions.
+            for (block_idx, instr_idx, select, chosen) in select_reads {
+                let Some(mut op) = editor
+                    .function()
+                    .block(block_idx)
+                    .and_then(|block| block.instruction(instr_idx))
+                    .map(|instruction| instruction.op().clone())
+                else {
+                    continue;
+                };
+                op.replace_uses(select, chosen);
+                editor.replace_instruction_op(block_idx, instr_idx, op)?;
+                env.record(EventKind::ConstantFolded)
+                    .location(block_idx)
+                    .message("a select its guard decides read as the arm chosen");
+            }
 
-                // Apply phi replacements: phis whose every operand is the same
-                // constant.
-                //
-                // **What reads the phi is rewritten; the phi itself is not.**
-                // The constant goes into a fresh value at the top of the phi's
-                // block, which dominates every instruction the phi's result
-                // reaches, and those instructions read it instead. The phi is
-                // left to dead-code elimination, and a phi still read by another
-                // phi - a loop carrying the local, or a handler observing it -
-                // stays, because those operands are the local's own flow.
-                //
-                // Redefining the phi's result with the constant instead - the
-                // shape this had - makes a second definition of the local in
-                // that block. Where the local is still live into the block, as
-                // it is for a handler that observes the local anywhere in the
-                // block's protected region, the next rebuild places the same
-                // phi again; it folds again, and every round adds one more
-                // constant the handler can observe, so none is ever dead. A
-                // NetReactor method gained a thousand instructions that way and
-                // never converged.
-                for (block_idx, phi_result, const_value) in phi_replacements {
+            // A read of a decided value reads its constant, materialised just
+            // before the reader. Last in each block first, so the positions
+            // still to come stand.
+            let mut readers = decided_reads;
+            readers.sort_by_key(|reader| Reverse((reader.0, reader.1)));
+            let mut at = 0usize;
+            while let Some(&(block_idx, instr_idx, ..)) = readers.get(at) {
+                let reads: Vec<(SsaVarId, ConstValue<T>)> = readers
+                    .iter()
+                    .skip(at)
+                    .take_while(|(block, instr, ..)| (*block, *instr) == (block_idx, instr_idx))
+                    .map(|(_, _, value, constant)| (*value, constant.clone()))
+                    .collect();
+                at = at.saturating_add(reads.len());
+                let Some(mut op) = editor
+                    .function()
+                    .block(block_idx)
+                    .and_then(|block| block.instruction(instr_idx))
+                    .map(|instruction| instruction.op().clone())
+                else {
+                    continue;
+                };
+                let mut constants = Vec::new();
+                for (value, constant) in reads {
                     let var_type = editor
                         .function()
-                        .variable(phi_result)
+                        .variable(value)
                         .map_or_else(T::unknown_type, |var| var.var_type().clone());
                     let dest = editor.create_fresh_variable(
                         VariableOrigin::Phi,
                         0,
-                        DefSite::entry(),
+                        DefSite::instruction(block_idx, instr_idx),
                         var_type,
                     );
-                    editor.insert_instruction(
-                        block_idx,
-                        0,
-                        SsaInstruction::synthetic(SsaOp::Const {
-                            dest,
-                            value: const_value.clone(),
-                        }),
-                    )?;
-                    editor.replace_uses_checked(phi_result, dest);
-
-                    changes
-                        .record(EventKind::ConstantFolded)
-                        .at(method_token.clone(), block_idx)
-                        .message(format!("phi with constant operands → {const_value:?}"));
+                    op.replace_uses(value, dest);
+                    constants.push(SsaOp::Const {
+                        dest,
+                        value: constant,
+                    });
                 }
+                editor.replace_instruction_op(block_idx, instr_idx, op)?;
+                // Part of the reader's work: its operands, stated.
+                let mut rows = Restating::of(editor.function(), (block_idx, instr_idx), instr_idx);
+                for constant in constants {
+                    rows.insert(editor, constant)?;
+                }
+                env.record(EventKind::ConstantFolded)
+                    .location(block_idx)
+                    .message("a value its guard decides read as its constant");
+            }
 
-                Ok(())
-            },
-        );
+            // A select a join's ways in decide becomes the phi of their arms,
+            // found by what it defines: the constants above may have moved
+            // it. An arm the join defines as a constant is stated again at the
+            // end of the way that chooses it, ahead of its terminator.
+            for join in join_selects {
+                let Some(position) = editor.function().block(join.block).and_then(|block| {
+                    block
+                        .instructions()
+                        .iter()
+                        .position(|instruction| instruction.op().dest() == Some(join.dest))
+                }) else {
+                    continue;
+                };
+                let origin = editor
+                    .function()
+                    .variable(join.dest)
+                    .map_or(VariableOrigin::Phi, |var| var.origin());
+                let mut phi = PhiNode::new(join.dest, origin);
+                for (pred, value) in join.arms {
+                    let restated = editor
+                        .function()
+                        .recorded_definition(value)
+                        .filter(|definition| definition.block_index() == join.block)
+                        .and_then(|definition| match definition.op() {
+                            SsaOp::Const {
+                                value: constant, ..
+                            } => Some(constant.clone()),
+                            _ => None,
+                        });
+                    let value = match restated {
+                        Some(constant) => {
+                            let at = editor
+                                .function()
+                                .block(pred)
+                                .map_or(0, |block| block.instructions().len().saturating_sub(1));
+                            let var_type = editor
+                                .function()
+                                .variable(value)
+                                .map_or_else(T::unknown_type, |var| var.var_type().clone());
+                            let dest = editor.create_fresh_variable(
+                                VariableOrigin::Phi,
+                                0,
+                                DefSite::instruction(pred, at),
+                                var_type,
+                            );
+                            editor.insert_instruction(
+                                pred,
+                                at,
+                                SsaInstruction::synthetic(SsaOp::Const {
+                                    dest,
+                                    value: constant,
+                                }),
+                            )?;
+                            dest
+                        }
+                        None => value,
+                    };
+                    phi.add_operand(PhiOperand::new(value, pred));
+                }
+                editor.nop_instruction(join.block, position)?;
+                editor.add_phi(join.block, phi)?;
+                env.record(EventKind::ConstantFolded)
+                    .location(join.block)
+                    .message("a select each way into its join decides joined as the arms chosen");
+            }
 
-        if edit_result.is_err() {
+            // Apply phi replacements: phis whose every operand is the same
+            // constant.
+            //
+            // **What reads the phi is rewritten; the phi itself is not.**
+            // The constant goes into a fresh value at the top of the phi's
+            // block, which dominates every instruction the phi's result
+            // reaches, and those instructions read it instead. The phi is
+            // left to dead-code elimination, and a phi still read by another
+            // phi - a loop carrying the local, or a handler observing it -
+            // stays, because those operands are the local's own flow.
+            //
+            // Redefining the phi's result with the constant instead - the
+            // shape this had - makes a second definition of the local in
+            // that block. Where the local is still live into the block, as
+            // it is for a handler that observes the local anywhere in the
+            // block's protected region, the next rebuild places the same
+            // phi again; it folds again, and every round adds one more
+            // constant the handler can observe, so none is ever dead. A
+            // NetReactor method gained a thousand instructions that way and
+            // never converged.
+            for (block_idx, phi_result, const_value) in phi_replacements {
+                let var_type = editor
+                    .function()
+                    .variable(phi_result)
+                    .map_or_else(T::unknown_type, |var| var.var_type().clone());
+                let dest = editor.create_fresh_variable(
+                    VariableOrigin::Phi,
+                    0,
+                    DefSite::entry(),
+                    var_type,
+                );
+                editor.insert_instruction(
+                    block_idx,
+                    0,
+                    SsaInstruction::synthetic(SsaOp::Const {
+                        dest,
+                        value: const_value.clone(),
+                    }),
+                )?;
+                editor.replace_uses_checked(phi_result, dest);
+
+                env.record(EventKind::ConstantFolded)
+                    .location(block_idx)
+                    .message(format!("phi with constant operands → {const_value:?}"));
+            }
+
+            Ok(())
+        });
+
+        if let Err(error) = edit_result {
+            env.declined("folding opaque predicates", &error);
             return Ok(false);
         }
 
-        if !changes.is_empty() {
-            for ev in &changes {
-                env.events().push(ev.clone());
-            }
-        }
         Ok(has_changes)
     }
 }
@@ -2498,6 +2505,9 @@ mod tests {
             block.add_instruction(instr(SsaOp::returns(None)));
             ssa.add_block(block);
         }
+        // The shape decides where each value stands: its site is read from
+        // the blocks.
+        ssa.refresh_def_sites();
         ssa.recompute_uses();
 
         let log: EventLog<MockTarget> = EventLog::new();
@@ -2641,20 +2651,28 @@ mod tests {
     /// the unordered compare.
     fn self_compared_as(ty: MockType, cmp: CmpKind, unsigned: bool) -> Option<SsaOp<MockTarget>> {
         let mut ssa = SsaFunction::new(0, 8);
-        let seed_a = local_at(&mut ssa, 0, 0, 0);
-        let seed_b = local_at(&mut ssa, 1, 1, 0);
+        // The seeds are of the phi's own type: two different values of it.
+        let seed_a =
+            ssa.create_variable(VariableOrigin::Local(0), 0, DefSite::instruction(0, 0), ty);
+        let seed_b =
+            ssa.create_variable(VariableOrigin::Local(1), 0, DefSite::instruction(1, 0), ty);
+        let seed = |value: i32| match ty {
+            MockType::F64 => ConstValue::from(f64::from(value)),
+            MockType::I64 => ConstValue::I64(i64::from(value)),
+            _ => ConstValue::I32(value),
+        };
         let v = ssa.create_variable(VariableOrigin::Local(2), 0, DefSite::phi(2), ty);
         let mut b0 = SsaBlock::new(0);
         b0.add_instruction(instr(SsaOp::Const {
             dest: seed_a,
-            value: ConstValue::I32(10),
+            value: seed(10),
         }));
         b0.add_instruction(instr(SsaOp::Jump { target: 2 }));
         ssa.add_block(b0);
         let mut b1 = SsaBlock::new(1);
         b1.add_instruction(instr(SsaOp::Const {
             dest: seed_b,
-            value: ConstValue::I32(11),
+            value: seed(11),
         }));
         b1.add_instruction(instr(SsaOp::Jump { target: 2 }));
         ssa.add_block(b1);
@@ -3341,7 +3359,9 @@ mod tests {
         );
     }
 
-    /// Builds `(<doubling> + 1) & 1 == 1` and reports whether it was proved.
+    /// Builds `(<doubling> + 1) & 1 == 1` and reports what the pass decided of
+    /// its branch: `Some(true)` where it proved the test holds, `Some(false)`
+    /// where it proved it fails, `None` where it left the branch.
     ///
     /// `shape` selects how `2 * v` is written: `self_add` is `v + v` (x86),
     /// `shift` is `v << 1` (aarch64, mips), and `variable_shift` is `v << w`
@@ -3353,7 +3373,7 @@ mod tests {
     ///
     /// `signed_rem` and `unsigned_rem` keep the `v + v` doubling and spell the
     /// low-bit test `% 2` instead of `& 1`, signed and unsigned.
-    fn odd_lowbit_is_proved(shape: &str) -> bool {
+    fn odd_lowbit_decided(shape: &str) -> Option<bool> {
         let mut ssa = SsaFunction::new(0, 8);
         let seed_a = local_at(&mut ssa, 0, 0, 0);
         let seed_b = local_at(&mut ssa, 1, 1, 0);
@@ -3537,17 +3557,26 @@ mod tests {
             block.add_instruction(instr(SsaOp::returns(None)));
             ssa.add_block(block);
         }
+        // The shape decides where each value stands: its site is read from
+        // the blocks.
+        ssa.refresh_def_sites();
         ssa.recompute_uses();
         let log: EventLog<MockTarget> = EventLog::new();
         let method = 0u32;
-        run_predicates(&mut ssa, "odd low bit", &method, &log)
+        run_predicates(&mut ssa, "odd low bit", &method, &log);
+        match ssa.block(2).and_then(SsaBlock::control_terminator) {
+            Some(SsaOp::Jump { target: 3 }) => Some(true),
+            Some(SsaOp::Jump { target: 4 }) => Some(false),
+            _ => None,
+        }
     }
 
     /// An odd low bit narrowed to one bit and zero-extended back is still `1`.
     #[test]
     fn an_odd_low_bit_zero_extended_from_one_bit_is_proved() {
-        assert!(
-            odd_lowbit_is_proved("bit_zero_extended"),
+        assert_eq!(
+            odd_lowbit_decided("bit_zero_extended"),
+            Some(true),
             "zero-extending the single set bit gives 1"
         );
     }
@@ -3556,8 +3585,9 @@ mod tests {
     /// `-1`, and `== 1` is false for every input.
     #[test]
     fn an_odd_low_bit_sign_extended_from_one_bit_is_not_proved_one() {
-        assert!(
-            !odd_lowbit_is_proved("bit_sign_extended"),
+        assert_eq!(
+            odd_lowbit_decided("bit_sign_extended"),
+            Some(false),
             "sign-extending the single set bit gives -1, not 1"
         );
     }
@@ -3566,8 +3596,9 @@ mod tests {
     /// value plus one is odd, so its low bit is set for every input.
     #[test]
     fn an_odd_low_bit_from_a_self_add_is_proved() {
-        assert!(
-            odd_lowbit_is_proved("self_add"),
+        assert_eq!(
+            odd_lowbit_decided("self_add"),
+            Some(true),
             "`((v + v) + 1) & 1 == 1` must be proved constant"
         );
     }
@@ -3576,8 +3607,9 @@ mod tests {
     /// doubling, which a detector keyed on the self-add alone would miss.
     #[test]
     fn an_odd_low_bit_from_a_shift_is_proved() {
-        assert!(
-            odd_lowbit_is_proved("shift"),
+        assert_eq!(
+            odd_lowbit_decided("shift"),
+            Some(true),
             "`((v << 1) + 1) & 1 == 1` must be proved constant"
         );
     }
@@ -3586,8 +3618,9 @@ mod tests {
     /// `0` and leaves `v` as it was, so the low bit is not known.
     #[test]
     fn a_shift_by_the_full_width_does_not_prove_a_low_bit() {
-        assert!(
-            !odd_lowbit_is_proved("shift_by_width"),
+        assert_eq!(
+            odd_lowbit_decided("shift_by_width"),
+            None,
             "`((v << 32) + 1) & 1 == 1` depends on `v` and must not fold"
         );
     }
@@ -3596,8 +3629,9 @@ mod tests {
     /// not the constant underneath the conversion.
     #[test]
     fn a_shift_count_behind_a_truncation_is_not_read_through_it() {
-        assert!(
-            !odd_lowbit_is_proved("shift_by_truncated"),
+        assert_eq!(
+            odd_lowbit_decided("shift_by_truncated"),
+            None,
             "`((v << conv.u8(256)) + 1) & 1 == 1` depends on `v` and must not fold"
         );
     }
@@ -3606,8 +3640,9 @@ mod tests {
     /// decided.
     #[test]
     fn a_signed_remainder_of_an_odd_value_is_not_proved_one() {
-        assert!(
-            !odd_lowbit_is_proved("signed_rem"),
+        assert_eq!(
+            odd_lowbit_decided("signed_rem"),
+            None,
             "signed `((v + v) + 1) % 2 == 1` is false for negative `v` and must not fold"
         );
     }
@@ -3616,8 +3651,9 @@ mod tests {
     /// signed case above.
     #[test]
     fn an_unsigned_remainder_of_an_odd_value_is_proved_one() {
-        assert!(
-            odd_lowbit_is_proved("unsigned_rem"),
+        assert_eq!(
+            odd_lowbit_decided("unsigned_rem"),
+            Some(true),
             "unsigned `((v + v) + 1) % 2 == 1` must be proved constant"
         );
     }
@@ -3626,8 +3662,9 @@ mod tests {
     /// `w` may be zero - so nothing about the low bit follows.
     #[test]
     fn a_variable_shift_does_not_prove_a_low_bit() {
-        assert!(
-            !odd_lowbit_is_proved("variable_shift"),
+        assert_eq!(
+            odd_lowbit_decided("variable_shift"),
+            None,
             "`v << w` for unknown `w` proves no parity and must not fold"
         );
     }
@@ -4376,6 +4413,77 @@ mod tests {
         );
     }
 
+    /// **The constant a decided read reads stands at its reader.** `x == 7`
+    /// taken, the return of `x` reads `7`: the constant goes in just before
+    /// the return and does part of its work, so it stands at the return.
+    /// Stated at no instruction, a host placed it at the instruction before,
+    /// the comparison's block having none in the return's.
+    #[test]
+    fn the_constant_a_decided_read_reads_stands_at_the_reader() {
+        let mut ssa: SsaFunction<FactfulTarget> = SsaFunction::new(1, 2);
+        let x = ssa.create_variable(
+            VariableOrigin::Local(0),
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let seven = ssa.create_variable(
+            VariableOrigin::Local(1),
+            0,
+            DefSite::instruction(0, 1),
+            MockType::I32,
+        );
+        let mut b0 = SsaBlock::new(0);
+        for op in [
+            SsaOp::LoadArg {
+                dest: x,
+                arg_index: 0,
+            },
+            SsaOp::Const {
+                dest: seven,
+                value: ConstValue::I32(7),
+            },
+            SsaOp::BranchCmp {
+                left: x,
+                right: seven,
+                cmp: CmpKind::Eq,
+                unsigned: false,
+                true_target: 1,
+                false_target: 2,
+            },
+        ] {
+            b0.add_instruction(instr(op));
+        }
+        ssa.add_block(b0);
+        for index in [1, 2] {
+            let mut returns = SsaBlock::new(index);
+            returns.add_instruction(instr(SsaOp::returns(Some(x))));
+            ssa.add_block(returns);
+        }
+        ssa.recompute_uses();
+        FactfulTarget::lift(&mut ssa);
+        let log: EventLog<FactfulTarget> = EventLog::new();
+        assert_eq!(
+            OpaquePredicatePass::new().run(
+                &mut ssa,
+                &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE))
+            ),
+            Ok(true)
+        );
+        let rows: Vec<(u64, bool)> = ssa
+            .block(1)
+            .map(|block| {
+                block
+                    .instructions()
+                    .iter()
+                    .map(|row| (*row.original(), matches!(row.op(), SsaOp::Const { .. })))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let returns = FactfulTarget::address(1, 0);
+        assert_eq!(rows, [(returns, true), (returns, false)], "{ssa}");
+    }
+
     /// `jz L; jnz L`: the second branch is entered knowing the first was false,
     /// so it goes to `L` unconditionally and the junk behind it is unreachable.
     ///
@@ -4590,13 +4698,14 @@ mod tests {
                 handler_range: BlockRange::new(subject, subject.saturating_add(1)),
                 filter_range: None,
                 selector: None,
+                guards_itself: false,
             }]);
         }
         ssa.recompute_uses();
 
         let cfg = SsaCfg::from_ssa(&ssa);
         let exception_blocks = ssa.exception_blocks();
-        let cache = DefinitionCache::build(&ssa);
+        let cache = DefinitionCache::build(&ssa, Arc::new(DefUseIndex::build_with_ops(&ssa)));
         GuardFacts::of(
             &ssa,
             &cfg,
@@ -4629,6 +4738,184 @@ mod tests {
     #[test]
     fn the_entry_block_is_not_correlated_even_with_one_predecessor() {
         assert_eq!(correlated_decision_for(1, 0, false), None);
+    }
+
+    /// **A low-bit fact is read through any number of copies and
+    /// conversions.** `(x * (x + 1)) & 1` is zero, and so is the same value
+    /// behind twelve copies and unsigned conversions, where a peel of eight
+    /// steps stopped short of the product and decided nothing.
+    #[test]
+    fn a_low_bit_fact_is_read_through_every_copy_and_conversion() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 24);
+        let mut next = 0u16;
+        let mut var = |ssa: &mut SsaFunction<MockTarget>| {
+            let at = next;
+            next += 1;
+            local_at(ssa, at, 0, usize::from(at))
+        };
+        let (x, one, zero, successor, product, masked) = (
+            var(&mut ssa),
+            var(&mut ssa),
+            var(&mut ssa),
+            var(&mut ssa),
+            var(&mut ssa),
+            var(&mut ssa),
+        );
+        let mut ops = vec![
+            SsaOp::LoadArg {
+                dest: x,
+                arg_index: 0,
+            },
+            SsaOp::Const {
+                dest: one,
+                value: ConstValue::I32(1),
+            },
+            SsaOp::Const {
+                dest: zero,
+                value: ConstValue::I32(0),
+            },
+            SsaOp::Add {
+                dest: successor,
+                left: x,
+                right: one,
+                flags: None,
+            },
+            SsaOp::Mul {
+                dest: product,
+                left: x,
+                right: successor,
+                flags: None,
+            },
+        ];
+        let mut peeled = product;
+        for step in 0..12 {
+            let next = var(&mut ssa);
+            ops.push(if step % 2 == 0 {
+                SsaOp::Copy {
+                    dest: next,
+                    src: peeled,
+                }
+            } else {
+                SsaOp::IntConv {
+                    dest: next,
+                    operand: peeled,
+                    target: MockType::I32,
+                    overflow_check: false,
+                    unsigned: true,
+                }
+            });
+            peeled = next;
+        }
+        ops.push(SsaOp::And {
+            dest: masked,
+            left: peeled,
+            right: one,
+            flags: None,
+        });
+        ops.push(SsaOp::returns(None));
+        let mut b0 = SsaBlock::new(0);
+        for op in ops {
+            b0.add_instruction(instr(op));
+        }
+        ssa.add_block(b0);
+        ssa.recompute_uses();
+        let cache = DefinitionCache::build(&ssa, Arc::new(DefUseIndex::build_with_ops(&ssa)));
+        let analyzer = PredicateAnalyzer {
+            ssa: &ssa,
+            cache: &cache,
+        };
+        assert_eq!(analyzer.equality(masked, zero), PredicateResult::AlwaysTrue);
+    }
+
+    /// **A constant behind any number of copies, and a predicate nested in
+    /// any number of equalities with `1` and `0`, are read through.** A
+    /// chain of twenty copies of `3` equals `3`, where a walk of eight copies
+    /// found no constant; `x == x` compared forty times with `0` holds, and
+    /// forty-one times does not, where a depth of sixteen decided nothing.
+    #[test]
+    fn copies_and_nested_equalities_are_read_through_as_deep_as_they_go() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 70);
+        let mut next = 0u16;
+        let mut var = |ssa: &mut SsaFunction<MockTarget>| {
+            let at = next;
+            next += 1;
+            local_at(ssa, at, 0, usize::from(at))
+        };
+        let x = var(&mut ssa);
+        let three = var(&mut ssa);
+        let zero = var(&mut ssa);
+        let mut ops = vec![
+            SsaOp::LoadArg {
+                dest: x,
+                arg_index: 0,
+            },
+            SsaOp::Const {
+                dest: three,
+                value: ConstValue::I32(3),
+            },
+            SsaOp::Const {
+                dest: zero,
+                value: ConstValue::I32(0),
+            },
+        ];
+        let mut copied = three;
+        for _ in 0..20 {
+            let copy = var(&mut ssa);
+            ops.push(SsaOp::Copy {
+                dest: copy,
+                src: copied,
+            });
+            copied = copy;
+        }
+        let mut predicate = var(&mut ssa);
+        ops.push(SsaOp::Ceq {
+            dest: predicate,
+            left: x,
+            right: x,
+            signaling: false,
+        });
+        let mut links = Vec::new();
+        for _ in 0..41 {
+            let outer = var(&mut ssa);
+            ops.push(SsaOp::Ceq {
+                dest: outer,
+                left: predicate,
+                right: zero,
+                signaling: false,
+            });
+            links.push(outer);
+            predicate = outer;
+        }
+        ops.push(SsaOp::returns(None));
+        let mut b0 = SsaBlock::new(0);
+        for op in ops {
+            b0.add_instruction(instr(op));
+        }
+        ssa.add_block(b0);
+        ssa.recompute_uses();
+        let cache = DefinitionCache::build(&ssa, Arc::new(DefUseIndex::build_with_ops(&ssa)));
+        let analyzer = PredicateAnalyzer {
+            ssa: &ssa,
+            cache: &cache,
+        };
+
+        assert_eq!(
+            analyzer.equality(copied, three),
+            PredicateResult::AlwaysTrue
+        );
+        let decided = |link: SsaVarId| {
+            analyzer.analyze_predicate_with_cache(cache.get_definition(link).expect("defined"))
+        };
+        assert_eq!(
+            decided(links[39]),
+            PredicateResult::AlwaysTrue,
+            "forty links"
+        );
+        assert_eq!(
+            decided(links[40]),
+            PredicateResult::AlwaysFalse,
+            "forty-one links"
+        );
     }
 
     /// **A copy of a constant is that constant** to every probe: a copy is
@@ -4711,30 +4998,30 @@ mod tests {
         }
         ssa.add_block(b0);
         ssa.recompute_uses();
-        let cache = DefinitionCache::build(&ssa);
+        let cache = DefinitionCache::build(&ssa, Arc::new(DefUseIndex::build_with_ops(&ssa)));
         let analyzer = PredicateAnalyzer {
             ssa: &ssa,
             cache: &cache,
         };
 
         assert_eq!(
-            analyzer.analyze_equality(xored, zero_copy, 0),
+            analyzer.equality(xored, zero_copy),
             PredicateResult::AlwaysTrue
         );
         assert_eq!(
-            analyzer.analyze_equality(three_copy, three, 0),
+            analyzer.equality(three_copy, three),
             PredicateResult::AlwaysTrue
         );
         assert_eq!(
-            analyzer.analyze_equality(three_copy, one_copy, 0),
+            analyzer.equality(three_copy, one_copy),
             PredicateResult::AlwaysFalse
         );
         assert_eq!(
-            analyzer.analyze_equality(self_equal, one_copy, 0),
+            analyzer.equality(self_equal, one_copy),
             PredicateResult::AlwaysTrue
         );
         assert_eq!(
-            analyzer.analyze_equality(self_equal, zero_copy, 0),
+            analyzer.equality(self_equal, zero_copy),
             PredicateResult::AlwaysFalse
         );
         let mut visited = VarSet::new(ssa.var_id_bound());
@@ -4744,12 +5031,9 @@ mod tests {
         );
 
         // Controls: a copy of an argument is no constant.
+        assert_eq!(analyzer.equality(xored, x_copy), PredicateResult::Unknown);
         assert_eq!(
-            analyzer.analyze_equality(xored, x_copy, 0),
-            PredicateResult::Unknown
-        );
-        assert_eq!(
-            analyzer.analyze_equality(three_copy, x_copy, 0),
+            analyzer.equality(three_copy, x_copy),
             PredicateResult::Unknown
         );
     }
@@ -4796,7 +5080,7 @@ mod tests {
         ssa.add_block(b0);
         ssa.recompute_uses();
 
-        let cache = DefinitionCache::build(&ssa);
+        let cache = DefinitionCache::build(&ssa, Arc::new(DefUseIndex::build_with_ops(&ssa)));
 
         let analyzer = PredicateAnalyzer {
             ssa: &ssa,
@@ -4878,7 +5162,11 @@ mod tests {
         ssa.add_block(b4);
         ssa.recompute_uses();
 
-        (analyze_phi_constants(&ssa), head, tail)
+        (
+            analyze_phi_constants(&ssa, &DefUseIndex::build_with_ops(&ssa)),
+            head,
+            tail,
+        )
     }
 
     /// A constant carried around a loop is the constant at every phi of it.
@@ -4953,9 +5241,10 @@ mod tests {
         Phi,
         /// B1 and B2, each entered from B0 alone, return `r`.
         Return,
-        /// B0 computes `t = r + x` for B2 alone, which returns it, and B1
+        /// B0 computes `t = r + x`, and the given number of additions of `x`
+        /// to it in a row, for B2 alone, which returns the last, and B1
         /// returns `seven`.
-        Through,
+        Through(usize),
     }
 
     /// `r = select(c, 23, x)` in B0, `c` being `x == 61`, ending in a branch
@@ -4989,7 +5278,16 @@ mod tests {
         let seven = local_at(&mut ssa, 7, 1, 0);
         let joined =
             ssa.create_variable(VariableOrigin::Local(8), 0, DefSite::phi(2), MockType::I32);
-        let t = (reader == SelectReader::Through).then(|| local_at(&mut ssa, 9, 0, 6));
+        let chain: Vec<SsaVarId> = match reader {
+            SelectReader::Through(links) => (0..links)
+                .map(|link| {
+                    let index = u16::try_from(link + 9).expect("a short chain");
+                    local_at(&mut ssa, index, 0, link + 6)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let t = chain.first().copied();
 
         let mut b0 = SsaBlock::new(0);
         b0.add_instruction(instr(SsaOp::Const {
@@ -5022,13 +5320,15 @@ mod tests {
             right: sixty_two,
             signaling: false,
         }));
-        if let Some(t) = t {
+        let mut sum = r;
+        for &link in &chain {
             b0.add_instruction(instr(SsaOp::Add {
-                dest: t,
-                left: r,
+                dest: link,
+                left: sum,
                 right: x,
                 flags: None,
             }));
+            sum = link;
         }
         let (true_target, false_target) = if guard == SelectGuard::OtherFails {
             (1, 2)
@@ -5060,9 +5360,9 @@ mod tests {
                 b1.add_instruction(instr(SsaOp::returns(Some(r))));
                 b2.add_instruction(instr(SsaOp::returns(Some(r))));
             }
-            SelectReader::Through => {
+            SelectReader::Through(_) => {
                 b1.add_instruction(instr(SsaOp::returns(Some(seven))));
-                b2.add_instruction(instr(SsaOp::returns(t)));
+                b2.add_instruction(instr(SsaOp::returns(chain.last().copied())));
             }
         }
         ssa.add_block(b1);
@@ -5086,7 +5386,7 @@ mod tests {
                 .and_then(|block| block.instructions().last())
                 .and_then(|instruction| instruction.op().uses().first().copied())
                 .expect("B2 returns a value"),
-            SelectReader::Through => match t.and_then(|t| ssa.get_definition(t)) {
+            SelectReader::Through(_) => match t.and_then(|t| ssa.get_definition(t)) {
                 Some(SsaOp::Add { left, .. }) => *left,
                 other => panic!("t is r + x: {other:?}"),
             },
@@ -5136,10 +5436,15 @@ mod tests {
     /// reads its own arm. So does a computation the decided block alone
     /// reads, `r + x` computed before the branch: Thumb's `itttt eq; addeq r3,
     /// r0, #0x68; ...; addeq r3, sp; strbeq r2, [r3, #-86]` stores through
-    /// it.
+    /// it, and so does a longer computation from it, 48 additions in a row:
+    /// the walk down to the select is as long as the computation.
     #[test]
     fn a_select_read_where_its_condition_is_decided_reads_the_arm_chosen() {
-        for reader in [SelectReader::Return, SelectReader::Through] {
+        for reader in [
+            SelectReader::Return,
+            SelectReader::Through(1),
+            SelectReader::Through(48),
+        ] {
             let decided = select_into_its_branch(SelectGuard::Same, reader);
             let other = select_into_its_branch(SelectGuard::Other, reader);
             let control = select_into_its_branch(SelectGuard::OtherFails, reader);
@@ -5147,7 +5452,11 @@ mod tests {
                 [decided.index(), other.index(), control.index()],
                 [3, 0, 4],
                 "the read is 23 where the guard decides the select true, x where it decides it \
-                 false, and the select where it decides nothing"
+                 false, and the select where it decides nothing: {}",
+                match reader {
+                    SelectReader::Through(links) => links,
+                    _ => 0,
+                }
             );
         }
     }
@@ -5252,6 +5561,9 @@ mod tests {
         }));
         b2.add_instruction(instr(SsaOp::returns(Some(s))));
         ssa.add_block(b2);
+        // The arm decides where each value stands: its site is read from the
+        // blocks.
+        ssa.refresh_def_sites();
         ssa.recompute_uses();
         let log = EventLog::new();
         run_predicates(&mut ssa, "join select", &0, &log);
@@ -6008,7 +6320,7 @@ mod tests {
         ssa.add_block(b2);
         ssa.recompute_uses();
 
-        let constants = analyze_phi_constants(&ssa);
+        let constants = analyze_phi_constants(&ssa, &DefUseIndex::build_with_ops(&ssa));
         // Both operands are constant I32(42) - phi should be resolved
         assert!(
             constants.contains_key(&phi_var),
@@ -6070,7 +6382,7 @@ mod tests {
         ssa.add_block(b3);
         ssa.recompute_uses();
 
-        let constants = analyze_phi_constants(&ssa);
+        let constants = analyze_phi_constants(&ssa, &DefUseIndex::build_with_ops(&ssa));
 
         assert!(
             !constants.contains_key(&p2),
@@ -6109,7 +6421,7 @@ mod tests {
         ssa.add_block(b2);
         ssa.recompute_uses();
 
-        let constants = analyze_phi_constants(&ssa);
+        let constants = analyze_phi_constants(&ssa, &DefUseIndex::build_with_ops(&ssa));
 
         assert_eq!(
             constants.get(&p),

@@ -6,15 +6,14 @@ use std::collections::BTreeMap;
 
 use crate::{
     analysis::{
-        byteswap, convert::NarrowValue, distribute, distribute::Absorption, doubleword,
-        doubleword::Doubleword, mba, rotate,
+        byteswap, convert::NarrowValue, distribute, distribute::Absorption, doubleword, mba, rotate,
     },
     ir::{
         function::SsaFunction, integer::BitWidth, ops::SsaOp, value::ConstValue, variable::SsaVarId,
     },
     passes::algebraic::{ShiftedPart, Simplification, SimplificationCandidate, site::Site},
     pointer::PointerSize,
-    target::Target,
+    target::{Target, TargetTypes},
 };
 
 /// A byte reversal is a whole subtree, not a single op: one masked shift
@@ -65,19 +64,10 @@ pub fn rotation<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate
 /// values their halves compose. The sum carries no flags output, so the
 /// composition's must be dead.
 pub fn doubleword_sum<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
-    let Site {
-        ssa,
-        op,
-        constants,
-        uses,
-        machine,
-        ..
-    } = *site;
+    let Site { op, uses, .. } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
-        && let Some(fold) = Doubleword::new(ssa, constants, machine).fold(op)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
+        && let Some(fold) = site.doubleword().fold(op)
     {
         let read_apart = fold
             .halves
@@ -92,24 +82,99 @@ pub fn doubleword_sum<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCan
     None
 }
 
+/// A value composed of two halves each an `and`, an `or` or an `xor` of
+/// halves is that operation of the values the halves compose
+/// ([`doubleword::Doubleword::bitwise`]). The operation carries no flags
+/// output, so the composition's must be dead.
+pub fn doubleword_bitwise<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
+    let Site { op, uses, .. } = *site;
+    let dest = site.dest?;
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
+        && let Some(bitwise) = site.doubleword().bitwise(op)
+    {
+        return Some(site.candidate(
+            dest,
+            Simplification::Bitwise(bitwise),
+            "a double-width bitwise operation computed in halves",
+        ));
+    }
+    None
+}
+
+/// A value composed of the halves of a product computed in halves is the
+/// product of the values the halves compose
+/// ([`doubleword::Doubleword::product`]). The product carries no flags
+/// output, so the composition's must be dead.
+pub fn doubleword_product<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
+    let Site { op, uses, .. } = *site;
+    let dest = site.dest?;
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
+        && let Some(product) = site.doubleword().product(op)
+    {
+        return Some(site.candidate(
+            dest,
+            Simplification::Product(product),
+            "a double-width product computed in halves",
+        ));
+    }
+    None
+}
+
+/// A value composed of the halves of a left or logical right shift computed
+/// in halves is the double-width shift of the value the halves compose by
+/// the count's bits the shifts read, where those stay below the double
+/// width, and zero past it ([`doubleword::Doubleword::shifted`]). An
+/// arithmetic right shift in halves is no one shift. The selection carries no
+/// flags output, so the composition's must be dead.
+pub fn doubleword_shifted<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
+    let Site { op, uses, .. } = *site;
+    let dest = site.dest?;
+    if op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0) {
+        return None;
+    }
+    let shifted = site.doubleword().shifted(op)?;
+    (shifted.kind != doubleword::ShiftKind::ArithmeticRight).then_some(())?;
+    Some(site.candidate(
+        dest,
+        Simplification::Shifted(shifted),
+        "a double-width shift computed in halves",
+    ))
+}
+
+/// A comparison of two double-width values computed in halves, each side's
+/// halves a value's, is the comparison of the values
+/// ([`doubleword::Doubleword::compared`]): an equality of both halves is the
+/// equality, the sign and overflow of the halves' difference the signed
+/// order. The comparison carries no flags output, so the operation's must be
+/// dead.
+pub fn doubleword_compared<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
+    let Site { op, uses, .. } = *site;
+    let dest = site.dest?;
+    if op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0) {
+        return None;
+    }
+    let words = site.doubleword();
+    let compared = words.compared(op)?;
+    let values = words.whole_sides(&compared)?;
+    Some(site.candidate(
+        dest,
+        Simplification::Compared {
+            relation: compared.relation,
+            values,
+        },
+        "a comparison of double-width values computed in halves",
+    ))
+}
+
 /// A double-width sum adding the two halves of a wider value apart, its low
 /// half as a term and its high half among the high half's, adds the value
-/// ([`Doubleword::regroup`]). The sum carries no flags output, so the
+/// ([`doubleword::Doubleword::regroup`]). The sum carries no flags output, so the
 /// operation's must be dead.
 pub fn doubleword_regroup<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
-    let Site {
-        ssa,
-        op,
-        constants,
-        uses,
-        machine,
-        ..
-    } = *site;
+    let Site { op, uses, .. } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
-        && let Some(regrouping) = Doubleword::new(ssa, constants, machine).regroup(op)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
+        && let Some(regrouping) = site.doubleword().regroup(op)
     {
         return Some(site.candidate(
             dest,
@@ -128,7 +193,7 @@ pub fn doubleword_comparison<T: Target>(site: &Site<'_, T>) -> Option<Simplifica
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(wide) = doubleword::comparison(ssa, op, constants) {
+    if let Some(wide) = doubleword::comparison(ssa, op, constants, site.allowance, site.machine) {
         return Some(site.candidate(
             dest,
             match wide.constant {
@@ -148,19 +213,10 @@ pub fn doubleword_comparison<T: Target>(site: &Site<'_, T>) -> Option<Simplifica
 /// Two loads of adjacent words composed are the load of both, where the
 /// byte order is known.
 pub fn wide_load<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
-    let Site {
-        ssa,
-        op,
-        constants,
-        uses,
-        machine,
-        ..
-    } = *site;
+    let Site { op, uses, .. } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
-        && let Some(load) = Doubleword::new(ssa, constants, machine).wide_load(op, uses)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
+        && let Some(load) = site.doubleword().wide_load(op, uses)
     {
         return Some(site.candidate(
             dest,
@@ -181,9 +237,7 @@ pub fn complement_join<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
         ..
     } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
         && let Some(value) = distribute::complement(ssa, op, constants)
     {
         return Some(site.candidate(
@@ -206,9 +260,7 @@ pub fn absorption<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandida
         ..
     } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
         && let Some(absorption) = distribute::absorbed(ssa, op, constants)
     {
         return Some(site.candidate(
@@ -237,9 +289,7 @@ pub fn shifted_part<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandi
         ..
     } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
         && let Some(part) = part_kept(ssa, op, constants, uses)
     {
         return Some(site.candidate(
@@ -261,9 +311,7 @@ pub fn tripled_half<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandi
         ..
     } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
         && let Some((tripled, inserted, ty)) = tripled(ssa, op, constants)
     {
         return Some(site.candidate(
@@ -280,9 +328,7 @@ pub fn tripled_half<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandi
 pub fn factored<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
     let Site { ssa, op, uses, .. } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
         && let Some(factoring) = distribute::factored(ssa, op, uses)
     {
         return Some(site.candidate(
@@ -304,9 +350,7 @@ pub fn sign_extension<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCan
         ..
     } = *site;
     let dest = site.dest?;
-    if op
-        .flags_dest()
-        .is_none_or(|flags| uses.get(&flags).copied().unwrap_or(0) == 0)
+    if !op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0)
         && let Some(extension) = doubleword::extension(ssa, op, constants)
     {
         return Some(site.candidate(
@@ -508,5 +552,5 @@ fn tripled<T: Target>(
 type TripledHalf<T> = (
     SsaOp<T>,
     Vec<(SsaVarId, NarrowValue<T>)>,
-    <T as Target>::Type,
+    <T as TargetTypes>::Type,
 );

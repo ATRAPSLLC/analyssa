@@ -67,11 +67,20 @@
 //! assert_eq!(cfg.block_count(), 1);
 //! ```
 
+use std::sync::Arc;
+
 use crate::{
     BitSet,
     analysis::exceptions::{FinallyFlow, FunctionRoots},
-    graph::{Adjacency, GraphBase, NodeId, Predecessors, RootedGraph, Successors},
-    ir::{function::SsaFunction, ops::SsaOp},
+    graph::{
+        Adjacency, GraphBase, NodeId, Predecessors, RootedGraph, Successors,
+        algorithms::{DominatorTree, compute_dominators},
+    },
+    ir::{
+        function::{PartSet, SsaFunction},
+        ops::SsaOp,
+        store::Analysis,
+    },
     target::Target,
 };
 
@@ -84,10 +93,14 @@ use crate::{
 ///
 /// # Performance
 ///
-/// The CFG computes and caches predecessor lists on construction. This is
-/// an O(E) operation where E is the number of edges (typically similar to
-/// the number of blocks). Once constructed, all queries are O(1) or O(k)
-/// where k is the number of adjacent nodes.
+/// The edges are worked out once per state of the function, an O(E)
+/// operation where E is the number of edges (typically similar to the number
+/// of blocks), and kept by the function while a run over it is open
+/// ([`AnalysisStore::run`]): every view of the same state in a run reads the
+/// same edges. All queries are O(1) or O(k) where k is the
+/// number of adjacent nodes.
+///
+/// [`AnalysisStore::run`]: crate::ir::store::AnalysisStore::run
 ///
 /// # Lifetime
 ///
@@ -97,53 +110,72 @@ use crate::{
 pub struct SsaCfg<'a, T: Target> {
     /// Reference to the SSA function.
     ssa: &'a SsaFunction<T>,
+    /// The function's edges in its state.
+    edges: Arc<BlockEdges>,
+}
+
+/// The edges between a function's blocks in one state, which every
+/// [`SsaCfg`] of that state reads: worked out once per state and kept by the
+/// function while a run over it is open.
+///
+/// It holds no borrow of the function ([`SsaCfg::edges`]), so a batch of
+/// edits that leaves the control flow as it is reads the edges it was given
+/// while the function changes under it ([`EhDominance`]).
+///
+/// [`EhDominance`]: crate::analysis::exceptions::EhDominance
+#[derive(Debug)]
+pub struct BlockEdges {
     /// The blocks each block's terminator transfers to.
     ///
-    /// Compressed rather than `Vec<Vec<usize>>` because a CFG view is rebuilt
-    /// repeatedly (dominators, loop analysis, and most passes construct one),
-    /// and a vector per block cost two allocations per block every time.
+    /// Compressed rather than `Vec<Vec<usize>>`: a vector per block cost two
+    /// allocations per block.
     successors: Adjacency,
     /// The exact inverse of [`Self::successors`].
     predecessors: Adjacency,
     /// Where control can enter the function, and which blocks a throw in can
     /// reach which handler.
-    roots: FunctionRoots,
-    /// The successors including the transfers a throw makes.
-    flow_successors: Adjacency,
-    /// The exact inverse of [`Self::flow_successors`].
-    flow_predecessors: Adjacency,
+    roots: Arc<FunctionRoots>,
+    /// The successors and predecessors including the transfers a throw
+    /// makes, where a throw makes one the terminators do not: otherwise they
+    /// are the terminators' relation, kept once.
+    flow: Option<FlowEdges>,
 }
 
-impl<'a, T: Target> SsaCfg<'a, T> {
-    /// Creates a CFG view from an SSA function.
-    ///
-    /// This extracts control flow edges by examining the terminator of each
-    /// SSA block. Predecessors are computed and cached for efficient backward
-    /// traversal.
-    ///
-    /// # Arguments
-    ///
-    /// * `ssa` - The SSA function to create a CFG view of.
-    ///
-    /// # Returns
-    ///
-    /// A new `SsaCfg` view of the given function.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use analyssa::{analysis::SsaCfg, graph::GraphBase, MockTarget, ir::{SsaBlock, SsaFunction, SsaInstruction, SsaOp}};
-    ///
-    /// let mut ssa_function = SsaFunction::<MockTarget>::new(0, 0);
-    /// let mut block = SsaBlock::new(0);
-    /// block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
-    /// ssa_function.add_block(block);
-    ///
-    /// let cfg = SsaCfg::from_ssa(&ssa_function);
-    /// assert_eq!(cfg.node_count(), ssa_function.block_count());
-    /// ```
-    #[must_use]
-    pub fn from_ssa(ssa: &'a SsaFunction<T>) -> Self {
+/// The edges a throw adds to a function's terminator edges ([`BlockEdges`]).
+#[derive(Debug)]
+struct FlowEdges {
+    /// The successors including the transfers a throw makes.
+    successors: Adjacency,
+    /// The exact inverse of [`Self::successors`].
+    predecessors: Adjacency,
+}
+
+/// The edges a function keeps of its state ([`BlockEdges`]).
+struct EdgesOf;
+
+/// The dominator tree a function keeps of its state, over every edge control
+/// can take from its entry ([`SsaCfg::dominators`]).
+struct DominatorsOf;
+
+impl Analysis for DominatorsOf {
+    type Kept = Option<Arc<DominatorTree>>;
+    type Key = ();
+    const READS: PartSet = PartSet::CONTROL_FLOW;
+    const DURING_RUNS: bool = true;
+}
+
+impl Analysis for EdgesOf {
+    type Kept = Option<Arc<BlockEdges>>;
+    type Key = ();
+    const READS: PartSet = PartSet::CONTROL_FLOW;
+    const DURING_RUNS: bool = true;
+}
+
+impl BlockEdges {
+    /// Works out `ssa`'s edges: what each block's terminator transfers to,
+    /// a `leave` diverted through a `finally` and an `endfinally` resuming
+    /// where it was entered from included, and the transfers a throw makes.
+    fn of<T: Target>(ssa: &SsaFunction<T>) -> Self {
         let n = ssa.block_count();
         let finally_flow = FinallyFlow::of(ssa);
         let successors = Adjacency::from_rows(n, |index, row| {
@@ -173,26 +205,150 @@ impl<'a, T: Target> SsaCfg<'a, T> {
                 None => {}
             }
         });
-        let roots = FunctionRoots::of(ssa);
-        let flow_successors = Adjacency::from_rows(n, |index, row| {
+        let roots = FunctionRoots::kept(ssa);
+        let throws = |index: usize| {
             let terminator = successors.row(index);
-            row.extend_from_slice(terminator);
-            for root in roots.exceptional_successors(index) {
-                if *root < n && !terminator.contains(root) {
-                    row.push(*root);
-                }
+            roots
+                .exceptional_successors(index)
+                .iter()
+                .filter(move |root| **root < n && !terminator.contains(root))
+        };
+        let flow = (0..n).any(|index| throws(index).next().is_some()).then(|| {
+            let successors = Adjacency::from_rows(n, |index, row| {
+                row.extend_from_slice(successors.row(index));
+                row.extend(throws(index).copied());
+            });
+            let predecessors = successors.inverse();
+            FlowEdges {
+                successors,
+                predecessors,
             }
         });
         let predecessors = successors.inverse();
-        let flow_predecessors = flow_successors.inverse();
         Self {
-            ssa,
             successors,
             predecessors,
             roots,
-            flow_successors,
-            flow_predecessors,
+            flow,
         }
+    }
+
+    /// How many blocks the edges are between.
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.successors.node_count()
+    }
+
+    /// The blocks control can go to from `block`, the transfers a throw in
+    /// it makes included ([`SsaCfg::block_successors`]).
+    #[must_use]
+    pub fn successors(&self, block: usize) -> &[usize] {
+        self.flow
+            .as_ref()
+            .map_or(&self.successors, |flow| &flow.successors)
+            .row(block)
+    }
+
+    /// Where control can enter the function, and which blocks a throw in can
+    /// reach which handler.
+    #[must_use]
+    pub fn roots(&self) -> &FunctionRoots {
+        &self.roots
+    }
+
+    /// The blocks an exception raised inside `block` can reach without
+    /// passing through `block` again.
+    ///
+    /// A throw leaves a block from any of its instructions, so it can leave
+    /// before a definition in the block has run. Where it then reaches, that
+    /// definition does not hold, even when `block` dominates the place: a
+    /// `finally` the protected code also enters by `leave` is dominated by the
+    /// region's first block, and a value that block computes is still missing
+    /// when the first instruction of the region throws.
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - The block the exception is raised in.
+    ///
+    /// # Returns
+    ///
+    /// The blocks a path from one of `block`'s exceptional successors reaches
+    /// without entering `block`: none where nothing protects `block`.
+    #[must_use]
+    pub fn raised_from(&self, block: usize) -> BitSet {
+        let mut reached = BitSet::new(self.block_count().max(1));
+        let mut work: Vec<usize> = Vec::new();
+        let enter = |next: usize, reached: &mut BitSet, work: &mut Vec<usize>| {
+            if next != block && reached.insert(next) {
+                work.push(next);
+            }
+        };
+        for &start in self.roots.exceptional_successors(block) {
+            enter(start, &mut reached, &mut work);
+        }
+        while let Some(current) = work.pop() {
+            let normal = self.successors(current).iter().copied();
+            let raised = self.roots.exceptional_successors(current).iter().copied();
+            for next in normal.chain(raised) {
+                enter(next, &mut reached, &mut work);
+            }
+        }
+        reached
+    }
+}
+
+impl<'a, T: Target> SsaCfg<'a, T> {
+    /// Creates a CFG view from an SSA function.
+    ///
+    /// The control flow edges come from the terminator of each SSA block and
+    /// the handlers a throw reaches, with their predecessors: worked out once
+    /// per state of the function and kept by it while a run over it is open,
+    /// so another view of the same state in the run reads them again.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The SSA function to create a CFG view of.
+    ///
+    /// # Returns
+    ///
+    /// A new `SsaCfg` view of the given function.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use analyssa::{analysis::SsaCfg, graph::GraphBase, MockTarget, ir::{SsaBlock, SsaFunction, SsaInstruction, SsaOp}};
+    ///
+    /// let mut ssa_function = SsaFunction::<MockTarget>::new(0, 0);
+    /// let mut block = SsaBlock::new(0);
+    /// block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+    /// ssa_function.add_block(block);
+    ///
+    /// let cfg = SsaCfg::from_ssa(&ssa_function);
+    /// assert_eq!(cfg.node_count(), ssa_function.block_count());
+    /// ```
+    #[must_use]
+    pub fn from_ssa(ssa: &'a SsaFunction<T>) -> Self {
+        let edges = ssa.analyses().answer::<EdgesOf, _>(
+            ssa.state(),
+            (),
+            || Arc::new(BlockEdges::of(ssa)),
+            |_| true,
+        );
+        Self { ssa, edges }
+    }
+
+    /// Returns which blocks dominate which, over every edge control can take
+    /// from the entry ([`Self::block_successors`]): worked out once per state
+    /// of the function and kept by it while a run over it is open, so
+    /// another view of the same state in the run reads the same tree.
+    #[must_use]
+    pub fn dominators(&self) -> Arc<DominatorTree> {
+        self.ssa.analyses().answer::<DominatorsOf, _>(
+            self.ssa.state(),
+            (),
+            || Arc::new(compute_dominators(self, self.entry())),
+            |_| true,
+        )
     }
 
     /// Returns the underlying SSA function.
@@ -233,7 +389,7 @@ impl<'a, T: Target> SsaCfg<'a, T> {
     /// successors (e.g., return, throw) or doesn't exist.
     #[must_use]
     pub fn terminator_successors(&self, block_idx: usize) -> &[usize] {
-        self.successors.row(block_idx)
+        self.edges.successors.row(block_idx)
     }
 
     /// Returns every block control can reach from this one.
@@ -252,7 +408,7 @@ impl<'a, T: Target> SsaCfg<'a, T> {
     /// * `block_idx` - The block index to query.
     #[must_use]
     pub fn block_successors(&self, block_idx: usize) -> &[usize] {
-        self.flow_successors.row(block_idx)
+        self.edges.successors(block_idx)
     }
 
     /// Returns the blocks whose terminator transfers to this one.
@@ -279,7 +435,7 @@ impl<'a, T: Target> SsaCfg<'a, T> {
     /// A slice of predecessor block indices.
     #[must_use]
     pub fn terminator_predecessors(&self, block_idx: usize) -> &[usize] {
-        self.predecessors.row(block_idx)
+        self.edges.predecessors.row(block_idx)
     }
 
     /// Returns every block control can reach this one from.
@@ -293,14 +449,26 @@ impl<'a, T: Target> SsaCfg<'a, T> {
     /// * `block_idx` - The block index to query.
     #[must_use]
     pub fn block_predecessors(&self, block_idx: usize) -> &[usize] {
-        self.flow_predecessors.row(block_idx)
+        self.edges
+            .flow
+            .as_ref()
+            .map_or(&self.edges.predecessors, |flow| &flow.predecessors)
+            .row(block_idx)
     }
 
     /// Returns where control can enter the function, and which blocks can
     /// throw to which handler.
     #[must_use]
-    pub const fn roots(&self) -> &FunctionRoots {
-        &self.roots
+    pub fn roots(&self) -> &FunctionRoots {
+        &self.edges.roots
+    }
+
+    /// Returns the edges this view reads, held apart from the function: what
+    /// a batch of edits that leaves the control flow as it is reads while the
+    /// function changes under it.
+    #[must_use]
+    pub fn edges(&self) -> Arc<BlockEdges> {
+        Arc::clone(&self.edges)
     }
 
     /// Returns the handlers and filters a throw in this block can reach.
@@ -312,7 +480,7 @@ impl<'a, T: Target> SsaCfg<'a, T> {
     /// * `block_idx` - The block a throw would leave.
     #[must_use]
     pub fn exceptional_successors(&self, block_idx: usize) -> &[usize] {
-        self.roots.exceptional_successors(block_idx)
+        self.edges.roots.exceptional_successors(block_idx)
     }
 
     /// Returns the blocks a throw in which dispatches to this one.
@@ -324,7 +492,7 @@ impl<'a, T: Target> SsaCfg<'a, T> {
     /// * `block_idx` - A handler or filter entry.
     #[must_use]
     pub fn exceptional_predecessors(&self, block_idx: usize) -> &[usize] {
-        self.roots.exceptional_predecessors(block_idx)
+        self.edges.roots.exceptional_predecessors(block_idx)
     }
 
     /// Returns the blocks an exceptional edge leaves.
@@ -338,7 +506,7 @@ impl<'a, T: Target> SsaCfg<'a, T> {
         let mut sources = BitSet::new(self.ssa.block_count().max(1));
         for block in 0..self.ssa.block_count() {
             if !self.exceptional_successors(block).is_empty() {
-                sources.insert_checked(block);
+                sources.insert(block);
             }
         }
         sources
@@ -662,6 +830,122 @@ mod tests {
         );
     }
 
+    /// **Every view of one state reads one set of edges, and a changed
+    /// function its own.** Two views of the function as it stands share the
+    /// edges worked out for the first; once a terminator is rewritten, a view
+    /// reads edges worked out again, which follow the rewrite.
+    #[test]
+    fn views_of_one_state_read_one_set_of_edges() {
+        let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
+        ssa.add_block(block(0, SsaOp::Jump { target: 1 }));
+        ssa.add_block(block(1, SsaOp::returns(None)));
+        let unkept = SsaCfg::from_ssa(&ssa).edges;
+        assert!(
+            !Arc::ptr_eq(&unkept, &SsaCfg::from_ssa(&ssa).edges),
+            "no run open: nothing kept"
+        );
+        let run = ssa.analyses().run();
+        let first = SsaCfg::from_ssa(&ssa).edges;
+        let again = SsaCfg::from_ssa(&ssa).edges;
+        assert!(Arc::ptr_eq(&first, &again), "one state, one set of edges");
+        if let Some(block) = ssa.block_mut(0) {
+            *block.instructions_mut() = vec![SsaInstruction::synthetic(SsaOp::returns(None))];
+        }
+        let cfg = SsaCfg::from_ssa(&ssa);
+        assert!(
+            !Arc::ptr_eq(&first, &cfg.edges),
+            "a changed function, new edges"
+        );
+        let none: &[usize] = &[];
+        assert_eq!(
+            cfg.block_successors(0),
+            none,
+            "the edges follow the rewrite"
+        );
+        assert_eq!(cfg.block_predecessors(1), none);
+        let kept = Arc::downgrade(&cfg.edges);
+        drop((cfg, first, again, run));
+        assert!(kept.upgrade().is_none(), "the run's end lets the edges go");
+    }
+
+    /// **The control flow's answers hold across writes to the parts it does
+    /// not read.** In a run, the edges and the dominator tree kept of the
+    /// function are the ones read again after a write to its variable table;
+    /// a write to its exception handlers or its blocks works them out again.
+    #[test]
+    fn control_flow_holds_across_writes_to_other_parts() {
+        let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
+        ssa.add_block(block(0, SsaOp::Jump { target: 1 }));
+        ssa.add_block(block(1, SsaOp::returns(None)));
+        let _run = ssa.analyses().run();
+        let edges = SsaCfg::from_ssa(&ssa).edges;
+        let tree = SsaCfg::from_ssa(&ssa).dominators();
+        ssa.variables_mut().shrink_to_fit();
+        let cfg = SsaCfg::from_ssa(&ssa);
+        assert!(
+            Arc::ptr_eq(&edges, &cfg.edges),
+            "the variable table is not read"
+        );
+        assert!(Arc::ptr_eq(&tree, &cfg.dominators()));
+        ssa.set_exception_handlers(Vec::new());
+        let cfg = SsaCfg::from_ssa(&ssa);
+        assert!(!Arc::ptr_eq(&edges, &cfg.edges), "the handlers are read");
+        assert!(!Arc::ptr_eq(&tree, &cfg.dominators()));
+    }
+
+    /// **One state's views read one dominator tree, the tree of the edges.**
+    /// The tree kept of the function as it stands is the one every view of
+    /// that state reads, and it dominates as a tree worked out afresh from
+    /// the view does; once a branch is rewritten, a view reads a tree worked
+    /// out again.
+    #[test]
+    fn views_of_one_state_read_one_dominator_tree() {
+        let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
+        ssa.add_block(block(
+            0,
+            SsaOp::Branch {
+                condition: SsaVarId::from_index(0),
+                true_target: 1,
+                false_target: 2,
+            },
+        ));
+        ssa.add_block(block(1, SsaOp::Jump { target: 2 }));
+        ssa.add_block(block(2, SsaOp::returns(None)));
+        let run = ssa.analyses().run();
+        let cfg = SsaCfg::from_ssa(&ssa);
+        let kept = cfg.dominators();
+        assert!(Arc::ptr_eq(&kept, &SsaCfg::from_ssa(&ssa).dominators()));
+        let afresh = compute_dominators(&cfg, cfg.entry());
+        for node in cfg.node_ids() {
+            assert_eq!(
+                kept.immediate_dominator(node),
+                afresh.immediate_dominator(node)
+            );
+        }
+        assert_eq!(
+            kept.immediate_dominator(NodeId::new(2)),
+            Some(NodeId::new(0))
+        );
+        if let Some(block) = ssa.block_mut(0) {
+            *block.instructions_mut() = vec![SsaInstruction::synthetic(SsaOp::Jump { target: 1 })];
+        }
+        let rewritten = SsaCfg::from_ssa(&ssa).dominators();
+        assert!(
+            !Arc::ptr_eq(&kept, &rewritten),
+            "a changed function, a new tree"
+        );
+        assert_eq!(
+            rewritten.immediate_dominator(NodeId::new(2)),
+            Some(NodeId::new(1))
+        );
+        let watched = Arc::downgrade(&rewritten);
+        drop((kept, rewritten, run));
+        assert!(
+            watched.upgrade().is_none(),
+            "the run's end lets the tree go"
+        );
+    }
+
     /// End-to-end check that a small diamond CFG exposes the successors,
     /// predecessors, exits, and graph-trait iterators derived from its
     /// terminators, and that out-of-range block queries return empty.
@@ -735,6 +1019,7 @@ mod tests {
             handler_range: BlockRange::new(2, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
 
         let cfg = SsaCfg::from_ssa(&ssa);
@@ -810,6 +1095,7 @@ mod tests {
                         handler_range: BlockRange::new(handler_start, handler_end),
                         filter_range: None,
                         selector: None,
+                        guards_itself: false,
                     },
                 )
                 .collect(),

@@ -12,13 +12,9 @@
 //! id just past the table: a far id is the same malformed shape as a near one,
 //! so the two must agree.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    process,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use analyssa::{
-    PointerSize,
     analysis::{
         DefUseIndex, FoldForest, FoldPolicy, SsaVerifier, VerifierError, VerifyLevel,
         context::AnalysisContext, execution::StaticExecution,
@@ -43,7 +39,7 @@ use analyssa::{
     },
 };
 
-use crate::measuring::{assert_bounded, measured};
+use crate::measuring::{Allocations, assert_bounded, measured};
 
 /// An id far beyond any variable table a test builds.
 const FAR: SsaVarId = SsaVarId::from_index(3_000_000_000);
@@ -124,7 +120,7 @@ fn naming_in_a_phi(id: SsaVarId) -> SsaFunction<MockTarget> {
 fn carrying_in_a_row(id: SsaVarId) -> SsaFunction<MockTarget> {
     let (mut ssa, block, _) = base();
     let Some(mut row) = ssa.variables().first().cloned() else {
-        process::abort()
+        panic!("the base function has a variable")
     };
     row.set_id(id);
     row.add_use(UseSite::instruction(0, 1));
@@ -179,7 +175,8 @@ fn reported() -> Vec<Shape> {
 fn verification_reports_a_far_id_without_sizing_a_table_for_it() {
     for (name, ssa, expected) in reported() {
         for level in [VerifyLevel::Quick, VerifyLevel::Standard, VerifyLevel::Full] {
-            let (errors, largest) = measured(|| SsaVerifier::new(&ssa).verify(level));
+            let (errors, Allocations { largest, .. }) =
+                measured(|| SsaVerifier::new(&ssa).verify(level));
             assert_bounded(&format!("{name} at {level:?}"), largest);
             assert!(
                 errors.iter().any(expected),
@@ -193,7 +190,8 @@ fn verification_reports_a_far_id_without_sizing_a_table_for_it() {
 #[test]
 fn the_index_bounds_scan_reports_a_far_id_without_sizing_a_table_for_it() {
     for (name, ssa, expected) in reported() {
-        let (errors, largest) = measured(|| SsaVerifier::new(&ssa).index_bounds_only());
+        let (errors, Allocations { largest, .. }) =
+            measured(|| SsaVerifier::new(&ssa).index_bounds_only());
         assert_bounded(name, largest);
         if name != "row" {
             assert!(
@@ -210,7 +208,7 @@ fn the_index_bounds_scan_reports_a_far_id_without_sizing_a_table_for_it() {
 #[test]
 fn repairing_a_definition_of_a_far_id_sizes_nothing_by_it() {
     let mut ssa = defining(FAR);
-    let ((), largest) = measured(|| ssa.repair_ssa());
+    let ((), Allocations { largest, .. }) = measured(|| ssa.repair_ssa());
     assert_bounded("repair_ssa", largest);
 }
 
@@ -219,7 +217,7 @@ fn repairing_a_definition_of_a_far_id_sizes_nothing_by_it() {
 #[test]
 fn repairing_a_definition_of_a_large_id_sizes_nothing_by_it() {
     let mut ssa = defining(LARGE);
-    let ((), largest) = measured(|| ssa.repair_ssa());
+    let ((), Allocations { largest, .. }) = measured(|| ssa.repair_ssa());
     assert_bounded("repair_ssa", largest);
 }
 
@@ -229,7 +227,7 @@ fn repairing_a_definition_of_a_large_id_sizes_nothing_by_it() {
 fn the_frame_analysis_groups_a_use_of_a_large_id_without_sizing_for_it() {
     let mut ssa = crate::frame::frame_write_reading(LARGE);
     assert_eq!(crate::frame::stores(&ssa), 1);
-    let (changed, largest) = measured(|| {
+    let (changed, Allocations { largest, .. }) = measured(|| {
         MemoryOptimizationPass.run(
             &mut ssa,
             &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
@@ -244,7 +242,7 @@ fn the_frame_analysis_groups_a_use_of_a_large_id_without_sizing_for_it() {
 #[test]
 fn the_frame_analysis_groups_a_use_of_a_far_id_without_sizing_for_it() {
     let mut ssa = crate::frame::frame_write_reading(FAR);
-    let (changed, largest) = measured(|| {
+    let (changed, Allocations { largest, .. }) = measured(|| {
         MemoryOptimizationPass.run(
             &mut ssa,
             &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
@@ -260,7 +258,7 @@ fn the_frame_analysis_groups_a_use_of_a_far_id_without_sizing_for_it() {
 /// ordered part is all it costs.
 #[test]
 fn a_var_map_holds_a_far_id_without_sizing_for_it() {
-    let (read, largest) = measured(|| {
+    let (read, Allocations { largest, .. }) = measured(|| {
         let mut map: VarMap<u64> = VarMap::new(8);
         map.insert(SsaVarId::from_index(2), 1);
         map.insert(FAR, 2);
@@ -296,7 +294,7 @@ fn a_var_map_holds_a_far_id_without_sizing_for_it() {
 #[test]
 fn the_measure_sees_the_slots_a_var_map_reserves() {
     let count = 1 << 20;
-    let (map, largest) = measured(|| VarMap::<u64>::new(count));
+    let (map, Allocations { largest, .. }) = measured(|| VarMap::<u64>::new(count));
     assert!(map.is_empty());
     assert!(
         largest >= count.saturating_mul(size_of::<Option<u64>>()),
@@ -308,7 +306,7 @@ fn the_measure_sees_the_slots_a_var_map_reserves() {
 /// entries, not by the id.
 #[test]
 fn a_collected_var_map_does_not_size_its_slots_by_a_far_id() {
-    let (collected, largest) = measured(|| {
+    let (collected, Allocations { largest, .. }) = measured(|| {
         [(SsaVarId::from_index(1), 1u64), (FAR, 2), (LARGE, 3)]
             .into_iter()
             .collect::<VarMap<u64>>()
@@ -325,9 +323,12 @@ fn a_collected_var_map_does_not_size_its_slots_by_a_far_id() {
 #[test]
 fn a_deserialized_var_map_does_not_size_its_slots_by_a_far_id() {
     let text = format!(r#"{{"1":10,"{}":20,"3":30}}"#, FAR.as_u32());
-    let (map, largest) = measured(|| serde_json::from_str::<VarMap<u64>>(&text).ok());
+    let (map, Allocations { largest, .. }) =
+        measured(|| serde_json::from_str::<VarMap<u64>>(&text).ok());
     assert_bounded("a deserialized map", largest);
-    let Some(map) = map else { process::abort() };
+    let Some(map) = map else {
+        panic!("the map deserializes")
+    };
     assert_eq!(map.get(FAR), Some(&20));
     assert_eq!(map.get(SsaVarId::from_index(3)), Some(&30));
     assert_eq!(map.len(), 3);
@@ -522,7 +523,7 @@ const EXTRAS: usize = 3;
 /// afterwards, as an ordered set does, without a bit for each id below it.
 #[test]
 fn a_var_set_holds_a_far_id_without_sizing_for_it() {
-    let (read, largest) = measured(|| {
+    let (read, Allocations { largest, .. }) = measured(|| {
         let mut set = VarSet::new(8);
         let fresh = [
             set.insert(SsaVarId::from_index(2)),
@@ -607,7 +608,7 @@ fn a_var_set_holds_what_an_ordered_set_holds() {
 fn construction_and_repair_size_nothing_by_a_far_id() {
     for work in Work::ALL {
         for (name, mut ssa) in over(FAR) {
-            let (_, largest) = measured(|| work.on(&mut ssa));
+            let (_, Allocations { largest, .. }) = measured(|| work.on(&mut ssa));
             assert_bounded(&format!("{work:?} of the {name} shape"), largest);
         }
     }
@@ -638,7 +639,7 @@ fn spliced_far_ids_give_the_results_near_ids_do() {
         for seed in 0..CASES {
             let mut at_far = mutated(seed, &far_ids);
             let mut at_near = mutated(seed, &near_ids);
-            let (far_text, largest) = measured(|| {
+            let (far_text, Allocations { largest, .. }) = measured(|| {
                 let outcome = work.on(&mut at_far);
                 fingerprint(&at_far, &outcome, &far_ids)
             });
@@ -678,7 +679,7 @@ fn the_differential_notices_a_difference() {
 /// sized by either, and only the far id is found defined.
 #[test]
 fn looking_up_a_definition_sizes_nothing_by_the_ids_defined() {
-    let (found, largest) = measured(|| {
+    let (found, Allocations { largest, .. }) = measured(|| {
         let at_far = defining(FAR);
         let at_placeholder = defining(SsaVarId::PLACEHOLDER);
         (
@@ -698,7 +699,7 @@ fn looking_up_a_definition_sizes_nothing_by_the_ids_defined() {
 #[test]
 fn asking_whether_a_far_id_is_a_parameter_sizes_nothing_by_it() {
     let ssa = reading(FAR);
-    let (asked, largest) = measured(|| {
+    let (asked, Allocations { largest, .. }) = measured(|| {
         (
             ssa.is_parameter_variable(FAR),
             ssa.is_parameter_variable(SsaVarId::from_index(0)),
@@ -732,7 +733,7 @@ fn copy_propagation_of_a_far_destination_sizes_nothing_by_it() {
         });
         (edited.is_ok(), propagated, format!("{ssa}"))
     };
-    let (at_far, largest) = measured(|| run(FAR));
+    let (at_far, Allocations { largest, .. }) = measured(|| run(FAR));
     assert_bounded("propagate_copies", largest);
     let (edited, propagated, text) = at_far;
     assert!(edited, "the session succeeds");
@@ -755,7 +756,7 @@ fn eliminating_phis_named_by_a_far_id_sizes_nothing_by_it() {
     for read in [false, true] {
         let mut at_far = build(FAR, read);
         let mut at_near = build(NEAR, read);
-        let (counts, largest) = measured(|| {
+        let (counts, Allocations { largest, .. }) = measured(|| {
             (
                 at_far.eliminate_trivial_phis(&TrivialPhiOptions { reachable: None }),
                 at_far.eliminate_dead_phis(),
@@ -792,7 +793,7 @@ fn adopting_a_handler_entry_value_named_by_a_far_id_sizes_nothing_by_it() {
         ssa
     };
     let mut at_far = build(FAR);
-    let (adopted, largest) = measured(|| at_far.adopt_handler_entry_values());
+    let (adopted, Allocations { largest, .. }) = measured(|| at_far.adopt_handler_entry_values());
     assert_bounded("adopt_handler_entry_values", largest);
     assert_eq!(adopted, 1);
     assert_eq!(adopted, build(NEAR).adopt_handler_entry_values());
@@ -804,7 +805,7 @@ fn adopting_a_handler_entry_value_named_by_a_far_id_sizes_nothing_by_it() {
 #[test]
 fn the_def_use_index_sizes_nothing_by_a_far_id() {
     for (name, ssa) in over(FAR) {
-        let (index, largest) = measured(|| DefUseIndex::build_with_ops(&ssa));
+        let (index, Allocations { largest, .. }) = measured(|| DefUseIndex::build_with_ops(&ssa));
         assert_bounded(&format!("the index of the {name} shape"), largest);
         assert!(
             index.def_site(SsaVarId::from_index(0)).is_some(),
@@ -823,8 +824,8 @@ impl FoldPolicy<MockTarget> for Folds {}
 fn the_fold_forest_sizes_nothing_by_a_far_id() {
     for (name, ssa) in over(FAR) {
         let defuse = DefUseIndex::build(&ssa);
-        let (forest, largest) =
-            measured(|| FoldForest::compute(&ssa, &defuse, &Folds, PointerSize::Bit64, None));
+        let (forest, Allocations { largest, .. }) =
+            measured(|| FoldForest::compute(&ssa, &defuse, &Folds, MACHINE, None));
         assert_bounded(&format!("the folds of the {name} shape"), largest);
         assert!(
             !forest.is_folded(FAR),
@@ -838,7 +839,7 @@ fn the_fold_forest_sizes_nothing_by_a_far_id() {
 #[test]
 fn the_predicate_pass_sizes_nothing_by_a_far_id() {
     for ((name, mut at_far), (_, mut at_near)) in over(FAR).into_iter().zip(over(NEAR)) {
-        let (changed, largest) = measured(|| {
+        let (changed, Allocations { largest, .. }) = measured(|| {
             OpaquePredicatePass::new().run(
                 &mut at_far,
                 &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
@@ -861,7 +862,8 @@ fn the_predicate_pass_sizes_nothing_by_a_far_id() {
 fn static_execution_sizes_nothing_by_a_far_id() {
     for (name, ssa) in over(FAR) {
         let context = AnalysisContext::new(MACHINE);
-        let (_, largest) = measured(|| StaticExecution::new(&ssa, &context).run());
+        let (_, Allocations { largest, .. }) =
+            measured(|| StaticExecution::new(&ssa, &context).run());
         assert_bounded(&format!("the execution of the {name} shape"), largest);
     }
 }
@@ -872,7 +874,7 @@ fn static_execution_sizes_nothing_by_a_far_id() {
 #[test]
 fn a_rename_group_for_a_far_id_sizes_nothing_by_it() {
     let (mut ssa, _, value) = base();
-    let ((read, created), largest) = measured(|| {
+    let ((read, created), Allocations { largest, .. }) = measured(|| {
         ssa.set_rename_group(FAR, 6);
         ssa.set_rename_group(value, 2);
         let read = (
@@ -895,7 +897,7 @@ fn a_rename_group_for_a_far_id_sizes_nothing_by_it() {
 #[test]
 fn reindexing_a_table_with_a_far_row_sizes_nothing_by_it() {
     let mut ssa = carrying_in_a_row(FAR);
-    let (renumbered, largest) = measured(|| ssa.reindex_variables());
+    let (renumbered, Allocations { largest, .. }) = measured(|| ssa.reindex_variables());
     assert_bounded("reindex_variables", largest);
     assert_eq!(renumbered, 1, "the far row moved to the next slot");
     assert!(

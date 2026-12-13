@@ -20,10 +20,9 @@ use std::cell::OnceCell;
 
 use crate::{
     analysis::{
-        SsaCfg,
         consts::{Machine, OperandLayout},
-        dataflow::{AnalysisResults, DataFlowSolver, LiveVariables, LivenessResult},
         execution::{
+            renaming::{Rename, Renaming},
             state::State,
             types::TypeLayouts,
             value::{Root, Value},
@@ -125,6 +124,13 @@ pub struct Refined<T: Target> {
     facts: Facts,
 }
 
+impl<T: Target> Rename for Refined<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { value, facts: _ } = self;
+        value.rename(renaming);
+    }
+}
+
 impl<T: Target> Refined<T> {
     /// What the value is read as.
     pub const fn value(&self) -> &Value<T> {
@@ -137,22 +143,18 @@ impl<T: Target> Refined<T> {
     }
 }
 
-/// What one function's forks are refined through, and which refinements
-/// still matter where: derived from the function once a fork in it first
-/// needs them, and shared by every path through it.
+/// What one function's forks are refined through: derived from the function
+/// once a fork in it first needs it, and shared by every path through it.
 pub struct Conditions<T: Target> {
     /// The function's definitions, which a question and an equality are read
     /// through.
     definitions: OnceCell<Definitions<T>>,
-    /// The values live on entry to each of its blocks.
-    live: OnceCell<AnalysisResults<LivenessResult>>,
 }
 
 impl<T: Target> Default for Conditions<T> {
     fn default() -> Self {
         Self {
             definitions: OnceCell::new(),
-            live: OnceCell::new(),
         }
     }
 }
@@ -161,18 +163,6 @@ impl<T: Target> Conditions<T> {
     /// The definitions of `ssa`, the function these conditions are of.
     pub fn definitions(&self, ssa: &SsaFunction<T>) -> &Definitions<T> {
         self.definitions.get_or_init(|| Definitions::of(ssa))
-    }
-
-    /// Whether `value` may be read at or after the entry to `block` of `ssa`,
-    /// the function these conditions are of; every value is, where the
-    /// block is outside it.
-    pub fn live_in(&self, ssa: &SsaFunction<T>, block: usize, value: SsaVarId) -> bool {
-        self.live
-            .get_or_init(|| {
-                DataFlowSolver::new(LiveVariables::new(ssa)).solve(ssa, &SsaCfg::from_ssa(ssa))
-            })
-            .in_state(block)
-            .is_none_or(|live| live.is_live(value))
     }
 }
 
@@ -190,9 +180,6 @@ pub struct Taken<'a, T: Target> {
 }
 
 impl<'a, T: Target> Taken<'a, T> {
-    /// How many definitions a branch's truth value is read back through.
-    const DEPTH: usize = 16;
-
     /// The sides of `ssa`'s forks, read through `definitions` at `layouts`.
     pub const fn new(
         ssa: &'a SsaFunction<T>,
@@ -237,19 +224,37 @@ impl<'a, T: Target> Taken<'a, T> {
             }
             SsaOp::Switch {
                 value,
-                targets,
+                cases,
                 default,
             } => {
-                let mut cases = targets
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, case)| **case == target)
-                    .map(|(index, _)| index);
-                match (cases.next(), cases.next()) {
-                    (Some(index), None) if target != *default => u128::try_from(index)
-                        .is_ok_and(|index| self.settle(*value, CmpKind::Eq, true, index, state)),
-                    (None, _) if target == *default => u128::try_from(targets.len())
-                        .is_ok_and(|count| self.settle(*value, CmpKind::Ge, true, count, state)),
+                let Some(width) = self
+                    .layouts
+                    .operand(*value)
+                    .scalar_integer()
+                    .map(|ty| ty.bits())
+                else {
+                    return true;
+                };
+                let Some(mask) = IntegerBits::unknown(width).map(IntegerBits::mask) else {
+                    return true;
+                };
+                let reduce = |key: i64| i128::from(key).cast_unsigned() & mask;
+                let mut keys = cases.keys_to(target);
+                match (keys.next(), keys.next()) {
+                    // The one key that leads here is the selector's value.
+                    (Some(key), None) if target != *default => {
+                        self.settle(*value, CmpKind::Eq, true, reduce(key), state)
+                    }
+                    // The default: the selector is past an index table, or
+                    // equal to none of the keys.
+                    (None, _) if target == *default => match cases.as_indexed() {
+                        Some(targets) => u128::try_from(targets.len()).is_ok_and(|count| {
+                            count <= mask && self.settle(*value, CmpKind::Ge, true, count, state)
+                        }),
+                        None => cases
+                            .keys()
+                            .all(|key| self.settle(*value, CmpKind::Ne, true, reduce(key), state)),
+                    },
                     _ => true,
                 }
             }
@@ -257,12 +262,64 @@ impl<'a, T: Target> Taken<'a, T> {
         }
     }
 
+    /// Refines `value` by its bits `ones` holding set and `zeros` clear, as a
+    /// side of a fork over flags a model tests decides them
+    /// ([`CallModel::flag_tests`]); `false` when what `state` already holds
+    /// of the value has one of them otherwise, so the side is no path.
+    ///
+    /// Bits that leave the value whole settle it as an equality, which
+    /// refines each value it undoes to as well ([`Equality::implied`]): a
+    /// copy of it, or what it was computed from where the computation
+    /// undoes. Others leave it read as the partial integer they make it.
+    ///
+    /// [`CallModel::flag_tests`]: crate::analysis::execution::CallModel::flag_tests
+    pub fn fix(&self, value: SsaVarId, ones: u128, zeros: u128, state: &mut State<T>) -> bool {
+        let layout = self.layouts.operand(value);
+        let Some(width) = layout.scalar_integer().map(|ty| ty.bits()) else {
+            return true;
+        };
+        let Some(mask) = IntegerBits::unknown(width).map(IntegerBits::mask) else {
+            return true;
+        };
+        let Some(fixed) = IntegerBits::new(width, zeros & mask, ones & mask) else {
+            return false;
+        };
+        let refined = state
+            .frame()
+            .and_then(|frame| frame.refinement(value))
+            .map(|refined| refined.facts.bits());
+        let held = state.value(value);
+        let known = refined
+            .or_else(|| self.known(&held, layout))
+            .or_else(|| IntegerBits::unknown(width));
+        let Some(both) = known.and_then(|known| known.meet(fixed)) else {
+            return false;
+        };
+        if let Some(whole) = both.value() {
+            return self.settle(value, CmpKind::Eq, true, whole, state);
+        }
+        if known == Some(both)
+            || matches!(held, Value::Addr(_) | Value::Within { .. })
+            || held.may_reference_stack()
+        {
+            return true;
+        }
+        state.refine(
+            value,
+            Some(Refined {
+                value: Value::integer_like(both, &held),
+                facts: Facts::of(both),
+            }),
+        );
+        true
+    }
+
     /// Fixes the truth value `condition` and each truth value it was copied
     /// or negated from to the one the side `taken` holds; `false` when one
     /// already holds the other.
     fn truth(&self, condition: SsaVarId, taken: bool, state: &mut State<T>) -> bool {
         let (mut current, mut holds) = (condition, taken);
-        for _ in 0..Self::DEPTH {
+        for _ in 0..self.definitions.values() {
             if !matches!(self.layouts.operand(current), OperandLayout::Boolean) {
                 return true;
             }
@@ -309,6 +366,24 @@ impl<'a, T: Target> Taken<'a, T> {
                     return true;
                 }
                 let cmp = if held { cmp } else { cmp.negated() };
+                // A pointer the paths that met keep offsets of, compared with
+                // an address under its root, lies where the comparison holds.
+                for (value, other, cmp) in [(left, right, cmp), (right, left, cmp.swapped())] {
+                    let Some(span) = state.frame().and_then(|frame| frame.span(value)) else {
+                        continue;
+                    };
+                    let Value::Addr(address) = state.value(other) else {
+                        continue;
+                    };
+                    if span.root() != Some(address.root()) {
+                        continue;
+                    }
+                    match span.bounded_by(cmp, address.offset(), false) {
+                        None => return false,
+                        Some(narrowed) if narrowed != span => state.narrow_span(value, narrowed),
+                        Some(_) => {}
+                    }
+                }
                 let (left_bound, right_bound) = (self.whole(left, state), self.whole(right, state));
                 right_bound.is_none_or(|bound| self.settle(left, cmp, unsigned, bound, state))
                     && left_bound.is_none_or(|bound| {
@@ -366,7 +441,7 @@ impl<'a, T: Target> Taken<'a, T> {
             Value::Addr(address) if address.root() == Root::Number => {
                 IntegerBits::constant(width, u128::from(address.offset().cast_unsigned()))
             }
-            Value::Addr(_) | Value::StackDerived | Value::Unknown => None,
+            Value::Addr(_) | Value::Within { .. } | Value::StackDerived | Value::Unknown => None,
         }
     }
 
@@ -385,6 +460,19 @@ impl<'a, T: Target> Taken<'a, T> {
             return false;
         }
         if cmp != CmpKind::Eq {
+            // The bound holds of what the value passes on in its order: a
+            // counter a loop tests read as another type of its width, or
+            // widened, is bounded where the loop reads it as itself.
+            let (mut current, mut bound) = (value, bound);
+            for _ in 0..self.definitions.values() {
+                let Some((source, at)) = self.ordered_source(current, unsigned, bound) else {
+                    return true;
+                };
+                if !self.bounded(source, cmp, unsigned, at, state) {
+                    return false;
+                }
+                (current, bound) = (source, at);
+            }
             return true;
         }
         let Some(width) = self
@@ -413,6 +501,45 @@ impl<'a, T: Target> Taken<'a, T> {
             })
     }
 
+    /// The value `value` passes on in its order, and `bound` as that value
+    /// holds it, where any comparison `unsigned` (or signed) of `value` with
+    /// `bound` is the same comparison of it: a copy, or a conversion keeping
+    /// its bits; a widening that fills with zeros under an unsigned
+    /// comparison, or with the sign under a signed one, where the narrower
+    /// value can be `bound`. `None` for any other definition, and where the
+    /// bound lies past what the narrower value holds.
+    fn ordered_source(
+        &self,
+        value: SsaVarId,
+        unsigned: bool,
+        bound: u128,
+    ) -> Option<(SsaVarId, u128)> {
+        let width = self.definitions.bit_width(value)?;
+        let (source, zero_filled) = match self.definitions.get_definition(value)? {
+            SsaOp::Copy { src, .. } => (*src, None),
+            SsaOp::IntConv {
+                operand, unsigned, ..
+            } => (*operand, Some(*unsigned)),
+            _ => return None,
+        };
+        let narrow = self.definitions.bit_width(source)?;
+        if narrow == width {
+            return Some((source, bound));
+        }
+        if narrow > width || zero_filled != Some(unsigned) {
+            return None;
+        }
+        let mask = |bits: u32| u128::MAX.checked_shr(128_u32.checked_sub(bits)?);
+        let held = bound & mask(narrow)?;
+        let sign = 1_u128.checked_shl(narrow.checked_sub(1)?)?;
+        let widened = if !unsigned && held & sign != 0 {
+            (held | !mask(narrow)?) & mask(width)?
+        } else {
+            held
+        };
+        (widened == bound).then_some((source, held))
+    }
+
     /// Refines `value` alone by `value cmp bound` holding; `false` when what
     /// this path holds of it satisfies no such number.
     ///
@@ -434,6 +561,15 @@ impl<'a, T: Target> Taken<'a, T> {
         let Some(width) = layout.scalar_integer().map(|ty| ty.bits()) else {
             return true;
         };
+        // What the paths that met held of it narrows to what satisfies the
+        // bound; none of it doing so is no path ([`Span::compared`]).
+        if let Some(span) = state.frame().and_then(|frame| frame.span(value)) {
+            match span.compared(cmp, unsigned, bound, width) {
+                None => return false,
+                Some(narrowed) if narrowed != span => state.narrow_span(value, narrowed),
+                Some(_) => {}
+            }
+        }
         let refinement = state
             .frame()
             .and_then(|frame| frame.refinement(value))
@@ -444,6 +580,14 @@ impl<'a, T: Target> Taken<'a, T> {
         let (facts, defined) = match (&refinement, &held) {
             (Some(refined), _) => (Some(refined.facts.clone()), Some(held.clone())),
             (None, Value::Addr(address)) if address.is_named() => (
+                IntegerBits::unknown(width).map(Facts::of),
+                Some(held.clone()),
+            ),
+            // An address of the numbers' own space at an offset nobody knows
+            // is a number nobody knows: one it equals is the address, as a
+            // number names it. An order says less, which would read it as
+            // bits of no root.
+            (None, Value::Within { root, .. }) if root.is_absolute() && cmp == CmpKind::Eq => (
                 IntegerBits::unknown(width).map(Facts::of),
                 Some(held.clone()),
             ),
@@ -483,7 +627,7 @@ impl<'a, T: Target> Taken<'a, T> {
             });
         let read = match whole {
             Some(constant) => Value::Const(constant),
-            None if !pointer && !bits.is_unknown() => Value::partial_integer(bits, stack_derived),
+            None if !pointer && !bits.is_unknown() => Value::integer_like(bits, &defined),
             None => defined,
         };
         state.refine(

@@ -1,6 +1,12 @@
 //! Owned and borrowed semantic bodies and current-state code byte access.
 
-use std::{cell::Cell, fmt, ops::Deref, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    fmt,
+    ops::{Deref, RangeInclusive},
+    sync::Arc,
+};
 
 use crate::{
     PointerSize,
@@ -8,9 +14,9 @@ use crate::{
         budget::Exhaustion,
         context::AnalysisContext,
         execution::{
-            Address, InstructionPermissions, MemoryRefusal, Root,
+            Address, InForce, MemoryRefusal, Root,
             access::Access,
-            memory::{Loaded, Memory, Transfer},
+            memory::{Loaded, Memory, Transfer, WriteSite},
             state::State,
             uses::UseTrace,
             value::Value,
@@ -230,6 +236,7 @@ impl<'a> CodeMemory<'a> {
 
     /// Reads reaching instruction bytes under the declared initial-source contract.
     fn instruction_run(self, address: Address, limit: usize) -> Vec<u8> {
+        self.memory.note_read(address, limit);
         let mut bytes = self.access.known_run(self.memory, address, limit);
         let Some(image) = self.initial_instructions else {
             return bytes;
@@ -284,22 +291,31 @@ impl<'a> CodeMemory<'a> {
         self.memory.instruction_sources().fetch_synchronized()
     }
 
-    /// Returns the permissions the path's protection changes installed in
-    /// force at `base`, if any.
+    /// The bytes the live allocation `root` is known to hold on every path:
+    /// the extent code an allocation holds may be fetched from, whatever more
+    /// an allocator may have granted.
     #[must_use]
-    pub fn instruction_permissions(self, base: Address) -> Option<InstructionPermissions> {
+    pub fn allocation_size(self, root: Root) -> Option<u64> {
+        self.memory.object(root).map(|(size, _)| size)
+    }
+
+    /// Returns what may be in force at `base`: the storage's own
+    /// permissions, or those the path's protection changes installed, on
+    /// each path that met ([`InForce`]).
+    #[must_use]
+    pub fn instruction_permissions(self, base: Address) -> InForce {
         self.memory.instruction_sources().permissions(base)
     }
 
-    /// The `len` bytes from `address`, cut where the permissions the path's
-    /// protection changes installed change: each piece's start, length and
-    /// what was installed over it, `None` where the storage's own hold.
+    /// The `len` bytes from `address`, cut where what may be in force
+    /// changes: each piece's start, length and what may be in force over it
+    /// ([`InForce`]).
     #[must_use]
     pub fn instruction_permissions_over(
         self,
         address: Address,
         len: u64,
-    ) -> Vec<(Address, u64, Option<InstructionPermissions>)> {
+    ) -> Vec<(Address, u64, InForce)> {
         self.memory
             .instruction_sources()
             .permissions_over(address, len)
@@ -319,6 +335,9 @@ impl<'a> CodeMemory<'a> {
     /// This checks writes and aliases in the current execution, including unknown
     /// stores and writes preceding discovery of the binding. It supplies no target
     /// or payload bytes; the host remains responsible for the initial binding.
+    /// It is the program's read of the cell, a call through it: the read is
+    /// admitted and counts among the accesses of the run, as a load would. A
+    /// host asking after a cell for itself asks [`Self::image_unwritten`].
     ///
     /// # Errors
     /// Returns a memory refusal for invalid lifetime, extent or pointer coordinates.
@@ -327,12 +346,88 @@ impl<'a> CodeMemory<'a> {
         Ok(len <= self.access.buffer_limit() && self.memory.initial_image_binding(address, len))
     }
 
+    /// The instructions of this execution whose writes the `len` bytes at
+    /// `address` hold, where one instruction wrote each byte: bytes no write
+    /// of this path reached, and bytes joined paths wrote at different
+    /// instructions, name none.
+    #[must_use]
+    pub fn write_sites(self, address: Address, len: usize) -> BTreeSet<WriteSite> {
+        self.memory.write_sites(address, len)
+    }
+
     /// Whether the `len` image bytes from `address` still hold what the image
     /// binds there: no write of this execution reached them, and no write it
-    /// could not place may have.
+    /// could not place may have. Asking records no use and judges no access.
     #[must_use]
     pub fn image_unwritten(self, address: Address, len: usize) -> bool {
         self.memory.initial_image_binding(address, len)
+    }
+
+    /// The cells the host binds in the image, each a pointer wide, that no
+    /// longer hold their binding ([`Self::image_unwritten`]), ascending:
+    /// those a write of this execution reached a byte of, every one where a
+    /// write it could not place may have, and those running past the top of
+    /// the space. `first_cell` names the first cell starting at an unsigned
+    /// image offset within a range.
+    ///
+    /// The cells and the written stretches are walked together, each step
+    /// skipping past whichever lies behind, so the cost follows the fewer of
+    /// the two rather than every cell. Asking is the host's question about
+    /// the run, not an access of the program's: it records no use and judges
+    /// no access, as [`Self::unchanged_image_binding`], the program's read of
+    /// a cell, does.
+    pub fn rebound_cells(
+        self,
+        mut first_cell: impl FnMut(RangeInclusive<u64>) -> Option<u64>,
+    ) -> Vec<u64> {
+        let width = u64::from(self.pointer_size().bits() / 8).max(1);
+        let mut rebound = Vec::new();
+        // Every cell from `from` on, one query each.
+        let every = |first_cell: &mut dyn FnMut(RangeInclusive<u64>) -> Option<u64>,
+                     rebound: &mut Vec<u64>,
+                     mut from: u64| {
+            while let Some(cell) = first_cell(from..=u64::MAX) {
+                rebound.push(cell);
+                let Some(next) = cell.checked_add(1) else {
+                    break;
+                };
+                from = next;
+            }
+        };
+        if self.memory.written_image(0).is_none() {
+            every(&mut first_cell, &mut rebound, 0);
+            return rebound;
+        }
+        let mut from = 0u64;
+        while let Some(stretch) = self
+            .memory
+            .written_image(from)
+            .and_then(|mut stretches| stretches.next())
+        {
+            let reach = stretch
+                .start()
+                .saturating_sub(width.saturating_sub(1))
+                .max(from);
+            let Some(cell) = first_cell(reach..=u64::MAX) else {
+                break;
+            };
+            // A cell past the stretch skips every stretch before it.
+            if cell > *stretch.end() {
+                from = cell;
+                continue;
+            }
+            rebound.push(cell);
+            let Some(next) = cell.checked_add(1) else {
+                return rebound;
+            };
+            from = next;
+        }
+        let top = self.pointer_size().mask_unsigned(u64::MAX);
+        if let Some(past) = top.saturating_sub(width.saturating_sub(1)).checked_add(1) {
+            let after = rebound.last().map_or(0, |last| last.saturating_add(1));
+            every(&mut first_cell, &mut rebound, past.max(after));
+        }
+        rebound
     }
 
     /// Reads the current complete pointer while preserving symbolic storage identity.
@@ -457,7 +552,10 @@ impl<'a> CodeMemory<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::MACHINE;
+    use crate::{
+        analysis::execution::{memory::Launched, span::Span},
+        testing::{BytesImage, MACHINE},
+    };
 
     #[test]
     fn pointer_cells_keep_unknown_write_and_join_origins() {
@@ -493,7 +591,7 @@ mod tests {
             CodeMemory::new(&memory, &context).unchanged_image_binding(slot),
             Ok(false)
         );
-        let joined = untouched.join(&memory);
+        let joined = untouched.join(&memory, None, Span::join);
         assert_eq!(
             CodeMemory::new(&joined, &context).unchanged_image_binding(slot),
             Ok(false)
@@ -514,6 +612,58 @@ mod tests {
             CodeMemory::new(&clobbered, &context).unchanged_image_binding(slot),
             Ok(false)
         );
+    }
+
+    /// **The rebound cells are the cells that no longer hold their binding,
+    /// found in as many questions as the fewer of cells and stretches.** A
+    /// thousand cells sixteen bytes apart, writes reaching a cell's last
+    /// byte, several cells at once, the gap between two, the bytes right
+    /// below one or right after one, and a cell running past the top of the
+    /// space: the answer
+    /// is every cell [`CodeMemory::image_unwritten`] calls written, and an
+    /// unplaced write makes it every cell.
+    #[test]
+    fn rebound_cells_are_the_cells_whose_binding_a_write_reached() {
+        let context = AnalysisContext::new(MACHINE);
+        let width = MACHINE.ptr_size;
+        let cells: BTreeSet<u64> = (0..1000u64)
+            .map(|index| 0x10_0000 + index * 16)
+            .chain([u64::MAX - 3])
+            .collect();
+        let at = |offset: u64| Address::new(Root::Symbol, offset.cast_signed(), width);
+        let mut memory = Memory::default();
+        for (offset, len) in [
+            (0x10_0007, 1),
+            (0x10_0100, 48),
+            (0x10_0208, 8),
+            (0x10_0308, 8),
+            (0x10_0408, 1),
+        ] {
+            memory.store_bytes(at(offset), &vec![0; len]);
+        }
+        let asked = Cell::new(0usize);
+        let first_cell = |within: RangeInclusive<u64>| {
+            asked.set(asked.get() + 1);
+            cells.range(within).next().copied()
+        };
+        let code = CodeMemory::new(&memory, &context);
+        let rebound = code.rebound_cells(first_cell);
+        let expected: Vec<u64> = cells
+            .iter()
+            .copied()
+            .filter(|cell| !code.image_unwritten(at(*cell), width.bytes()))
+            .collect();
+        assert_eq!(
+            rebound,
+            [0x10_0000, 0x10_0100, 0x10_0110, 0x10_0120, u64::MAX - 3]
+        );
+        assert_eq!(rebound, expected);
+        assert!(asked.get() <= 16, "{} questions", asked.get());
+        let mut unknown = memory;
+        unknown.store_bytes(Address::of_root(Root::Number), &[1]);
+        let every = CodeMemory::new(&unknown, &context)
+            .rebound_cells(|within| cells.range(within).next().copied());
+        assert_eq!(every, cells.iter().copied().collect::<Vec<_>>());
     }
 
     #[test]
@@ -575,30 +725,37 @@ mod tests {
             Err(MemoryRefusal::AddressRange)
         );
     }
-    struct MutableInstructions;
 
-    impl ImageData for MutableInstructions {
-        fn endianness(&self) -> Endianness {
-            Endianness::Little
-        }
-        fn region(&self, at: u64) -> Option<crate::analysis::image::ImageRegion> {
-            (0x1000..0x1008)
-                .contains(&at)
-                .then_some(crate::analysis::image::ImageRegion {
-                    start: 0x1000,
-                    end: 0x1008,
-                    mutability: crate::analysis::image::Mutability::Writable,
-                })
-        }
-        fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
-            let offset = usize::try_from(at.checked_sub(0x1000)?).ok()?;
-            [0xb8, 42, 0, 0, 0, 0xc3, 0x90, 0x90].get(offset..offset.checked_add(len)?)
-        }
+    fn mutable_instructions() -> BytesImage {
+        BytesImage::new().with_span(
+            0x1000,
+            [0xb8, 42, 0, 0, 0, 0xc3, 0x90, 0x90],
+            crate::analysis::image::Mutability::Writable,
+        )
+    }
+
+    /// **Fetching code reads it.** A process that runs bytes of its launch
+    /// as code (code placed in its arguments or environment) depends on that
+    /// launch: the fetch notes a read of it, as a load would.
+    #[test]
+    fn a_fetch_from_the_launch_reads_it() {
+        let context = AnalysisContext::new(MACHINE);
+        let at = Address::new(Root::Stack, 0, MACHINE.ptr_size);
+        let launch = Launched::new(Root::Stack, 0..8);
+        let mut memory = Memory::default();
+        memory.store_bytes(at, &[0x90, 0xc3]);
+        memory.set_launch(launch.clone());
+        assert!(!launch.was_read());
+        assert_eq!(
+            CodeMemory::new(&memory, &context).read(at, 2),
+            Ok(Some(vec![0x90, 0xc3]))
+        );
+        assert!(launch.was_read());
     }
 
     #[test]
     fn initial_instruction_bytes_follow_origins_and_never_supply_ordinary_data() {
-        let image = MutableInstructions;
+        let image = mutable_instructions();
         let context = AnalysisContext::new(MACHINE).with_image(&image);
         let at = Address::new(Root::Symbol, 0x1000, MACHINE.ptr_size);
         let mut memory = Memory::default();

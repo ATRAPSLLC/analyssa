@@ -1,6 +1,6 @@
 //! Tail transfers release the caller's storage and inherit its return continuation.
 
-use std::{cell::RefCell, process};
+use std::cell::RefCell;
 
 use analyssa::{
     analysis::{
@@ -8,7 +8,10 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         consts::Machine,
         context::AnalysisContext,
-        execution::{CallModel, ExecutionHost, ModelCall, ModelControl, StaticExecution, Value},
+        execution::{
+            CallModel, CallResolver, CodeRelifter, ModelCall, ModelControl, ProcessEnvironment,
+            StaticExecution, Value,
+        },
     },
     ir::{
         CallData, Callee, ConstValue, SsaOp, SsaVarId,
@@ -31,7 +34,7 @@ type Function = SsaFunction<MockTarget>;
 
 /// Finishes a fixture and checks that its SSA is structurally valid.
 fn verified(builder: SsaFunctionBuilder<MockTarget>) -> Function {
-    let function = builder.finish().unwrap_or_else(|_| process::abort());
+    let function = builder.finish().expect("the test fixture holds");
     assert!(
         SsaVerifier::new(&function)
             .verify(VerifyLevel::Standard)
@@ -51,7 +54,7 @@ fn stack(builder: &mut SsaFunctionBuilder<MockTarget>) -> SsaVarId {
     builder
         .function_mut()
         .variable_mut(value)
-        .unwrap_or_else(|| process::abort())
+        .expect("the test fixture holds")
         .set_role(VariableRole::EntryStackPointer);
     value
 }
@@ -98,7 +101,7 @@ fn caller(tail: bool, pointer: bool, continuation: bool) -> (Function, SsaVarId)
             block.ret(Some(returned))?;
             Ok(marker)
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     (verified(builder), marker)
 }
 
@@ -119,7 +122,7 @@ fn chain_body(next: Option<u32>) -> Function {
             };
             block.ret(Some(result))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
@@ -138,7 +141,7 @@ fn reader() -> Function {
                 block.load_indirect(SsaDefSpec::tmp(MockType::I32), argument, MockType::I32)?;
             block.ret(Some(value))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     verified(builder)
 }
 
@@ -181,7 +184,7 @@ struct Host {
     model: Option<Model>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&Function> {
         self.bodies
             .get(usize::try_from(method.checked_sub(1)?).ok()?)
@@ -193,6 +196,10 @@ impl ExecutionHost<MockTarget> for Host {
             .map(|model| model as &dyn CallModel<MockTarget>)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Tail returns bypass the caller's later instructions, while ordinary calls resume them.
 #[test]
@@ -254,7 +261,7 @@ fn tail_model_releases_caller_storage_before_execution() {
         let context = AnalysisContext::new(LITTLE_MACHINE);
         let facts = StaticExecution::new(&root, &context).with_host(&host).run();
         assert!(facts.is_complete(), "{:?}", facts.completion());
-        let model = host.model.as_ref().unwrap_or_else(|| process::abort());
+        let model = host.model.as_ref().expect("the test fixture holds");
         assert_eq!(
             *model.reads.borrow(),
             vec![if tail { None } else { Some(vec![17, 0, 0, 0]) }]
@@ -326,7 +333,7 @@ fn tail_models_preserve_control_outcomes() {
         let (root, _) = caller(true, false, true);
         let context = AnalysisContext::new(LITTLE_MACHINE);
         let facts = StaticExecution::new(&root, &context).with_host(&host).run();
-        assert_eq!(facts.is_complete(), control != ModelControl::Unsupported);
+        assert!(facts.is_complete(), "{control:?}: {:?}", facts.completion());
         assert_eq!(
             facts.returned().and_then(Value::constant),
             if control == ModelControl::Return {
@@ -339,9 +346,6 @@ fn tail_models_preserve_control_outcomes() {
             facts.usage().traps,
             usize::from(control == ModelControl::Trap)
         );
-        if control == ModelControl::Unsupported {
-            assert!(facts.calls().is_empty());
-        }
     }
 }
 
@@ -375,7 +379,7 @@ fn tail_nested_transfer_preserves_enclosing_storage() {
             })?;
             block.ret(Some(returned))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     let host = Host {
         bodies: vec![verified(builder), reader()],
         model: None,
@@ -406,7 +410,7 @@ fn tail_recursion_reuses_depth_and_keeps_entry_fact_identity() {
             let zero = block.const_value(SsaDefSpec::tmp(MockType::I32), ConstValue::I32(0))?;
             block.branch_cmp(count, zero, CmpKind::Eq, false, 2, 1)
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     builder
         .in_block(1, |block| {
             let one = block.const_value(SsaDefSpec::tmp(MockType::I32), ConstValue::I32(1))?;
@@ -418,13 +422,13 @@ fn tail_recursion_reuses_depth_and_keeps_entry_fact_identity() {
             })?;
             block.ret(Some(returned))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     builder
         .in_block(2, |block| {
             let answer = block.const_value(SsaDefSpec::tmp(MockType::I32), ConstValue::I32(42))?;
             block.ret(Some(answer))
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     let host = Host {
         bodies: vec![verified(builder)],
         model: None,
@@ -442,7 +446,7 @@ fn tail_recursion_reuses_depth_and_keeps_entry_fact_identity() {
             block.ret(Some(returned))?;
             Ok(marker)
         })
-        .unwrap_or_else(|_| process::abort());
+        .expect("the test fixture holds");
     let root = verified(builder);
     let context = AnalysisContext::new(LITTLE_MACHINE)
         .with_budget(WorkBudget::DEFAULT.with_limit(Budget::ExecutionDepth, 1));
@@ -482,11 +486,15 @@ impl CallModel<MockTarget> for Alternatives {
     }
 }
 
-impl ExecutionHost<MockTarget> for Alternatives {
+impl CallResolver<MockTarget> for Alternatives {
     fn model(&self, _: &u32) -> Option<&dyn CallModel<MockTarget>> {
         Some(self)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Alternatives {}
+
+impl CodeRelifter<MockTarget> for Alternatives {}
 
 /// Every tail-model alternative reaches the inherited continuation without resuming its caller.
 #[test]

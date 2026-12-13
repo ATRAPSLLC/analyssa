@@ -8,9 +8,10 @@ use analyssa::{
         budget::{Budget, WorkBudget},
         context::AnalysisContext,
         execution::{
-            CallSite, Completion, ExecutionHost, ParameterBindings, StaticExecution, Value,
+            CallResolver, CallSite, CodeRelifter, Completion, ParameterBindings,
+            ProcessEnvironment, StaticExecution, Value,
         },
-        image::{ImageData, ImageRegion, Mutability},
+        image::Mutability,
     },
     ir::{
         CallData, Callee, SsaOp, SsaVarId,
@@ -20,8 +21,7 @@ use analyssa::{
         variable::{DefSite, VariableOrigin},
     },
     passes::residual::{apply_static_facts, fold_constants},
-    target::Endianness,
-    testing::{MACHINE, MockTarget, MockType},
+    testing::{BytesImage, MACHINE, MockTarget, MockType},
 };
 
 /// One immutable hermetic execution body.
@@ -85,7 +85,7 @@ struct Host {
     entries: Cell<usize>,
 }
 
-impl ExecutionHost<MockTarget> for Host {
+impl CallResolver<MockTarget> for Host {
     fn body(&self, method: &u32) -> Option<&Function> {
         if *method != 1 {
             return None;
@@ -94,6 +94,10 @@ impl ExecutionHost<MockTarget> for Host {
         Some(&self.callee)
     }
 }
+
+impl ProcessEnvironment<MockTarget> for Host {}
+
+impl CodeRelifter<MockTarget> for Host {}
 
 /// Distinct call contexts keep their constants despite overlapping root/callee SSA ids.
 #[test]
@@ -199,25 +203,10 @@ fn incomplete_enclosing_runs_withhold_completed_call_records() -> Result<(), Box
 }
 
 /// One writable byte with no initial contents attested.
-struct Image;
-
-impl ImageData for Image {
-    fn endianness(&self) -> Endianness {
-        Endianness::Little
-    }
-    fn number_offset(&self) -> Option<i64> {
-        Some(0)
-    }
-    fn region(&self, address: u64) -> Option<ImageRegion> {
-        (address == 0x2000).then_some(ImageRegion {
-            start: 0x2000,
-            end: 0x2001,
-            mutability: Mutability::Writable,
-        })
-    }
-    fn bytes(&self, _address: u64, _len: usize) -> Option<&[u8]> {
-        None
-    }
+fn cell() -> BytesImage {
+    BytesImage::new()
+        .with_unread_span(0x2000, 1, Mutability::Writable)
+        .with_number_offset(0)
 }
 
 /// Observed reads consume the actual caller's ordered state, including unknown clobbers.
@@ -253,7 +242,8 @@ fn selected_calls_keep_ordered_memory_and_unknown_clobbers() -> Result<(), Box<d
             block.ret(None)
         })?;
         let caller = verified(builder)?;
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = cell();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let sites = [
             (0, 3usize.saturating_add(usize::from(clobber))),
             (0, 6usize.saturating_add(usize::from(clobber))),
@@ -357,7 +347,7 @@ fn selected_tail_continuations_keep_the_original_callee_domain() -> Result<(), B
         source: Function,
         target: Function,
     }
-    impl ExecutionHost<MockTarget> for TailHost {
+    impl CallResolver<MockTarget> for TailHost {
         fn body(&self, method: &u32) -> Option<&Function> {
             match method {
                 1 => Some(&self.source),
@@ -366,6 +356,10 @@ fn selected_tail_continuations_keep_the_original_callee_domain() -> Result<(), B
             }
         }
     }
+
+    impl ProcessEnvironment<MockTarget> for TailHost {}
+
+    impl CodeRelifter<MockTarget> for TailHost {}
     for tail_root in [false, true] {
         let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
         builder.in_block(0, |block| {
@@ -448,10 +442,11 @@ fn selected_entry_facts_follow_final_duplicate_bindings() -> Result<(), Box<dyn 
     struct Aliased {
         callee: Function,
     }
-    impl ExecutionHost<MockTarget> for Aliased {
+    impl CallResolver<MockTarget> for Aliased {
         fn body(&self, method: &u32) -> Option<&Function> {
             (*method == 1).then_some(&self.callee)
         }
+
         fn parameters(
             &self,
             _site: CallSite<'_, MockTarget>,
@@ -465,6 +460,10 @@ fn selected_entry_facts_follow_final_duplicate_bindings() -> Result<(), Box<dyn 
             bindings.bind(SsaVarId::from_index(999), 0);
         }
     }
+
+    impl ProcessEnvironment<MockTarget> for Aliased {}
+
+    impl CodeRelifter<MockTarget> for Aliased {}
     let (callee, result) = increment()?;
     let host = Aliased { callee };
     let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
@@ -572,10 +571,11 @@ fn repeated_selected_call_bindings_include_missing_visits() -> Result<(), Box<dy
         supplied: [bool; 2],
         visits: Cell<usize>,
     }
-    impl ExecutionHost<MockTarget> for PartialHost {
+    impl CallResolver<MockTarget> for PartialHost {
         fn body(&self, method: &u32) -> Option<&Function> {
             (*method == 1).then_some(&self.callee)
         }
+
         fn parameters(
             &self,
             _site: CallSite<'_, MockTarget>,
@@ -596,6 +596,10 @@ fn repeated_selected_call_bindings_include_missing_visits() -> Result<(), Box<dy
             }
         }
     }
+
+    impl ProcessEnvironment<MockTarget> for PartialHost {}
+
+    impl CodeRelifter<MockTarget> for PartialHost {}
     let caller = repeated_caller(false)?;
     for supplied in [[true, false], [false, true], [true, true], [false, false]] {
         let (callee, result) = increment()?;
@@ -697,7 +701,7 @@ fn selected_call_exits_keep_own_writes_split_by_writer() -> Result<(), Box<dyn E
         source: Function,
         target: Function,
     }
-    impl ExecutionHost<MockTarget> for Bodies {
+    impl CallResolver<MockTarget> for Bodies {
         fn body(&self, method: &u32) -> Option<&Function> {
             match method {
                 1 => Some(&self.source),
@@ -706,6 +710,10 @@ fn selected_call_exits_keep_own_writes_split_by_writer() -> Result<(), Box<dyn E
             }
         }
     }
+
+    impl ProcessEnvironment<MockTarget> for Bodies {}
+
+    impl CodeRelifter<MockTarget> for Bodies {}
     for tail in [false, true] {
         let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
         builder.in_block(0, |block| {
@@ -748,7 +756,8 @@ fn selected_call_exits_keep_own_writes_split_by_writer() -> Result<(), Box<dyn E
             block.ret(None)
         })?;
         let caller = verified(builder)?;
-        let context = AnalysisContext::new(MACHINE).with_image(&Image);
+        let image = cell();
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
         let facts = StaticExecution::new(&caller, &context)
             .with_host(&host)
             .with_call_observations(&[(0, 3)])

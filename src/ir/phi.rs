@@ -273,30 +273,6 @@ impl Clone for PhiNode {
             operands: operands.clone(),
         }
     }
-
-    /// Overwrites `self` from `source`, **reusing the existing `operands`
-    /// allocation**.
-    ///
-    /// Hand-written for the same reason as
-    /// [`SsaFunction::clone_from`](crate::ir::function::SsaFunction): the
-    /// derived `Clone` supplies only the default `clone_from`
-    /// (`*self = source.clone()`), which drops and reallocates the operand
-    /// vector on every call. Specializing here lets a whole-function snapshot's
-    /// capacity reuse reach each phi's operand list rather than stopping at the
-    /// owning block's `phi_nodes` spine.
-    ///
-    /// The exhaustive destructure is deliberate: adding a field makes this fail
-    /// to compile rather than silently producing a stale-in-one-field clone.
-    fn clone_from(&mut self, source: &Self) {
-        let Self {
-            result,
-            origin,
-            operands,
-        } = source;
-        self.result = *result;
-        self.origin = *origin;
-        self.operands.clone_from(operands);
-    }
 }
 
 impl PhiNode {

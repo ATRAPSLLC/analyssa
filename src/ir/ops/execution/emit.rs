@@ -518,6 +518,14 @@ impl<T: Target> Emit<T> for Kernel {
                 Emit::emit(element_bits, writer)?;
                 Ok(())
             }
+            Self::DecimalToFloat => {
+                Emit::emit(&61u16, writer)?;
+                Ok(())
+            }
+            Self::FloatToDecimal => {
+                Emit::emit(&62u16, writer)?;
+                Ok(())
+            }
         }
     }
 }

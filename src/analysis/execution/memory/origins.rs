@@ -1,14 +1,18 @@
 //! Path-local validity of initial image bindings, independent of known payload bytes.
 
-use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
-use crate::analysis::execution::{Address, Root};
+use crate::{
+    Runs,
+    analysis::execution::{Address, Root},
+};
 
-/// Canonical inclusive image ranges touched by writes, or an unresolved image alias.
+/// Canonical image ranges touched by writes, or an unresolved image alias.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ImageOrigins {
-    /// Disjoint, nonadjacent ranges in unsigned image coordinates.
-    changed: BTreeMap<u64, u64>,
+    /// The unsigned image coordinates written, as half-open runs: wide
+    /// enough that a write reaching the top address has an end.
+    changed: Runs<u128>,
     /// Whether a write may have affected any image cell.
     unknown: bool,
 }
@@ -31,17 +35,40 @@ impl ImageOrigins {
                 };
                 let start = address.offset().cast_unsigned();
                 let end = last.cast_unsigned();
+                let past = |last: u64| u128::from(last).saturating_add(1);
                 if start <= end {
-                    self.insert(start, end);
+                    self.changed.insert(u128::from(start)..past(end));
                 } else {
                     let maximum = address.pointer_size().mask_unsigned(u64::MAX);
-                    self.insert(start, maximum);
-                    self.insert(0, end);
+                    self.changed.insert(u128::from(start)..past(maximum));
+                    self.changed.insert(0..past(end));
                 }
             }
             Root::Number | Root::Opaque { .. } | Root::StackDerived { .. } => self.clobber(),
             Root::Stack | Root::StackFrame(_) | Root::StackAligned { .. } | Root::Heap(_) => {}
         }
+    }
+
+    /// Binds the `len` image bytes at `address` afresh, as a mapping placed
+    /// over them does: no write reached them since. A span no image address
+    /// holds, or one that wraps, binds nothing.
+    pub fn rebind(&mut self, address: Address, len: usize) {
+        if len == 0 || address.root() != Root::Symbol || address.linear_prefix_len(len) != len {
+            return;
+        }
+        let Some(last) = address.offset_at(len.saturating_sub(1)) else {
+            return;
+        };
+        if self.unknown {
+            // A write nothing placed may have reached any other byte.
+            self.unknown = false;
+            self.changed
+                .insert(0..u128::from(u64::MAX).saturating_add(1));
+        }
+        self.changed.remove(
+            u128::from(address.offset().cast_unsigned())
+                ..u128::from(last.cast_unsigned()).saturating_add(1),
+        );
     }
 
     /// Invalidates every initial binding after a possible unplaced image write.
@@ -62,11 +89,23 @@ impl ImageOrigins {
         let Some(last) = address.offset_at(len.saturating_sub(1)) else {
             return false;
         };
-        let start = address.offset().cast_unsigned();
-        self.changed
-            .range(..=last.cast_unsigned())
-            .next_back()
-            .is_none_or(|(_, &end)| end < start)
+        let start = u128::from(address.offset().cast_unsigned());
+        !self
+            .changed
+            .overlaps(start..u128::from(last.cast_unsigned()).saturating_add(1))
+    }
+
+    /// The unsigned image offsets a write reached, as inclusive stretches in
+    /// order, from the one reaching `from` on; `None` where an unplaced write
+    /// may have reached any.
+    pub fn written(&self, from: u64) -> Option<impl Iterator<Item = RangeInclusive<u64>> + '_> {
+        // Every run holds offsets of the image, so each end fits.
+        let offset = |coordinate: u128| u64::try_from(coordinate).unwrap_or(u64::MAX);
+        (!self.unknown).then(|| {
+            self.changed
+                .onward(u128::from(from))
+                .map(move |run| offset(run.start)..=offset(run.end.saturating_sub(1)))
+        })
     }
 
     /// Combines possibly changed cells from both predecessor paths.
@@ -75,30 +114,9 @@ impl ImageOrigins {
         if other.unknown {
             joined.clobber();
         } else if !joined.unknown {
-            for (&start, &end) in &other.changed {
-                joined.insert(start, end);
-            }
+            joined.changed.extend(other.changed.iter());
         }
         joined
-    }
-
-    /// Coalesces a range with every overlapping or adjacent existing range.
-    fn insert(&mut self, mut start: u64, mut end: u64) {
-        if let Some((&before, &last)) = self.changed.range(..=start).next_back()
-            && last.saturating_add(1) >= start
-        {
-            start = before;
-            end = end.max(last);
-            self.changed.remove(&before);
-        }
-        while let Some((&next, &last)) = self.changed.range(start..).next() {
-            if next > end.saturating_add(1) {
-                break;
-            }
-            end = end.max(last);
-            self.changed.remove(&next);
-        }
-        self.changed.insert(start, end);
     }
 }
 

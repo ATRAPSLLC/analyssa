@@ -2,14 +2,17 @@
 //!
 //! The range analysis decides a branch while it propagates, to prune the edge
 //! not taken, and again when it folds the terminator; the jump threader asks
-//! the same of the values a path carries. One decision, read by all three, so
-//! they cannot disagree about which edge a value takes.
+//! the same of the values a path carries, and conditional constant
+//! propagation ([`ConstantPropagation`](crate::analysis::dataflow::ConstantPropagation))
+//! of the constants it has found. One decision, read by all of them, so they
+//! cannot disagree about which edge a value takes.
 
 use crate::{
     analysis::{congruence::Congruence, range::ValueRange},
     ir::{
         CmpKind,
         function::SsaFunction,
+        integer::IntegerBits,
         ops::{SsaOp, native::FlagCondition},
         variable::SsaVarId,
     },
@@ -40,9 +43,7 @@ pub struct Known<'a> {
 /// one place: `Branch` names a condition variable, `BranchCmp` states a relation
 /// inline, `BranchFlags` tests a bit of a flags value, and `Switch` indexes. A
 /// caller that reasons about "where does this go when I know the values" wants
-/// all four or none, and enumerating them by hand is how `passes::ranges` came
-/// to have no `BranchCmp` arm, `passes::controlflow` no `BranchFlags` arm, and
-/// `passes::threading` nothing but `Branch`.
+/// all four or none.
 ///
 /// It asks what is *proved* about an operand rather than what it is, because a
 /// single value is the special case: `x` in `[3, 3]` decides `x > 2` exactly as
@@ -70,15 +71,22 @@ pub fn taken_target_known<T: Target>(
         range.min().filter(|min| Some(*min) == range.max())
     };
     match op {
+        // A condition is decided by whether it can be zero: `x` in `[2, 3]`,
+        // in `[-3, -1]`, or of residues that exclude zero takes the true arm as
+        // surely as `1` does.
         SsaOp::Branch {
             condition,
             true_target,
             false_target,
-        } => Some(if value_of(known, *condition)? == 0 {
-            *false_target
-        } else {
-            *true_target
-        }),
+        } => {
+            let (range, congruence) = known(*condition)?;
+            let zero = match range.always_equal_to(0) {
+                Some(zero) => zero,
+                None if !congruence.is_bottom() && !congruence.contains(0) => false,
+                None => return None,
+            };
+            Some(if zero { *false_target } else { *true_target })
+        }
         SsaOp::BranchCmp {
             left,
             right,
@@ -115,18 +123,39 @@ pub fn taken_target_known<T: Target>(
             true_target,
             false_target,
         } => {
-            let source = ssa.flag_source(*flags)?;
-            let value = value_of(known, source)?;
-            let taken = flag_holds(ssa, source, &ValueRange::constant(value), *condition)?;
+            let taken = match ssa.flag_source(*flags) {
+                Some(source) => {
+                    let (range, _) = known(source)?;
+                    flag_holds(ssa, source, &range, *condition)?
+                }
+                // A word the code composes of flag bits states the bit the
+                // condition tests, not a result's side of zero.
+                None if ssa.recorded_definition(*flags).is_some() => {
+                    let word = value_of(known, *flags)?;
+                    condition.holds_in_word(IntegerBits::constant(
+                        64,
+                        u128::from(word.cast_unsigned()),
+                    )?)?
+                }
+                None => return None,
+            };
             Some(if taken { *true_target } else { *false_target })
         }
+        // The case whose key equals the selector in the selector's width, or
+        // the default: an index past the table and a negative index both take
+        // it, as a jump table's bound check and CIL's `switch` read the index.
         SsaOp::Switch {
             value,
-            targets,
+            cases,
             default,
         } => {
-            let index = usize::try_from(value_of(known, *value)?).ok()?;
-            Some(targets.get(index).copied().unwrap_or(*default))
+            let selector = value_of(known, *value)?;
+            let width = ssa.bit_width(*value).unwrap_or(64);
+            Some(
+                cases
+                    .select(i128::from(selector).cast_unsigned(), width)
+                    .unwrap_or(*default),
+            )
         }
         _ => None,
     }
@@ -164,6 +193,23 @@ impl IntShape {
     pub fn of_var<T: Target>(ssa: &SsaFunction<T>, var: SsaVarId) -> Option<Self> {
         ssa.variable(var)
             .and_then(|variable| Self::of_type::<T>(variable.var_type()))
+    }
+
+    /// Reads `value`'s low `width` bits in this shape's window: the number a
+    /// variable of this shape holds when its bits are `value`'s.
+    ///
+    /// # Arguments
+    ///
+    /// * `value` - The bits to read, as a sign-extended 64-bit number.
+    #[must_use]
+    pub fn read(self, value: i64) -> i64 {
+        let unused = 64u32.saturating_sub(self.width);
+        let bits = value.cast_unsigned() << unused;
+        if self.signed {
+            bits.cast_signed() >> unused
+        } else {
+            (bits >> unused).cast_signed()
+        }
     }
 
     /// `range` reduced to machine values of this shape.
@@ -231,7 +277,9 @@ fn comparison_view<T: Target>(
 }
 
 /// Decides `left cmp right` from what is known of each operand, reading both
-/// as the comparison does (see [`comparison_view`]).
+/// as the comparison does: a signed ordering in the signed window, an
+/// unsigned one in the unsigned window, an equality in the signed one, both
+/// sides at the wider operand's width.
 ///
 /// The one entry point every comparison goes through - the fixpoint's pruning,
 /// its evaluation of a materialised comparison, the post-pass fold and
@@ -291,6 +339,20 @@ pub fn flag_holds<T: Target>(
     }
 }
 
+/// Decides `left cmp right` from what is proved of operands already read in
+/// one window ([`decide_operands`] reads them so): `Some` of the outcome where
+/// every value the two may hold gives it, `None` where they leave it open.
+///
+/// An equality is decided by the congruences where their residues are
+/// disjoint, else by the intervals; an ordering by the intervals alone. An
+/// unsigned ordering is decided only of operands both proved non-negative,
+/// which read alike in either window.
+///
+/// # Arguments
+///
+/// * `cmp` - The relation.
+/// * `unsigned` - Whether an ordering compares unsigned.
+/// * `left` / `right` - What is proved of each operand.
 pub fn decide_comparison(
     cmp: CmpKind,
     unsigned: bool,
@@ -427,5 +489,134 @@ pub fn ranges_overlap(a: &ValueRange, b: &ValueRange) -> bool {
     match (a.max(), a.min(), b.max(), b.min()) {
         (Some(a_max), Some(a_min), Some(b_max), Some(b_min)) => a_max >= b_min && a_min <= b_max,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ir::{
+            block::SsaBlock,
+            instruction::SsaInstruction,
+            ops::SwitchCases,
+            variable::{DefSite, VariableOrigin},
+        },
+        testing::{MockTarget, MockType},
+    };
+
+    /// **A switch on a known value takes the case whose key equals it in the
+    /// selector's width, or the default.** A negative index takes an index
+    /// table's default; a keyed table matches a negative key.
+    #[test]
+    fn a_switch_on_a_known_value_takes_its_key() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 4);
+        let selector = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(entry);
+        ssa.recompute_uses();
+        let indexed: SsaOp<MockTarget> = SsaOp::Switch {
+            value: selector,
+            cases: SwitchCases::dense(vec![1, 2]),
+            default: 3,
+        };
+        let keyed: SsaOp<MockTarget> = SsaOp::Switch {
+            value: selector,
+            cases: SwitchCases::keyed(vec![(-5, 1), (40, 2)]).expect("distinct keys"),
+            default: 3,
+        };
+        for (op, value, taken) in [
+            (&indexed, 1, 2),
+            (&indexed, -1, 3),
+            (&indexed, 2, 3),
+            (&keyed, -5, 1),
+            (&keyed, 40, 2),
+            (&keyed, 0, 3),
+        ] {
+            let mut known = |_| Some((ValueRange::constant(value), Congruence::exact(value)));
+            assert_eq!(
+                taken_target_known(op, &ssa, &mut known),
+                Some(taken),
+                "{op} at {value}"
+            );
+        }
+    }
+
+    /// **A branch is decided by whether its condition can be zero.** `[2, 3]`
+    /// and `[-3, -1]` take the true arm as `1` does, a value whose residues
+    /// exclude zero does too however wide its interval, and `[0, 0]` takes
+    /// the false arm. `[0, 5]` decides nothing, and nor does an empty residue
+    /// set, which states no value. A flag test reads its producer's interval:
+    /// a result in `[1, 10]` is not zero.
+    #[test]
+    fn a_branch_is_decided_by_whether_its_condition_can_be_zero() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 4);
+        let input = ssa.create_variable(
+            VariableOrigin::Argument(0),
+            0,
+            DefSite::entry(),
+            MockType::I32,
+        );
+        let result = ssa.create_variable(
+            VariableOrigin::Local(0),
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let flags = ssa.create_variable(
+            VariableOrigin::Local(1),
+            0,
+            DefSite::instruction(0, 0),
+            MockType::I32,
+        );
+        let mut entry = SsaBlock::new(0);
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::And {
+            dest: result,
+            left: input,
+            right: input,
+            flags: Some(flags),
+        }));
+        entry.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(entry);
+        ssa.recompute_uses();
+
+        let branch: SsaOp<MockTarget> = SsaOp::Branch {
+            condition: input,
+            true_target: 1,
+            false_target: 2,
+        };
+        let odd = Congruence::exact(1).join(Congruence::exact(3));
+        for (range, congruence, taken) in [
+            (ValueRange::bounded(2, 3), Congruence::TOP, Some(1)),
+            (ValueRange::bounded(-3, -1), Congruence::TOP, Some(1)),
+            (ValueRange::constant(1), Congruence::exact(1), Some(1)),
+            (ValueRange::top(), odd, Some(1)),
+            (ValueRange::constant(0), Congruence::exact(0), Some(2)),
+            (ValueRange::bounded(0, 5), Congruence::TOP, None),
+            (ValueRange::top(), Congruence::BOTTOM, None),
+        ] {
+            let mut known = |_| Some((range.clone(), congruence));
+            assert_eq!(
+                taken_target_known(&branch, &ssa, &mut known),
+                taken,
+                "{range:?} {congruence:?}"
+            );
+        }
+
+        let zero_test: SsaOp<MockTarget> = SsaOp::BranchFlags {
+            flags,
+            condition: FlagCondition::Zero,
+            true_target: 1,
+            false_target: 2,
+        };
+        let mut known =
+            |var| (var == result).then(|| (ValueRange::bounded(1, 10), Congruence::TOP));
+        assert_eq!(taken_target_known(&zero_test, &ssa, &mut known), Some(2));
     }
 }

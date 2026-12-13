@@ -43,7 +43,6 @@ use crate::{
     analysis::{budget::Budget, cfg::SsaCfg},
     bitset::BitSet,
     events::EventKind,
-    graph::algorithms::strongly_connected_components,
     ir::{
         function::{SsaEditOptions, SsaEditor, SsaFunction},
         ops::SsaOp,
@@ -79,7 +78,7 @@ fn exception_region_starts<T: Target>(ssa: &SsaFunction<T>) -> BitSet {
     let mut starts = BitSet::new(ssa.block_count());
     for handler in ssa.exception_handlers() {
         for (_, range) in handler.parts() {
-            starts.insert_checked(range.start());
+            starts.insert(range.start());
         }
     }
     starts
@@ -105,7 +104,7 @@ fn exception_region_ends<T: Target>(ssa: &SsaFunction<T>) -> BitSet {
     let mut ends = BitSet::new(ssa.block_count());
     for handler in ssa.exception_handlers() {
         for (_, range) in handler.parts() {
-            ends.insert_checked(range.end());
+            ends.insert(range.end());
         }
     }
     ends
@@ -135,10 +134,9 @@ fn exception_region_ends<T: Target>(ssa: &SsaFunction<T>) -> BitSet {
 /// # Returns
 ///
 /// Count of changes this pass (predecessors redirected plus trampolines
-/// cleared); zero means convergence. A floor of one is reported when the edit
-/// session fails after applying mutations, so the pass-group transaction
-/// verifies and rolls back the damaged IR rather than trusting a misleading
-/// zero.
+/// cleared); zero means convergence. A batch the verifier refuses is undone
+/// and its trampolines are taken one at a time, each refused one recorded
+/// declined and left as it was.
 fn run_trampoline_iteration<T>(ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> usize
 where
     T: Target,
@@ -162,27 +160,34 @@ where
     let region_ends = exception_region_ends(ssa);
     trampolines.retain(|block, _| {
         !preheaders.contains(block)
-            && !region_starts.contains_checked(*block)
-            && !region_ends.contains_checked(*block)
+            && !region_starts.contains(*block)
+            && !region_ends.contains(*block)
     });
     if trampolines.is_empty() {
         return 0;
     }
-    let mut redirected = 0usize;
-    let mut cleared = 0usize;
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
-        redirected = redirect_to_ultimate_targets(editor, &trampolines, env)?;
-        cleared = clear_trampolines(editor, &trampolines, env)?;
-        Ok(())
-    });
-    if result.is_err() {
-        // Left applied under the session's policy; the function records the
-        // failure and the pass's runner restores it (see
-        // `SsaFunction::take_edit_failure`). A floor of one keeps a caller that
-        // loops on this from reading it as convergence.
-        return redirected.saturating_add(cleared).max(1);
+    let bypass = |ssa: &mut SsaFunction<T>, trampolines: &BTreeMap<usize, usize>| {
+        env.edit(ssa, SsaEditOptions::new(), |editor| {
+            let redirected = redirect_to_ultimate_targets(editor, trampolines, env)?;
+            let cleared = clear_trampolines(editor, trampolines, env)?;
+            Ok(redirected.saturating_add(cleared))
+        })
+    };
+    if let Ok(changes) = bypass(ssa, &trampolines) {
+        return changes;
     }
-    redirected.saturating_add(cleared)
+    // One trampoline the edit cannot bypass refuses the batch: each is
+    // bypassed on its own, so the others are not held back by it.
+    let mut changes = 0usize;
+    for (&trampoline, &target) in &trampolines {
+        let outcome = bypass(ssa, &BTreeMap::from([(trampoline, target)]));
+        changes = changes.saturating_add(env.settle(
+            outcome,
+            format_args!("bypassing trampoline B{trampoline}"),
+            0,
+        ));
+    }
+    changes
 }
 
 /// Redirect every terminator that targets a trampoline to the trampoline's
@@ -352,18 +357,14 @@ where
     // phi through it was cut off, and the phi read the slot's undefined entry
     // value instead - a flattened dispatcher's first state, in one NetReactor
     // method, which then switched on whatever the local held.
-    let mut merged = false;
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
-        merged = editor.coalesce_unconditional_successor(0, target)?;
-        Ok(())
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        editor.coalesce_unconditional_successor(0, target)
     });
-    if result.is_err() {
-        // Left applied under the session's policy; the function records the
-        // failure and the pass's runner restores it (see
-        // `SsaFunction::take_edit_failure`).
-        return true;
-    }
-    if !merged {
+    if !env.settle(
+        outcome,
+        format_args!("merging the entry trampoline into B{target}"),
+        false,
+    ) {
         return false;
     }
     env.record(EventKind::BlockRemoved)
@@ -382,8 +383,10 @@ where
 /// `B` with that successor `B` whenever `B` has exactly one predecessor. A pair
 /// is skipped when either endpoint is an exception-region boundary (a region
 /// start must not absorb an outside predecessor; a region end must not absorb an
-/// outside successor), when `B` can reach `A` - a back edge, i.e. a loop, which
-/// merging would collapse - or when `B` is empty. The entry block is given a
+/// outside successor), or when `B` is empty. A pair inside a loop merges like
+/// any other: `B`, entered from `A` alone, is no loop's header, so the header
+/// and the back edge stay, and a loop of `A` and `B` alone becomes one block
+/// that jumps to itself. The entry block is given a
 /// phantom predecessor so it is never seen as having a single one. Each
 /// surviving pair is merged by `coalesce_unconditional_successor`, which appends
 /// `B` into `A` and converts `B`'s single-edge phis to copies.
@@ -411,27 +414,17 @@ where
     let no_merge_into = exception_region_starts(ssa);
     let no_merge_from = exception_region_ends(ssa);
 
-    let mut rounds = env.context().budget().rounds(Budget::BlockMergeRounds);
+    let mut rounds = env.context().rounds(Budget::BlockMergeRounds);
     while rounds.next_round() {
         let mut iteration_merges: usize = 0;
 
         let block_count = ssa.block_count();
-        // Predecessor counts (edge multiplicity included) and each block's
-        // strongly connected component, from one CFG view per iteration. For an
-        // edge A -> B, B reaches A exactly when the two share a component, so
-        // the back-edge test is a comparison instead of a walk per pair.
+        // Predecessor counts, edge multiplicity included, from one CFG view per
+        // iteration.
         let cfg = SsaCfg::from_ssa(ssa);
         let mut pred_counts: Vec<usize> = (0..block_count)
             .map(|block| cfg.block_predecessors(block).len())
             .collect();
-        let mut component: Vec<usize> = vec![usize::MAX; block_count];
-        for (id, members) in strongly_connected_components(&cfg).iter().enumerate() {
-            for node in members {
-                if let Some(slot) = component.get_mut(node.index()) {
-                    *slot = id;
-                }
-            }
-        }
         drop(cfg);
         if let Some(c) = pred_counts.get_mut(0) {
             *c = c.saturating_add(1);
@@ -456,9 +449,6 @@ where
             if no_merge_from.contains(a_idx) || no_merge_into.contains(b_idx) {
                 continue;
             }
-            if component.get(a_idx) == component.get(b_idx) {
-                continue;
-            }
             let b_empty = ssa.block(b_idx).is_none_or(|b| b.instructions().is_empty());
             if b_empty {
                 continue;
@@ -469,25 +459,33 @@ where
         }
 
         if !pairs.is_empty() {
-            let result = ssa.edit(SsaEditOptions::new(), |editor| {
-                for &(a_idx, b_idx) in &pairs {
-                    if editor.coalesce_unconditional_successor(a_idx, b_idx)? {
-                        env.record(EventKind::BlockRemoved)
-                            .location(b_idx)
-                            .message(format!("coalesced B{b_idx} into B{a_idx}"));
-                        iteration_merges = iteration_merges.saturating_add(1);
+            let coalesce = |ssa: &mut SsaFunction<T>, pairs: &[(usize, usize)]| {
+                env.edit(ssa, SsaEditOptions::new(), |editor| {
+                    let mut merges = 0usize;
+                    for &(a_idx, b_idx) in pairs {
+                        if editor.coalesce_unconditional_successor(a_idx, b_idx)? {
+                            env.record(EventKind::BlockRemoved)
+                                .location(b_idx)
+                                .message(format!("coalesced B{b_idx} into B{a_idx}"));
+                            merges = merges.saturating_add(1);
+                        }
                     }
-                }
-                Ok(())
-            });
-            if result.is_err() {
-                // The session runs under `SsaRollbackPolicy::Never`, so a
-                // failure part-way leaves the merges before it applied. Report
-                // at least one so a pass-group transaction verifies this
-                // function rather than keeping it unchecked, and stop: the
-                // next iteration would build on a half-finished edit.
-                return merged.saturating_add(iteration_merges.max(1));
-            }
+                    Ok(merges)
+                })
+            };
+            iteration_merges = match coalesce(ssa, &pairs) {
+                Ok(merges) => merges,
+                // One pair the verifier refuses refuses the batch: each pair
+                // is coalesced on its own, so the others are not held back.
+                Err(_) => pairs.iter().fold(0usize, |merges, &(a_idx, b_idx)| {
+                    let outcome = coalesce(ssa, &[(a_idx, b_idx)]);
+                    merges.saturating_add(env.settle(
+                        outcome,
+                        format_args!("coalescing B{b_idx} into B{a_idx}"),
+                        0,
+                    ))
+                }),
+            };
         }
 
         merged = merged.saturating_add(iteration_merges);
@@ -557,7 +555,7 @@ where
         let mut changed = false;
 
         // Phase 1: eliminate trampoline blocks.
-        let mut rounds = env.context().budget().rounds(Budget::BlockMergeRounds);
+        let mut rounds = env.context().rounds(Budget::BlockMergeRounds);
         while rounds.next_round() {
             if run_trampoline_iteration(ssa, env) == 0 {
                 rounds.settle();
@@ -593,7 +591,7 @@ mod tests {
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
-            ops::SsaOp,
+            ops::{SsaOp, kinds::CmpKind},
             phi::{PhiNode, PhiOperand},
             value::ConstValue,
             variable::{DefSite, SsaVarId, VariableOrigin},
@@ -658,6 +656,7 @@ mod tests {
             handler_range: BlockRange::new(2, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -724,6 +723,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: BlockRange::new(2, 3),
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -868,6 +868,96 @@ mod tests {
         assert!(changed, "sequential blocks should coalesce");
     }
 
+    /// **A block inside a loop entered from its predecessor alone merges into
+    /// it.** A loop's header `B1` holds its counter's phi and jumps to `B2`,
+    /// which counts and branches back to `B1` or out: `B2`, entered from `B1`
+    /// alone, is no header, and merging it leaves the loop one block that
+    /// branches to itself, its phi now fed by its own back edge. A flattened
+    /// dispatcher's test then sits in the block its state's phi is in, where
+    /// threading reads the state an edge brings.
+    #[test]
+    fn a_block_inside_a_loop_merges_into_its_sole_predecessor() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 6);
+        let start = local_at(&mut ssa, 0, 0, 0);
+        let counter = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(1), MockType::I32);
+        let one = local_at(&mut ssa, 2, 2, 0);
+        let next = local_at(&mut ssa, 3, 2, 1);
+        let ten = local_at(&mut ssa, 4, 2, 2);
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(instr(SsaOp::Const {
+            dest: start,
+            value: ConstValue::I32(0),
+        }));
+        b0.add_instruction(instr(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+        let mut b1 = SsaBlock::new(1);
+        let mut phi = PhiNode::new(counter, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(start, 0));
+        phi.add_operand(PhiOperand::new(next, 2));
+        b1.add_phi(phi);
+        b1.add_instruction(instr(SsaOp::Jump { target: 2 }));
+        ssa.add_block(b1);
+        let mut b2 = SsaBlock::new(2);
+        b2.add_instruction(instr(SsaOp::Const {
+            dest: one,
+            value: ConstValue::I32(1),
+        }));
+        b2.add_instruction(instr(SsaOp::Add {
+            dest: next,
+            left: counter,
+            right: one,
+            flags: None,
+        }));
+        b2.add_instruction(instr(SsaOp::Const {
+            dest: ten,
+            value: ConstValue::I32(10),
+        }));
+        b2.add_instruction(instr(SsaOp::BranchCmp {
+            left: next,
+            right: ten,
+            cmp: CmpKind::Lt,
+            unsigned: false,
+            true_target: 1,
+            false_target: 3,
+        }));
+        ssa.add_block(b2);
+        let mut b3 = SsaBlock::new(3);
+        b3.add_instruction(instr(SsaOp::returns(Some(next))));
+        ssa.add_block(b3);
+        ssa.recompute_uses();
+
+        let log: EventLog<MockTarget> = EventLog::new();
+        assert!(run_mock_pass_boundary(
+            &mut ssa,
+            "loop body coalescing",
+            |ssa| {
+                BlockMergingPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            }
+        ));
+        let header = ssa
+            .blocks()
+            .iter()
+            .position(|block| !block.phi_nodes().is_empty())
+            .expect("the header keeps its phi");
+        let Some(SsaOp::BranchCmp {
+            true_target,
+            false_target,
+            ..
+        }) = ssa
+            .block(header)
+            .and_then(|block| block.control_terminator())
+        else {
+            panic!("the header ends in the loop's test: {ssa}");
+        };
+        assert!(
+            *true_target == header || *false_target == header,
+            "the loop is one block branching to itself: {ssa}"
+        );
+    }
+
     /// A block that absorbs its successor stands for the host blocks of both.
     #[test]
     fn a_coalesced_block_stands_for_both_host_blocks() {
@@ -1003,16 +1093,14 @@ mod tests {
         assert!(changed, "coalescing should preserve phi operands");
     }
 
-    /// A coalesce whose edit session fails part-way has still edited the
-    /// function (the session never rolls back), so the pass must report a
-    /// change: "unchanged" would let a pass-group transaction keep the
-    /// half-merged IR without verifying it.
-    ///
-    /// The failure is forced with a stale phi operand: B2's phi names both B0
-    /// and B1 with different values, so retargeting B1's operand to B0 after
-    /// B1 has been folded into B0 is refused, after the fold already happened.
+    /// **A coalesce whose edit session fails part-way is undone and recorded
+    /// declined.** The failure is forced with a stale phi operand: B2's phi
+    /// names both B0 and B1 with different values, so retargeting B1's operand
+    /// to B0 after B1 has been folded into B0 is refused, after the fold
+    /// already happened. The fold goes with the session: the function is as
+    /// it was, the pass reports no change, and the refusal is recorded.
     #[test]
-    fn a_coalesce_that_fails_mid_session_reports_a_change() {
+    fn a_coalesce_that_fails_mid_session_is_undone_and_declined() {
         let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 3);
         let v0 = local_at(&mut ssa, 0, 0, 0);
         let v1 = local_at(&mut ssa, 1, 1, 0);
@@ -1048,12 +1136,9 @@ mod tests {
             &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
         ) == Ok(true);
 
-        assert_ne!(
-            format!("{ssa}"),
-            before,
-            "the failed session left its edits"
-        );
-        assert!(changed, "an applied edit must be reported as a change");
+        assert_eq!(format!("{ssa}"), before, "the failed session is undone");
+        assert!(!changed, "an undone edit changed nothing");
+        assert!(log.has(EventKind::EditDeclined), "the refusal is recorded");
     }
 
     /// An entry block that is a bare forwarding jump is simplified.
@@ -1251,7 +1336,7 @@ mod tests {
                 ) == Ok(true)
             }
         ));
-        assert!(ssa.take_edit_failure().is_none());
+        assert!(!log.has(EventKind::EditDeclined));
         assert!(
             matches!(
                 arriving_from(&ssa, 5, 1),
@@ -1323,7 +1408,7 @@ mod tests {
             ) == Ok(true)
         });
         assert!(
-            ssa.take_edit_failure().is_none(),
+            !log.has(EventKind::EditDeclined),
             "nothing was attempted that could not be done"
         );
         assert!(
@@ -1403,6 +1488,7 @@ mod tests {
             handler_range: BlockRange::new(3, 4),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1464,6 +1550,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 

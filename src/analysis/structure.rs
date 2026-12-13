@@ -92,6 +92,7 @@ pub use crate::ir::exception::HandlerKind;
 mod cases;
 mod conditions;
 mod convergence;
+mod cuts;
 mod endings;
 mod facts;
 mod follow;
@@ -103,15 +104,16 @@ mod split;
 mod walk;
 
 use self::{
-    inputs::{Inputs, Statements},
+    inputs::{Inputs, Recoveries, Statements},
     options::{normalised, normalised_region},
     regions::Attempt,
+    walk::GraphFacts,
 };
 pub use self::{
     options::{DEFAULT_MAX_DEPTH, StructureOptions},
     regions::{
         BlockSet, CaseRelation, CaseTest, HandlerFilter, HandlerRegion, IfRegion, LoopRegion,
-        Predicate, ProtectedHandler, ProtectedHandlerKind, ProtectedRegion, Region,
+        Nesting, Predicate, ProtectedHandler, ProtectedHandlerKind, ProtectedRegion, Region,
         StructureMetrics, Structured, StructuredLoop, SwitchCase, SwitchRegion, TryRegion,
     },
 };
@@ -198,14 +200,15 @@ where
         route: false,
     };
 
+    let recoveries = Recoveries::new(&options.budget, options.interrupt);
     let mut structured = if node_count == 0 || entry.index() >= node_count {
         Attempt::unreached(node_count).structured
     } else {
         // Statements written inside a condition are the cost of a goto, or
         // of code placed twice, that they save, and only that: the recovery
         // that folds every block whose statements can be said there is kept
-        // where it needs fewer gotos than the one that nests them, or as many
-        // with less code placed twice. Each is recovered to the end before
+        // where it costs a reader less than the one that nests them
+        // ([`Attempt::cost`]). Each is recovered to the end before
         // the two are compared, since what every later trial saves depends
         // on it. Where no trial kept a block out for the setting alone, the
         // folding recovery would make the same choices, and is not made.
@@ -216,12 +219,31 @@ where
         // places code twice: one that needs no goto only for the copies its
         // splits made can need none of them with the arms rejoined. Every
         // later trial reads the recovery it makes, so it is finished like the
-        // first and compared with it as the orders are.
+        // first and compared with it as the orders are. Where no recovery
+        // the first one made met the arms that rule rejoins
+        // ([`Untried::fall_out`]), every one it would make is the same, and
+        // its finished recovery is the first one's.
         let polar = normalised(node_count, &options.polar, &mut resized);
         let mut kept: Option<(Attempt, Variant)> = None;
-        for flipped in orientations(graph, &polar) {
+        'variants: for flipped in orientations(graph, &polar) {
+            // Every variant of this orientation recovers the same graph
+            // first: its facts are built once, for all of them.
+            let facts = GraphFacts::of(
+                &Oriented {
+                    graph,
+                    flipped: &flipped,
+                },
+                entry,
+            );
+            // Each finished recovery without the rule, with whether it
+            // offered a join, in the order the trials below make them.
+            let mut unrejoined: Vec<(Attempt, bool)> = Vec::new();
             for fall_out in [false, true] {
-                if fall_out && kept.as_ref().is_some_and(|(best, _)| best.cost() == (0, 0)) {
+                if fall_out
+                    && kept
+                        .as_ref()
+                        .is_some_and(|(best, _)| best.cost(&inputs.statements) == (0, 0, 0))
+                {
                     break;
                 }
                 // The tails a recovery jumped to, offered as joins
@@ -230,20 +252,38 @@ where
                 // is, on the recovery finished with them: a join that pays
                 // where it is taken can cost more once the splits after it
                 // have run, and one that costs there can let them remove more.
-                for (offer_joins, switch_tails) in [(false, false), (true, false), (true, true)] {
+                for (trial, (offer_joins, switch_tails)) in
+                    [(false, false), (true, false), (true, true)]
+                        .into_iter()
+                        .enumerate()
+                {
                     let variant = Variant {
                         flipped: flipped.clone(),
                         fall_out,
                         offer_joins,
                         switch_tails,
                     };
-                    let (finished, offers) = variant.finish(&inputs, graph, entry);
+                    let (finished, offers) = match unrejoined.get(trial) {
+                        Some((finished, offers)) if fall_out && !finished.untried.fall_out => {
+                            (finished.clone(), *offers)
+                        }
+                        // The first variant is recovered whatever the budget
+                        // allows, so there is a recovery to keep; past the
+                        // budget or the interrupt, the best one is kept.
+                        _ if kept.is_some() && !recoveries.more() => break 'variants,
+                        _ => variant.finish(&inputs, (graph, &facts), entry, &recoveries),
+                    };
+                    if !fall_out {
+                        unrejoined.push((finished.clone(), offers));
+                    }
                     // Switch tails are tried where the offered joins left a
-                    // goto and a switch that could resume at one.
-                    let switch_trial =
-                        finished.gotos() > 0 && finished.structured.metrics.switches > 0;
+                    // goto or code placed again, and a switch that could
+                    // resume at one.
+                    let switch_trial = finished.cost(&inputs.statements) > (0, 0, 0)
+                        && finished.structured.metrics.switches > 0;
                     if kept.as_ref().is_none_or(|(best, _)| {
-                        finished.rank(&inputs.condition_only) < best.rank(&inputs.condition_only)
+                        finished.rank(&inputs.condition_only, &inputs.statements)
+                            < best.rank(&inputs.condition_only, &inputs.statements)
                     }) {
                         kept = Some((finished, variant));
                     }
@@ -255,10 +295,12 @@ where
         }
         // The routes the caller proved ([`Inputs::route`]) are taken one unit
         // at a time - the routes that share a block, as a threaded edge and
-        // the repeat it leaves - on the variant kept, each kept only where the
-        // recovery finished with it costs less: a route reads as the same
-        // program, so it is never kept for a tie-break, and one route can pay
-        // where another beside it costs.
+        // the repeat it leaves - on the variant kept, while it still writes a
+        // goto or places code again, each kept only where the recovery
+        // finished with it costs less ([`Attempt::cost`]): a route reads as
+        // the same program, so it is never kept for a tie-break, and one
+        // route can pay where another beside it costs. A route can spare the
+        // copies a split needed to remove a goto as well as the goto.
         if let Some((best, variant)) = &mut kept {
             let mut taken = Inputs {
                 route: true,
@@ -266,15 +308,23 @@ where
                 repeated_tests: BTreeMap::new(),
                 ..inputs.clone()
             };
+            // Every route trial recovers the kept variant's orientation.
+            let facts = GraphFacts::of(
+                &Oriented {
+                    graph,
+                    flipped: &variant.flipped,
+                },
+                entry,
+            );
             for unit in inputs.route_units() {
-                if best.gotos() == 0 {
+                if best.cost(&inputs.statements) == (0, 0, 0) || !recoveries.more() {
                     break;
                 }
                 let mut trial = taken.clone();
                 trial.threaded_tests.extend(unit.threaded);
                 trial.repeated_tests.extend(unit.repeated);
-                let (finished, _) = variant.finish(&trial, graph, entry);
-                if finished.cost() < best.cost() {
+                let (finished, _) = variant.finish(&trial, (graph, &facts), entry, &recoveries);
+                if finished.cost(&inputs.statements) < best.cost(&inputs.statements) {
                     *best = finished;
                     taken = trial;
                 }
@@ -284,8 +334,12 @@ where
             .structured
     };
     // Tidied once kept: the recoveries are weighed as the walk wrote them.
+    structured.sink_into_arms();
     structured.drop_onward_gotos();
     structured.metrics.resized_inputs = resized;
+    structured.metrics.recoveries = recoveries.count();
+    structured.metrics.exhausted = recoveries.exhaustion();
+    structured.metrics.interrupted = recoveries.interrupted();
     structured
 }
 
@@ -315,7 +369,13 @@ impl Variant {
     /// and placed no tail twice offers none, and one that folds statements
     /// into its conditions does so only where the recovery nesting them cost
     /// more ([`Inputs::best`]), whose tails the joins are offered from.
-    fn finish<G>(&self, inputs: &Inputs, graph: &G, entry: NodeId) -> (Attempt, bool)
+    fn finish<G>(
+        &self,
+        inputs: &Inputs,
+        (graph, facts): (&G, &GraphFacts),
+        entry: NodeId,
+        recoveries: &Recoveries<'_>,
+    ) -> (Attempt, bool)
     where
         G: GraphBase + Successors + Predecessors,
     {
@@ -328,13 +388,14 @@ impl Variant {
             switch_tails: self.switch_tails,
             ..inputs.reoriented(&self.flipped)
         };
-        let (recovered, current, oriented) = reoriented.best(&view, entry, self.offer_joins);
+        let (recovered, current, oriented) =
+            reoriented.best((&view, facts), entry, self.offer_joins, recoveries);
         let offers = oriented.fold_statements
             || !recovered.structured.labels.is_empty()
             || !recovered.rejoining_tails.is_empty();
         // The routes the graph recovered took, which splits keep.
         let repeats = current.repeats().clone();
-        let mut finished = oriented.split_joins(recovered, current, entry);
+        let mut finished = oriented.split_joins(recovered, current, entry, recoveries);
         finished.structured.repeats = repeats;
         finished.reorient(&self.flipped);
         (finished, offers)
@@ -418,17 +479,23 @@ impl<G: Predecessors> Predecessors for Oriented<'_, G> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        panic::{AssertUnwindSafe, catch_unwind},
+        rc::Rc,
+        thread,
+    };
 
     use super::*;
     use crate::{
         analysis::{
+            budget::{Budget, Exhaustion, WorkBudget},
             loops::detect_loops,
             structure::{
-                convergence::{Convergence, ConvergingGraph},
+                convergence::{Continuations, Convergence, ConvergingGraph},
                 loops::LoopEnd,
                 split::SplitGraph,
-                walk::recover,
+                walk::{self, GraphFacts, KeptFacts},
             },
         },
         bitset::BitSet,
@@ -436,6 +503,8 @@ mod tests {
             DirectedGraph,
             algorithms::{PostDominatorTree, compute_dominators, compute_post_dominators},
         },
+        interrupt::Probe,
+        testing::{TripsAt, assert_runs_as_the_graph},
     };
 
     /// A graph whose adjacency the test writes out directly.
@@ -481,53 +550,52 @@ mod tests {
         }
     }
 
-    /// Builds a graph of `count` nodes with the given edges, in edge order.
     /// **A recovery reads a graph the same way whichever way its conditions
-    /// are stated.** A loop `0 -> 1 -> 2 -> 3 -> 0` whose blocks 1, 2 and 3
-    /// each leave it for 4 recovers with no goto whichever way round each
-    /// test lists its two successors: the two trees are one, the second
-    /// stating each test negated. The control: with no block declared polar
-    /// ([`StructureOptions::polar`]) the order given decides, and the order
-    /// that lists each way round the loop first needs a goto the other does
-    /// not.
+    /// are stated.** A graph of ten blocks, five of them two-way tests,
+    /// recovers with no goto whichever way round each test lists its two
+    /// successors: the two trees are one, the second stating each test
+    /// negated. The control: with no block declared polar
+    /// ([`StructureOptions::polar`]) the order given decides, and one order
+    /// needs a goto the other does not.
     #[test]
     fn a_recovery_reads_a_graph_the_same_whichever_way_its_conditions_are_stated() {
-        let build = |exit_first: bool| {
-            let mut edges = vec![(0, 1)];
-            for (node, onward) in [(1, 2), (2, 3), (3, 0)] {
-                if exit_first {
-                    edges.extend([(node, 4), (node, onward)]);
+        let build = |turned: bool| {
+            let mut edges = Vec::new();
+            for (node, first, second) in [(0, 9, 2), (1, 7, 4), (2, 6, 3), (5, 8, 1), (7, 4, 8)] {
+                if turned {
+                    edges.extend([(node, second), (node, first)]);
                 } else {
-                    edges.extend([(node, onward), (node, 4)]);
+                    edges.extend([(node, first), (node, second)]);
                 }
             }
-            graph_of(5, &edges)
+            edges.extend([(3, 4), (4, 5), (6, 7), (8, 9)]);
+            graph_of(10, &edges)
         };
-        let tests = BlockSet::from_nodes(5, [1, 2, 3].map(NodeId::new));
+        let tests = BlockSet::from_nodes(10, [0, 1, 2, 5, 7].map(NodeId::new));
         let recover = |graph: &DirectedGraph<'static, (), ()>, polar: &BlockSet| {
             let options = StructureOptions {
                 polar: polar.clone(),
-                ..StructureOptions::bare(5, &[])
+                ..StructureOptions::bare(10, &[])
             };
             structure(graph, NodeId::new(0), &options)
         };
-        let (stated, exit_first) = (build(false), build(true));
+        let (stated, turned) = (build(false), build(true));
         let onward = recover(&stated, &tests);
-        let exiting = recover(&exit_first, &tests);
+        let other = recover(&turned, &tests);
         assert_total(&stated, NodeId::new(0), &onward);
-        assert_total(&exit_first, NodeId::new(0), &exiting);
+        assert_total(&turned, NodeId::new(0), &other);
         assert_eq!(onward.root.gotos(), 0, "{:#?}", onward.root);
-        let mut exiting = Attempt {
-            structured: exiting,
-            ..Attempt::unreached(5)
+        let mut other = Attempt {
+            structured: other,
+            ..Attempt::unreached(10)
         };
-        exiting.reorient(&tests);
-        assert_eq!(exiting.structured.root, onward.root);
+        other.reorient(&tests);
+        assert_eq!(other.structured.root, onward.root);
 
-        let none = BlockSet::new(5);
+        let none = BlockSet::new(10);
         assert_ne!(
             recover(&stated, &none).root.gotos(),
-            recover(&exit_first, &none).root.gotos(),
+            recover(&turned, &none).root.gotos(),
             "control: the order given decides"
         );
     }
@@ -657,6 +725,335 @@ mod tests {
         assert!(!offered(true).contains(&NodeId::new(3)));
     }
 
+    /// The loop `1 -> 2 -> {1, 3}`, `1 -> 4`, entered from 0 and left for 5.
+    const LOOP: [(usize, usize); 7] = [(0, 1), (1, 2), (1, 4), (2, 1), (2, 3), (3, 5), (4, 5)];
+
+    /// The body of [`LOOP`]'s loop, over `count` blocks.
+    fn body(count: usize) -> BitSet {
+        let mut body = BitSet::new(count);
+        for block in [1, 2] {
+            body.insert(block);
+        }
+        body
+    }
+
+    /// **A loop's convergence is built once for every graph that leaves the
+    /// loop as it was.** A graph with more blocks, edges changed outside the
+    /// loop, asks for the convergence of the same loop and is answered with
+    /// the one built before. The control: a block of the body with another
+    /// successor is another loop, and its convergence is built again.
+    #[test]
+    fn a_loop_convergence_is_built_once_for_graphs_that_keep_the_loop() {
+        let continuations = Continuations::new(4);
+        let first = graph_of(6, &LOOP);
+        let built = continuations.of_loop(&first, first.node_count(), NodeId::new(1), &body(6));
+
+        let mut elsewhere = LOOP.to_vec();
+        elsewhere.retain(|edge| *edge != (3, 5));
+        elsewhere.extend([(3, 6), (6, 5)]);
+        let grown = graph_of(7, &elsewhere);
+        let again = continuations.of_loop(&grown, grown.node_count(), NodeId::new(1), &body(7));
+        assert!(Rc::ptr_eq(&built, &again), "the loop is as it was");
+
+        let mut inside = LOOP.to_vec();
+        inside.retain(|edge| *edge != (2, 3));
+        inside.push((2, 4));
+        let changed = graph_of(6, &inside);
+        let other = continuations.of_loop(&changed, changed.node_count(), NodeId::new(1), &body(6));
+        assert!(
+            !Rc::ptr_eq(&built, &other),
+            "a block of the body goes elsewhere"
+        );
+    }
+
+    /// **The convergences kept are bounded, the one asked for least recently
+    /// going first.** With room for one, a second loop's convergence takes the
+    /// first's place, and the first is built again when asked for. With room
+    /// for none, nothing is kept.
+    #[test]
+    fn the_least_recently_asked_convergence_goes_first() {
+        let first = graph_of(6, &LOOP);
+        let mut wider = LOOP.to_vec();
+        wider.push((4, 1));
+        let second = graph_of(6, &wider);
+        let mut both = body(6);
+        both.insert(4);
+
+        let one = Continuations::new(1);
+        let built = one.of_loop(&first, 6, NodeId::new(1), &body(6));
+        let _ = one.of_loop(&second, 6, NodeId::new(1), &both);
+        let again = one.of_loop(&first, 6, NodeId::new(1), &body(6));
+        assert!(!Rc::ptr_eq(&built, &again), "evicted by the second loop");
+        let kept = one.of_loop(&first, 6, NodeId::new(1), &body(6));
+        assert!(Rc::ptr_eq(&again, &kept), "the one asked for last stays");
+
+        let none = Continuations::new(0);
+        let built = none.of_loop(&first, 6, NodeId::new(1), &body(6));
+        let again = none.of_loop(&first, 6, NodeId::new(1), &body(6));
+        assert!(!Rc::ptr_eq(&built, &again), "nothing is kept");
+    }
+
+    /// **A convergence answers alike for a graph with more blocks than the one
+    /// it was built over.** The node a path back to the header reaches is no
+    /// block of any graph, so a block numbered as many as the first graph had
+    /// (a copy a later split adds) is no member of the loop's paths and meets
+    /// nowhere, as it is no block of the loop.
+    #[test]
+    fn a_convergence_names_no_block_of_a_larger_graph() {
+        let first = graph_of(6, &LOOP);
+        let built = Convergence::of_loop(&first, first.node_count(), NodeId::new(1), &body(6));
+        let past = NodeId::new(first.node_count());
+        assert!(!built.reaches(past));
+        assert_eq!(built.meet(past), None);
+        // Blocks of the loop answer as they do: 2 comes round through 1.
+        assert!(built.reaches(NodeId::new(2)));
+        assert!(built.reaches(NodeId::new(1)));
+    }
+
+    /// **A graph's facts are built once for every graph with the same
+    /// edges.** Another graph value with the same entry and the same
+    /// successors in the same order is answered with the facts built before.
+    /// The control: the same edges with one block's successors the other way
+    /// round are another graph, and its facts are built again.
+    #[test]
+    fn graph_facts_are_built_once_for_graphs_with_the_same_edges() {
+        let kept = KeptFacts::new(64);
+        let first = graph_of(6, &LOOP);
+        let built = kept.of(&first, NodeId::new(0));
+        let same = graph_of(6, &LOOP);
+        assert!(Rc::ptr_eq(&built, &kept.of(&same, NodeId::new(0))));
+
+        let mut turned = LOOP.to_vec();
+        let at = turned.iter().position(|edge| *edge == (1, 2)).unwrap_or(0);
+        turned.swap(at, at + 1);
+        let turned = graph_of(6, &turned);
+        assert!(
+            !Rc::ptr_eq(&built, &kept.of(&turned, NodeId::new(0))),
+            "1's successors the other way round"
+        );
+        assert!(
+            !Rc::ptr_eq(&built, &kept.of(&first, NodeId::new(1))),
+            "entered elsewhere"
+        );
+    }
+
+    /// **A graph's facts keep the convergence of its returning paths for each
+    /// set of blocks that end it without returning.** Asked again for the same
+    /// blocks, the facts answer with the convergence built before; asked for
+    /// other blocks, with one built for those.
+    #[test]
+    fn graph_facts_keep_the_returning_paths_for_each_set_of_endings() {
+        let graph = graph_of(6, &LOOP);
+        let facts = GraphFacts::of(&graph, NodeId::new(0));
+        let ending = set_of(6, &[5]);
+        let built = facts.returning(&graph, &ending);
+        assert!(Rc::ptr_eq(
+            &built,
+            &facts.returning(&graph, &set_of(6, &[5]))
+        ));
+        let other = facts.returning(&graph, &set_of(6, &[3]));
+        assert!(
+            !Rc::ptr_eq(&built, &other),
+            "another block ends the function"
+        );
+        assert!(Rc::ptr_eq(
+            &other,
+            &facts.returning(&graph, &set_of(6, &[3]))
+        ));
+        let more = facts.returning(&graph, &set_of(6, &[3, 5]));
+        assert!(
+            !Rc::ptr_eq(&built, &more) && !Rc::ptr_eq(&other, &more),
+            "more blocks end it"
+        );
+    }
+
+    /// **The graph facts kept are bounded by the blocks they hold, the graph
+    /// asked for least recently going first.** With room for one six-block
+    /// graph, a second graph's facts take the first's place; a graph larger
+    /// than the room is never kept.
+    #[test]
+    fn the_graph_facts_kept_hold_at_most_their_blocks() {
+        let first = graph_of(6, &LOOP);
+        let mut wider = LOOP.to_vec();
+        wider.push((4, 1));
+        let second = graph_of(6, &wider);
+
+        let one = KeptFacts::new(6);
+        let built = one.of(&first, NodeId::new(0));
+        let _ = one.of(&second, NodeId::new(0));
+        let again = one.of(&first, NodeId::new(0));
+        assert!(!Rc::ptr_eq(&built, &again), "evicted by the second graph");
+        assert!(
+            Rc::ptr_eq(&again, &one.of(&first, NodeId::new(0))),
+            "the one asked for last stays"
+        );
+
+        let none = KeptFacts::new(5);
+        let built = none.of(&first, NodeId::new(0));
+        assert!(
+            !Rc::ptr_eq(&built, &none.of(&first, NodeId::new(0))),
+            "too large to keep"
+        );
+    }
+
+    /// A chain of `loops` cycles, each entered at both its blocks from the
+    /// block before it: cycle `i` is `3i + 1 <-> 3i + 2`, entered from `3i`
+    /// and left from `3i + 1` for the next.
+    fn entered_twice(loops: usize) -> DirectedGraph<'static, (), ()> {
+        let mut edges = Vec::new();
+        for index in 0..loops {
+            let base = index * 3;
+            edges.extend([
+                (base, base + 1),
+                (base, base + 2),
+                (base + 1, base + 2),
+                (base + 2, base + 1),
+                (base + 1, base + 3),
+            ]);
+        }
+        graph_of(loops * 3 + 1, &edges)
+    }
+
+    /// **Loops entered sideways in a chain are split in a few recoveries.**
+    /// Each lies in a segment of its own between the blocks every way passes,
+    /// so all are split together and judged by one recovery: a chain of
+    /// sixteen takes no more recoveries than a chain of four, where trying
+    /// each alone took one per loop.
+    #[test]
+    fn loops_entered_sideways_in_a_chain_are_split_in_a_few_recoveries() {
+        let recoveries = |loops: usize| {
+            let graph = entered_twice(loops);
+            let count = graph.node_count();
+            let structured = structure(&graph, NodeId::new(0), &StructureOptions::bare(count, &[]));
+            assert_eq!(structured.metrics.gotos, 0, "{:#?}", structured.root);
+            assert_eq!(
+                structured.metrics.split_blocks, loops,
+                "{:#?}",
+                structured.root
+            );
+            structured.metrics.recoveries
+        };
+        assert_eq!(recoveries(4), recoveries(16));
+    }
+
+    /// **Splitting loops in batches writes no more gotos than splitting them
+    /// one at a time.** Over random chains of small graphs, each with loops
+    /// entered at one or two blocks and now and then an edge past a cut, the
+    /// batched search ([`Inputs::split_loops`]) against the search it
+    /// replaced, written out here: each loop split alone and kept when it
+    /// pays. The two may keep different splits - the walk is not wholly local
+    /// to a segment ([`Cuts`](crate::analysis::structure::cuts::Cuts)) - but
+    /// never for more gotos.
+    #[test]
+    fn splitting_loops_in_batches_writes_no_more_gotos_than_one_at_a_time() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % u64::try_from(bound.max(1)).unwrap_or(1)).unwrap_or(0)
+        };
+        let entry = NodeId::new(0);
+        let mut differing = 0usize;
+        for _ in 0..2_000 {
+            let mut edges: Vec<(usize, usize)> = Vec::new();
+            let (mut next, mut cut) = (1usize, 0usize);
+            for _ in 0..2 + below(5) {
+                let size = 2 + below(4);
+                let first = next;
+                let end = first + size;
+                next = end + 1;
+                edges.push((cut, first + below(size)));
+                if below(2) == 0 {
+                    edges.push((cut, first + below(size)));
+                }
+                for member in first..end {
+                    for _ in 0..1 + below(2) {
+                        let target = if below(4) == 0 {
+                            end
+                        } else {
+                            first + below(size)
+                        };
+                        edges.push((member, target));
+                    }
+                }
+                edges.push((first + below(size), end));
+                if below(8) == 0 && cut > 0 {
+                    edges.push((first, end));
+                }
+                cut = end;
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            let graph = graph_of(next, &edges);
+            let inputs = Inputs {
+                statements: Statements::default(),
+                condition_only: BlockSet::new(next),
+                condition_reachability: BlockSet::new(next),
+                condition_expressible: BlockSet::new(next),
+                condition_operand: BlockSet::new(next),
+                no_return: BlockSet::new(next),
+                edge_blocks: BlockSet::new(next),
+                regions: Vec::new(),
+                case_tests: BTreeMap::new(),
+                max_depth: DEFAULT_MAX_DEPTH,
+                preferred_joins: BlockSet::new(next),
+                fold_statements: false,
+                fall_out: false,
+                switch_tails: false,
+                route: false,
+                repeated_tests: BTreeMap::new(),
+                threaded_tests: BTreeMap::new(),
+            };
+            let budget = WorkBudget::default();
+            let recoveries = Recoveries::new(&budget, Probe::none());
+            let guarded = BlockSet::new(next);
+            let start = SplitGraph::of(&graph);
+            let best = walk::recover(
+                &start,
+                entry,
+                &inputs,
+                &GraphFacts::of(&start, entry),
+                &Continuations::new(0),
+            );
+            let (batched, _, _) =
+                inputs.split_loops(best.clone(), start.clone(), entry, &guarded, &recoveries);
+
+            let (mut alone, mut current) = (best, start);
+            let mut declined = BTreeSet::new();
+            loop {
+                let splits = current.splits(entry, &guarded, &declined, &|_| None, Some(1));
+                declined.extend(splits.refused);
+                let (Some(candidate), [split]) = (splits.graph, splits.applied.as_slice()) else {
+                    break;
+                };
+                let mut attempt = walk::recover(
+                    &candidate,
+                    entry,
+                    &inputs.lifted(&candidate),
+                    &GraphFacts::of(&candidate, entry),
+                    &Continuations::new(0),
+                );
+                if inputs.split_pays(&alone, &attempt, &current, &candidate) {
+                    attempt.renumber(&|node| candidate.original(node));
+                    alone = attempt;
+                    current = candidate;
+                } else {
+                    declined.insert(split.key.clone());
+                }
+            }
+            assert!(
+                batched.gotos() <= alone.gotos(),
+                "batched {} gotos, alone {}: {edges:?}",
+                batched.gotos(),
+                alone.gotos()
+            );
+            differing += usize::from(batched.structured.root != alone.structured.root);
+        }
+        assert!(differing < 20, "{differing} of 2,000 recoveries differ");
+    }
+
+    /// Builds a graph of `count` nodes with the given edges, in edge order.
     fn graph_of(count: usize, edges: &[(usize, usize)]) -> DirectedGraph<'static, (), ()> {
         let mut graph: DirectedGraph<(), ()> = DirectedGraph::new();
         for _ in 0..count {
@@ -1087,6 +1484,8 @@ mod tests {
             polar: BlockSet::new(graph.node_count()),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         structure(graph, entry, &options)
     }
@@ -1112,6 +1511,8 @@ mod tests {
             polar: BlockSet::new(graph.node_count()),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         structure(graph, entry, &options)
     }
@@ -1137,6 +1538,8 @@ mod tests {
             polar: BlockSet::new(graph.node_count()),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         structure(graph, entry, &options)
     }
@@ -1496,6 +1899,8 @@ mod tests {
             polar: BlockSet::new(15),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         (graph, options)
     }
@@ -1601,6 +2006,8 @@ mod tests {
             polar: BlockSet::new(10),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         (graph, options)
     }
@@ -1755,6 +2162,8 @@ mod tests {
             polar: BlockSet::new(10),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         (graph, options)
     }
@@ -2056,6 +2465,8 @@ mod tests {
             polar: BlockSet::new(11),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         (graph, options)
     }
@@ -2537,6 +2948,8 @@ mod tests {
             polar: BlockSet::new(4),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         let recovered = structure(&graph, NodeId::new(0), &options);
 
@@ -2780,6 +3193,109 @@ mod tests {
         assert_eq!(copy, recovered);
         drop(copy);
         drop(recovered);
+    }
+
+    /// **A nest as deep as the binary likes recovers within a small
+    /// stack.** Conditionals, loops, switches and protected regions nested
+    /// 600 deep - past the depth bound, so the walk reaches it and degrades -
+    /// recover on a thread of 256 KiB, and the tree is cloned, compared,
+    /// printed both ways and dropped there: the walk and every walk over its
+    /// tree keep what they have yet to do on a stack of their own.
+    #[test]
+    fn a_nest_as_deep_as_the_binary_likes_recovers_within_a_small_stack() {
+        let depth: usize = 600;
+        let last = depth.saturating_mul(2);
+        // Test `i` branches into test `i + 1` or out to exit `i`, and exit
+        // `i + 1` falls into exit `i`.
+        let ifs: Vec<(usize, usize)> = (0..depth)
+            .flat_map(|index| {
+                let exit = depth.saturating_add(index);
+                if index.saturating_add(1) < depth {
+                    vec![
+                        (index, index.saturating_add(1)),
+                        (index, exit),
+                        (exit.saturating_add(1), exit),
+                    ]
+                } else {
+                    vec![(index, last), (index, exit), (last, exit)]
+                }
+            })
+            .collect();
+        // Loop `i` goes round through its exit block back to its header,
+        // nesting loop `i + 1` in its body.
+        let loops: Vec<(usize, usize)> = (0..depth)
+            .flat_map(|index| {
+                let exit = depth.saturating_add(index);
+                [
+                    (index, index.saturating_add(1)),
+                    (index, exit),
+                    (exit, index),
+                ]
+            })
+            .chain([(depth, last)])
+            .collect();
+        // Dispatch `i` reaches dispatch `i + 1` or one of two blocks of its
+        // own that end the function.
+        let switches: Vec<(usize, usize)> = (0..depth)
+            .flat_map(|index| {
+                let first = depth.saturating_add(index.saturating_mul(2));
+                [
+                    (index, index.saturating_add(1)),
+                    (index, first),
+                    (index, first.saturating_add(1)),
+                ]
+            })
+            .collect();
+        // Region `i` protects blocks `i` onward, each with its own handler.
+        let protected: Vec<ProtectedRegion> = (0..depth)
+            .map(|index| ProtectedRegion {
+                entry: NodeId::new(index),
+                blocks: set_of(last.saturating_add(1), &(index..depth).collect::<Vec<_>>()),
+                handlers: vec![ProtectedHandler {
+                    kind: ProtectedHandlerKind::Catch,
+                    entry: NodeId::new(depth.saturating_add(index)),
+                    blocks: set_of(last.saturating_add(1), &[depth.saturating_add(index)]),
+                }],
+            })
+            .collect();
+        let chain: Vec<(usize, usize)> = (0..last)
+            .map(|index| (index, index.saturating_add(1)))
+            .collect();
+        let recovered = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut recovered = Vec::new();
+                for (edges, regions, count) in [
+                    (ifs, Vec::new(), last.saturating_add(1)),
+                    (loops, Vec::new(), last.saturating_add(1)),
+                    (
+                        switches,
+                        Vec::new(),
+                        depth.saturating_mul(3).saturating_add(1),
+                    ),
+                    (chain, protected, last.saturating_add(1)),
+                ] {
+                    let graph = graph_of(count, &edges);
+                    let options = StructureOptions::bare(graph.node_count(), &regions);
+                    let structured = super::structure(&graph, NodeId::new(0), &options);
+                    let copy = structured.clone();
+                    assert_eq!(copy, structured);
+                    assert!(!format!("{:?}", copy.root).is_empty());
+                    assert!(!format!("{:#?}", copy.root).is_empty());
+                    recovered.push((structured.blocks().len(), structured.metrics.depth_limited));
+                }
+                recovered
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the recoveries fit the stack");
+        for (blocks, _) in &recovered {
+            assert!(*blocks > depth, "{recovered:?}");
+        }
+        assert!(
+            recovered.iter().any(|(_, limited)| *limited > 0),
+            "no nest reached the bound: {recovered:?}"
+        );
     }
 
     /// An early-return spine iterates rather than nests, in either edge order,
@@ -3482,6 +3998,8 @@ mod tests {
                 polar: BlockSet::new(5),
                 repeated_tests: BTreeMap::new(),
                 threaded_tests: BTreeMap::new(),
+                budget: WorkBudget::DEFAULT,
+                interrupt: Probe::none(),
             };
             let recovered = structure(&graph, NodeId::new(0), &options);
             assert_total(&graph, NodeId::new(0), &recovered);
@@ -3743,12 +4261,12 @@ mod tests {
         let mut reaches = BitSet::new(size);
         let mut walk: Vec<NodeId> = goals.collect();
         while let Some(node) = walk.pop() {
-            if reaches.insert_checked(node.index()) {
+            if reaches.insert(node.index()) {
                 walk.extend(predecessors[node.index()].iter());
             }
         }
         for row in &mut edges {
-            row.retain(|target| reaches.contains_checked(target.index()));
+            row.retain(|target| reaches.contains(target.index()));
         }
         (reaches, compute_post_dominators(&ConvergingGraph { edges }))
     }
@@ -3758,7 +4276,9 @@ mod tests {
     /// with a function convergence under a random set of blocks that do not
     /// return and a loop convergence for every natural loop: for every block
     /// of the graph and the nodes past it, `reaches` and `meet` equal what the
-    /// post-dominator tree of the whole-graph tables says.
+    /// post-dominator tree of the whole-graph tables says, and the node past
+    /// the graph's blocks the tables number the path back to a loop's header
+    /// is no member: a block of that number in a larger graph is none.
     #[test]
     fn a_convergence_over_the_blocks_it_covers_matches_the_whole_graph_one() {
         let mut state = 0x1357_9bdf_2468_ace0u64;
@@ -3780,11 +4300,18 @@ mod tests {
             }
             let graph = graph_of(count, &edges);
             let repeat = NodeId::new(count);
+            // The reference numbers the node a path back to a loop's header
+            // reaches `count`; the convergence numbers it past every graph, and
+            // answers for block `count` - a copy a larger graph adds - as for
+            // any block it does not cover.
             let agrees = |covered: &Convergence, reference: &(BitSet, PostDominatorTree)| {
                 let (reaches, tree) = reference;
                 (0..=count.saturating_add(2)).all(|index| {
                     let node = NodeId::new(index);
-                    covered.reaches(node) == reaches.contains_checked(index)
+                    if node == repeat {
+                        return !covered.reaches(node) && covered.meet(node).is_none();
+                    }
+                    covered.reaches(node) == reaches.contains(index)
                         && covered.meet(node)
                             == tree
                                 .immediate_post_dominator(node)
@@ -3823,9 +4350,7 @@ mod tests {
                         if successor == header {
                             Some(repeat)
                         } else {
-                            info.body
-                                .contains_checked(successor.index())
-                                .then_some(successor)
+                            info.body.contains(successor.index()).then_some(successor)
                         }
                     },
                     [repeat].into_iter(),
@@ -3855,11 +4380,14 @@ mod tests {
     /// and constants with every relation, on every block with two successors.
     /// Each recovery ends, places every reachable block, and accounts for every
     /// repeat - whatever shape the tests make, a tree, a cycle or neither.
-    /// Recovered without the value tests, which decide branches a run cannot
-    /// follow, each one without a `goto`, a `switch` over a value or a
-    /// protected region runs the blocks its graph does ([`assert_runs_as_the_graph`]), and one
+    /// Each runs the blocks its graph does ([`assert_runs_as_the_graph`]),
+    /// with the value tests deciding their branches and recovered as though
+    /// there were none, every branch free; and one
     /// that kept no block out of a condition for
-    /// [`Inputs::fold_statements`] alone is the one with it on.
+    /// [`Inputs::fold_statements`] alone is the one with it on. Each way
+    /// [`structure`] finishes a recovery whose recoveries met no arms that
+    /// [`Inputs::fall_out`] rejoins ([`Untried::fall_out`]) finishes as it
+    /// does with that setting on, the joins it offered included.
     #[test]
     fn recovery_is_total_on_any_inputs() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -3880,10 +4408,12 @@ mod tests {
             CaseRelation::Greater { signed: false },
         ];
         let mut switches = 0usize;
-        let mut run = 0usize;
+        let mut gotos = 0usize;
         let mut copies = 0usize;
         let mut declined = 0usize;
         let mut idle = 0usize;
+        let mut rejoined = 0usize;
+        let mut unrejoined = 0usize;
         let mut fall_throughs = 0usize;
         for _ in 0..4000 {
             let count = usize::try_from(next(10)).unwrap_or(0).saturating_add(6);
@@ -3921,9 +4451,21 @@ mod tests {
                     );
                     continue;
                 }
-                for _ in 0..next(4) {
-                    edges.push((from, usize::try_from(next(bound)).unwrap_or(0)));
+                let mut targets: Vec<usize> = (0..next(4))
+                    .map(|_| usize::try_from(next(bound)).unwrap_or(0))
+                    .collect();
+                // Half the blocks reach each successor by one edge, a test or
+                // a table; the others by as many as they draw, a dispatch
+                // reaching one block by several.
+                if next(2) == 0 {
+                    let mut seen = Vec::new();
+                    targets.retain(|target| {
+                        let fresh = !seen.contains(target);
+                        seen.push(*target);
+                        fresh
+                    });
                 }
+                edges.extend(targets.into_iter().map(|to| (from, to)));
             }
             let graph = graph_of(count, &edges);
             let members = |next: &mut dyn FnMut(u64) -> u64| {
@@ -3967,6 +4509,8 @@ mod tests {
                 polar: BlockSet::new(count),
                 repeated_tests: BTreeMap::new(),
                 threaded_tests: BTreeMap::new(),
+                budget: WorkBudget::DEFAULT,
+                interrupt: Probe::none(),
             };
             let recovered = structure(&graph, NodeId::new(0), &options);
             assert_total(&graph, NodeId::new(0), &recovered);
@@ -3998,47 +4542,63 @@ mod tests {
                 repeated_tests: BTreeMap::new(),
                 threaded_tests: BTreeMap::new(),
             };
-            let (plain, _, _) = inputs.clone().recovered(&graph, NodeId::new(0), true);
-            if plain.declined_fold {
+            let unbounded = Recoveries::new(&WorkBudget::DEFAULT, Probe::none());
+            let facts = GraphFacts::of(&graph, NodeId::new(0));
+            let (plain, _, _) =
+                inputs
+                    .clone()
+                    .recovered((&graph, &facts), NodeId::new(0), true, &unbounded);
+            if plain.untried.fold {
                 declined = declined.saturating_add(1);
             } else {
                 let (folding, _, _) = Inputs {
                     fold_statements: true,
-                    ..inputs
+                    ..inputs.clone()
                 }
-                .recovered(&graph, NodeId::new(0), true);
+                .recovered((&graph, &facts), NodeId::new(0), true, &unbounded);
                 assert_eq!(folding.structured.root, plain.structured.root, "{edges:?}");
                 idle = idle.saturating_add(1);
             }
-            // A value test decides others over the same value, which a run
-            // choosing each branch freely cannot follow: the run is of the
-            // recovery that knows of none.
-            let free = structure(
-                &graph,
-                NodeId::new(0),
-                &StructureOptions {
-                    case_tests: BTreeMap::new(),
-                    ..options.clone()
-                },
-            );
-            if modelled(&free.root) {
-                assert_runs_as_the_graph(
-                    &graph,
-                    NodeId::new(0),
-                    &options.condition_only,
-                    &BlockSet::new(graph.node_count()),
-                    &free,
-                );
-                run = run.saturating_add(1);
-                copies = copies.saturating_add(latch_copies(&free.root));
-                fall_throughs = fall_throughs.saturating_add(free.metrics.fall_throughs);
+            for (offer_joins, switch_tails) in [(false, false), (true, false), (true, true)] {
+                let variant = |fall_out| Variant {
+                    flipped: BlockSet::new(count),
+                    fall_out,
+                    offer_joins,
+                    switch_tails,
+                };
+                let (first, offers) =
+                    variant(false).finish(&inputs, (&graph, &facts), NodeId::new(0), &unbounded);
+                if first.untried.fall_out {
+                    rejoined = rejoined.saturating_add(1);
+                    continue;
+                }
+                let (second, second_offers) =
+                    variant(true).finish(&inputs, (&graph, &facts), NodeId::new(0), &unbounded);
+                assert_eq!(second.structured, first.structured, "{edges:?}");
+                assert_eq!(second_offers, offers, "{edges:?}");
+                unrejoined = unrejoined.saturating_add(1);
             }
+            // Run with each value test deciding its branch by the value it
+            // compares, and as the recovery that knows of no value test,
+            // every branch free.
+            assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
+            let free_options = StructureOptions {
+                case_tests: BTreeMap::new(),
+                ..options.clone()
+            };
+            let free = structure(&graph, NodeId::new(0), &free_options);
+            assert_runs_as_the_graph(&graph, NodeId::new(0), &free_options, &free);
+            gotos = gotos
+                .saturating_add(recovered.root.gotos())
+                .saturating_add(free.root.gotos());
+            copies = copies.saturating_add(latch_copies(&free.root));
+            fall_throughs = fall_throughs.saturating_add(free.metrics.fall_throughs);
         }
         assert!(
             switches > 0,
             "no value switch was recovered, so the case tests were measured by nothing"
         );
-        assert!(run > 1000, "only {run} trees were run against their graphs");
+        assert!(gotos > 0, "no recovery took a goto, so none was run");
         assert!(
             copies > 0,
             "no path into a latch placed its statements, so none was run"
@@ -4050,6 +4610,10 @@ mod tests {
         assert!(
             declined > 0 && idle > 0,
             "{declined} recoveries kept a block out for the fold setting, {idle} none"
+        );
+        assert!(
+            rejoined > 0 && unrejoined > 0,
+            "{rejoined} finished recoveries met arms the fall-out rule rejoins, {unrejoined} none"
         );
     }
 
@@ -4260,39 +4824,54 @@ mod tests {
     /// loop leaves to as well. Every way out meets at 7, past the outer loop:
     /// resumed there, the way round would jump to the outer header. The inner
     /// loop follows 4 instead, and no goto is left. The control: with 6 read
-    /// as a block of its own, the `return` arm stays where it is.
+    /// as a block of its own, the `return` arm stays where it is. And the
+    /// same loop whose header 3 tests itself, its jump to the test 8 merged
+    /// away, is recovered the same: the header leaving the loop is no reason
+    /// to resume past the loop around it.
     #[test]
     fn a_loop_whose_ways_out_meet_past_the_loop_around_it_follows_its_own_exit() {
-        let graph = graph_of(
-            9,
-            &[
-                (0, 1),
-                (1, 2),
-                (1, 7),
-                (2, 3),
-                (3, 8),
-                (8, 4),
-                (8, 5),
-                (4, 1),
-                (5, 6),
-                (5, 3),
-                (6, 7),
-            ],
-        );
-        for edge_blocks in [&[6][..], &[][..]] {
-            let options = StructureOptions {
-                condition_only: BlockSet::new(9),
-                condition_reachability: BlockSet::new(9),
-                edge_blocks: set_of(9, edge_blocks),
-                ..StructureOptions::bare(9, &[])
-            };
-            let recovered = structure(&graph, NodeId::new(0), &options);
-            assert_total(&graph, NodeId::new(0), &recovered);
-            assert_eq!(
-                recovered.metrics.gotos, 0,
-                "{edge_blocks:?}: {:#?}",
-                recovered.root
-            );
+        let trampoline: &[(usize, usize)] = &[
+            (0, 1),
+            (1, 2),
+            (1, 7),
+            (2, 3),
+            (3, 8),
+            (8, 4),
+            (8, 5),
+            (4, 1),
+            (5, 6),
+            (5, 3),
+            (6, 7),
+        ];
+        let testing: &[(usize, usize)] = &[
+            (0, 1),
+            (1, 2),
+            (1, 7),
+            (2, 3),
+            (3, 4),
+            (3, 5),
+            (4, 1),
+            (5, 6),
+            (5, 3),
+            (6, 7),
+        ];
+        for (shape, edges) in [("trampoline", trampoline), ("testing", testing)] {
+            let graph = graph_of(9, edges);
+            for edge_blocks in [&[6][..], &[][..]] {
+                let options = StructureOptions {
+                    condition_only: BlockSet::new(9),
+                    condition_reachability: BlockSet::new(9),
+                    edge_blocks: set_of(9, edge_blocks),
+                    ..StructureOptions::bare(9, &[])
+                };
+                let recovered = structure(&graph, NodeId::new(0), &options);
+                assert_total(&graph, NodeId::new(0), &recovered);
+                assert_eq!(
+                    recovered.metrics.gotos, 0,
+                    "{shape} {edge_blocks:?}: {:#?}",
+                    recovered.root
+                );
+            }
         }
     }
 
@@ -4557,7 +5136,16 @@ mod tests {
             "{:#?}",
             folded.root
         );
-        assert_runs_as_the_graph(&graph, NodeId::new(0), &none, &edges, &folded);
+        assert_runs_as_the_graph(
+            &graph,
+            NodeId::new(0),
+            &StructureOptions {
+                condition_only: none.clone(),
+                edge_blocks: edges.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
+            &folded,
+        );
         assert_eq!(placements(&folded, 9), 1, "{:#?}", folded.root);
         let plain = recover(&none);
         assert!(hoisted(&plain.root).is_empty(), "{:#?}", plain.root);
@@ -4869,13 +5457,7 @@ mod tests {
             "{:#?}",
             recovered.root
         );
-        assert_runs_as_the_graph(
-            &graph,
-            NodeId::new(0),
-            &options.condition_only,
-            &options.edge_blocks,
-            &recovered,
-        );
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
     }
 
     /// **A tail offered as a join is judged on the recovery finished with
@@ -5074,13 +5656,6 @@ mod tests {
         (graph, options)
     }
 
-    /// **The recovery's goto count is what C writes as a goto.** dash's
-    /// `expmeta` (`0x5b40` on ARM, its structuring input whole): its loop
-    /// over a directory's entries goes back to the loop around it from inside
-    /// it, a `continue` C cannot say there - a bare one names the inner loop -
-    /// so it is a goto, and [`StructureMetrics::gotos`] counts it as
-    /// [`Region::gotos`] does, not only the tree's [`Region::Goto`]s, and
-    /// the header it goes to is labelled ([`Structured::labels`]).
     /// **An arm that runs on to a `goto` to its own target writes no `goto`
     /// of its own.** `if (c) { b1; goto L; } goto L;` is `if (c) b1; goto
     /// L;`, as RISC-V `readtoken1` in dash has its `synstack` tails, and an
@@ -5175,6 +5750,443 @@ mod tests {
         assert_eq!(tidy(looped.clone()).root, looped);
     }
 
+    /// **An arm that runs on to the block placed after it writes no `goto`
+    /// to it.** `if (c) { b; goto L; } L: ..` is `if (c) b; L: ..`, where
+    /// what follows the conditional starts at `L` ([`Region::head`]): `L`
+    /// itself, a conditional testing `L` first, or a loop headed at `L`.
+    /// What follows starting at any other block keeps the goto.
+    #[test]
+    fn an_arm_running_on_to_the_block_after_it_writes_no_goto() {
+        let node = NodeId::new;
+        let test = |block| Predicate::Test {
+            block: node(block),
+            negated: false,
+        };
+        let label = node(9);
+        let iffed = |then_branch| {
+            Region::If(Box::new(IfRegion {
+                predicate: test(1),
+                then_branch,
+                else_branch: None,
+            }))
+        };
+        let tidied = |after: Region| {
+            let root = Region::Seq(vec![
+                iffed(Region::Seq(vec![
+                    Region::Block(node(2)),
+                    Region::Goto(label),
+                ])),
+                after,
+            ]);
+            let mut structured = Structured::new(root, StructureMetrics::default());
+            structured.drop_onward_gotos();
+            structured
+        };
+        let starting_at_label = [
+            Region::Block(label),
+            Region::If(Box::new(IfRegion {
+                predicate: Predicate::All(vec![test(9), test(3)]),
+                then_branch: Region::Block(node(4)),
+                else_branch: None,
+            })),
+            Region::Loop(Box::new(LoopRegion {
+                header: label,
+                kind: StructuredLoop::Endless,
+                predicate: None,
+                body: Region::Block(label),
+                follow: None,
+            })),
+        ];
+        for after in starting_at_label {
+            let structured = tidied(after.clone());
+            assert_eq!(
+                structured.root,
+                Region::Seq(vec![iffed(Region::Block(node(2))), after])
+            );
+            assert_eq!(structured.metrics.gotos, 0, "{:#?}", structured.root);
+            assert!(structured.labels.is_empty());
+        }
+        let elsewhere = tidied(Region::Block(node(8)));
+        assert_eq!(elsewhere.metrics.gotos, 1, "{:#?}", elsewhere.root);
+        assert_eq!(elsewhere.labels, BTreeSet::from([label]));
+    }
+
+    /// **A region starts at the block control enters it at.** A block, a
+    /// sequence's first part that is not empty, the block a conditional's
+    /// test starts at, a loop's header, a switch's head, a protected body's
+    /// first block; an empty region and a transfer start at none.
+    #[test]
+    fn a_region_starts_where_control_enters_it() {
+        let node = NodeId::new;
+        let test = |block| Predicate::Test {
+            block: node(block),
+            negated: false,
+        };
+        assert_eq!(Region::Block(node(4)).head(), Some(node(4)));
+        assert_eq!(
+            Region::Seq(vec![
+                Region::Empty,
+                Region::Block(node(4)),
+                Region::Block(node(5))
+            ])
+            .head(),
+            Some(node(4))
+        );
+        let branch = Region::If(Box::new(IfRegion {
+            predicate: Predicate::Any(vec![test(6), test(7)]),
+            then_branch: Region::Block(node(8)),
+            else_branch: None,
+        }));
+        assert_eq!(branch.head(), Some(node(6)));
+        let looped = Region::Loop(Box::new(LoopRegion {
+            header: node(3),
+            kind: StructuredLoop::While,
+            predicate: Some(test(3)),
+            body: Region::Block(node(4)),
+            follow: None,
+        }));
+        assert_eq!(looped.head(), Some(node(3)));
+        let switched = Region::Switch(Box::new(SwitchRegion {
+            head: node(2),
+            cases: Vec::new(),
+            follow: None,
+            tests: Vec::new(),
+        }));
+        assert_eq!(switched.head(), Some(node(2)));
+        let protected = Region::Try(Box::new(TryRegion {
+            entry: node(1),
+            body: Region::Block(node(1)),
+            handlers: Vec::new(),
+            follow: None,
+        }));
+        assert_eq!(protected.head(), Some(node(1)));
+        for none in [
+            Region::Empty,
+            Region::Seq(Vec::new()),
+            Region::Seq(vec![Region::Goto(node(1)), Region::Block(node(2))]),
+            Region::Goto(node(1)),
+            Region::Break(node(1)),
+            Region::Continue(node(1)),
+            Region::SwitchBreak(node(1)),
+        ] {
+            assert_eq!(none.head(), None, "{none:#?}");
+        }
+    }
+
+    /// **A region leaves when every end of it does.** A sequence ends where
+    /// its last part does and a conditional at the end of each of two arms; a
+    /// `continue` leaves where the caller counts it, and a block where the
+    /// caller says it ends the function. A conditional with one arm, an empty
+    /// region and a loop run on past their end.
+    #[test]
+    fn a_region_leaves_when_every_end_of_it_does() {
+        let node = NodeId::new;
+        let iffed = |then_branch, else_branch| {
+            Region::If(Box::new(IfRegion {
+                predicate: Predicate::Test {
+                    block: node(1),
+                    negated: false,
+                },
+                then_branch,
+                else_branch,
+            }))
+        };
+        let never = |_: NodeId| false;
+        let jumps = Region::Seq(vec![Region::Block(node(2)), Region::Goto(node(9))]);
+        assert!(jumps.leaves(never, false));
+        let continues = Region::Seq(vec![Region::Block(node(2)), Region::Continue(node(0))]);
+        assert!(continues.leaves(never, true));
+        assert!(!continues.leaves(never, false));
+        let returns = Region::Block(node(5));
+        assert!(returns.leaves(|block| block == node(5), false));
+        assert!(!returns.leaves(never, false));
+        assert!(iffed(Region::Break(node(0)), Some(Region::Goto(node(9)))).leaves(never, false));
+        assert!(!iffed(Region::Break(node(0)), Some(Region::Block(node(3)))).leaves(never, false));
+        assert!(!iffed(Region::Break(node(0)), None).leaves(never, false));
+        assert!(!Region::Empty.leaves(never, true));
+        assert!(!Region::Seq(Vec::new()).leaves(never, true));
+    }
+
+    /// **Code between a conditional and the block one of its arms jumps to
+    /// goes into the other arm.** Where one arm leaves on every path and some
+    /// by `goto L`, the code after the conditional up to `L` runs only on
+    /// the other arm's paths: `if (c) { a; goto L; } b; L: ..` is
+    /// `if (c) a; else b; L: ..`, and `if (c) a; else { d; goto L; } b; L:
+    /// ..` is `if (c) { a; b; } else d; L: ..`. An arm the code leaves
+    /// empty asks the other way round. The goto stays where the arm can run
+    /// on past its end, and where a jump lands in the code: moved, the jump
+    /// would enter an arm.
+    #[test]
+    fn code_an_arm_jumps_past_goes_into_the_other_arm() {
+        let node = NodeId::new;
+        let test = |block| Predicate::Test {
+            block: node(block),
+            negated: false,
+        };
+        let label = node(9);
+        let iffed = |predicate, then_branch, else_branch| {
+            Region::If(Box::new(IfRegion {
+                predicate,
+                then_branch,
+                else_branch,
+            }))
+        };
+        let sunk = |root| {
+            let mut structured = Structured::new(root, StructureMetrics::default());
+            structured.sink_into_arms();
+            structured
+        };
+        let jumping = || Region::Seq(vec![Region::Block(node(2)), Region::Goto(label)]);
+
+        let into_else = sunk(Region::Seq(vec![
+            iffed(test(1), jumping(), None),
+            Region::Block(node(3)),
+            Region::Block(label),
+        ]));
+        assert_eq!(
+            into_else.root,
+            Region::Seq(vec![
+                iffed(
+                    test(1),
+                    Region::Block(node(2)),
+                    Some(Region::Block(node(3)))
+                ),
+                Region::Block(label),
+            ])
+        );
+        assert_eq!(into_else.metrics.gotos, 0);
+        assert!(into_else.labels.is_empty());
+
+        let into_then = sunk(Region::Seq(vec![
+            iffed(
+                test(1),
+                Region::Block(node(4)),
+                Some(Region::Seq(vec![
+                    Region::Block(node(5)),
+                    Region::Goto(label),
+                ])),
+            ),
+            Region::Block(node(3)),
+            Region::Block(label),
+        ]));
+        assert_eq!(
+            into_then.root,
+            Region::Seq(vec![
+                iffed(
+                    test(1),
+                    Region::Seq(vec![Region::Block(node(4)), Region::Block(node(3))]),
+                    Some(Region::Block(node(5))),
+                ),
+                Region::Block(label),
+            ])
+        );
+        assert_eq!(into_then.metrics.gotos, 0);
+
+        let turned = sunk(Region::Seq(vec![
+            iffed(test(1), Region::Goto(label), None),
+            Region::Block(node(3)),
+            Region::Block(label),
+        ]));
+        assert_eq!(
+            turned.root,
+            Region::Seq(vec![
+                iffed(test(1).negate(), Region::Block(node(3)), None),
+                Region::Block(label),
+            ])
+        );
+
+        // The arm runs on past its end when `d` does not hold.
+        let runs_on = Region::Seq(vec![
+            iffed(
+                test(1),
+                Region::Seq(vec![
+                    iffed(test(5), Region::Goto(label), None),
+                    Region::Block(node(2)),
+                ]),
+                None,
+            ),
+            Region::Block(node(3)),
+            Region::Block(label),
+        ]);
+        let kept = sunk(runs_on.clone());
+        assert_eq!(kept.root, runs_on);
+        assert_eq!(kept.metrics.gotos, 1);
+
+        // A jump lands at 3.
+        let landed = Region::Seq(vec![
+            iffed(test(1), jumping(), None),
+            Region::Block(node(3)),
+            Region::Block(label),
+            iffed(test(7), Region::Goto(node(3)), None),
+        ]);
+        let kept = sunk(landed.clone());
+        assert_eq!(kept.root, landed);
+        assert_eq!(kept.metrics.gotos, 2);
+    }
+
+    /// Options for a graph reduced from a recovery of real code: no block
+    /// condition-only, one statement each, and the blocks `polar`,
+    /// `expressible` and `operand` name declared so.
+    fn reduced_options(
+        count: usize,
+        polar: &[usize],
+        expressible: &[usize],
+        operand: &[usize],
+    ) -> StructureOptions<'static> {
+        StructureOptions {
+            condition_only: BlockSet::new(count),
+            condition_reachability: BlockSet::new(count),
+            condition_expressible: set_of(count, expressible),
+            condition_operand: set_of(count, operand),
+            polar: set_of(count, polar),
+            statements: vec![1; count],
+            ..StructureOptions::bare(count, &[])
+        }
+    }
+
+    /// **Code between a conditional and the block one of its arms jumps to
+    /// goes into the other arm in a recovery too.** Reduced from dash: the
+    /// walk, recovering once, writes `if (!6) goto 1; 7; 1` for blocks 6 and
+    /// 7 both running on to 1, and the recovery it keeps writes no goto.
+    #[test]
+    fn a_recovered_arm_jumping_past_code_takes_the_code_instead() {
+        let graph = graph_of(
+            9,
+            &[
+                (0, 2),
+                (1, 3),
+                (2, 1),
+                (2, 5),
+                (3, 8),
+                (3, 4),
+                (5, 6),
+                (5, 3),
+                (6, 7),
+                (6, 1),
+                (7, 1),
+            ],
+        );
+        let options = StructureOptions {
+            budget: WorkBudget::DEFAULT.with_limit(Budget::StructureRecoveries, 1),
+            ..reduced_options(9, &[6], &[], &[])
+        };
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert_total(&graph, NodeId::new(0), &recovered);
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
+        assert_eq!(recovered.metrics.gotos, 0, "{:#?}", recovered.root);
+    }
+
+    /// **An arm that runs on to the block after it writes no goto in a
+    /// recovery too.** Reduced from dash: the walk, recovering once, ends an
+    /// arm of the loop's first conditional in `goto 3` with the conditional
+    /// testing 3 next, and the recovery it keeps writes only the goto to 4.
+    #[test]
+    fn a_recovered_arm_running_on_to_the_block_after_it_writes_no_goto() {
+        let graph = graph_of(
+            5,
+            &[
+                (0, 1),
+                (1, 3),
+                (1, 2),
+                (2, 4),
+                (2, 3),
+                (3, 4),
+                (3, 1),
+                (4, 1),
+                (4, 1),
+            ],
+        );
+        let options = StructureOptions {
+            budget: WorkBudget::DEFAULT.with_limit(Budget::StructureRecoveries, 1),
+            ..reduced_options(5, &[], &[], &[])
+        };
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert_total(&graph, NodeId::new(0), &recovered);
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
+        assert_eq!(recovered.metrics.gotos, 1, "{:#?}", recovered.root);
+        assert_eq!(
+            goto_targets(&recovered.root),
+            BTreeSet::from([NodeId::new(4)])
+        );
+    }
+
+    /// **A `do`/`while` latch its body reaches only from inside a region of
+    /// its own is placed once, in its loop.** Reduced from dash: in `do { if
+    /// (1 || 2) break; 3; } while (!3)` the condition takes in 2, the block
+    /// the conditional's arms would rejoin at, so the arm to the latch 3 is
+    /// walked as a region of its own and reaches it by its statements copied
+    /// and then `continue`, and the body's own walk never gets to it. Placed
+    /// at the loop's close, the latch is what that arrival runs on into, the
+    /// copy goes with the `continue`, and nothing places 3 again outside the
+    /// loop by a goto back into it.
+    #[test]
+    fn a_latch_reached_only_from_a_region_of_the_body_is_placed_in_its_loop() {
+        let graph = graph_of(5, &[(0, 1), (1, 4), (1, 2), (2, 4), (2, 3), (3, 4), (3, 1)]);
+        let options = StructureOptions {
+            budget: WorkBudget::DEFAULT.with_limit(Budget::StructureRecoveries, 1),
+            ..reduced_options(5, &[1], &[2], &[2])
+        };
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert_total(&graph, NodeId::new(0), &recovered);
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
+        assert_eq!(recovered.metrics.gotos, 0, "{:#?}", recovered.root);
+        assert_eq!(placements(&recovered, 3), 1, "{:#?}", recovered.root);
+        assert_eq!(
+            recovered.metrics.replicated_tails, 0,
+            "{:#?}",
+            recovered.root
+        );
+        let body = loop_at(&recovered.root, NodeId::new(1)).map(|inner| placed_in(&inner.body));
+        assert!(
+            body.is_some_and(|placed| placed.contains(&NodeId::new(3))),
+            "{:#?}",
+            recovered.root
+        );
+    }
+
+    /// **A `do`/`while` latch past a loop inside its body is placed once, in
+    /// its loop.** Reduced from dash: the loop at 3 inside the `do`/`while`
+    /// at 2 leaves for 6, past both loops, and for 5, which runs on to the
+    /// outer latch 1. The inner loop keeps the code that ends the function
+    /// and resumes at 5, and the outer body runs on into its latch: no goto,
+    /// and nothing places 1 again outside the loop.
+    #[test]
+    fn a_latch_past_a_loop_inside_its_body_is_placed_once_in_its_loop() {
+        let graph = graph_of(
+            7,
+            &[
+                (0, 2),
+                (1, 6),
+                (1, 2),
+                (2, 3),
+                (3, 6),
+                (3, 4),
+                (4, 3),
+                (4, 5),
+                (5, 1),
+            ],
+        );
+        let options = reduced_options(7, &[], &[], &[]);
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert_total(&graph, NodeId::new(0), &recovered);
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
+        assert_eq!(recovered.metrics.gotos, 0, "{:#?}", recovered.root);
+        assert_eq!(placements(&recovered, 1), 1, "{:#?}", recovered.root);
+        let body = loop_at(&recovered.root, NodeId::new(2)).map(|inner| placed_in(&inner.body));
+        assert!(
+            body.is_some_and(|placed| placed.contains(&NodeId::new(1))),
+            "{:#?}",
+            recovered.root
+        );
+    }
+
+    /// **The recovery's goto count is what C writes as a goto.** dash's
+    /// `expmeta` (`0x5b40` on ARM, its structuring input whole): its loop
+    /// over a directory's entries goes back to the loop around it from inside
+    /// it, a `continue` C cannot say there - a bare one names the inner loop -
+    /// so it is a goto, and [`StructureMetrics::gotos`] counts it as
+    /// [`Region::gotos`] does, not only the tree's [`Region::Goto`]s, and
+    /// the header it goes to is labelled ([`Structured::labels`]).
     #[test]
     fn a_continue_of_an_outer_loop_counts_as_the_goto_it_is() {
         let (graph, options) = expmeta();
@@ -5452,25 +6464,25 @@ mod tests {
     /// when `in.fd < 0`, and the compiler gives that exit its own `in.buf`
     /// test (78), which goes past 80 straight to 82. Stated as threaded past
     /// 80, 78's edge goes through 80, which leaves 78 a repeat of 94; stated
-    /// so, 78 goes to 94, and the cleanup is written once with 12 gotos, the
-    /// source's 12 (its 6 with `exptilde`'s 4 and `expbackq`'s 2). The split
+    /// so, 78 goes to 94, and the cleanup is written once with 11 gotos, one
+    /// fewer than the source's 12 (its 6 with `exptilde`'s 4 and `expbackq`'s
+    /// 2): an arm that runs on into the code after it starting at 36 writes
+    /// no goto there ([`Structured::drop_onward_gotos`]). The split
     /// that would save three more copies 55 blocks, each counted as one
     /// statement here, more than three gotos are worth
     /// ([`STATEMENTS_PER_GOTO`](inputs::STATEMENTS_PER_GOTO)).
     #[test]
     fn a_cleanup_threaded_past_a_test_the_path_decides_recovers_once() {
         let (graph, options) = argstr();
-        let routed = structure(
-            &graph,
-            NodeId::new(0),
-            &StructureOptions {
-                threaded_tests: BTreeMap::from([((NodeId::new(78), 0), NodeId::new(80))]),
-                repeated_tests: BTreeMap::from([(NodeId::new(78), NodeId::new(94))]),
-                ..options.clone()
-            },
-        );
+        let routing = StructureOptions {
+            threaded_tests: BTreeMap::from([((NodeId::new(78), 0), NodeId::new(80))]),
+            repeated_tests: BTreeMap::from([(NodeId::new(78), NodeId::new(94))]),
+            ..options.clone()
+        };
+        let routed = structure(&graph, NodeId::new(0), &routing);
         assert_total(&graph, NodeId::new(0), &routed);
-        assert_eq!(routed.metrics.gotos, 12, "{:#?}", routed.root);
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &routing, &routed);
+        assert_eq!(routed.metrics.gotos, 11, "{:#?}", routed.root);
         for cleanup in [94, 80] {
             assert_eq!(placements(&routed, cleanup), 1, "{:#?}", routed.root);
         }
@@ -5485,14 +6497,246 @@ mod tests {
             },
         );
         assert_eq!(
-            repeated_alone.metrics.gotos, 16,
+            repeated_alone.metrics.gotos, 15,
             "{:#?}",
             repeated_alone.root
         );
     }
 
-    /// Case selectors that share a target collapse into a single arm, so a
-    /// dispatch left with two distinct targets recovers as an `if`.
+    /// dash's `jobs.c` `showjob` (RISC-V): a job line's status arms (`4` to
+    /// `8`, `25` to `27`), then its command loop (`12` to `17`), the `\n`
+    /// loop (`19`) and the shared ending past them (`21`, `22`, `30`, `31`).
+    /// `25` tests the value `6` tests again and goes on to its arm, so it is
+    /// stated as a repeat of `6`.
+    fn showjob() -> (DirectedGraph<'static, (), ()>, StructureOptions<'static>) {
+        let graph = graph_of(
+            33,
+            &[
+                (0, 3),
+                (0, 1),
+                (1, 32),
+                (1, 2),
+                (3, 25),
+                (3, 4),
+                (4, 6),
+                (4, 5),
+                (5, 28),
+                (5, 6),
+                (6, 26),
+                (6, 7),
+                (7, 27),
+                (7, 8),
+                (8, 29),
+                (8, 9),
+                (9, 10),
+                (10, 11),
+                (11, 14),
+                (12, 24),
+                (12, 13),
+                (13, 14),
+                (14, 15),
+                (14, 16),
+                (15, 17),
+                (16, 17),
+                (17, 12),
+                (17, 18),
+                (18, 20),
+                (18, 19),
+                (19, 19),
+                (19, 20),
+                (20, 21),
+                (21, 30),
+                (21, 22),
+                (22, 31),
+                (22, 23),
+                (24, 21),
+                (25, 7),
+                (25, 26),
+                (26, 8),
+                (26, 27),
+                (27, 11),
+                (28, 6),
+                (29, 10),
+                (30, 22),
+            ],
+        );
+        let test = |value, relation, constant, entered| CaseTest {
+            value,
+            relation,
+            constant,
+            holds: 0,
+            entered,
+        };
+        let tested = [0, 1, 3, 4, 5, 6, 7, 8, 12, 14, 17, 18, 19, 21, 22, 25, 26];
+        let options = StructureOptions {
+            statements: vec![
+                4, 1, 2, 4, 1, 1, 2, 6, 1, 2, 1, 1, 2, 1, 3, 2, 1, 2, 5, 4, 2, 3, 1, 1, 2, 4, 7, 3,
+                3, 3, 2, 1, 1,
+            ],
+            condition_only: set_of(33, &[1, 4, 5, 8, 22]),
+            condition_reachability: BlockSet::new(33),
+            condition_expressible: set_of(33, &tested),
+            condition_operand: set_of(33, &[1, 4, 5, 6, 8, 12, 22]),
+            no_return: set_of(33, &[31, 32]),
+            polar: set_of(33, &tested),
+            edge_blocks: set_of(33, &[15]),
+            case_tests: BTreeMap::from([
+                (NodeId::new(4), test(10, CaseRelation::Equal, 0, true)),
+                (NodeId::new(6), test(11, CaseRelation::NotEqual, 0, false)),
+                (NodeId::new(7), test(13, CaseRelation::Equal, 0, false)),
+                (NodeId::new(8), test(13, CaseRelation::Equal, 1, true)),
+                (
+                    NodeId::new(14),
+                    test(20, CaseRelation::GreaterOrEqual { signed: true }, 0, false),
+                ),
+                (NodeId::new(17), test(11, CaseRelation::NotEqual, 0, false)),
+                (NodeId::new(25), test(11, CaseRelation::Equal, 0, false)),
+                (NodeId::new(26), test(13, CaseRelation::NotEqual, 0, false)),
+            ]),
+            repeated_tests: BTreeMap::from([(NodeId::new(25), NodeId::new(6))]),
+            ..StructureOptions::bare(33, &[])
+        };
+        (graph, options)
+    }
+
+    /// **A route that spares a split's copies is taken though the split
+    /// already removed every goto.** Unrouted, `showjob` needs four gotos,
+    /// and the splits that remove them, each worth its goto, copy 19 blocks
+    /// printing 42 statements; routed through `25` as the repeat of `6` it
+    /// needs none for 9 copies. A route is tried while the recovery still
+    /// costs a reader anything, gotos or code placed again
+    /// ([`Attempt::cost`]). The control states no repeat, and keeps the 19
+    /// copies.
+    #[test]
+    fn a_route_that_spares_a_splits_copies_is_taken_with_no_goto_left() {
+        let (graph, options) = showjob();
+        let routed = structure(&graph, NodeId::new(0), &options);
+        assert_total(&graph, NodeId::new(0), &routed);
+        assert_eq!(routed.metrics.gotos, 0, "{:#?}", routed.root);
+        assert_eq!(routed.metrics.split_blocks, 9, "{:#?}", routed.root);
+        let unrouted = structure(
+            &graph,
+            NodeId::new(0),
+            &StructureOptions {
+                repeated_tests: BTreeMap::new(),
+                ..options
+            },
+        );
+        assert_total(&graph, NodeId::new(0), &unrouted);
+        assert_eq!(unrouted.metrics.gotos, 0, "{:#?}", unrouted.root);
+        assert_eq!(unrouted.metrics.split_blocks, 19, "{:#?}", unrouted.root);
+    }
+
+    /// dash's `jobs.c` `makejob` (ARM), `growjobtab` inlined: the search
+    /// for a free job (`2` to `4`, `11`), the table grown when none is free
+    /// (`12` to `25`), and the job cleared and filled past both (`6` to
+    /// `10`, entered at `6` from `5`, `14` and `15`).
+    fn makejob() -> (DirectedGraph<'static, (), ()>, StructureOptions<'static>) {
+        let graph = graph_of(
+            26,
+            &[
+                (0, 12),
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (2, 15),
+                (3, 11),
+                (3, 4),
+                (4, 11),
+                (4, 5),
+                (5, 6),
+                (6, 8),
+                (6, 7),
+                (7, 8),
+                (8, 10),
+                (8, 9),
+                (9, 10),
+                (11, 12),
+                (11, 2),
+                (12, 13),
+                (12, 16),
+                (13, 14),
+                (14, 6),
+                (15, 6),
+                (16, 18),
+                (16, 17),
+                (17, 19),
+                (18, 24),
+                (19, 20),
+                (19, 21),
+                (20, 21),
+                (21, 23),
+                (21, 22),
+                (22, 23),
+                (23, 19),
+                (23, 24),
+                (24, 14),
+                (24, 25),
+                (25, 14),
+            ],
+        );
+        let test = |value, relation, constant, entered| CaseTest {
+            value,
+            relation,
+            constant,
+            holds: 0,
+            entered,
+        };
+        let less = CaseRelation::Less { signed: true };
+        let tested = [0, 2, 3, 4, 6, 8, 11, 12, 16, 19, 21, 23, 24];
+        let options = StructureOptions {
+            statements: vec![
+                4, 3, 4, 1, 1, 3, 8, 1, 5, 1, 1, 3, 4, 2, 10, 2, 4, 2, 2, 5, 1, 2, 1, 2, 2, 2,
+            ],
+            condition_only: set_of(26, &[3, 4]),
+            condition_reachability: BlockSet::new(26),
+            condition_expressible: set_of(26, &tested),
+            condition_operand: set_of(26, &[3, 4, 24]),
+            polar: set_of(26, &tested),
+            edge_blocks: set_of(26, &[17, 18]),
+            case_tests: BTreeMap::from([
+                (NodeId::new(0), test(2, less, 0, false)),
+                (NodeId::new(2), test(6, less, 0, false)),
+                (NodeId::new(4), test(3, CaseRelation::NotEqual, 0, true)),
+                (NodeId::new(6), test(3, CaseRelation::Equal, 0, true)),
+                (
+                    NodeId::new(8),
+                    test(9, CaseRelation::LessOrEqual { signed: true }, 1, true),
+                ),
+                (NodeId::new(11), test(2, CaseRelation::Equal, 0, true)),
+                (NodeId::new(16), test(0, CaseRelation::Equal, 0, true)),
+                (NodeId::new(21), test(18, CaseRelation::Equal, 0, true)),
+                (NodeId::new(23), test(0, CaseRelation::NotEqual, 0, true)),
+                (NodeId::new(24), test(8, CaseRelation::Equal, 0, false)),
+            ]),
+            ..StructureOptions::bare(26, &[])
+        };
+        (graph, options)
+    }
+
+    /// **Of two finished recoveries, the one whose copies print more than
+    /// the gotos they save are worth costs more.** `makejob` needs no goto
+    /// where its ending (`6` to `10`, 16 statements) is placed five times,
+    /// once for each way in, and two where it is jumped to: four more copies
+    /// print twice the 32 statements two gotos are worth
+    /// ([`STATEMENTS_PER_GOTO`](inputs::STATEMENTS_PER_GOTO)), so the two
+    /// gotos are kept and the ending is printed once. Ranked by gotos first,
+    /// the recovery placing it five times was kept.
+    #[test]
+    fn a_recovery_is_weighed_by_the_statements_it_places_again() {
+        let (graph, options) = makejob();
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert_total(&graph, NodeId::new(0), &recovered);
+        assert_eq!(recovered.metrics.gotos, 2, "{:#?}", recovered.root);
+        for ending in 6..=10 {
+            assert_eq!(placements(&recovered, ending), 1, "{:#?}", recovered.root);
+        }
+    }
+
+    /// **Case selectors that share a target collapse into a single arm.** A
+    /// dispatch reaching two blocks by three edges is a `switch` whose arms
+    /// name their selectors, `case 0: case 2:` sharing a body: no `if` states
+    /// its test.
     #[test]
     fn shared_case_targets_collapse_to_one_arm() {
         // Selectors 0 and 2 reach block 1; selector 1 reaches block 2. That is
@@ -5508,17 +6752,16 @@ mod tests {
         let Region::Seq(top) = &recovered.root else {
             panic!("expected a sequence, got {:?}", recovered.root);
         };
-        // Two distinct targets: this reads as a conditional, not a switch.
-        let Some(Region::If(branch)) = top.first() else {
-            panic!("expected an if, got {top:?}");
+        let Some(Region::Switch(switch)) = top.first() else {
+            panic!("expected a switch, got {top:?}");
         };
-        assert_eq!(
-            branch.predicate,
-            Predicate::Test {
-                block: NodeId::new(0),
-                negated: false
-            }
-        );
+        let selectors: Vec<&[usize]> = switch
+            .cases
+            .iter()
+            .map(|case| case.selectors.as_slice())
+            .collect();
+        assert_eq!(selectors, [&[0, 2][..], &[1][..]], "{top:?}");
+        assert_eq!(recovered.metrics.ifs, 0, "{top:?}");
     }
 
     /// A switch arm that runs on into the next instead of rejoining falls
@@ -5551,8 +6794,7 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             NodeId::new(0),
-            &StructureOptions::bare(graph.node_count(), &[]).condition_only,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions::bare(graph.node_count(), &[]),
             &recovered,
         );
         assert_eq!(recovered.metrics.switches, 1);
@@ -5597,6 +6839,8 @@ mod tests {
             polar: BlockSet::new(4),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         let recovered = structure(&graph, NodeId::new(0), &options);
         assert_total(&graph, NodeId::new(0), &recovered);
@@ -5609,7 +6853,10 @@ mod tests {
     #[test]
     fn nested_loops_break_the_loop_they_name() {
         // Outer header 1, inner header 2. The inner body at 3 leaves straight
-        // to the outer follow at 6, which is a break of the *outer* loop.
+        // to the outer follow at 6, which is a break of the *outer* loop: the
+        // inner loop resumes at 5, its way round the outer one. 6 prints
+        // more statements than a goto is worth, so it is no ending the inner
+        // loop would repeat.
         let graph = graph_of(
             7,
             &[
@@ -5624,10 +6871,17 @@ mod tests {
                 (5, 1),
             ],
         );
+        let mut statements = vec![1; 7];
+        if let Some(slot) = statements.get_mut(6) {
+            *slot = inputs::STATEMENTS_PER_GOTO.saturating_mul(4);
+        }
         let recovered = structure(
             &graph,
             NodeId::new(0),
-            &StructureOptions::bare(graph.node_count(), &[]),
+            &StructureOptions {
+                statements,
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
         );
         assert_total(&graph, NodeId::new(0), &recovered);
         assert_eq!(recovered.metrics.loops, 2);
@@ -7168,276 +8422,12 @@ mod tests {
             polar: BlockSet::new(count),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: WorkBudget::DEFAULT,
+            interrupt: Probe::none(),
         };
         let recovered = structure(&graph, NodeId::new(0), &options);
         assert_total(&graph, NodeId::new(0), &recovered);
         assert_eq!(dead_transfers(&recovered.root), 0, "{:#?}", recovered.root);
-    }
-
-    /// How a transfer leaves the part of a tree [`Run`] was running.
-    enum Flow {
-        /// On to whatever follows the part.
-        Next,
-        /// Out of the loop with this header.
-        Break(NodeId),
-        /// Out of the switch with this head.
-        Leave(NodeId),
-        /// To the next test of the loop with this header.
-        Continue(NodeId),
-        /// The function ended, or the run reached its length.
-        Stop,
-    }
-
-    /// A recovered tree run as a printer writes it, recording each block
-    /// whose statements run, in the order they run, with every branch taking
-    /// the successor `choose` names for that block's `n`th test.
-    ///
-    /// A table `switch` takes the arm whose selectors name the successor its
-    /// head takes, and runs on through each arm that falls through until one
-    /// leaves.
-    ///
-    /// A block's statements run where the tree places it, and where its test
-    /// is evaluated: a conditional prints its head's statements before it
-    /// and a merged condition each later block's inside its operand. A
-    /// `do`/`while`'s latch is the one exception, placed at the end of the
-    /// body while the loop's test only reads its branch. A block folded into
-    /// a condition has no statements of its own and is recorded nowhere; its
-    /// tests still decide which blocks run after it. The independent half is
-    /// [`walk_graph`]: two recoveries that agree with the graph on every
-    /// choice run the same program. Every branch is free, so a recovery that
-    /// reads one test as decided by another
-    /// ([`StructureOptions::case_tests`]) is outside what a run checks.
-    struct Run<'g> {
-        /// The graph the tree was recovered from.
-        graph: &'g DirectedGraph<'static, (), ()>,
-        /// The successor, counted modulo the block's successors, a block's
-        /// `n`th test takes.
-        choose: &'g dyn Fn(NodeId, usize) -> usize,
-        /// The blocks folded into a condition: those of the condition-only
-        /// set that branch, the only ones a printer folds.
-        folded: BTreeSet<NodeId>,
-        /// Tests evaluated so far, per block.
-        tests: BTreeMap<NodeId, usize>,
-        /// The blocks run, in order.
-        trace: Vec<NodeId>,
-        /// The longest trace recorded.
-        limit: usize,
-        /// Tests evaluated and loop iterations begun so far.
-        evaluated: usize,
-        /// Whether the run reached a block that ends the function.
-        ended: bool,
-    }
-
-    impl Run<'_> {
-        /// Records that `node`'s statements run; `false` once the run is as
-        /// long as it may get.
-        fn record(&mut self, node: NodeId) -> bool {
-            if self.trace.len() >= self.limit {
-                return false;
-            }
-            self.trace.push(node);
-            true
-        }
-
-        /// Runs `region`, or returns `None` for a part this run does not
-        /// model: a `goto`, a `switch` or a protected region.
-        fn region(&mut self, region: &Region) -> Option<Flow> {
-            match region {
-                Region::Empty => Some(Flow::Next),
-                Region::Block(node) => {
-                    if !self.folded.contains(node) && !self.record(*node) {
-                        return Some(Flow::Stop);
-                    }
-                    // A block that ends the function ends the run there.
-                    if self.graph.successors(*node).next().is_none() {
-                        self.ended = true;
-                        return Some(Flow::Stop);
-                    }
-                    Some(Flow::Next)
-                }
-                Region::Seq(parts) => {
-                    for part in parts {
-                        match self.region(part)? {
-                            Flow::Next => {}
-                            other => return Some(other),
-                        }
-                    }
-                    Some(Flow::Next)
-                }
-                Region::If(branch) => match self.holds(&branch.predicate, true) {
-                    None => Some(Flow::Stop),
-                    Some(true) => self.region(&branch.then_branch),
-                    Some(false) => match &branch.else_branch {
-                        Some(other) => self.region(other),
-                        None => Some(Flow::Next),
-                    },
-                },
-                Region::Loop(inner) => loop {
-                    // An iteration that runs and tests nothing never reaches
-                    // the run's length; it is stopped as long.
-                    self.evaluated = self.evaluated.saturating_add(1);
-                    if self.evaluated > self.limit.saturating_mul(4) {
-                        return Some(Flow::Stop);
-                    }
-                    if inner.kind == StructuredLoop::While {
-                        match inner.predicate.as_ref().map(|test| self.holds(test, true)) {
-                            Some(None) => return Some(Flow::Stop),
-                            Some(Some(false)) => return Some(Flow::Next),
-                            _ => {}
-                        }
-                    }
-                    match self.region(&inner.body)? {
-                        Flow::Break(header) if header == inner.header => return Some(Flow::Next),
-                        Flow::Next => {}
-                        Flow::Continue(header) if header == inner.header => {}
-                        other => return Some(other),
-                    }
-                    if inner.kind == StructuredLoop::DoWhile {
-                        match inner.predicate.as_ref().map(|test| self.holds(test, false)) {
-                            Some(None) => return Some(Flow::Stop),
-                            Some(Some(false)) => return Some(Flow::Next),
-                            _ => {}
-                        }
-                    }
-                },
-                Region::Switch(switch) => {
-                    // A table's dispatch takes the arm whose selectors name
-                    // the successor taken, and runs on through each arm that
-                    // falls through; none taken runs on past the switch.
-                    let head = switch.head;
-                    if !self.folded.contains(&head) && !self.record(head) {
-                        return Some(Flow::Stop);
-                    }
-                    let count = self.tests.entry(head).or_default();
-                    let choice = (self.choose)(head, *count);
-                    *count = count.saturating_add(1);
-                    let arms = self.graph.successors(head).count().max(1);
-                    let taken = choice % arms;
-                    let Some(first) = switch
-                        .cases
-                        .iter()
-                        .position(|case| case.selectors.contains(&taken))
-                    else {
-                        return Some(Flow::Next);
-                    };
-                    for case in switch.cases.iter().skip(first) {
-                        match self.region(&case.body)? {
-                            Flow::Next if case.falls_through => {}
-                            Flow::Next => return Some(Flow::Next),
-                            Flow::Leave(target) if target == head => return Some(Flow::Next),
-                            other => return Some(other),
-                        }
-                    }
-                    Some(Flow::Next)
-                }
-                Region::Break(header) => Some(Flow::Break(*header)),
-                Region::Continue(header) => Some(Flow::Continue(*header)),
-                Region::SwitchBreak(head) => Some(Flow::Leave(*head)),
-                Region::Goto(_) | Region::Try(_) => None,
-            }
-        }
-
-        /// Whether `predicate` holds, evaluating its tests in short-circuit
-        /// order, each running its block's statements where `runs` says so;
-        /// `None` once the run is as long as it may get.
-        fn holds(&mut self, predicate: &Predicate, runs: bool) -> Option<bool> {
-            match predicate {
-                Predicate::Test { block, negated } | Predicate::Hoisted { block, negated, .. } => {
-                    if runs && !self.folded.contains(block) && !self.record(*block) {
-                        return None;
-                    }
-                    // A tree that tests without running anything never
-                    // reaches the run's length; it is stopped as long.
-                    self.evaluated = self.evaluated.saturating_add(1);
-                    if self.evaluated > self.limit.saturating_mul(4) {
-                        return None;
-                    }
-                    // The test holds where the branch reaches the block its
-                    // first successor names, by whichever edge.
-                    let count = self.tests.entry(*block).or_default();
-                    let choice = (self.choose)(*block, *count);
-                    *count = count.saturating_add(1);
-                    let successors: Vec<NodeId> = self.graph.successors(*block).collect();
-                    let taken = successors.get(choice % successors.len().max(1));
-                    Some((taken == successors.first()) != *negated)
-                }
-                Predicate::All(parts) => {
-                    for part in parts {
-                        if !self.holds(part, runs)? {
-                            return Some(false);
-                        }
-                    }
-                    Some(true)
-                }
-                Predicate::Any(parts) => {
-                    for part in parts {
-                        if self.holds(part, runs)? {
-                            return Some(true);
-                        }
-                    }
-                    Some(false)
-                }
-            }
-        }
-    }
-
-    /// The blocks a run of `graph` from `entry` passes, at most `limit` of
-    /// them and none of the `folded` ones, with every branch taking the
-    /// successor `choose` names for that block's `n`th test; and whether the
-    /// run reached a block that ends the function.
-    fn walk_graph(
-        graph: &DirectedGraph<'static, (), ()>,
-        entry: NodeId,
-        choose: &dyn Fn(NodeId, usize) -> usize,
-        folded: &BTreeSet<NodeId>,
-        limit: usize,
-    ) -> (Vec<NodeId>, bool) {
-        let mut trace = Vec::new();
-        let mut tests: BTreeMap<NodeId, usize> = BTreeMap::new();
-        let mut node = entry;
-        // A cycle of folded blocks records nothing; it is stopped as long.
-        for _ in 0..limit.saturating_mul(4) {
-            if trace.len() >= limit {
-                break;
-            }
-            if !folded.contains(&node) {
-                trace.push(node);
-            }
-            let successors: Vec<NodeId> = graph.successors(node).collect();
-            node = match successors.as_slice() {
-                [] => return (trace, true),
-                [only] => *only,
-                _ => {
-                    let count = tests.entry(node).or_default();
-                    let taken = choose(node, *count);
-                    *count = count.saturating_add(1);
-                    successors[taken % successors.len()]
-                }
-            };
-        }
-        (trace, false)
-    }
-
-    /// Whether every part of `region` is one [`Run`] models: no `goto`, no
-    /// `switch` over a value rather than a table, and no protected region.
-    fn modelled(region: &Region) -> bool {
-        match region {
-            Region::Switch(switch) => switch
-                .cases
-                .iter()
-                .all(|case| !case.default && case.values.is_empty() && modelled(&case.body)),
-            Region::Goto(_) | Region::Try(_) => false,
-            Region::Seq(parts) => parts.iter().all(modelled),
-            Region::If(branch) => {
-                modelled(&branch.then_branch) && branch.else_branch.as_ref().is_none_or(modelled)
-            }
-            Region::Loop(inner) => modelled(&inner.body),
-            Region::Empty
-            | Region::Block(_)
-            | Region::Break(_)
-            | Region::Continue(_)
-            | Region::SwitchBreak(_) => true,
-        }
     }
 
     /// How many times `region` places a block straight before a `continue`
@@ -7484,78 +8474,447 @@ mod tests {
         count(region, &mut Vec::new())
     }
 
-    /// Asserts that `recovered` runs the blocks `graph` does under every one
-    /// of a spread of branch choices.
-    fn assert_runs_as_the_graph(
-        graph: &DirectedGraph<'static, (), ()>,
-        entry: NodeId,
-        condition_only: &BlockSet,
-        edge_blocks: &BlockSet,
-        recovered: &Structured,
-    ) {
-        assert!(
-            modelled(&recovered.root),
-            "a run models the tree: {:#?}",
+    /// Recovers `graph` from `entry` as [`super::structure`] does, and runs
+    /// the recovery against the graph ([`assert_runs_as_the_graph`]), so that
+    /// every recovery a test makes is one whose printed run does what its
+    /// graph does.
+    fn structure<G>(graph: &G, entry: NodeId, options: &StructureOptions<'_>) -> Structured
+    where
+        G: GraphBase + Successors + Predecessors,
+    {
+        let recovered = super::structure(graph, entry, options);
+        assert_runs_as_the_graph(graph, entry, options, &recovered);
+        recovered
+    }
+
+    /// Recovers `graph` from `entry` as [`walk::recover`] does, and runs the
+    /// recovery against the graph ([`assert_runs_as_the_graph`]), as
+    /// [`structure`] does for a whole recovery.
+    fn recover<G>(graph: &G, entry: NodeId, inputs: &Inputs) -> Attempt
+    where
+        G: GraphBase + Successors + Predecessors,
+    {
+        let attempt = walk::recover(
+            graph,
+            entry,
+            inputs,
+            &GraphFacts::of(graph, entry),
+            &Continuations::new(0),
+        );
+        let options = StructureOptions {
+            condition_only: inputs.condition_only.clone(),
+            edge_blocks: inputs.edge_blocks.clone(),
+            case_tests: inputs.case_tests.clone(),
+            threaded_tests: inputs.threaded_tests.clone(),
+            ..StructureOptions::bare(graph.node_count(), &inputs.regions)
+        };
+        assert_runs_as_the_graph(graph, entry, &options, &attempt.structured);
+        attempt
+    }
+
+    /// Every order of `items`.
+    fn orders(items: &[usize]) -> Vec<Vec<usize>> {
+        let Some((first, rest)) = items.split_first() else {
+            return vec![Vec::new()];
+        };
+        let mut all = Vec::new();
+        for order in orders(rest) {
+            for at in 0..=order.len() {
+                let mut placed = order.clone();
+                placed.insert(at, *first);
+                all.push(placed);
+            }
+        }
+        all
+    }
+
+    /// **Every small graph recovers to a tree that runs as it does.** Every
+    /// graph of up to four blocks, each with no successor, one, or two
+    /// distinct ones in either order, and each reached from block `0` -
+    /// irreducible loops and self loops among them - recovers, with every
+    /// block folded into the conditions it can be and with none, to a tree
+    /// whose run matches the graph's under every choice
+    /// ([`assert_runs_as_the_graph`]). Of graphs alike but for the numbers of
+    /// blocks other than the entry, one is recovered: the least by its
+    /// successor lists.
+    #[test]
+    fn every_small_graph_recovers_to_a_tree_that_runs_as_it_does() {
+        let mut graphs = 0usize;
+        let mut gotos = 0usize;
+        for count in 1..=4_usize {
+            // Every successor list a block can have.
+            let mut lists: Vec<Vec<usize>> = vec![Vec::new()];
+            lists.extend((0..count).map(|to| vec![to]));
+            for first in 0..count {
+                lists.extend(
+                    (0..count)
+                        .filter(|second| *second != first)
+                        .map(|second| vec![first, second]),
+                );
+            }
+            let renumberings: Vec<Vec<usize>> = orders(&(1..count).collect::<Vec<_>>())
+                .into_iter()
+                .map(|order| [vec![0], order].concat())
+                .collect();
+            let total = lists.len().pow(u32::try_from(count).unwrap_or(0));
+            for index in 0..total {
+                let mut rest = index;
+                let successors: Vec<&Vec<usize>> = (0..count)
+                    .map(|_| {
+                        let list = &lists[rest % lists.len()];
+                        rest /= lists.len();
+                        list
+                    })
+                    .collect();
+                let mut reached = vec![false; count];
+                let mut pending = vec![0];
+                while let Some(node) = pending.pop() {
+                    if !std::mem::replace(&mut reached[node], true) {
+                        pending.extend(successors[node].iter().copied());
+                    }
+                }
+                let renumbered = |to: &[usize]| {
+                    let mut lists = vec![Vec::new(); count];
+                    for (from, list) in successors.iter().enumerate() {
+                        lists[to[from]] = list.iter().map(|next| to[*next]).collect::<Vec<_>>();
+                    }
+                    lists
+                };
+                let own: Vec<Vec<usize>> = successors.iter().map(|list| list.to_vec()).collect();
+                if reached.contains(&false) || renumberings.iter().any(|to| renumbered(to) < own) {
+                    continue;
+                }
+                let edges: Vec<(usize, usize)> = own
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(from, list)| list.iter().map(move |to| (from, *to)))
+                    .collect();
+                let graph = graph_of(count, &edges);
+                for folded in [false, true] {
+                    let options = StructureOptions {
+                        condition_only: if folded {
+                            BlockSet::full(count)
+                        } else {
+                            BlockSet::new(count)
+                        },
+                        ..StructureOptions::bare(count, &[])
+                    };
+                    let recovered = structure(&graph, NodeId::new(0), &options);
+                    gotos = gotos.saturating_add(recovered.root.gotos());
+                }
+                graphs = graphs.saturating_add(1);
+            }
+        }
+        assert_eq!(graphs, 6132, "graphs recovered");
+        assert!(gotos > 0, "no small graph took a goto, so none was run");
+    }
+
+    /// **A loop header dispatching to its body and its exit by more than two
+    /// edges is no `while` test.** `1` reaches its body `2` by selectors `0`
+    /// and `2` and its exit `3` by `1` and `3`: no condition states that
+    /// test, so the loop dispatches in a `switch` rather than testing at its
+    /// head ([`shared_case_targets_collapse_to_one_arm`] is the same dispatch
+    /// outside a loop).
+    #[test]
+    fn a_header_dispatching_by_four_edges_is_no_while_test() {
+        let options = StructureOptions::bare(4, &[]);
+        let graph = graph_of(4, &[(0, 1), (1, 2), (1, 3), (1, 2), (1, 3), (2, 1)]);
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        let mut whiles = 0usize;
+        let mut pending = vec![&recovered.root];
+        while let Some(region) = pending.pop() {
+            match region {
+                Region::Seq(parts) => pending.extend(parts.iter()),
+                Region::Loop(inner) => {
+                    whiles =
+                        whiles.saturating_add(usize::from(inner.kind == StructuredLoop::While));
+                    pending.push(&inner.body);
+                }
+                Region::Switch(switch) => {
+                    pending.extend(switch.cases.iter().map(|case| &case.body))
+                }
+                Region::If(branch) => {
+                    pending.push(&branch.then_branch);
+                    pending.extend(branch.else_branch.iter());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(whiles, 0, "{:#?}", recovered.root);
+        assert_eq!(recovered.metrics.switches, 1, "{:#?}", recovered.root);
+    }
+
+    /// **A `switch` over a value read unsigned lists its cases in that
+    /// order.** `0` tests the value below `3` unsigned, and below it `1` and
+    /// `3` match `1` and `2`, above it `2` matches `0xffff_ffff_ffff_ffff`,
+    /// held as `-1`: the arms list `1`, `2` and then `-1`, the largest value
+    /// read unsigned, not first as the number it is held as.
+    #[test]
+    fn a_switch_read_unsigned_lists_its_cases_in_that_order() {
+        let graph = graph_of(
+            15,
+            &[
+                (0, 1),
+                (0, 2),
+                (1, 10),
+                (1, 3),
+                (3, 11),
+                (3, 13),
+                (2, 12),
+                (2, 13),
+                (10, 14),
+                (11, 14),
+                (12, 14),
+                (13, 14),
+            ],
+        );
+        let test = |relation, constant| CaseTest {
+            value: 0,
+            relation,
+            constant,
+            holds: 0,
+            entered: true,
+        };
+        let options = StructureOptions {
+            condition_only: set_of(15, &[1, 2, 3]),
+            case_tests: BTreeMap::from([
+                (
+                    NodeId::new(0),
+                    test(CaseRelation::Less { signed: false }, 3),
+                ),
+                (NodeId::new(1), test(CaseRelation::Equal, 1)),
+                (NodeId::new(3), test(CaseRelation::Equal, 2)),
+                (NodeId::new(2), test(CaseRelation::Equal, -1)),
+            ]),
+            ..StructureOptions::bare(15, &[])
+        };
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert_eq!(recovered.metrics.value_switches, 1, "{:#?}", recovered.root);
+        let mut values = Vec::new();
+        assert!(edit_first(
+            &mut recovered.root.clone(),
+            &mut |part| match part {
+                Region::Switch(switch) => {
+                    values = switch
+                        .cases
+                        .iter()
+                        .filter(|case| !case.default)
+                        .map(|case| case.values.clone())
+                        .collect();
+                    true
+                }
+                _ => false,
+            }
+        ));
+        assert_eq!(
+            values,
+            [vec![1], vec![2], vec![-1]],
+            "{:#?}",
             recovered.root
         );
-        // Neither run records a test folded into a condition, nor a block
-        // standing for an edge: what it writes a hoisting test says ahead of
-        // itself, on every way out, which the caller states is the edge's
-        // statements wherever they are said.
-        let folded: BTreeSet<NodeId> = condition_only
-            .iter()
-            .filter(|node| graph.successors(*node).nth(1).is_some())
-            .chain(edge_blocks.iter())
-            .collect();
-        let edges: Vec<(usize, usize)> = (0..graph.node_count())
-            .flat_map(|from| {
-                graph
-                    .successors(NodeId::new(from))
-                    .map(move |to| (from, to.index()))
-            })
-            .collect();
-        let limit = 64;
-        for seed in 0..64_usize {
-            // Each test's choices spread over its successors as the seed and
-            // the visit vary, so loops are both left and gone round.
-            let choose = |node: NodeId, count: usize| {
-                node.index().wrapping_mul(7)
-                    ^ seed.wrapping_mul(13)
-                    ^ count.wrapping_mul(5)
-                    ^ (seed >> count.min(6))
-            };
-            let (expected, ended) = walk_graph(graph, entry, &choose, &folded, limit);
-            let mut run = Run {
-                graph,
-                choose: &choose,
-                folded: folded.clone(),
-                tests: BTreeMap::new(),
-                trace: Vec::new(),
-                limit,
-                evaluated: 0,
-                ended: false,
-            };
-            run.region(&recovered.root);
-            // Each run stops at its own bound, so the shorter is a prefix of
-            // the longer, and one that ends the function runs no shorter than
-            // the other: both that end it run the same blocks.
-            let shared = run.trace.len().min(expected.len());
-            let ended_early = (run.ended && expected.len() > run.trace.len())
-                || (ended && run.trace.len() > expected.len());
-            assert!(
-                !ended_early,
-                "seed {seed}: one run ended the function before the other {edges:?}, \
-                 folding {folded:?}: {:?} {:?}\n{:#?}",
-                run.trace, expected, recovered.root
-            );
-            let (ran, walked) = (&run.trace[..shared], &expected[..shared]);
+    }
+
+    /// **The search stops at its recovery budget and keeps the best
+    /// recovery it made.** A loop entered at both of its blocks, each too
+    /// long to copy, makes the search try orientations, joins and splits:
+    /// unbounded it makes several whole recoveries; bounded to one or to
+    /// three it makes that many, says the budget ran out, and keeps a
+    /// recovery that places every block and runs as the graph does.
+    #[test]
+    fn the_search_stops_at_its_recovery_budget() {
+        let graph = graph_of(4, &[(0, 1), (0, 2), (1, 2), (1, 3), (2, 1), (2, 3)]);
+        let options = |limit| StructureOptions {
+            condition_only: BlockSet::new(4),
+            statements: vec![1, 50, 50, 1],
+            budget: WorkBudget::DEFAULT.with_limit(Budget::StructureRecoveries, limit),
+            ..StructureOptions::bare(4, &[])
+        };
+        let unbounded = structure(&graph, NodeId::new(0), &options(usize::MAX));
+        assert!(unbounded.metrics.recoveries > 3, "{:?}", unbounded.metrics);
+        assert_eq!(unbounded.metrics.exhausted, None);
+        for limit in [1, 3] {
+            let bounded = structure(&graph, NodeId::new(0), &options(limit));
+            assert_total(&graph, NodeId::new(0), &bounded);
+            assert_eq!(bounded.metrics.recoveries, limit, "{:?}", bounded.metrics);
             assert_eq!(
-                ran, walked,
-                "seed {seed}: the tree runs other blocks than the graph {edges:?}, \
-                 folding {folded:?}:\n{:#?}",
-                recovered.root
+                bounded.metrics.exhausted,
+                Some(Exhaustion {
+                    budget: Budget::StructureRecoveries,
+                    limit,
+                    demand: limit.saturating_add(1),
+                })
             );
+            assert!(!bounded.metrics.interrupted);
         }
+    }
+
+    /// **The search stops at the interrupt and keeps the recovery it made.**
+    /// Tripped before the search begins, the interrupt leaves the one
+    /// recovery that is always made: every block placed, running as the
+    /// graph does, and the search said to have stopped.
+    #[test]
+    fn the_search_stops_at_the_interrupt() {
+        let graph = graph_of(4, &[(0, 1), (0, 2), (1, 2), (1, 3), (2, 1), (2, 3)]);
+        let tripped = TripsAt::new(1);
+        let options = StructureOptions {
+            condition_only: BlockSet::new(4),
+            statements: vec![1, 50, 50, 1],
+            interrupt: Probe::of(&tripped),
+            ..StructureOptions::bare(4, &[])
+        };
+        let stopped = structure(&graph, NodeId::new(0), &options);
+        assert_total(&graph, NodeId::new(0), &stopped);
+        assert_eq!(stopped.metrics.recoveries, 1, "{:?}", stopped.metrics);
+        assert!(stopped.metrics.interrupted);
+        assert_eq!(stopped.metrics.exhausted, None);
+    }
+
+    /// Rewrites the first part of `region`, in tree order, that `edit`
+    /// rewrites, and says whether one was.
+    fn edit_first(region: &mut Region, edit: &mut dyn FnMut(&mut Region) -> bool) -> bool {
+        if edit(region) {
+            return true;
+        }
+        match region {
+            Region::Seq(parts) => parts.iter_mut().any(|part| edit_first(part, edit)),
+            Region::If(branch) => {
+                edit_first(&mut branch.then_branch, edit)
+                    || branch
+                        .else_branch
+                        .as_mut()
+                        .is_some_and(|other| edit_first(other, edit))
+            }
+            Region::Loop(inner) => edit_first(&mut inner.body, edit),
+            Region::Switch(switch) => switch
+                .cases
+                .iter_mut()
+                .any(|case| edit_first(&mut case.body, edit)),
+            Region::Try(protected) => edit_first(&mut protected.body, edit),
+            Region::Empty
+            | Region::Block(_)
+            | Region::Break(_)
+            | Region::Continue(_)
+            | Region::SwitchBreak(_)
+            | Region::Goto(_) => false,
+        }
+    }
+
+    /// Whether [`assert_runs_as_the_graph`] refuses `tree` as a recovery of
+    /// `graph` from block `0`.
+    fn refused(
+        graph: &DirectedGraph<'_, (), ()>,
+        options: &StructureOptions<'_>,
+        tree: &Structured,
+    ) -> bool {
+        catch_unwind(AssertUnwindSafe(|| {
+            assert_runs_as_the_graph(graph, NodeId::new(0), options, tree);
+        }))
+        .is_err()
+    }
+
+    /// **A run tells a tree from one that runs other blocks.** The loop
+    /// `1 <-> 2` is entered at both of its blocks, each too long to copy,
+    /// which a `goto` writes, and
+    /// the chain `0`, `1`, `2` tests one value against `1`, `2` and `3`, which
+    /// a `switch` over the value writes. Each recovery runs as its graph, and
+    /// each with one part changed is refused: an `if` whose arms are
+    /// exchanged, a `goto` sent to the other block of the loop, and a
+    /// `switch` whose first two arms exchange their values.
+    #[test]
+    fn a_run_tells_a_tree_from_one_that_runs_other_blocks() {
+        // Each block of the loop prints more than a goto costs to keep it.
+        let graph = graph_of(4, &[(0, 1), (0, 2), (1, 2), (1, 3), (2, 1), (2, 3)]);
+        let options = StructureOptions {
+            condition_only: BlockSet::new(4),
+            statements: vec![1, 50, 50, 1],
+            ..StructureOptions::bare(4, &[])
+        };
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert!(recovered.root.gotos() > 0, "{:#?}", recovered.root);
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
+        let mut exchanged = recovered.clone();
+        assert!(edit_first(&mut exchanged.root, &mut |part| match part {
+            Region::If(branch) => {
+                branch.predicate = branch.predicate.negate();
+                true
+            }
+            _ => false,
+        }));
+        assert!(
+            refused(&graph, &options, &exchanged),
+            "an if with its arms exchanged runs as the graph: {:#?}",
+            exchanged.root
+        );
+        let mut sent = recovered.clone();
+        assert!(edit_first(&mut sent.root, &mut |part| match part {
+            Region::Goto(target) => {
+                *target = NodeId::new(if target.index() == 1 { 2 } else { 1 });
+                true
+            }
+            _ => false,
+        }));
+        assert!(
+            refused(&graph, &options, &sent),
+            "a goto sent to the other block runs as the graph: {:#?}",
+            sent.root
+        );
+
+        let graph = graph_of(
+            9,
+            &[
+                (0, 4),
+                (0, 1),
+                (1, 5),
+                (1, 2),
+                (2, 6),
+                (2, 7),
+                (4, 8),
+                (5, 8),
+                (6, 8),
+                (7, 8),
+            ],
+        );
+        let test = |constant| CaseTest {
+            value: 0,
+            relation: CaseRelation::Equal,
+            constant,
+            holds: 0,
+            entered: true,
+        };
+        let options = StructureOptions {
+            condition_only: set_of(9, &[1, 2]),
+            case_tests: BTreeMap::from([
+                (NodeId::new(0), test(1)),
+                (NodeId::new(1), test(2)),
+                (NodeId::new(2), test(3)),
+            ]),
+            ..StructureOptions::bare(9, &[])
+        };
+        let recovered = structure(&graph, NodeId::new(0), &options);
+        assert_eq!(recovered.metrics.value_switches, 1, "{:#?}", recovered.root);
+        assert_runs_as_the_graph(&graph, NodeId::new(0), &options, &recovered);
+        let mut swapped = recovered.clone();
+        assert!(edit_first(&mut swapped.root, &mut |part| match part {
+            Region::Switch(switch) => {
+                let mut valued = switch
+                    .cases
+                    .iter_mut()
+                    .filter(|case| !case.values.is_empty());
+                match (valued.next(), valued.next()) {
+                    (Some(first), Some(second)) => {
+                        std::mem::swap(&mut first.values, &mut second.values);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }));
+        assert!(
+            refused(&graph, &options, &swapped),
+            "a switch with two arms' values exchanged runs as the graph: {:#?}",
+            swapped.root
+        );
     }
 
     /// **A path into a `do`/`while`'s latch runs the latch's statements.**
@@ -7628,20 +8987,22 @@ mod tests {
             assert_runs_as_the_graph(
                 &graph,
                 entry,
-                &folded,
-                &BlockSet::new(graph.node_count()),
+                &StructureOptions {
+                    condition_only: folded.clone(),
+                    ..StructureOptions::bare(graph.node_count(), &[])
+                },
                 &first,
             );
         }
 
         // Where nothing else joins the arrivals, the copy is how they reach
-        // the test: drawn by `recovery_is_total_on_any_inputs`, the
+        // the test: drawn by `recovery_is_total_on_any_inputs`, each block
+        // reaching each successor by one edge, the
         // `do`/`while` at `7` tests at `6`, which `3` leaves for from a test
         // folded into the header's condition and `5` after `9`'s statements.
         let small = graph_of(
             10,
             &[
-                (0, 8),
                 (0, 8),
                 (0, 7),
                 (1, 2),
@@ -7655,7 +9016,6 @@ mod tests {
                 (6, 7),
                 (6, 8),
                 (7, 9),
-                (7, 2),
                 (7, 2),
                 (9, 5),
             ],
@@ -7674,8 +9034,10 @@ mod tests {
         assert_runs_as_the_graph(
             &small,
             entry,
-            &folded,
-            &BlockSet::new(small.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(small.node_count(), &[])
+            },
             &recovered,
         );
         assert!(latch_copies(&recovered.root) > 0, "{:#?}", recovered.root);
@@ -7701,8 +9063,10 @@ mod tests {
         assert_runs_as_the_graph(
             &small,
             entry,
-            &folded,
-            &BlockSet::new(small.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(small.node_count(), &[])
+            },
             &long,
         );
         assert_eq!(latch_copies(&long.root), 0, "{:#?}", long.root);
@@ -7773,8 +9137,10 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             entry,
-            &folded,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
             &recovered,
         );
     }
@@ -7877,8 +9243,10 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             entry,
-            &folded,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
             &recovered,
         );
         assert_eq!(recovered.metrics.fall_throughs, 1, "{:#?}", recovered.root);
@@ -7899,6 +9267,47 @@ mod tests {
             "{:#?}",
             recovered.root
         );
+    }
+
+    /// **Only an arm that alone reaches every way into another arm falls
+    /// through to it.** The arm at `1` runs on into the arm at `2` through `6`,
+    /// which no other arm reaches, and falls through. The arms at `3` and `4`
+    /// both run on through `7` into the arm at `5`, so neither runs into it
+    /// alone, and neither falls through.
+    #[test]
+    fn an_arm_falls_through_only_where_no_other_arm_reaches_the_way_in() {
+        let count = 9;
+        let graph = graph_of(
+            count,
+            &[
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (0, 4),
+                (0, 5),
+                (1, 6),
+                (6, 2),
+                (2, 8),
+                (3, 7),
+                (4, 7),
+                (7, 5),
+                (5, 8),
+            ],
+        );
+        let entry = NodeId::new(0);
+        let options = StructureOptions::bare(count, &[]);
+        let recovered = structure(&graph, entry, &options);
+        assert_total(&graph, entry, &recovered);
+        assert_runs_as_the_graph(&graph, entry, &options, &recovered);
+        let switch = first_switch(&recovered.root).expect("the dispatch is a switch");
+        let falling: Vec<usize> = switch
+            .cases
+            .iter()
+            .filter(|case| case.falls_through)
+            .map(|case| case.target.index())
+            .collect();
+        assert_eq!(falling, [1], "{:#?}", recovered.root);
+        assert_eq!(recovered.metrics.fall_throughs, 1, "{:#?}", recovered.root);
     }
 
     /// **An arm that falls through keeps the `continue` it ends with.**
@@ -7951,8 +9360,10 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             entry,
-            &folded,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
             &recovered,
         );
         assert!(recovered.metrics.fall_throughs > 0, "{:#?}", recovered.root);
@@ -7998,8 +9409,10 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             entry,
-            &folded,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
             &recovered,
         );
         assert_eq!(recovered.metrics.fall_throughs, 1, "{:#?}", recovered.root);
@@ -8052,8 +9465,10 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             entry,
-            &folded,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
             &recovered,
         );
         assert_eq!(recovered.metrics.gotos, 0, "{:#?}", recovered.root);
@@ -8160,8 +9575,10 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             entry,
-            &folded,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
             &recovered,
         );
         assert_eq!(recovered.metrics.gotos, 0, "{:#?}", recovered.root);
@@ -8214,11 +9631,96 @@ mod tests {
         assert_runs_as_the_graph(
             &graph,
             entry,
-            &folded,
-            &BlockSet::new(graph.node_count()),
+            &StructureOptions {
+                condition_only: folded.clone(),
+                ..StructureOptions::bare(graph.node_count(), &[])
+            },
             &recovered,
         );
         assert_eq!(recovered.metrics.gotos, 0, "{:#?}", recovered.root);
         assert_eq!(recovered.blocks().len(), count, "{:#?}", recovered.root);
+    }
+
+    /// **A transfer is a goto exactly where C cannot bind it bare to the
+    /// construct it names.** A `break` of the innermost loop is bare, and
+    /// leaves for nothing; with a `switch` between, a bare `break` would leave
+    /// the switch, so it is a goto to the loop's follow, as is a `break` of an
+    /// outer loop. A `continue` of the innermost loop is bare through a
+    /// `switch`, which does not capture it, and a goto to the header of an
+    /// outer one. A `switch`'s `break` is bare in the arm and a goto to the
+    /// switch's follow from a loop inside it. A loop the recovery found no
+    /// follow of is left for nowhere the tree names. `Region::jumps` reads
+    /// the same answers over a tree.
+    #[test]
+    fn a_transfer_is_a_goto_where_c_cannot_bind_it_bare() {
+        let node = NodeId::new;
+        let (outer, inner, head) = (node(1), node(2), node(3));
+        let (outer_follow, inner_follow, switch_follow) = (node(11), node(12), node(13));
+        let mut nesting = Nesting::default();
+        nesting.enter_loop(outer, Some(outer_follow));
+        nesting.enter_loop(inner, Some(inner_follow));
+        assert_eq!(nesting.jump(&Region::Break(inner)), None);
+        assert_eq!(
+            nesting.jump(&Region::Break(outer)),
+            Some(Some(outer_follow))
+        );
+        assert_eq!(nesting.jump(&Region::Continue(inner)), None);
+        assert_eq!(nesting.jump(&Region::Continue(outer)), Some(Some(outer)));
+        nesting.enter_switch(head, Some(switch_follow));
+        assert_eq!(
+            nesting.jump(&Region::Break(inner)),
+            Some(Some(inner_follow))
+        );
+        assert_eq!(nesting.jump(&Region::Continue(inner)), None);
+        assert_eq!(nesting.jump(&Region::SwitchBreak(head)), None);
+        let lone = node(4);
+        nesting.enter_loop(lone, None);
+        assert_eq!(
+            nesting.jump(&Region::SwitchBreak(head)),
+            Some(Some(switch_follow))
+        );
+        assert_eq!(nesting.jump(&Region::Break(lone)), None);
+        nesting.enter_switch(node(5), None);
+        assert_eq!(nesting.jump(&Region::Break(lone)), Some(None));
+        assert_eq!(nesting.jump(&Region::Goto(node(9))), Some(Some(node(9))));
+        assert_eq!(nesting.jump(&Region::Block(node(9))), None);
+        nesting.leave();
+        nesting.leave();
+        nesting.leave();
+        nesting.leave();
+        nesting.leave();
+        assert_eq!(nesting.jump(&Region::Break(inner)), Some(None));
+        // The tree's jumps are the same answers: an inner loop's break of the
+        // outer one, inside a switch arm in the inner loop.
+        let tree = Region::Loop(Box::new(LoopRegion {
+            header: outer,
+            kind: StructuredLoop::Endless,
+            predicate: None,
+            body: Region::Loop(Box::new(LoopRegion {
+                header: inner,
+                kind: StructuredLoop::Endless,
+                predicate: None,
+                body: Region::Switch(Box::new(SwitchRegion {
+                    head,
+                    cases: vec![SwitchCase {
+                        selectors: vec![0],
+                        values: Vec::new(),
+                        default: false,
+                        falls_through: false,
+                        target: node(6),
+                        body: Region::Seq(vec![
+                            Region::Break(inner),
+                            Region::Continue(inner),
+                            Region::SwitchBreak(head),
+                        ]),
+                    }],
+                    follow: Some(switch_follow),
+                    tests: Vec::new(),
+                })),
+                follow: Some(inner_follow),
+            })),
+            follow: Some(outer_follow),
+        }));
+        assert_eq!(tree.jumps(), vec![Some(inner_follow)]);
     }
 }

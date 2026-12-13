@@ -2,7 +2,7 @@
 //! selects between.
 
 use crate::{
-    analysis::structure::{Predicate, walk::Structurer},
+    analysis::structure::{Predicate, facts::Arm, walk::Structurer},
     graph::{GraphBase, NodeId, Predecessors, Successors},
 };
 
@@ -80,7 +80,7 @@ impl MergedCondition {
     pub fn merge<G: GraphBase + Successors + Predecessors>(
         walker: &Structurer<'_, G>,
         head: NodeId,
-        arms: &[(NodeId, Vec<usize>)],
+        arms: &[Arm],
         nesting: usize,
     ) -> Option<Self> {
         let (taken, _) = arms.first()?;
@@ -265,12 +265,12 @@ impl MergedCondition {
             return None;
         }
 
+        if !walker.facts.tests_two_ways(candidate) {
+            return None;
+        }
         let arms = walker.facts.arms(candidate);
         let (first, _) = arms.first()?;
         let (second, _) = arms.get(1)?;
-        if arms.len() != 2 {
-            return None;
-        }
 
         // The arm that rejoins is the one the condition already accounts for;
         // the other is what the grown condition now selects.
@@ -286,6 +286,9 @@ impl MergedCondition {
         } else if walker.hoisting(candidate, *first) == Some(shared) {
             (*second, true, Some(*first))
         } else {
+            if !walker.may_select(candidate, shared) {
+                return None;
+            }
             let inner = Self::merge(walker, candidate, &arms, nesting.checked_sub(1)?)?;
             if inner.consumed.is_empty() || inner.truncated {
                 return None;
@@ -325,6 +328,38 @@ impl MergedCondition {
 }
 
 impl<G: GraphBase + Successors + Predecessors> Structurer<'_, G> {
+    /// Whether a condition grown from `head` can select `target` on one of its
+    /// sides, read from `target`'s predecessors alone.
+    ///
+    /// Every block a condition at `head` folds is entered from the condition
+    /// alone, so `head` dominates it, and each side the condition selects is
+    /// an arm of one of those tests or the block an edge among those arms goes
+    /// on to. Where no predecessor of `target` is such a test or such an
+    /// edge, no condition from `head` reaches `target`, and the grown
+    /// condition need not be built to find that out: in a nest of
+    /// conditionals each test would otherwise grow one down the whole nest
+    /// below it. A `head` the entry does not reach has no dominance to read,
+    /// and may select anything.
+    fn may_select(&self, head: NodeId, target: NodeId) -> bool {
+        let dominators = &self.facts.dominators;
+        if !dominators.is_reachable(head) {
+            return true;
+        }
+        let limit = self.facts.node_count;
+        self.facts
+            .graph
+            .predecessors(target)
+            .filter(|predecessor| predecessor.index() < limit)
+            .any(|predecessor| {
+                dominators.dominates(head, predecessor)
+                    && (self.facts.edge_blocks.contains(predecessor)
+                        || self
+                            .facts
+                            .successors(predecessor)
+                            .any(|successor| successor != target))
+            })
+    }
+
     /// Returns the block `arm`, an arm of the branch at `test`, goes on to,
     /// when `arm` stands for that edge alone and the condition at `test` may
     /// say its statements ahead of the test instead ([`Predicate::Hoisted`]):

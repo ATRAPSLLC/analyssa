@@ -18,13 +18,15 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Runs,
     analysis::{
         budget::Exhaustion,
         execution::{
             InstructionSources,
             edges::{EdgeObservation, EdgeRecords},
             findings::Finding,
-            memory::{ImageContents, ImageWrite, Memory, MemoryRefusal},
+            memory::{ImageContents, ImageWrite, Memory, MemoryRefusal, WriteSite},
+            retention::Retention,
             trace::Trace,
             uses::{UseSite, Uses},
             value::{Address, Value},
@@ -166,6 +168,20 @@ pub struct CodeTransfer {
     pub kind: CodeTransferKind,
 }
 
+/// How the code transfers a run recorded follow one another along its paths
+/// ([`StaticFacts::code_transfer_order`]): read back from a transfer, the
+/// transfers before it name the code each path ran before it, in the order
+/// it ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct TransferOrder {
+    /// The transfers some path took before any other recorded one.
+    pub first: BTreeSet<CodeTransfer>,
+    /// For each transfer, the recorded ones some path took immediately
+    /// before it.
+    pub after: BTreeMap<CodeTransfer, BTreeSet<CodeTransfer>>,
+}
+
 /// What proves where an observed run of bytes ends ([`ArgumentBytes::bound`]).
 ///
 /// The run itself may stop earlier, at the first byte that is not known; the
@@ -241,7 +257,7 @@ pub enum ExtentSource {
     /// The host attests the range for the run (a live activation's frame,
     /// [`ExecutionHost::stack_extent`]): exact.
     ///
-    /// [`ExecutionHost::stack_extent`]: crate::analysis::execution::ExecutionHost::stack_extent
+    /// [`ExecutionHost::stack_extent`]: crate::analysis::execution::ProcessEnvironment::stack_extent
     Attested,
     /// A frame address and what lies above it up to the first cell the
     /// function saves a register into, or up to its entry stack pointer where
@@ -660,6 +676,12 @@ pub struct ExecutionUsage {
     /// took before: never explored, and not among [`Self::paths`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub infeasible_paths: usize,
+    /// The most of each kind the execution held at once, as it was sampled
+    /// between blocks every [`SAMPLE_STEPS`] steps and as it ended.
+    ///
+    /// [`SAMPLE_STEPS`]: crate::analysis::execution::SAMPLE_STEPS
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub retention: Retention,
 }
 
 /// What one whole run of a loop leaves behind: the bytes it wrote, and what
@@ -673,9 +695,45 @@ pub struct LoopEffect<T: Target> {
     /// The bytes the run leaves written, as runs of consecutive addresses in
     /// address order.
     pub writes: Vec<(Address, Vec<u8>)>,
-    /// What each value defined in the loop holds when control leaves it, in
-    /// id order.
+    /// The values among [`Self::writes`] that a store left whole, in address
+    /// order: a counter the loop kept in memory as a word is the word it
+    /// ended at, not its bytes.
+    pub values: Vec<WholeValue<T>>,
+    /// What each value defined in the loop that may still be read holds when
+    /// control leaves it, in id order.
     pub exit_values: Vec<(SsaVarId, Value<T>)>,
+}
+
+/// One value a store left whole among a loop run's writes
+/// ([`LoopEffect::values`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WholeValue<T: Target> {
+    /// Where the value begins.
+    pub address: Address,
+    /// The bytes the store wrote it in.
+    pub bytes: u32,
+    /// The constant its bytes spell in the machine's byte order.
+    pub value: ConstValue<T>,
+}
+
+impl<T: Target> LoopEffect<T> {
+    /// Whether `other` is the same run of the loop: the same exit, the same
+    /// bytes and the same values leaving it, whichever values its stores
+    /// left whole.
+    fn same_run(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.exit == other.exit
+            && self.writes == other.writes
+            && self.exit_values == other.exit_values
+    }
+
+    /// This run with only the whole values `other`, the same run, states
+    /// too: a value one visit stored whole and another wrote byte by byte
+    /// is bytes.
+    fn sharing_values(mut self, other: Self) -> Self {
+        self.values.retain(|value| other.values.contains(value));
+        self
+    }
 }
 
 /// Evidence that an instruction can be replaced without losing an observable access or trap.
@@ -708,6 +766,47 @@ enum LoopRecord<T: Target> {
     Spoiled,
 }
 
+/// Why a path handed control on ([`HandOff`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum HandOffReason {
+    /// The transfer's target is no address the execution knows.
+    UnknownTarget,
+    /// The target's code holds bytes the execution does not know
+    /// ([`MemoryRefusal::UnknownCode`]).
+    UnknownCode,
+    /// A call placed pages the execution cannot place, which may replace
+    /// any code it would run next ([`ModelControl::HandOff`](crate::analysis::execution::ModelControl::HandOff)): a mapping
+    /// at an address or of a length read from a file, as a loader maps an
+    /// interpreter's segments, or a protection change over pages it cannot
+    /// place, or to a protection nobody knows, which may take away or grant
+    /// the access that code needs.
+    UnplacedMapping,
+    /// The run could not go on (a refused memory access, a call it does not
+    /// follow, a spent budget, a transfer it cannot place), and every path
+    /// still live handed control on where it stood ([`StaticFacts::is_stopped`]).
+    Stopped,
+}
+
+/// Where a path passed control to code the execution cannot know, and ended
+/// there as at an exit: what memory held then is part of what the run left
+/// ([`StaticFacts::image_writes`]), and nothing after it is the run's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct HandOff {
+    /// The body, as the execution numbers the bodies it entered
+    /// ([`StaticFacts::body_methods`]).
+    pub body: usize,
+    /// The block holding the transfer.
+    pub block: usize,
+    /// The transfer within the block.
+    pub instruction: usize,
+    /// Where control went, where the execution knows the address.
+    pub target: Option<Address>,
+    /// Why the execution cannot follow it.
+    pub reason: HandOffReason,
+}
+
 /// Identifies an actual image read in the unchanged source body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReadFootprint {
@@ -721,6 +820,30 @@ pub struct ReadFootprint {
     pub len: u64,
     /// Whether this span supplies the instruction's scalar result.
     pub produces: bool,
+}
+
+/// The image reads recorded inside one clean loop. A read whose value is a
+/// symbol (a pointer a cell held) is kept exactly, with the value every
+/// visit agreed on: it is a reference to that symbol. Every other read
+/// merges into runs of the addresses its instruction read, so a loop that
+/// walks a buffer a byte at a time keeps one run, not a footprint a byte.
+#[derive(Debug, Clone, Default)]
+struct LoopReads {
+    /// The footprints read as symbols.
+    exact: BTreeSet<ReadFootprint>,
+    /// The addresses every other read covered, by block, instruction and
+    /// whether the read supplies the instruction's scalar result.
+    runs: BTreeMap<(usize, usize, bool), Runs<u64>>,
+}
+
+impl LoopReads {
+    /// How many records it holds: a footprint, or a run.
+    fn len(&self) -> usize {
+        self.runs
+            .values()
+            .map(Runs::len)
+            .fold(self.exact.len(), usize::saturating_add)
+    }
 }
 
 /// What an execution observed, joined over every visit.
@@ -747,11 +870,19 @@ pub struct Observations<T: Target> {
     /// Each loop of the outermost activation, by header.
     loops: FxHashMap<usize, LoopRecord<T>>,
     /// Read footprints per loop, sharing witnesses across nested visits.
-    loop_reads: FxHashMap<usize, BTreeSet<ReadFootprint>>,
-    /// Per-footprint value agreement, independent of loop output agreement.
+    loop_reads: FxHashMap<usize, LoopReads>,
+    /// Value agreement of each footprint read as a symbol, independent of
+    /// loop output agreement: `None` once a visit read anything else there.
     reads: FxHashMap<ReadFootprint, Option<ConstValue<T>>>,
-    /// Explicit image writes common to normal returns in this source domain.
+    /// Explicit image writes common to normal returns and hand-offs in this
+    /// source domain.
     exit_memory: Option<ImageContents>,
+    /// Explicit image writes common to the ends this launch's paths reached:
+    /// normal returns and hand-offs, but not where a run that stopped handed
+    /// a path on mid-way ([`HandOffReason::Stopped`]).
+    launch_exit: Option<ImageContents>,
+    /// Where paths handed control on, each once, in order.
+    hand_offs: BTreeSet<HandOff>,
     /// What every return returned, joined; `None` inside for a return without
     /// a value.
     returned: Option<Option<Value<T>>>,
@@ -770,12 +901,41 @@ impl<T: Target> Default for Observations<T> {
             loop_reads: FxHashMap::default(),
             reads: FxHashMap::default(),
             exit_memory: None,
+            launch_exit: None,
+            hand_offs: BTreeSet::new(),
             returned: None,
         }
     }
 }
 
 impl<T: Target> Observations<T> {
+    /// How many image reads inside loops are recorded: one per footprint
+    /// read, and one per footprint of each loop.
+    pub fn loop_read_records(&self) -> usize {
+        self.loop_reads
+            .values()
+            .map(LoopReads::len)
+            .fold(self.reads.len(), usize::saturating_add)
+    }
+
+    /// The facts of an execution that stopped as `completion`, every path
+    /// still live having handed control on where it stood
+    /// ([`HandOffReason::Stopped`]): the image its paths left and where they
+    /// handed control on, and nothing it observed value by value, which holds
+    /// of the paths it followed to their end alone.
+    pub fn into_stopped_facts(self, completion: Completion) -> StaticFacts<T> {
+        let mut facts = Observations {
+            exit_memory: self.exit_memory,
+            launch_exit: self.launch_exit,
+            hand_offs: self.hand_offs,
+            ..Self::default()
+        }
+        .into_facts(Completion::Complete);
+        facts.completion = completion;
+        facts.stopped = true;
+        facts
+    }
+
     /// The facts of an execution that ended as `completion` having observed
     /// these, withholding observations unless it completed.
     pub fn into_facts(self, completion: Completion) -> StaticFacts<T> {
@@ -797,12 +957,16 @@ impl<T: Target> Observations<T> {
             body_methods: Vec::new(),
             code_transfers: Vec::new(),
             code_transfers_exhausted: false,
+            code_transfer_order: TransferOrder::default(),
+            code_transfer_writers: BTreeMap::new(),
             call_targets: CallTargets::default(),
             instruction_sources: None,
             invocations: Vec::new(),
             calls_truncated: false,
             edge_output_exhausted: false,
             root_entry: true,
+            launch_read: false,
+            stopped: false,
             usage: ExecutionUsage::default(),
             findings: Vec::new(),
         }
@@ -897,9 +1061,10 @@ impl<T: Target> Observations<T> {
     /// or `None` where it wrote none there, joined with what earlier visits
     /// saw. A use that walks a buffer reads further along it on each visit,
     /// and keeps the buffer from where the walk began
-    /// ([`ArgumentBytes::walked`]). An operand a visit does not know the
-    /// pointer of, as after paths with different counts merge, is no evidence
-    /// either way; one that saw other bytes, or none written, ends it.
+    /// ([`ArgumentBytes::walked`]). A visit whose pointer the run cannot
+    /// place reads at each offset the paths that met keep for it within one
+    /// object, each a visit of its own, and otherwise reads anything, so it
+    /// comes with `None`; one that saw other bytes, or none written, ends it.
     pub fn use_site(&mut self, site: (usize, usize), seen: Vec<(usize, Option<ArgumentBytes>)>) {
         let known = self.uses.entry(site).or_default();
         for (operand, theirs) in seen {
@@ -934,7 +1099,9 @@ impl<T: Target> Observations<T> {
     /// Retains a performed image access for each enclosing clean loop.
     ///
     /// Read witnesses are unions: differing legitimate source ranges do not
-    /// weaken agreement about the loop's writes and live-out values.
+    /// weaken agreement about the loop's writes and live-out values. A read
+    /// of a symbol is kept exactly with its value; any other merges into the
+    /// runs of its instruction's reads ([`LoopReads`]).
     pub fn read(
         &mut self,
         trace: &Trace,
@@ -954,20 +1121,43 @@ impl<T: Target> Observations<T> {
             len: len as u64,
             produces,
         };
+        let symbol = value.filter(|value| matches!(value, ConstValue::Symbol(_)));
+        let end = address.checked_add(key.len);
+        // A visit before read something other than a symbol here, into the
+        // runs of its instruction's reads: no value is common to every visit.
+        let mixed = trace.clean_headers().any(|header| {
+            self.loop_reads
+                .get(&header)
+                .and_then(|reads| reads.runs.get(&(key.block, key.instruction, produces)))
+                .is_some_and(|runs| runs.contains(address))
+        });
+        // Kept exactly: a footprint kept so before, a symbol no visit read
+        // otherwise, and one too wide to make a run of.
+        let exact = self.reads.contains_key(&key) || (symbol.is_some() && !mixed) || end.is_none();
         let mut retained = false;
         for header in trace.clean_headers() {
-            self.loop_reads.entry(header).or_default().insert(key);
+            let reads = self.loop_reads.entry(header).or_default();
+            match end.filter(|_| !exact) {
+                Some(end) => reads
+                    .runs
+                    .entry((key.block, key.instruction, produces))
+                    .or_default()
+                    .insert(address..end),
+                None => {
+                    reads.exact.insert(key);
+                }
+            }
             retained = true;
         }
-        if retained {
+        if retained && exact {
             self.reads
                 .entry(key)
                 .and_modify(|known| {
-                    if known.as_ref() != value {
+                    if known.as_ref() != symbol {
                         *known = None;
                     }
                 })
-                .or_insert_with(|| value.cloned());
+                .or_insert_with(|| symbol.cloned());
         }
     }
 
@@ -977,12 +1167,37 @@ impl<T: Target> Observations<T> {
         let record = match (self.loops.get(&header), effect) {
             (_, None) | (Some(LoopRecord::Spoiled), _) => LoopRecord::Spoiled,
             (None, Some(effect)) => LoopRecord::Effect(effect),
-            (Some(LoopRecord::Effect(known)), Some(effect)) if known == &effect => {
-                LoopRecord::Effect(effect)
+            (Some(LoopRecord::Effect(known)), Some(effect)) if known.same_run(&effect) => {
+                LoopRecord::Effect(known.clone().sharing_values(effect))
             }
             (Some(LoopRecord::Effect(_)), Some(_)) => LoopRecord::Spoiled,
         };
         self.loops.insert(header, record);
+    }
+
+    /// Records one hand-off ([`HandOff`]): the run leaves the image bytes it
+    /// wrote as at a return, and states no value returned.
+    pub fn hand_off(&mut self, memory: &Memory, hand_off: HandOff) {
+        match &mut self.exit_memory {
+            Some(known) => known.intersect(memory, 0),
+            None => self.exit_memory = Some(memory.image_contents(0)),
+        }
+        // A path a stopped run handed on mid-way reached no end of its own.
+        if hand_off.reason != HandOffReason::Stopped {
+            self.launch_end(memory);
+        }
+        self.hand_offs.insert(hand_off);
+    }
+
+    /// Records one end the root's run reached, a return or a hand-off: the
+    /// image as this launch leaves it there, every byte the run wrote
+    /// ([`StaticFacts::launch_image_writes`]). A call's record keeps none:
+    /// the launch's result is its root run's.
+    pub fn launch_end(&mut self, memory: &Memory) {
+        match &mut self.launch_exit {
+            Some(known) => known.intersect(memory, 0),
+            None => self.launch_exit = Some(memory.image_contents(0)),
+        }
     }
 
     /// Records one return of the observed activation, which activation
@@ -1047,12 +1262,22 @@ pub struct StaticFacts<T: Target> {
     code_transfers: Vec<CodeTransfer>,
     /// Whether a distinct selected transfer exceeded the owner's limit.
     code_transfers_exhausted: bool,
+    /// How the recorded transfers follow one another along the paths.
+    code_transfer_order: TransferOrder,
+    /// The instructions whose writes the code each recorded transfer
+    /// entered held, as it entered.
+    code_transfer_writers: BTreeMap<CodeTransfer, BTreeSet<WriteSite>>,
     /// Every indirect call site's resolution across all of a complete trial's visits.
     call_targets: CallTargets<T::MethodRef>,
     /// Complete trial source events, shared by root and selected call observations.
     instruction_sources: Option<Arc<InstructionSources>>,
     /// Whether these observations begin with unknown root-entry inputs.
     root_entry: bool,
+    /// Whether the run read the process launch its root began in.
+    launch_read: bool,
+    /// Whether the run stopped with every live path handed on
+    /// ([`Self::is_stopped`]).
+    stopped: bool,
     /// Selected call-site observations in their separate callee SSA domains.
     invocations: Vec<CallFacts<T>>,
     /// Whether a complete execution omitted actual entries at its observation limit.
@@ -1089,6 +1314,35 @@ impl<T: Target> StaticFacts<T> {
     pub const fn in_call_context(mut self) -> Self {
         self.root_entry = false;
         self
+    }
+
+    /// States that the run read the process launch its root began in, where
+    /// `read`: one launch of the many the program may be started with
+    /// ([`ExecutionHost::launch`](crate::analysis::execution::ProcessEnvironment::launch)).
+    /// What it observed holds for every launch where it was kept: the values
+    /// it observed, the bytes behind its calls' and loads' pointers, what it
+    /// returned, the targets its calls reached and the image it leaves were
+    /// each kept as the run went only where they do not depend on the
+    /// launch, and where it handed control on and the code it went to are
+    /// where this launch took it. What it observed of its edges, its loops
+    /// and the reads in them is not judged one by one and is dropped.
+    #[must_use]
+    pub fn with_launch_read(mut self, read: bool) -> Self {
+        if read {
+            self.launch_read = true;
+            self.observed.edges = EdgeRecords::default();
+            self.observed.loops.clear();
+            self.observed.loop_reads.clear();
+            self.observed.reads.clear();
+        }
+        self
+    }
+
+    /// Whether the run read the process launch its root began in
+    /// ([`Self::with_launch_read`]).
+    #[must_use]
+    pub const fn launch_read(&self) -> bool {
+        self.launch_read
     }
 
     /// Returns whether these facts begin at an unknown-input root entry.
@@ -1131,28 +1385,32 @@ impl<T: Target> StaticFacts<T> {
 
     /// Retains the explorer's body identities without copying metadata.
     pub fn with_body_methods(mut self, methods: Vec<Option<T::MethodRef>>) -> Self {
-        if self.is_complete() {
+        if self.is_complete() || self.stopped {
             self.body_methods = methods;
         }
         self
     }
 
-    /// Retains one immutable source union without copying it into every invocation.
+    /// Retains one immutable source union without copying it into every
+    /// invocation, for a trial that completed or stopped: what either
+    /// publishes is checked against the code it ran.
     pub fn with_instruction_sources(mut self, sources: Option<Arc<InstructionSources>>) -> Self {
-        if self.is_complete() {
+        if self.is_complete() || self.stopped {
             self.instruction_sources = sources;
         }
         self
     }
 
-    /// Returns the completed trial's union of instruction-source entry and write events.
+    /// Returns the union of instruction-source entry and write events of a
+    /// trial that completed or stopped.
     ///
     /// The union includes normal exits and terminated prefixes. Selected call
     /// observations share their enclosing root trial's history. Events retain
     /// the host's finite source namespace; they are not an execution-order or
     /// instruction-stability proof. The publication owner checks satisfiability
-    /// across paths and other execution views. Incomplete trials and trials
-    /// with no source events return `None`; no empty history is allocated.
+    /// across paths and other execution views. Trials that neither completed
+    /// nor stopped, and trials with no source events, return `None`; no
+    /// empty history is allocated.
     #[must_use]
     pub fn instruction_sources(&self) -> Option<&InstructionSources> {
         self.instruction_sources.as_deref()
@@ -1166,7 +1424,8 @@ impl<T: Target> StaticFacts<T> {
     /// Opaque and modelled calls are not executed bodies and are not included.
     /// The table is a union across explored paths, not a call-order witness or
     /// a complete dependency key for reusing facts. Incomplete executions expose
-    /// no body identities.
+    /// no body identities, but a stopped one ([`Self::is_stopped`]), whose
+    /// hand-offs name its bodies.
     #[must_use]
     pub fn body_methods(&self) -> &[Option<T::MethodRef>] {
         &self.body_methods
@@ -1201,6 +1460,49 @@ impl<T: Target> StaticFacts<T> {
             }
         }
         self
+    }
+
+    /// Retains how the recorded transfers follow one another along the
+    /// paths, where the transfers themselves are retained
+    /// ([`Self::with_code_transfers`]).
+    #[must_use]
+    pub fn with_code_transfer_order(mut self, order: TransferOrder) -> Self {
+        if self.is_complete() && !self.code_transfers_exhausted {
+            self.code_transfer_order = order;
+        }
+        self
+    }
+
+    /// Retains the instructions whose writes the code each recorded transfer
+    /// entered held, where the transfers themselves are retained
+    /// ([`Self::with_code_transfers`]).
+    #[must_use]
+    pub fn with_code_transfer_writers(
+        mut self,
+        writers: BTreeMap<CodeTransfer, BTreeSet<WriteSite>>,
+    ) -> Self {
+        if self.is_complete() && !self.code_transfers_exhausted {
+            self.code_transfer_writers = writers;
+        }
+        self
+    }
+
+    /// The instructions whose writes the bytes of the code each recorded
+    /// transfer entered held as it entered, on any path that took it
+    /// ([`ExecutionHost::code_spans`](crate::analysis::execution::CodeRelifter::code_spans)):
+    /// who wrote the code that ran. A transfer into code no instruction of
+    /// the run wrote names none.
+    #[must_use]
+    pub const fn code_transfer_writers(&self) -> &BTreeMap<CodeTransfer, BTreeSet<WriteSite>> {
+        &self.code_transfer_writers
+    }
+
+    /// How the recorded transfers follow one another along the paths: the
+    /// ones each path took first, and for each transfer the ones taken
+    /// immediately before it. Empty where no transfer is retained.
+    #[must_use]
+    pub const fn code_transfer_order(&self) -> &TransferOrder {
+        &self.code_transfer_order
     }
 
     /// Returns the admitted source transfers in deterministic order.
@@ -1295,8 +1597,11 @@ impl<T: Target> StaticFacts<T> {
 
     /// Moves requested edge observations in deterministic source-edge order.
     ///
-    /// Records include visited but unavailable prefixes. A never-visited edge is
+    /// Records include visited but unavailable prefixes, a pointer naming code
+    /// ([`ExecutionHost::names_code`]) among them. A never-visited edge is
     /// absent. These point-qualified facts cannot justify context-wide rewrites.
+    ///
+    /// [`ExecutionHost::names_code`]: crate::analysis::execution::CallResolver::names_code
     pub fn take_edges(&mut self) -> Vec<EdgeObservation<T>> {
         mem::take(&mut self.observed.edges).into_observations()
     }
@@ -1337,6 +1642,17 @@ impl<T: Target> StaticFacts<T> {
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         matches!(self.completion, Completion::Complete)
+    }
+
+    /// Whether the run could not go on and stopped, every path still live
+    /// handing control on where it stood ([`HandOffReason::Stopped`]), as a
+    /// transfer to code the run cannot know does: the image its paths left
+    /// ([`Self::image_writes`]) and their hand-offs ([`Self::hand_offs`]) are
+    /// published, and nothing it observed value by value. Its completion
+    /// says why it stopped.
+    #[must_use]
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Returns replacement evidence common to all visits to this definition.
@@ -1401,9 +1717,12 @@ impl<T: Target> StaticFacts<T> {
     /// ([`ArgumentBytes::argument`]).
     ///
     /// Only bytes the activation itself wrote: a pointer into bytes the image
-    /// holds unchanged shows nothing the image does not. Each run stops at
+    /// holds unchanged shows nothing the image does not, and a pointer naming
+    /// code ([`ExecutionHost::names_code`]) nothing at all. Each run stops at
     /// the end of the object it lies in where one is proven, and states it
     /// ([`ArgumentBytes::bound`]).
+    ///
+    /// [`ExecutionHost::names_code`]: crate::analysis::execution::CallResolver::names_code
     #[must_use]
     pub fn uses(&self) -> Vec<((usize, usize), Vec<&ArgumentBytes>)> {
         let mut uses: Vec<_> = self
@@ -1419,7 +1738,9 @@ impl<T: Target> StaticFacts<T> {
 
     /// The bytes the outermost activation wrote behind the pointer it
     /// returned, the same on every return; `None` where any return returned
-    /// no such pointer.
+    /// no such pointer, or one naming code ([`ExecutionHost::names_code`]).
+    ///
+    /// [`ExecutionHost::names_code`]: crate::analysis::execution::CallResolver::names_code
     #[must_use]
     pub fn returned_bytes(&self) -> Option<&ArgumentBytes> {
         self.observed.returned_bytes.as_ref()?.as_ref()
@@ -1427,11 +1748,14 @@ impl<T: Target> StaticFacts<T> {
 
     /// Returns call observations in block and instruction order.
     ///
-    /// Each run states the extent it is proven within ([`ArgumentBytes::bound`]):
-    /// a use the call states or the callee's accesses reach, or the object it
-    /// lies in; only a run that is the whole of its bound
-    /// ([`ArgumentBytes::complete`]) is a complete buffer, and a
-    /// [`ByteBound::Prefix`] is never one.
+    /// A pointer argument naming code ([`ExecutionHost::names_code`]), a
+    /// function handed on, shows no bytes. Each run states the extent it is
+    /// proven within ([`ArgumentBytes::bound`]): a use the call states or the
+    /// callee's accesses reach, or the object it lies in; only a run that is
+    /// the whole of its bound ([`ArgumentBytes::complete`]) is a complete
+    /// buffer, and a [`ByteBound::Prefix`] is never one.
+    ///
+    /// [`ExecutionHost::names_code`]: crate::analysis::execution::CallResolver::names_code
     #[must_use]
     pub fn calls(&self) -> Vec<((usize, usize), &[ArgumentBytes])> {
         let mut calls: Vec<_> = self
@@ -1471,7 +1795,10 @@ impl<T: Target> StaticFacts<T> {
         }
     }
 
-    /// Returns the union of actual reads retained for a decoded loop.
+    /// Returns the union of actual reads retained for a decoded loop, in
+    /// footprint order: each read of a symbol with the value every visit
+    /// agreed on, and the reads of each instruction that read anything else
+    /// as runs of the cells they covered, with no value.
     ///
     /// Positions belong to this execution's immutable source body. Consumers
     /// publish these witnesses only when the corresponding rewrite commits.
@@ -1479,12 +1806,38 @@ impl<T: Target> StaticFacts<T> {
         &self,
         header: usize,
     ) -> impl Iterator<Item = (ReadFootprint, Option<&ConstValue<T>>)> + '_ {
-        self.observed
-            .loop_reads
-            .get(&header)
+        let reads = self.observed.loop_reads.get(&header);
+        let exact = reads
             .into_iter()
-            .flatten()
-            .map(|key| (*key, self.observed.reads.get(key).and_then(Option::as_ref)))
+            .flat_map(|reads| reads.exact.iter())
+            .map(|key| (*key, self.observed.reads.get(key).and_then(Option::as_ref)));
+        let runs = reads
+            .into_iter()
+            .flat_map(|reads| reads.runs.iter())
+            .flat_map(|(&(block, instruction, produces), runs)| {
+                runs.iter().map(move |run| {
+                    (
+                        ReadFootprint {
+                            block,
+                            instruction,
+                            address: run.start,
+                            len: run.end.saturating_sub(run.start),
+                            produces,
+                        },
+                        None,
+                    )
+                })
+            });
+        let mut reads: Vec<(ReadFootprint, Option<&ConstValue<T>>)> = exact.chain(runs).collect();
+        reads.sort_by_key(|(key, _)| *key);
+        reads.into_iter()
+    }
+
+    /// Where paths handed control to code the execution cannot know, each
+    /// once, in order ([`HandOff`]).
+    #[must_use]
+    pub fn hand_offs(&self) -> Vec<HandOff> {
+        self.observed.hand_offs.iter().copied().collect()
     }
 
     /// The image bytes the function leaves written on every return, as runs
@@ -1505,6 +1858,39 @@ impl<T: Target> StaticFacts<T> {
             .unwrap_or_default()
     }
 
+    /// The image bytes this launch left written at every end its paths
+    /// reached, those that depend on the launch among them, as runs by
+    /// unsigned image address: the run's own result for the launch its root
+    /// began in, where [`Self::image_writes`] holds what every launch leaves.
+    /// The ends are the root's returns and every hand-off but those of the
+    /// paths a stopped run handed on mid-way; a call's return is none. A
+    /// run that read no launch ([`Self::launch_read`]) holds none.
+    #[must_use]
+    pub fn launch_image_writes(&self) -> Vec<(u64, Vec<u8>)> {
+        self.launch_image_writes_within(usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|write| (write.address, write.bytes))
+            .collect()
+    }
+
+    /// The image writes this launch left, those that depend on the launch
+    /// among them, as [`ImageWrite`]s ([`Self::launch_image_writes`]);
+    /// `None` where they total more than `maximum_bytes`. A run that read
+    /// no launch ([`Self::launch_read`]) holds none: what it leaves is
+    /// every launch's, [`Self::image_writes`].
+    pub fn launch_image_writes_within(&self, maximum_bytes: usize) -> Option<Vec<ImageWrite>> {
+        match self
+            .observed
+            .launch_exit
+            .as_ref()
+            .filter(|_| self.launch_read)
+        {
+            Some(memory) => memory.launch_runs(maximum_bytes),
+            None => Some(Vec::new()),
+        }
+    }
+
     /// The exact image writes in unsigned coordinate order, as
     /// [`ImageWrite`]s; `None` where they total more than `maximum_bytes`.
     pub fn image_writes_within(&self, maximum_bytes: usize) -> Option<Vec<ImageWrite>> {
@@ -1516,8 +1902,9 @@ impl<T: Target> StaticFacts<T> {
 
     /// Counts this scope's retained publication payload without moving or copying it.
     ///
-    /// Includes call argument bytes, requested edge payload, known image-exit bytes,
-    /// the bytes each decoded loop leaves written ([`Self::loop_effect`]), and
+    /// Includes call argument bytes, requested edge payload, known image-exit bytes
+    /// (and this launch's own, where the run read its launch), the bytes each
+    /// decoded loop leaves written ([`Self::loop_effect`]), and
     /// the inline storage of observed constants. Fixed headers and host identities
     /// are excluded. Child invocation scopes are counted separately by their owner;
     /// a child refusal need not invalidate a previously published parent. The count
@@ -1579,6 +1966,21 @@ impl<T: Target> StaticFacts<T> {
                 .filter(|bytes| *bytes <= maximum_bytes)
                 .ok_or(ObservationSizeRefusal::OutputLimit)?;
         }
+        // A run that read its launch publishes this launch's image beside
+        // the program's ([`Self::launch_image_writes`]).
+        if let Some(memory) = self
+            .observed
+            .launch_exit
+            .as_ref()
+            .filter(|_| self.launch_read)
+        {
+            let bytes = memory
+                .launch_payload_bytes_within(maximum_bytes.saturating_sub(retained), cancelled)?;
+            retained = retained
+                .checked_add(bytes)
+                .filter(|bytes| *bytes <= maximum_bytes)
+                .ok_or(ObservationSizeRefusal::OutputLimit)?;
+        }
         for record in self.observed.loops.values() {
             if cancelled() {
                 return Err(ObservationSizeRefusal::Cancelled);
@@ -1630,6 +2032,47 @@ mod tests {
         pointer::PointerSize,
         testing::MockTarget,
     };
+
+    /// **A loop's reads of a buffer merge into one run; reads of a symbol
+    /// stay exact.** 1,024 single-byte reads of one instruction across a
+    /// buffer are one run of 1,024 bytes with no value; an eight-byte read of
+    /// a symbol keeps its footprint and the symbol; an instruction that read
+    /// a plain value at a cell on one visit and a symbol there on the next
+    /// keeps one run there and no value; one that read a symbol first and a
+    /// plain value after keeps its footprint and no value. Each footprint is
+    /// listed once, in footprint order. The oracle is the reads made.
+    #[test]
+    fn a_loops_reads_merge_into_runs_and_symbol_reads_stay_exact() {
+        let mut trace = Trace::new();
+        trace.enter_loop(1, 0);
+        let mut observed = Observations::<MockTarget>::default();
+        let image = |at: i64| Address::new(Root::Symbol, at, PointerSize::Bit64);
+        let byte = ConstValue::U8(7);
+        let symbol = ConstValue::Symbol(0x2000);
+        for at in 0..1024 {
+            observed.read(&trace, (1, 0), (image(0x1000 + at), 1), true, Some(&byte));
+        }
+        observed.read(&trace, (1, 1), (image(0x3000), 8), true, Some(&symbol));
+        observed.read(&trace, (1, 2), (image(0x4000), 8), true, Some(&byte));
+        observed.read(&trace, (1, 2), (image(0x4000), 8), true, Some(&symbol));
+        observed.read(&trace, (1, 3), (image(0x5000), 8), true, Some(&symbol));
+        observed.read(&trace, (1, 3), (image(0x5000), 8), true, Some(&byte));
+        assert_eq!(observed.loop_read_records(), 6);
+        let facts = observed.into_facts(Completion::Complete);
+        let reads: Vec<_> = facts
+            .loop_reads(1)
+            .map(|(key, value)| ((key.instruction, key.address, key.len), value.cloned()))
+            .collect();
+        assert_eq!(
+            reads,
+            [
+                ((0, 0x1000, 1024), None),
+                ((1, 0x3000, 8), Some(symbol)),
+                ((2, 0x4000, 8), None),
+                ((3, 0x5000, 8), None),
+            ]
+        );
+    }
 
     fn bytes(argument: usize, offset: i64, bytes: &[u8]) -> ArgumentBytes {
         ArgumentBytes {
@@ -1850,7 +2293,7 @@ mod tests {
             trace.record_write(
                 Address::new(Root::Stack, *offset, PointerSize::Bit64),
                 1,
-                PointerSize::Bit64,
+                None,
             );
         }
         if !clean {
@@ -1871,7 +2314,7 @@ mod tests {
         memory.store_bytes(at(-8), b"ab");
         memory.store_bytes(at(-4), b"c");
         let effect = visit(&[-8, -7, -4], true)
-            .effect::<MockTarget>((1, 2), &memory, vec![])
+            .effect::<MockTarget>((1, 2), &memory, vec![], None)
             .unwrap_or_else(|| process::abort());
         assert_eq!(
             effect.writes,
@@ -1879,12 +2322,12 @@ mod tests {
         );
         assert!(
             visit(&[-8, -2], true)
-                .effect::<MockTarget>((1, 2), &memory, vec![])
+                .effect::<MockTarget>((1, 2), &memory, vec![], None)
                 .is_none()
         );
         assert!(
             visit(&[-8], false)
-                .effect::<MockTarget>((1, 2), &memory, vec![])
+                .effect::<MockTarget>((1, 2), &memory, vec![], None)
                 .is_none()
         );
     }
@@ -1896,6 +2339,7 @@ mod tests {
             header: 1,
             exit,
             writes: vec![],
+            values: vec![],
             exit_values: vec![],
         };
         let mut observed = Observations::<MockTarget>::default();
@@ -1909,6 +2353,43 @@ mod tests {
         assert!(facts.loop_effect(4).is_none());
     }
 
+    /// **Visits with the same bytes are one run, whatever values they left
+    /// whole.** A visit that stored a word and another that wrote its bytes
+    /// one by one leave the same bytes: the loop keeps its effect, with the
+    /// word as bytes, the value neither states alike.
+    #[test]
+    fn visits_with_the_same_bytes_share_only_the_values_both_state() {
+        let at = |offset| Address::new(Root::Stack, offset, PointerSize::Bit64);
+        let word = WholeValue::<MockTarget> {
+            address: at(-8),
+            bytes: 4,
+            value: ConstValue::U32(0x20),
+        };
+        let effect = |values| LoopEffect::<MockTarget> {
+            header: 1,
+            exit: (1, 2),
+            writes: vec![(at(-8), vec![0x20, 0, 0, 0])],
+            values,
+            exit_values: vec![],
+        };
+        let mut observed = Observations::<MockTarget>::default();
+        observed.loop_visit(1, Some(effect(vec![word.clone()])));
+        observed.loop_visit(1, Some(effect(vec![word.clone()])));
+        let facts = observed.into_facts(Completion::Complete);
+        assert_eq!(
+            facts.loop_effect(1).map(|effect| effect.values.clone()),
+            Some(vec![word.clone()])
+        );
+        let mut observed = Observations::<MockTarget>::default();
+        observed.loop_visit(1, Some(effect(vec![word])));
+        observed.loop_visit(1, Some(effect(vec![])));
+        let facts = observed.into_facts(Completion::Complete);
+        assert_eq!(
+            facts.loop_effect(1).map(|effect| effect.values.clone()),
+            Some(vec![])
+        );
+    }
+
     /// A decoded loop's bytes are publication payload; a spoiled loop's are
     /// not, having none to publish.
     #[test]
@@ -1918,6 +2399,7 @@ mod tests {
             header,
             exit: (header, header.saturating_add(1)),
             writes,
+            values: vec![],
             exit_values: vec![],
         };
         let mut observed = Observations::<MockTarget>::default();
@@ -2057,7 +2539,7 @@ mod tests {
             for (location, byte) in stored {
                 let address = Address::new(Root::Symbol, location.cast_signed(), width);
                 memory.store_bytes(address, &[byte]);
-                trace.record_write(address, 1, width);
+                trace.record_write(address, 1, None);
             }
             let mut observed = Observations::<MockTarget>::default();
             observed.exit(&memory, None, 0);
@@ -2068,7 +2550,7 @@ mod tests {
                 .pop()
                 .unwrap_or_else(|| process::abort());
             let effect = visit
-                .effect::<MockTarget>((1, 2), &memory, vec![])
+                .effect::<MockTarget>((1, 2), &memory, vec![], None)
                 .unwrap_or_else(|| process::abort());
             assert_eq!(
                 effect.writes,
@@ -2090,14 +2572,14 @@ mod tests {
         for (offset, byte) in [(127, 4), (-128, 1), (-1, 2), (0, 3)] {
             let address = Address::new(Root::Stack, offset, width);
             memory.store_bytes(address, &[byte]);
-            trace.record_write(address, 1, width);
+            trace.record_write(address, 1, None);
         }
         let visit = trace
             .leave_loops(|_| true)
             .pop()
             .unwrap_or_else(|| process::abort());
         let effect = visit
-            .effect::<MockTarget>((1, 2), &memory, vec![])
+            .effect::<MockTarget>((1, 2), &memory, vec![], None)
             .unwrap_or_else(|| process::abort());
         assert_eq!(
             effect.writes,

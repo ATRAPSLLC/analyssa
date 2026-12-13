@@ -3,7 +3,13 @@
 use std::{collections::BTreeMap, fmt, mem, rc::Rc};
 
 use crate::{
-    analysis::execution::{returning::ReturnBinding, value::Value},
+    analysis::execution::{
+        access::Numbers,
+        renaming::{Rename, Renaming},
+        returning::ReturnBinding,
+        span::Span,
+        value::{Root, Value},
+    },
     ir::{CallInputKey, integer::IntegerBits},
     pointer::PointerSize,
     target::{Target, TypeLayout},
@@ -22,14 +28,45 @@ pub struct MachineOutput {
 
 impl MachineOutput {
     /// Returns the location's value after a call whose result is `result`
-    /// ([`Placement::place`]).
+    /// ([`Placement::place`]), and which failed where `failed` says so: a
+    /// [`Placement::Failure`] location holds one where it failed and zero
+    /// where it succeeded, and is unknown where the model stated neither.
     ///
     /// # Arguments
     ///
     /// * `result` - The model's actual result, at the width its contract states.
+    /// * `failed` - Whether the call failed, as its model's alternative states.
     /// * `pointer` - The machine's pointer size.
-    pub fn value<T: Target>(&self, result: Value<T>, pointer: PointerSize) -> Value<T> {
-        self.placement.place(result, self.layout, pointer)
+    pub fn value<T: Target>(
+        &self,
+        result: Value<T>,
+        failed: Option<bool>,
+        pointer: PointerSize,
+    ) -> Value<T> {
+        let Placement::Failure { bit } = self.placement else {
+            return self.placement.place(result, self.layout, pointer);
+        };
+        let Some(failed) = failed else {
+            return Value::Unknown;
+        };
+        match bit {
+            None => self
+                .layout
+                .integer_conversion_type()
+                .and_then(|integer| integer.constant(u128::from(failed), pointer))
+                .map_or(Value::Unknown, Value::Const),
+            Some(bit) => {
+                let mask = 1u128.checked_shl(bit).unwrap_or(0);
+                self.layout
+                    .bit_width()
+                    .filter(|width| bit < *width)
+                    .and_then(|width| {
+                        let (zeros, ones) = if failed { (0, mask) } else { (mask, 0) };
+                        IntegerBits::new(width, zeros, ones)
+                    })
+                    .map_or(Value::Unknown, |bits| Value::partial_integer(bits, false))
+            }
+        }
     }
 }
 
@@ -50,9 +87,37 @@ pub enum Placement {
         /// Whether the rest holds copies of the result's sign rather than zeros.
         signed: bool,
     },
+    /// The location states whether the call failed, apart from its result,
+    /// and holds no part of the result ([`MachineOutput::value`]): the whole
+    /// location is one where the call failed and zero where it succeeded
+    /// (MIPS Linux's `$a3`), or, where `bit` names one, that bit is and the
+    /// rest is unknown (the carry flag of a macOS system call in a flags
+    /// word).
+    Failure {
+        /// The one bit the outcome sets; `None` for the whole location.
+        bit: Option<u32>,
+    },
 }
 
 impl Placement {
+    /// The span of a location holding a result spanning `span`
+    /// ([`Self::place`]): the result's own where the location is the result
+    /// or its sign extension, where it is zero-extended the result's where
+    /// every number it holds is one both widths keep alike, and none where
+    /// the location's upper bits are unstated or it holds no part of the
+    /// result.
+    #[must_use]
+    pub fn span(self, span: Option<Span>) -> Option<Span> {
+        match self {
+            Self::Whole | Self::Extended { signed: true, .. } => span,
+            Self::Extended {
+                bits,
+                signed: false,
+            } => span.and_then(|span| span.converted(bits)),
+            Self::Low { .. } | Self::Failure { .. } => None,
+        }
+    }
+
     /// Returns the value of a location of `layout` that holds `result` as
     /// this placement states.
     ///
@@ -78,6 +143,9 @@ impl Placement {
             Self::Whole => return result,
             Self::Low { bits } => (bits, None),
             Self::Extended { bits, signed } => (bits, Some(signed)),
+            // No part of the result: what the location holds is the call's
+            // outcome, which only its output knows.
+            Self::Failure { .. } => return Value::Unknown,
         };
         let narrow = match &result {
             Value::Const(value) => value
@@ -108,7 +176,7 @@ impl Placement {
             .filter(|_| !stack)
             .zip(layout.integer_conversion_type())
             .and_then(|(pattern, integer)| integer.constant(pattern, pointer))
-            .map_or_else(|| Value::partial_integer(cell, stack), Value::Const)
+            .map_or_else(|| Value::integer_like(cell, &result), Value::Const)
     }
 }
 
@@ -192,7 +260,45 @@ impl<T: Target> Default for Bank<T> {
     }
 }
 
+impl<T: Target> Rename for Entry<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self {
+            value,
+            representation: _,
+            layout: _,
+        } = self;
+        value.rename(renaming);
+    }
+}
+
+impl<T: Target> Rename for Bank<T> {
+    fn rename(&mut self, renaming: &mut Renaming) {
+        let Self { values } = self;
+        values.rename(renaming);
+    }
+}
+
 impl<T: Target> Bank<T> {
+    /// The heap objects an entry of `left` or `right` holds an address into
+    /// that the same entry of `joined`, their join, does not.
+    pub fn heap_roots_lost(left: &Self, right: &Self, joined: &Self) -> Vec<Root> {
+        let mut lost = Vec::new();
+        for side in [left, right] {
+            for (key, entry) in side.values.iter() {
+                if let Some(root) = entry.value.heap_root()
+                    && joined
+                        .values
+                        .get(key)
+                        .and_then(|kept| kept.value.heap_root())
+                        != Some(root)
+                {
+                    lost.push(root);
+                }
+            }
+        }
+        lost
+    }
+
     /// Bounds inline entry storage, including layout facts and tree-node overhead.
     pub fn entry_bytes() -> usize {
         mem::size_of::<Entry<T>>()
@@ -263,8 +369,10 @@ impl<T: Target> Bank<T> {
         Some(restated.map_or_else(|| entry.value.clone(), Value::Const))
     }
 
-    /// Retains only facts established on both paths, joining their actual values.
-    pub fn join(&self, other: &Self) -> Self {
+    /// Retains only facts established on both paths, joining their actual
+    /// values as the program's `numbers` join one value on two paths
+    /// ([`Numbers::join`]).
+    pub fn join(&self, other: &Self, numbers: Numbers<'_>) -> Self {
         if Rc::ptr_eq(&self.values, &other.values) {
             return self.clone();
         }
@@ -276,7 +384,7 @@ impl<T: Target> Bank<T> {
                 if left.representation != right.representation {
                     return None;
                 }
-                let value = left.value.join(&right.value);
+                let value = numbers.join(&left.value, &right.value);
                 (value != Value::Unknown).then_some((
                     *key,
                     Entry {
@@ -296,13 +404,17 @@ impl<T: Target> Bank<T> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        analysis::execution::{
-            bank::{Bank, MachineOutput, Placement},
-            value::Value,
+        analysis::{
+            AnalysisContext,
+            execution::{
+                access::Numbers,
+                bank::{Bank, MachineOutput, Placement},
+                value::{Address, Root, Value},
+            },
         },
         ir::{CallInputKey, ConstValue, integer::IntegerBits},
         target::Target,
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{BytesImage, MACHINE, MockTarget, MockType},
     };
 
     /// The cell value a 64-bit location holds after a call returning `result`.
@@ -313,7 +425,46 @@ mod tests {
             layout,
             placement,
         }
-        .value(Value::Const(result), MACHINE.ptr_size)
+        .value(Value::Const(result), None, MACHINE.ptr_size)
+    }
+
+    /// **A failure location holds the call's outcome, not its result.** A
+    /// whole location is one where the model's alternative failed and zero
+    /// where it succeeded, whatever the result; a location whose one bit the
+    /// outcome sets knows that bit and nothing else. Unknown where the model
+    /// stated neither, and as a placement of the result alone.
+    #[test]
+    fn a_failure_location_holds_the_outcome_of_the_call() {
+        let layout = MockTarget::type_layout(&MockType::U64, MACHINE.ptr_size).unwrap();
+        let output = |bit| MachineOutput {
+            key: CallInputKey::new(0),
+            layout,
+            placement: Placement::Failure { bit },
+        };
+        let result = Value::<MockTarget>::Const(ConstValue::U64(13));
+        for (failed, expected) in [
+            (Some(true), Value::Const(ConstValue::U64(1))),
+            (Some(false), Value::Const(ConstValue::U64(0))),
+            (None, Value::Unknown),
+        ] {
+            assert_eq!(
+                output(None).value(result.clone(), failed, MACHINE.ptr_size),
+                expected,
+                "{failed:?}"
+            );
+        }
+        for failed in [true, false] {
+            let flag = output(Some(3)).value(result.clone(), Some(failed), MACHINE.ptr_size);
+            let bits = flag.integer_bits().expect("one known bit");
+            assert_eq!(
+                (bits.ones(), bits.zeros()),
+                if failed { (1 << 3, 0) } else { (0, 1 << 3) }
+            );
+        }
+        assert_eq!(
+            Placement::Failure { bit: None }.place(result, layout, MACHINE.ptr_size),
+            Value::Unknown
+        );
     }
 
     /// A narrow result fills the low bits; the rest is unknown or extended per the contract.
@@ -387,5 +538,54 @@ mod tests {
             ),
             Value::Unknown
         );
+    }
+
+    /// **A register two paths published joins as the program's numbers join
+    /// one value.** An address held as the number naming it on one path and
+    /// as the address on the other is that address; two addresses under the
+    /// image's symbols are an address under them at an offset nobody knows;
+    /// a number and a heap address are no value the register holds. The
+    /// oracle is [`Numbers::join`], which a value an activation holds joins
+    /// by.
+    #[test]
+    fn a_register_two_paths_published_joins_as_their_numbers_join() {
+        let image = BytesImage::new().with_number_offset(0);
+        let context = AnalysisContext::new(MACHINE).with_image(&image);
+        let numbers = Numbers::new(&context);
+        let layout = MockTarget::type_layout(&MockType::U64, MACHINE.ptr_size).unwrap();
+        let key = CallInputKey::new(0);
+        let published = |value: Value<MockTarget>| {
+            let mut bank = Bank::<MockTarget>::default();
+            bank.publish(key, value, layout, MACHINE.ptr_size);
+            bank
+        };
+        let at = |root, offset| Value::Addr(Address::new(root, offset, MACHINE.ptr_size));
+        for (left, right, joined) in [
+            (
+                Value::Const(ConstValue::U64(0x2000)),
+                at(Root::Symbol, 0x2000),
+                Some(at(Root::Symbol, 0x2000)),
+            ),
+            (
+                at(Root::Symbol, 0x2000),
+                at(Root::Symbol, 0x2008),
+                Some(Value::Within {
+                    root: Root::Symbol,
+                    width: MACHINE.ptr_size,
+                }),
+            ),
+            (
+                Value::Const(ConstValue::U64(0x2000)),
+                at(Root::Heap(0), 0),
+                None,
+            ),
+        ] {
+            let bank = published(left.clone()).join(&published(right.clone()), numbers);
+            assert_eq!(
+                bank.get(key, layout, MACHINE.ptr_size),
+                joined,
+                "{left:?} {right:?}"
+            );
+        }
     }
 }

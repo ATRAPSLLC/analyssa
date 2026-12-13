@@ -6,6 +6,8 @@
 //! them, the Arm ones (`sm3partw1`, `sm3ss1`, `sm3tt1a`) as the Arm
 //! Architecture Reference Manual does.
 
+use std::array;
+
 /// The permutation P0 of the compression.
 const fn p0(x: u32) -> u32 {
     x ^ x.rotate_left(9) ^ x.rotate_left(17)
@@ -159,7 +161,7 @@ pub fn riscv_sm3_expand8(first: [u32; 8], second: [u32; 8]) -> [u32; 8] {
         w.push(next);
     }
     let mut words = w.into_iter().skip(16).map(u32::swap_bytes);
-    std::array::from_fn(|_| words.next().unwrap_or(0))
+    array::from_fn(|_| words.next().unwrap_or(0))
 }
 
 /// RISC-V's `vsm3c` of one element group: rounds `2 * round` and the one

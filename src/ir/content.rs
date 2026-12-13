@@ -145,9 +145,11 @@ impl<T: Target> SsaOp<T> {
 #[cfg(test)]
 pub mod tests {
     use std::{
-        cell::Cell,
         num::{NonZeroU8, NonZeroU16},
-        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use super::*;
@@ -155,11 +157,12 @@ pub mod tests {
         ir::{
             float::{FloatExceptionLayout, FloatExceptions},
             ops::{
-                AccessPermission, AccessQualifiers, CallData, CallEffects, CallInput, CallInputKey,
-                CallMemory, CallOutput, CallTermination, Callee, Capture, Computation,
-                FpuControlKind, Kernel, LaneControl, Locality, ReturnTransfer, VectorBinaryKind,
-                VectorCryptoKind, VectorElement, VectorInactivePolicy, VectorPredicateLayout,
-                VectorRounding, VectorStatus,
+                AccessPermission, AccessQualifiers, AtomicAccessWidth, AtomicOrdering,
+                AtomicStatus, CallData, CallEffects, CallInput, CallInputKey, CallMemory,
+                CallOutput, CallTermination, Callee, Capture, Computation, FpuControlKind, Kernel,
+                LaneControl, Locality, ReturnTransfer, VectorBinaryKind, VectorCryptoKind,
+                VectorElement, VectorInactivePolicy, VectorPredicateLayout, VectorRounding,
+                VectorStatus,
             },
             value::{ConstValue, DecryptedArrayData},
             variable::SsaVarId,
@@ -265,8 +268,8 @@ pub mod tests {
     /// Refused metadata cannot invoke a host's unrestricted clone, equality or hash.
     #[test]
     fn content_refusal_never_calls_unrestricted_host_traits() {
-        let raw_calls = Rc::new(Cell::new(0usize));
-        let probe = || EqualityProbe::new(Rc::clone(&raw_calls));
+        let raw_calls = Arc::new(AtomicUsize::new(0));
+        let probe = || EqualityProbe::new(Arc::clone(&raw_calls));
         let id = SsaVarId::from_index(1);
         let ops = [
             SsaOp::<DefaultTarget>::IntConv {
@@ -308,7 +311,7 @@ pub mod tests {
         ];
         for op in ops {
             assert_eq!(op.write_content(&mut RejectOpaque), Err(()));
-            assert_eq!(raw_calls.get(), 0);
+            assert_eq!(raw_calls.load(Ordering::Relaxed), 0);
         }
     }
 
@@ -381,9 +384,11 @@ pub mod tests {
                             world: true,
                             calls_back: false,
                             captures: Capture::Any,
+                            result_into: None,
                             termination: CallTermination::NeverReturns,
                             returns_twice: true,
                             may_throw: false,
+                            reaches: Vec::new(),
                         }),
                     ] {
                         let effect_bytes = match effects.as_ref() {
@@ -391,16 +396,23 @@ pub mod tests {
                             Some(effect) if effect == &CallEffects::pure() => [
                                 vec![1, 1, 0],
                                 0u64.to_le_bytes().to_vec(),
-                                vec![0, 0, 0, 0, 0, 0, 0],
+                                // World, calls back, captures, no result into an
+                                // argument, termination, returns twice, may throw.
+                                vec![0, 0, 0, 0, 0, 0, 0, 0],
+                                // No reaches.
+                                0u64.to_le_bytes().to_vec(),
                             ]
                             .concat(),
-                            Some(effect) if effect == &CallEffects::unknown() => {
-                                vec![1, 0, 0, 1, 1, 1, 1, 0, 0, 1]
-                            }
+                            Some(effect) if effect == &CallEffects::unknown() => [
+                                vec![1, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1],
+                                0u64.to_le_bytes().to_vec(),
+                            ]
+                            .concat(),
                             Some(_) => [
                                 vec![1, 1, 0],
                                 0u64.to_le_bytes().to_vec(),
-                                vec![1, 0, 1, 2, 0, 1, 0],
+                                vec![1, 0, 1, 0, 2, 0, 1, 0],
+                                0u64.to_le_bytes().to_vec(),
                             ]
                             .concat(),
                         };
@@ -723,6 +735,7 @@ pub mod tests {
                 }]
                 .into_boxed_slice(),
             ),
+            callee_defined: false,
         };
         let expected = [
             OPERATION_CONTENT_VERSION.to_le_bytes().as_slice(),
@@ -792,29 +805,6 @@ pub mod tests {
             3u64.to_le_bytes().as_slice(),
             2u16.to_le_bytes().as_slice(),
             &[0xf9, 0xff, 0xff, 0xff],
-        ]
-        .concat();
-        assert_eq!(probe.data, expected);
-    }
-
-    /// Phi content preserves both predecessor indices and their paired value identities.
-    #[test]
-    fn phi_content_matches_independent_pair_oracle() {
-        let op = SsaOp::<MockTarget>::Phi {
-            dest: SsaVarId::from_index(7),
-            operands: vec![(3, SsaVarId::from_index(11)), (5, SsaVarId::from_index(13))],
-        };
-        let mut probe = Probe::new(usize::MAX);
-        assert_eq!(op.write_content(&mut probe), Ok(()));
-        let expected = [
-            OPERATION_CONTENT_VERSION.to_le_bytes().as_slice(),
-            203u16.to_le_bytes().as_slice(),
-            7u64.to_le_bytes().as_slice(),
-            2u64.to_le_bytes().as_slice(),
-            3u64.to_le_bytes().as_slice(),
-            11u64.to_le_bytes().as_slice(),
-            5u64.to_le_bytes().as_slice(),
-            13u64.to_le_bytes().as_slice(),
         ]
         .concat();
         assert_eq!(probe.data, expected);
@@ -987,8 +977,8 @@ pub mod tests {
                     size: SsaVarId::from_index(13),
                     element_bytes: width,
                     backward,
-                    src_access: crate::ir::ops::AccessQualifiers::FLAT,
-                    dest_access: crate::ir::ops::AccessQualifiers::FLAT,
+                    src_access: AccessQualifiers::FLAT,
+                    dest_access: AccessQualifiers::FLAT,
                 };
                 let flag = backward.map_or_else(Vec::new, |_| 17u64.to_le_bytes().to_vec());
                 let prefix = [
@@ -1081,10 +1071,10 @@ pub mod tests {
     fn atomic_status_encodings_have_distinct_canonical_content() {
         let mut encodings = Vec::new();
         for encoding in [
-            crate::ir::ops::AtomicStatus::Unspecified,
-            crate::ir::ops::AtomicStatus::ZeroNonzero,
-            crate::ir::ops::AtomicStatus::ZeroOne,
-            crate::ir::ops::AtomicStatus::OneZero,
+            AtomicStatus::Unspecified,
+            AtomicStatus::ZeroNonzero,
+            AtomicStatus::ZeroOne,
+            AtomicStatus::OneZero,
         ] {
             let op = SsaOp::<MockTarget>::AtomicStoreConditional {
                 status: SsaVarId::from_index(0),
@@ -1093,9 +1083,9 @@ pub mod tests {
                 addr: SsaVarId::from_index(1),
                 value: SsaVarId::from_index(2),
                 value_type: MockType::U32,
-                success_ordering: crate::ir::ops::AtomicOrdering::Release,
-                failure_ordering: crate::ir::ops::AtomicOrdering::Relaxed,
-                width: crate::ir::ops::AtomicAccessWidth::Bits32,
+                success_ordering: AtomicOrdering::Release,
+                failure_ordering: AtomicOrdering::Relaxed,
+                width: AtomicAccessWidth::Bits32,
                 access: AccessQualifiers::default(),
             };
             let mut probe = Probe::new(usize::MAX);
@@ -1135,7 +1125,7 @@ pub mod tests {
                 assert!(matches!(
                     decoded,
                     SsaOp::AtomicStoreConditional {
-                        status_encoding: crate::ir::ops::AtomicStatus::Unspecified,
+                        status_encoding: AtomicStatus::Unspecified,
                         consumes_reservation: false,
                         ..
                     }

@@ -15,15 +15,22 @@
 //! float's is not (`-0.0 == 0.0`). Two values, not a value and a constant,
 //! which the constant passes answer for. The edge's target must have the
 //! branch as its one predecessor, so every block it dominates is reached only
-//! through the edge. The value defined earlier is the one kept: its
-//! definition dominates the later one's, so it is available wherever the
-//! later one is used.
+//! through the edge. Each value is the branch's operand, so each is defined
+//! where the edge's block is reached and is available past it. Where one of
+//! the two is a constant expression ([`ConstantNumbers`]) it is the one
+//! kept, wherever it is defined: what the constant passes know of it
+//! then reaches the uses past the edge, as a token a parser tests equal to one
+//! address and then against another compares two addresses. Otherwise the
+//! value defined earlier is kept.
+
+use std::cmp::Ordering;
+
+use rustc_hash::FxHashMap;
 
 use crate::{
     Result,
-    analysis::cfg::SsaCfg,
-    bitset::BitSet,
-    graph::{NodeId, Predecessors, algorithms::compute_dominators},
+    analysis::{cfg::SsaCfg, exceptions::EhDominance, numbering::ConstantNumbers},
+    graph::{NodeId, Predecessors},
     ir::{
         function::{SsaEditOptions, SsaFunction},
         ops::{SsaOp, kinds::CmpKind},
@@ -37,8 +44,9 @@ use crate::{
 /// it decides so on.
 ///
 /// Past an edge a branch
-/// takes only where two integers or pointers are equal, the uses of the one
-/// defined later read the one defined earlier.
+/// takes only where two integers or pointers are equal, the uses of one read
+/// the other: a constant expression where one of the two is, the one defined
+/// earlier otherwise.
 ///
 /// # Modification scope
 ///
@@ -81,7 +89,8 @@ where
     }
 
     /// Rewrites, past every edge a branch takes only where two values are equal,
-    /// the uses of the one defined later as the one defined earlier.
+    /// the uses of one as the other: a constant expression where one of the
+    /// two is, the one defined earlier otherwise.
     ///
     /// # Arguments
     ///
@@ -91,10 +100,11 @@ where
     /// # Returns
     ///
     /// `true` when at least one use was rewritten.
-    fn run(&self, ssa: &mut SsaFunction<T>, _env: &PassEnv<'_, T>) -> Result<bool> {
+    fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let cfg = SsaCfg::from_ssa(ssa);
-        let dominators = compute_dominators(&cfg, NodeId::new(0));
+        let dominance = EhDominance::of(&cfg);
         let constants = ssa.find_constants();
+        let mut numbers = ConstantNumbers::default();
         // Whether `value` is an integer or a pointer, and its width: a pointer's
         // is the target's, whatever its type states.
         let shape = |value: SsaVarId| {
@@ -123,14 +133,15 @@ where
             let (second_block, second_at) = defined(second)?;
             if first_block == second_block {
                 return match first_at.cmp(&second_at) {
-                    std::cmp::Ordering::Less => Some((first, second)),
-                    std::cmp::Ordering::Greater => Some((second, first)),
-                    std::cmp::Ordering::Equal => None,
+                    Ordering::Less => Some((first, second)),
+                    Ordering::Greater => Some((second, first)),
+                    Ordering::Equal => None,
                 };
             }
-            if dominators.dominates(NodeId::new(first_block), NodeId::new(second_block)) {
+            if dominance.dominates_block(NodeId::new(first_block), NodeId::new(second_block)) {
                 Some((first, second))
-            } else if dominators.dominates(NodeId::new(second_block), NodeId::new(first_block)) {
+            } else if dominance.dominates_block(NodeId::new(second_block), NodeId::new(first_block))
+            {
                 Some((second, first))
             } else {
                 None
@@ -138,7 +149,7 @@ where
         };
         // Each later value, the earlier it is equal to, and the blocks past the
         // edge.
-        let mut rewrites: Vec<(SsaVarId, SsaVarId, BitSet)> = Vec::new();
+        let mut rewrites: Vec<(SsaVarId, SsaVarId, usize)> = Vec::new();
         for (block_idx, block) in ssa.blocks().iter().enumerate() {
             let Some(SsaOp::BranchCmp {
                 left,
@@ -171,29 +182,46 @@ where
             {
                 continue;
             }
-            let Some((kept, replaced)) = earlier(*left, *right) else {
+            let kept = match (
+                numbers.number(ssa, *left).is_some(),
+                numbers.number(ssa, *right).is_some(),
+            ) {
+                (true, false) => Some((*left, *right)),
+                (false, true) => Some((*right, *left)),
+                _ => earlier(*left, *right),
+            };
+            let Some((kept, replaced)) = kept else {
                 continue;
             };
-            let mut past = BitSet::new(ssa.block_count());
-            for other in 0..ssa.block_count() {
-                if dominators.dominates(NodeId::new(equal), NodeId::new(other)) {
-                    past.insert(other);
-                }
-            }
-            rewrites.push((replaced, kept, past));
+            rewrites.push((replaced, kept, equal));
         }
         if rewrites.is_empty() {
             return Ok(false);
         }
-        let mut rewritten = false;
-        let result = ssa.edit(SsaEditOptions::new(), |editor| {
-            for (replaced, kept, past) in &rewrites {
-                let result = editor.replace_uses_within(*replaced, *kept, past, Some(&dominators));
+        // Each replaced value once, with every edge past which it is equal to
+        // another, in the order the branches come: its uses are walked once
+        // for all of them, where a rewrite per branch walked them per branch.
+        let mut by_value: Vec<(SsaVarId, Vec<(usize, SsaVarId)>)> = Vec::new();
+        let mut placed: FxHashMap<SsaVarId, usize> = FxHashMap::default();
+        for &(replaced, kept, equal) in &rewrites {
+            let at = *placed.entry(replaced).or_insert_with(|| {
+                by_value.push((replaced, Vec::new()));
+                by_value.len().saturating_sub(1)
+            });
+            if let Some((_, regions)) = by_value.get_mut(at) {
+                regions.push((equal, kept));
+            }
+        }
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+            let mut rewritten = false;
+            for (replaced, regions) in by_value {
+                // Past an edge is what the edge's block dominates.
+                let result = editor.replace_uses_past(replaced, regions, &dominance);
                 rewritten |= result.replaced > 0;
             }
-            Ok(())
+            Ok(rewritten)
         });
-        Ok(rewritten && result.is_ok())
+        Ok(env.settle(outcome, "equal values propagated", false))
     }
 }
 
@@ -203,7 +231,7 @@ mod tests {
     use crate::{
         analysis::context::AnalysisContext,
         events::NullListener,
-        ir::{SsaDefSpec, SsaFunctionBuilder},
+        ir::{SsaDefSpec, SsaFunctionBuilder, value::ConstValue},
         testing::{MACHINE, MockTarget, MockType, run_mock_pass_boundary},
     };
 
@@ -290,6 +318,59 @@ mod tests {
                 SsaOp::Add { left, .. } => Some(*left),
                 _ => None,
             })
+    }
+
+    /// **Past an equality with a constant expression the value is that
+    /// expression.** `x`, the argument, is tested against `sym + 129`
+    /// computed after it; where they are equal the block reads `x + 1`,
+    /// which then reads the sum. Against a sum over the argument, no
+    /// constant expression, the earlier `x` stays.
+    #[test]
+    fn past_an_equality_with_a_constant_expression_the_value_is_it() {
+        let rewritten = |constant: bool| {
+            let def = || SsaDefSpec::<MockTarget>::tmp(MockType::Ptr);
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(3, 0);
+            let (x, sum) = builder
+                .in_block(0, |block| {
+                    let x = block.load_arg(def(), 0)?;
+                    let base = if constant {
+                        block.const_value(def(), ConstValue::Symbol(7))?
+                    } else {
+                        block.load_arg(def(), 1)?
+                    };
+                    let offset = block.const_i32(SsaDefSpec::tmp(MockType::I32), 129)?;
+                    let sum = block.add(def(), base, offset)?;
+                    block.branch_cmp(x, sum, CmpKind::Eq, false, 1, 2)?;
+                    Ok((x, sum))
+                })
+                .expect("entry");
+            builder
+                .in_block(1, |block| {
+                    let one = block.const_i32(SsaDefSpec::tmp(MockType::I32), 1)?;
+                    let past = block.add(def(), x, one)?;
+                    block.ret(Some(past))
+                })
+                .expect("equal");
+            builder
+                .in_block(2, |block| block.ret(None))
+                .expect("unequal");
+            let mut ssa = builder.finish().expect("finish");
+            let changed = run_mock_pass_boundary(&mut ssa, "equalities", |ssa| {
+                EqualityPropagationPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            });
+            let read = ssa.block(1).and_then(|block| {
+                block.instructions().iter().find_map(|row| match row.op() {
+                    SsaOp::Add { left, .. } => Some(*left),
+                    _ => None,
+                })
+            });
+            (changed, read == Some(sum), read == Some(x))
+        };
+        assert_eq!(rewritten(true), (true, true, false), "the sum");
+        assert_eq!(rewritten(false), (false, false, true), "the earlier value");
     }
 
     /// **Past the way out of a loop that runs until two values are equal,

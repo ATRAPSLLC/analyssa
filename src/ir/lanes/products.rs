@@ -80,6 +80,9 @@ impl VectorConst {
     /// sums the two products and adds the sum, rounding by FPCR: it folds
     /// where every product and sum is exact and none is subnormal, which
     /// every rounding gives alike, and both rules then give that one value.
+    /// Arm's standard bfloat16 arithmetic ([`FloatDotRule::RoundToOdd`],
+    /// `vdot.bf16`) states its rounding and flush whatever the program sets,
+    /// so it folds wherever its results are finite.
     ///
     /// A NaN or infinity folds nothing, and neither does a source format a
     /// register names at run time ([`FloatSource::Fp8`]), whose values are
@@ -133,6 +136,9 @@ impl VectorConst {
                         [a_even, a_odd],
                         [b_even, b_odd],
                     ) => Self::dot_exact(accumulator, [*a_even, *a_odd], [*b_even, *b_odd]),
+                    (FloatDotRule::RoundToOdd, [a_even, a_odd], [b_even, b_odd]) => {
+                        Self::dot_to_odd(accumulator, [*a_even, *a_odd], [*b_even, *b_odd])
+                    }
                     _ => None,
                 }?;
                 Some(sum.bits())
@@ -151,22 +157,55 @@ impl VectorConst {
         [b_even, b_odd]: [FloatBits; 2],
     ) -> Option<FloatBits> {
         let nearest = Some(FloatRounding::NearestEven);
-        let flushed = |value: FloatBits| {
-            if value.is_subnormal() {
-                FloatBits::new(value.format(), value.bits() & 1 << 31)
-            } else {
-                Some(value)
-            }
-        };
-        let mut sum = flushed(accumulator)?;
+        let mut sum = accumulator.flushed();
         for (a, b) in [(a_odd, b_odd), (a_even, b_even)] {
-            let product = Self::exact_product(flushed(a)?, flushed(b)?)?;
-            sum = flushed(
-                sum.checked_add(product, nearest)
-                    .filter(|value| value.is_finite())?,
-            )?;
+            let product = Self::exact_product(a.flushed(), b.flushed())?;
+            sum = sum
+                .checked_add(product, nearest)
+                .filter(|value| value.is_finite())?
+                .flushed();
         }
         Some(sum)
+    }
+
+    /// Arm's standard bfloat16 dot product of one lane ([`Self::dot_float`],
+    /// [`FloatDotRule::RoundToOdd`]): the products of the flushed operands,
+    /// their sum, and that sum added to the flushed `accumulator`, each
+    /// rounded to odd and flushed. `None` where a result overflows.
+    fn dot_to_odd(
+        accumulator: FloatBits,
+        [a_even, a_odd]: [FloatBits; 2],
+        [b_even, b_odd]: [FloatBits; 2],
+    ) -> Option<FloatBits> {
+        let even = Self::to_odd(a_even.flushed(), b_even.flushed(), FloatBits::checked_mul)?;
+        let odd = Self::to_odd(a_odd.flushed(), b_odd.flushed(), FloatBits::checked_mul)?;
+        let products = Self::to_odd(even, odd, FloatBits::checked_add)?;
+        Self::to_odd(accumulator.flushed(), products, FloatBits::checked_add)
+    }
+
+    /// `operation` of `left` and `right` rounded to odd, as Arm's `BFRound`
+    /// rounds: toward zero, the last bit set where that lost any, and a
+    /// result below the least normal number its signed zero. `None` where
+    /// it overflows or is no number.
+    fn to_odd(
+        left: FloatBits,
+        right: FloatBits,
+        operation: fn(FloatBits, FloatBits, Option<FloatRounding>) -> Option<FloatBits>,
+    ) -> Option<FloatBits> {
+        let toward_zero = operation(left, right, Some(FloatRounding::TowardZero))?;
+        let up = operation(left, right, Some(FloatRounding::Up))?;
+        let down = operation(left, right, Some(FloatRounding::Down))?;
+        if !up.is_finite() || !down.is_finite() {
+            return None;
+        }
+        let exact = up.bits() == down.bits();
+        if toward_zero.is_subnormal() || (!exact && toward_zero.abs().bits() == 0) {
+            return Some(toward_zero.flushed());
+        }
+        if exact {
+            return Some(toward_zero);
+        }
+        FloatBits::new(toward_zero.format(), toward_zero.bits() | 1)
     }
 
     /// Arm's float dot product of one lane ([`Self::dot_float`]): the

@@ -6,6 +6,7 @@ use crate::{
         ReturnAddressStorage, ReturnBinding, ReturnContract,
         access::Access,
         arrivals::Path,
+        dependence::Dependence,
         explore::Explorer,
         facts::Completion,
         findings::{Finding, FindingKind},
@@ -124,7 +125,7 @@ impl<T: Target> Explorer<'_, T> {
             self.end(Completion::Exhausted(exhaustion));
             return false;
         }
-        path.trace.record_write(entry, pointer.bytes(), pointer);
+        path.trace.record_write(entry, pointer.bytes(), None);
         if let Some(reason) = path.state.memory().refusal() {
             self.end(Completion::Memory { block, reason });
             return false;
@@ -168,6 +169,8 @@ impl<T: Target> Explorer<'_, T> {
                     HeldRegister {
                         value: expected.clone(),
                         layout: None,
+                        dependence: Dependence::Fixed,
+                        span: None,
                     },
                 );
                 frame.set_registers(registers);
@@ -230,44 +233,63 @@ impl<T: Target> Explorer<'_, T> {
     }
 
     /// Checks a return goes back through the address the body was entered
-    /// with: the stack cell still holds it, or the value the return names
-    /// is it. A body that overwrote its return address with another value,
+    /// with, and says how many activations it ends: the stack cell still
+    /// holds it, or the value the return names is it, and the return ends
+    /// its own. A body that overwrote its return address with another value,
     /// or returns through one, cannot resume its caller. Where the run
     /// cannot tell what the cell or value holds, a write it could not place
     /// may or may not have overwritten it: the return goes back through the
     /// address the call left, a finding records it
     /// ([`FindingKind::UnknownReturn`]).
+    ///
+    /// A return that reads its address at a stack pointer it states
+    /// (`stack`) at the cell an enclosing activation was entered with, still
+    /// holding the address that activation returns to, code that took its
+    /// own return address off the stack, ends that activation and every one
+    /// between, as UPX's decompressor returns for the caller of the routine
+    /// it popped its own return address in. A stated cell no enclosing
+    /// activation was entered with is checked as the cell the call left:
+    /// the stack pointer a lift states is only as good as the steps it knew
+    /// of the calls before. `None` where the return may not go back where it
+    /// reads.
     pub fn validate_return_control(
         &mut self,
         path: &Path<T>,
         body: &SsaFunction<T>,
         target: Option<SsaVarId>,
+        stack: Option<SsaVarId>,
         block: usize,
-    ) -> bool {
-        let Some(frame) = path.state.frame() else {
-            return false;
-        };
+    ) -> Option<usize> {
+        let frame = path.state.frame()?;
         let method = self.methods.get(frame.body()).cloned().flatten();
-        let Some(contract) = self.return_contract(body, method.as_ref(), block) else {
-            return false;
-        };
-        let Some(frame) = path.state.frame() else {
-            return false;
-        };
+        let contract = self.return_contract(body, method.as_ref(), block)?;
+        let frame = path.state.frame()?;
+        let ptr_size = self.context.machine().ptr_size;
+        // The cell a return through the stack reads: where the return says
+        // its stack pointer stands, else where the call left the address.
+        let entry_cell = Address::new(frame.stack_root(), frame.release_entry_stack(), ptr_size);
+        let read_cell = stack
+            .map(|stack| frame.value(stack))
+            .and_then(|stack| stack.address())
+            .filter(|cell| cell.root() == frame.stack_root())
+            .unwrap_or(entry_cell);
+        if let Some(contract) = contract
+            && matches!(contract.storage, ReturnAddressStorage::Stack)
+            && read_cell != entry_cell
+            && let Some(ended) = self.ended_by(path, contract, read_cell)
+        {
+            return Some(ended);
+        }
         // What the return goes back through, and the cell it is read from.
         let (held, access) = match (contract, frame.expected_return()) {
-            (None, _) => return true,
+            (None, _) => return Some(1),
             (Some(_), None) => (None, None),
             // The cell is where the call left it: the stack pointer the
             // activation was entered with, which a continuation in other code
             // does not move.
             (Some(contract), Some(_)) => match contract.storage {
                 ReturnAddressStorage::Stack => {
-                    let cell = Address::new(
-                        frame.stack_root(),
-                        frame.release_entry_stack(),
-                        self.context.machine().ptr_size,
-                    );
+                    let cell = entry_cell;
                     let held = Access::new(self.context)
                         .load_layout::<T>(path.state.memory(), cell, contract.layout)
                         .ok();
@@ -316,15 +338,20 @@ impl<T: Target> Explorer<'_, T> {
                 let instruction = body
                     .block(block)
                     .map_or(0, |ending| ending.instructions().len().saturating_sub(1));
-                self.findings.record(Finding {
-                    body: frame.body(),
-                    block,
-                    instruction,
-                    kind: FindingKind::UnknownReturn,
-                    access,
-                    object: None,
-                    witness: path.trace.decisions().witness(),
-                });
+                if !self
+                    .findings
+                    .has(frame.body(), block, instruction, FindingKind::UnknownReturn)
+                {
+                    self.findings.record(Finding {
+                        body: frame.body(),
+                        block,
+                        instruction,
+                        kind: FindingKind::UnknownReturn,
+                        access,
+                        object: None,
+                        witness: path.trace.decisions().witness(),
+                    });
+                }
                 true
             }
             _ => false,
@@ -335,6 +362,22 @@ impl<T: Target> Explorer<'_, T> {
                 reason: MemoryRefusal::ReturnControl,
             });
         }
-        valid
+        valid.then_some(1)
+    }
+
+    /// How many activations a return through the stack cell `cell` ends,
+    /// where an enclosing activation, not the running one, was entered with
+    /// it and it still holds the address that activation returns to: that
+    /// one and every one above it. `None` where none was.
+    fn ended_by(&self, path: &Path<T>, contract: ReturnContract, cell: Address) -> Option<usize> {
+        let held = Access::new(self.context)
+            .load_layout::<T>(path.state.memory(), cell, contract.layout)
+            .ok()?;
+        let ptr_size = self.context.machine().ptr_size;
+        let above = path.state.frames().iter().rev().position(|other| {
+            Address::new(other.stack_root(), other.release_entry_stack(), ptr_size) == cell
+                && other.expected_return() == Some(&held)
+        })?;
+        (above > 0).then(|| above.saturating_add(1))
     }
 }

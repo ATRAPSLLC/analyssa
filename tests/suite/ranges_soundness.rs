@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use analyssa::{
     analysis::{
-        budget::{Budget, WorkBudget},
+        budget::{Budget, Unfinished, WorkBudget},
         cfg::SsaCfg,
         context::AnalysisContext,
         dataflow::{DataFlowAnalysis, DataFlowSolver, Direction},
@@ -47,6 +47,11 @@ fn budget(limit: usize) -> WorkBudget {
     WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, limit)
 }
 
+/// The context of a range analysis allowed `limit` rounds.
+fn context(limit: usize) -> AnalysisContext<'static> {
+    AnalysisContext::new(MACHINE).with_budget(budget(limit))
+}
+
 fn instr(op: SsaOp<MockTarget>) -> SsaInstruction<MockTarget> {
     SsaInstruction::synthetic(op)
 }
@@ -56,6 +61,16 @@ fn var(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize, instruction: u
         VariableOrigin::Local(idx),
         0,
         DefSite::instruction(block, instruction),
+        MockType::I32,
+    )
+}
+
+/// A local `idx` a phi of `block` defines.
+fn phi_var(ssa: &mut SsaFunction<MockTarget>, idx: u16, block: usize) -> SsaVarId {
+    ssa.create_variable(
+        VariableOrigin::Local(idx),
+        0,
+        DefSite::phi(block),
         MockType::I32,
     )
 }
@@ -75,7 +90,7 @@ fn counted_loop() -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 12);
     let start = var(&mut ssa, 0, 0, 0);
     let limit = var(&mut ssa, 1, 1, 0);
-    let counter = var(&mut ssa, 2, 1, 0);
+    let counter = phi_var(&mut ssa, 2, 1);
     let condition = var(&mut ssa, 3, 1, 1);
     let step = var(&mut ssa, 4, 2, 0);
     let next = var(&mut ssa, 5, 2, 1);
@@ -417,7 +432,7 @@ fn a_guard_on_a_value_bounds_its_conversions() {
     ssa.recompute_uses();
     let cfg = SsaCfg::from_ssa(&ssa);
     let dominators = compute_dominators(&cfg, cfg.entry());
-    let converged = analyze(&ssa, &budget(64), &BTreeMap::new());
+    let converged = analyze(&ssa, &context(64), &BTreeMap::new());
     assert!(converged.is_ok(), "the analysis converges on a diamond");
     let Ok(ranges) = converged else { return };
     let admitted = ranges.range_at(&ssa, &dominators, wide, 2);
@@ -437,7 +452,7 @@ fn a_dominating_guard_bounds_the_value_on_its_arm() {
     let (ssa, idx) = guarded_dispatch();
     let cfg = SsaCfg::from_ssa(&ssa);
     let dominators = compute_dominators(&cfg, cfg.entry());
-    let converged = analyze(&ssa, &budget(64), &BTreeMap::new());
+    let converged = analyze(&ssa, &context(64), &BTreeMap::new());
     assert!(
         converged.is_ok(),
         "the analysis converges on a diamond this small"
@@ -480,7 +495,7 @@ fn a_dominating_guard_bounds_the_value_on_its_arm() {
 /// its interval by one per trip, so an exact solver runs once per trip and a
 /// genuinely unbounded loop never finishes. `widen` is what bounds it.
 #[test]
-fn the_solver_widening_hook_terminates_an_interval_analysis() {
+fn the_solver_widening_hook_terminates_an_interval_analysis() -> Result<(), Unfinished> {
     /// Counts up by one per block visit - an intentionally unbounded ascent.
     struct CountingAnalysis {
         widen_after: usize,
@@ -532,7 +547,7 @@ fn the_solver_widening_hook_terminates_an_interval_analysis() {
     // Without widening this call does not return: the transfer function climbs
     // by one every visit and the loop's back edge keeps re-queueing the header.
     // Reaching the assertions at all is half the result.
-    let results = solver.solve(&ssa, &cfg);
+    let results = solver.solve(&ssa, &cfg, &AnalysisContext::new(MACHINE))?;
     assert_eq!(
         results.in_states.len(),
         ssa.block_count(),
@@ -547,6 +562,7 @@ fn the_solver_widening_hook_terminates_an_interval_analysis() {
             .any(|state| state.max().is_none() || state.is_top()),
         "termination came from widening, not from the ascent settling"
     );
+    Ok(())
 }
 
 /// Builds a loop whose latch is a `BranchCmp` - the compare-and-branch form
@@ -566,7 +582,7 @@ fn branch_cmp_loop(bound: i32) -> SsaFunction<MockTarget> {
     let mut ssa = SsaFunction::new(0, 12);
     let start = var(&mut ssa, 0, 0, 0);
     let limit = var(&mut ssa, 1, 0, 1);
-    let counter = var(&mut ssa, 2, 1, 0);
+    let counter = phi_var(&mut ssa, 2, 1);
     let step = var(&mut ssa, 3, 2, 0);
     let next = var(&mut ssa, 4, 2, 1);
 
@@ -1592,7 +1608,7 @@ fn a_guard_does_not_refine_across_a_critical_edge() {
     let ssa = b.finish();
     let cfg = SsaCfg::from_ssa(&ssa);
     let dominators = compute_dominators(&cfg, cfg.entry());
-    let converged = analyze(&ssa, &budget(64), &BTreeMap::new());
+    let converged = analyze(&ssa, &context(64), &BTreeMap::new());
     assert!(converged.is_ok());
     let Ok(ranges) = converged else { return };
     let at_join = ranges.range_at(&ssa, &dominators, x, 2);
@@ -1633,7 +1649,7 @@ fn an_unsigned_guard_does_not_refine_a_possibly_negative_value() {
     let ssa = b.finish();
     let cfg = SsaCfg::from_ssa(&ssa);
     let dominators = compute_dominators(&cfg, cfg.entry());
-    let converged = analyze(&ssa, &budget(64), &BTreeMap::new());
+    let converged = analyze(&ssa, &context(64), &BTreeMap::new());
     assert!(converged.is_ok());
     let Ok(ranges) = converged else { return };
     let not_below = ranges.range_at(&ssa, &dominators, x, 2);
@@ -2167,7 +2183,7 @@ fn a_fused_compare_and_branch_bounds_the_value_too() {
 
     let cfg = SsaCfg::from_ssa(&ssa);
     let dominators = compute_dominators(&cfg, cfg.entry());
-    let Ok(ranges) = analyze(&ssa, &budget(64), &BTreeMap::new()) else {
+    let Ok(ranges) = analyze(&ssa, &context(64), &BTreeMap::new()) else {
         return;
     };
 

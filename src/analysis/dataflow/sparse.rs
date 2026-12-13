@@ -20,18 +20,22 @@
 //!
 //! A sparse lane that only descends a finite lattice settles under any fair
 //! schedule. The dense lane may be gen/kill rather than monotone (a call that
-//! clobbers cells removes facts), so the solver bounds its visits at 64 per
-//! block plus 64 and reports a run that reached the bound as not converged
-//! rather than looping.
+//! clobbers cells removes facts), so the solver bounds its visits by
+//! [`Budget::SparseDenseVisits`] per block, and one block's worth more, and a
+//! run that reaches the bound gives no answer: it fails with the exhaustion,
+//! and what the problem holds then is to be discarded.
 
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 use rustc_hash::FxHashMap;
 
 use crate::{
-    analysis::{cfg::SsaCfg, context::AnalysisContext},
-    graph::{NodeId, algorithms::reverse_postorder_all},
-    interrupt::Interrupted,
+    analysis::{
+        budget::{Budget, Exhaustion, Unfinished},
+        cfg::SsaCfg,
+        context::AnalysisContext,
+    },
+    graph::{Adjacency, NodeId, algorithms::reverse_postorder_all},
     ir::{SsaFunction, variable::SsaVarId},
     target::Target,
 };
@@ -81,13 +85,11 @@ pub trait SparseDenseProblem<T: Target> {
     ) -> Self::State;
 }
 
-/// How a [`solve_sparse_dense`] run ended.
+/// A [`solve_sparse_dense`] run that reached its fixpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SparseDenseRun {
     /// Block visits made.
     pub steps: usize,
-    /// `false` when the run stopped at its bound rather than at a fixpoint.
-    pub reached_fixpoint: bool,
 }
 
 /// The parts of a [`solve_sparse_dense`] run that depend on the function alone:
@@ -102,9 +104,9 @@ pub struct SparseDenseRun {
 #[derive(Debug, Clone)]
 pub struct SparseDenseSchedule {
     /// Successors of each block, exception edges included.
-    successors: Vec<Vec<usize>>,
+    successors: Adjacency,
     /// Predecessors of each block, exception edges included.
-    predecessors: Vec<Vec<usize>>,
+    predecessors: Adjacency,
     /// Position of each block in reverse postorder: the order the worklist
     /// drains in.
     rank: Vec<usize>,
@@ -126,7 +128,9 @@ impl SparseDenseSchedule {
         // rather than by a terminator, and is scheduled and re-entered like any
         // other block.
         let cfg = SsaCfg::from_ssa(ssa);
-        let successors: Vec<Vec<usize>> = cfg.to_successor_lists();
+        let successors = Adjacency::from_rows(block_count, |block, row| {
+            row.extend_from_slice(cfg.block_successors(block));
+        });
         let rpo: Vec<usize> = reverse_postorder_all(&cfg)
             .into_iter()
             .map(NodeId::index)
@@ -137,14 +141,7 @@ impl SparseDenseSchedule {
                 *slot = position;
             }
         }
-        let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); block_count];
-        for (block, succs) in successors.iter().enumerate() {
-            for &succ in succs {
-                if let Some(preds) = predecessors.get_mut(succ) {
-                    preds.push(block);
-                }
-            }
-        }
+        let predecessors = successors.inverse();
         let handler_entry: Vec<bool> = (0..block_count)
             .map(|block| {
                 cfg.predecessor_blocks(block)
@@ -175,33 +172,31 @@ impl SparseDenseSchedule {
 /// function more than once derives it once and keeps it.
 ///
 /// The run asks `context`'s interrupt before every visit: a large function's
-/// run is thousands of them, seconds of work inside this one call.
+/// run is thousands of them, seconds of work inside this one call. Its
+/// [`Budget::SparseDenseVisits`] bound the visits.
 ///
 /// # Returns
 ///
-/// The number of visits and whether the run reached a fixpoint within its
-/// bound.
+/// The number of visits the run took to its fixpoint.
 ///
 /// # Errors
 ///
-/// [`Interrupted`] when the interrupt trips before the run ends; what the
-/// problem holds then is half done.
+/// [`Unfinished::Exhausted`] when the run reached its bound before a
+/// fixpoint, [`Unfinished::Interrupted`] when the interrupt tripped first:
+/// what the problem holds then is half done, and is to be discarded.
 pub fn solve_sparse_dense<T, P>(
     ssa: &SsaFunction<T>,
     schedule: &SparseDenseSchedule,
     problem: &mut P,
     context: &AnalysisContext<'_>,
-) -> Result<SparseDenseRun, Interrupted>
+) -> Result<SparseDenseRun, Unfinished>
 where
     T: Target,
     P: SparseDenseProblem<T>,
 {
     let block_count = ssa.blocks().len();
     if block_count == 0 {
-        return Ok(SparseDenseRun {
-            steps: 0,
-            reached_fixpoint: true,
-        });
+        return Ok(SparseDenseRun { steps: 0 });
     }
     let SparseDenseSchedule {
         successors,
@@ -219,9 +214,9 @@ where
         enqueue(block, rank, &mut heap, &mut queued);
     }
     let interrupt = context.interrupt();
-    let bound = block_count.saturating_mul(64).saturating_add(64);
+    let per_block = context.budget().limit(Budget::SparseDenseVisits);
+    let bound = per_block.saturating_mul(block_count.saturating_add(1));
     let mut steps = 0usize;
-    let mut reached_fixpoint = true;
     let mut changed: Vec<SsaVarId> = Vec::new();
 
     while let Some(Reverse((_, block))) = heap.pop() {
@@ -229,20 +224,24 @@ where
             Some(flag) if *flag => *flag = false,
             _ => continue,
         }
-        interrupt.check()?;
+        if interrupt.interrupted() {
+            return Err(Unfinished::Interrupted);
+        }
         steps = steps.saturating_add(1);
         if steps > bound {
-            reached_fixpoint = false;
-            break;
+            return Err(Unfinished::Exhausted(Exhaustion {
+                budget: Budget::SparseDenseVisits,
+                limit: per_block,
+                demand: per_block.saturating_add(1),
+            }));
         }
         let entry = if handler_entry.get(block).copied().unwrap_or(false) {
             problem.exceptional_entry()
         } else {
             problem.merge(
                 predecessors
-                    .get(block)
-                    .into_iter()
-                    .flatten()
+                    .row(block)
+                    .iter()
                     .filter_map(|&pred| leaving.get(pred).and_then(Option::as_ref)),
             )
         };
@@ -261,15 +260,12 @@ where
             }
         }
         if state_changed {
-            for &succ in successors.get(block).into_iter().flatten() {
+            for &succ in successors.row(block) {
                 enqueue(succ, rank, &mut heap, &mut queued);
             }
         }
     }
-    Ok(SparseDenseRun {
-        steps,
-        reached_fixpoint,
-    })
+    Ok(SparseDenseRun { steps })
 }
 
 /// Queues `block` at its rank unless it is already waiting, so the heap holds
@@ -319,11 +315,9 @@ fn value_users<T: Target>(ssa: &SsaFunction<T>) -> FxHashMap<SsaVarId, Vec<usize
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::*;
     use crate::{
-        interrupt::Interrupt,
+        analysis::budget::WorkBudget,
         ir::{
             SsaBlock, SsaInstruction,
             exception::{BlockRange, SsaExceptionHandler},
@@ -331,7 +325,7 @@ mod tests {
             value::ConstValue,
             variable::{DefSite, VariableOrigin},
         },
-        testing::{MACHINE, MockTarget, MockType},
+        testing::{MACHINE, MockTarget, MockType, TripsAt},
     };
 
     /// Records what the solver asks of it. The state a block leaves with is
@@ -415,13 +409,7 @@ mod tests {
             &AnalysisContext::new(MACHINE),
         )
         .expect("never interrupted");
-        assert_eq!(
-            run,
-            SparseDenseRun {
-                steps: 3,
-                reached_fixpoint: true
-            }
-        );
+        assert_eq!(run, SparseDenseRun { steps: 3 });
         assert_eq!(probe.visits, [0, 1, 2]);
     }
 
@@ -442,14 +430,13 @@ mod tests {
         for _ in 0..2 {
             let mut scheduled = Probe::default();
             scheduled.changes.push((2, v));
-            let run = solve_sparse_dense(
+            solve_sparse_dense(
                 &ssa,
                 &schedule,
                 &mut scheduled,
                 &AnalysisContext::new(MACHINE),
             )
-            .expect("never interrupted");
-            assert!(run.reached_fixpoint);
+            .expect("converges");
             assert_eq!(scheduled.visits, alone.visits);
         }
     }
@@ -463,63 +450,47 @@ mod tests {
         // B2 changes v's fact: B0, which defines it, and B2, which reads it,
         // run again; B1 does not.
         probe.changes.push((2, v));
-        let run = solve_sparse_dense(
+        solve_sparse_dense(
             &ssa,
             &SparseDenseSchedule::of(&ssa),
             &mut probe,
             &AnalysisContext::new(MACHINE),
         )
-        .expect("never interrupted");
-        assert!(run.reached_fixpoint);
+        .expect("converges");
         assert_eq!(probe.visits, [0, 1, 2, 0, 2]);
     }
 
-    /// A state that never settles stops at the bound, reported as not
-    /// converged rather than looping.
+    /// A state that never settles stops at the bound the context's budget
+    /// sets, and the run is no answer: it fails with the exhaustion, at the
+    /// default budget and at a smaller one, rather than looping.
     #[test]
     fn a_state_that_never_settles_stops_at_the_bound() {
         let mut ssa = SsaFunction::<MockTarget>::new(0, 0);
         let mut b0 = SsaBlock::new(0);
         b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 0 }));
         ssa.add_block(b0);
-        let mut probe = Probe {
-            growing: true,
-            ..Probe::default()
-        };
-        let run = solve_sparse_dense(
-            &ssa,
-            &SparseDenseSchedule::of(&ssa),
-            &mut probe,
-            &AnalysisContext::new(MACHINE),
-        )
-        .expect("never interrupted");
-        assert!(!run.reached_fixpoint);
-        assert_eq!(run.steps, 64 + 64 + 1);
-    }
-
-    /// Trips once it has been asked `left` times.
-    struct After {
-        /// How many more asks it answers no to.
-        left: AtomicUsize,
-    }
-
-    impl Interrupt for After {
-        fn interrupted(&self) -> bool {
-            let mut left = self.left.load(Ordering::Relaxed);
-            loop {
-                let Some(next) = left.checked_sub(1) else {
-                    return true;
-                };
-                match self.left.compare_exchange_weak(
-                    left,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return false,
-                    Err(now) => left = now,
-                }
-            }
+        for per_block in [64, 3] {
+            let mut probe = Probe {
+                growing: true,
+                ..Probe::default()
+            };
+            let context = AnalysisContext::new(MACHINE)
+                .with_budget(WorkBudget::DEFAULT.with_limit(Budget::SparseDenseVisits, per_block));
+            let run =
+                solve_sparse_dense(&ssa, &SparseDenseSchedule::of(&ssa), &mut probe, &context);
+            assert_eq!(
+                run,
+                Err(Unfinished::Exhausted(Exhaustion {
+                    budget: Budget::SparseDenseVisits,
+                    limit: per_block,
+                    demand: per_block + 1,
+                }))
+            );
+            assert_eq!(
+                probe.visits.len(),
+                2 * per_block,
+                "the bound, one block plus one"
+            );
         }
     }
 
@@ -536,12 +507,10 @@ mod tests {
             growing: true,
             ..Probe::default()
         };
-        let interrupt = After {
-            left: AtomicUsize::new(10),
-        };
+        let interrupt = TripsAt::new(11);
         let context = AnalysisContext::new(MACHINE).with_interrupt(&interrupt);
         let run = solve_sparse_dense(&ssa, &SparseDenseSchedule::of(&ssa), &mut probe, &context);
-        assert_eq!(run, Err(Interrupted));
+        assert_eq!(run, Err(Unfinished::Interrupted));
         assert_eq!(probe.visits.len(), 10, "ten visits, then the stop");
     }
 
@@ -573,6 +542,7 @@ mod tests {
             handler_range: BlockRange::new(1, 2),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         let mut probe = Probe::default();
         solve_sparse_dense(

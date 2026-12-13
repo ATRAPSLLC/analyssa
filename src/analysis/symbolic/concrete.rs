@@ -29,7 +29,10 @@ pub fn operand<T: Target>(value: &ConstValue<T>) -> Option<ConstValue<T>> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use crate::{
         analysis::symbolic::concrete::operand,
@@ -40,15 +43,15 @@ mod tests {
     /// Numeric admission declines opaque identities without invoking raw host traits.
     #[test]
     fn concrete_numeric_admission_does_not_copy_host_metadata() {
-        let calls = Rc::new(Cell::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         for value in [
-            ConstValue::<DefaultTarget>::Type(EqualityProbe::new(Rc::clone(&calls))),
-            ConstValue::MethodHandle(EqualityProbe::new(Rc::clone(&calls))),
-            ConstValue::FieldHandle(EqualityProbe::new(Rc::clone(&calls))),
-            ConstValue::Symbol(EqualityProbe::new(Rc::clone(&calls))),
+            ConstValue::<DefaultTarget>::Type(EqualityProbe::new(Arc::clone(&calls))),
+            ConstValue::MethodHandle(EqualityProbe::new(Arc::clone(&calls))),
+            ConstValue::FieldHandle(EqualityProbe::new(Arc::clone(&calls))),
+            ConstValue::Symbol(EqualityProbe::new(Arc::clone(&calls))),
         ] {
             assert!(operand(&value).is_none());
         }
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

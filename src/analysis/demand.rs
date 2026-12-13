@@ -4,14 +4,14 @@
 //! binding-time producer. Unknown causes remain explicit so a host can bind
 //! relevant caller inputs without requiring unrelated arguments to be static.
 
-use std::{collections::BTreeSet, fmt, hash::Hash, mem, rc::Rc};
+use std::{collections::BTreeSet, fmt, hash::Hash, mem, rc::Rc, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     analysis::{
         bindingtime::{BindingOracle, BindingTime, CallBinding},
-        budget::Exhaustion,
+        budget::{Exhaustion, Unfinished},
         cache::FunctionAnalyses,
         cfg::SsaCfg,
         context::AnalysisContext,
@@ -20,8 +20,8 @@ use crate::{
     },
     bitset::BitSet,
     graph::{
-        NodeId, RootedGraph,
-        algorithms::{DominatorTree, ReverseGraph, compute_dominators},
+        NodeId,
+        algorithms::{DominatorTree, ReverseGraph},
     },
     ir::{
         function::SsaFunction,
@@ -362,6 +362,18 @@ pub enum DependencyRefusal {
     InvalidObservation,
     /// Canonical memory analysis refused its retained-cell allowance.
     Memory(Exhaustion),
+    /// The host's interrupt stopped the canonical memory analysis: the run
+    /// the request is part of fails.
+    Interrupted,
+}
+
+impl From<Unfinished> for DependencyRefusal {
+    fn from(unfinished: Unfinished) -> Self {
+        match unfinished {
+            Unfinished::Exhausted(exhaustion) => Self::Memory(exhaustion),
+            Unfinished::Interrupted => Self::Interrupted,
+        }
+    }
 }
 
 /// A compact edge shared by binding-time and observation requests.
@@ -600,7 +612,7 @@ pub struct Dependencies<'a, T: Target> {
     /// The exception-aware control flow graph.
     cfg: SsaCfg<'a, T>,
     /// Dominance over it.
-    dominators: DominatorTree,
+    dominators: Arc<DominatorTree>,
     /// Lazy definition/use queries tied to the same immutable body.
     analyses: FunctionAnalyses<'a, T>,
     /// Whether unresolved identities and address-only edges are requested.
@@ -643,10 +655,14 @@ impl<'a, T: Target> Dependencies<'a, T> {
         oracle: &'a dyn BindingOracle<T>,
     ) -> Self {
         let cfg = SsaCfg::from_ssa(ssa);
-        let dominators = compute_dominators(&cfg, cfg.entry());
-        let memory = MemorySsa::build_with_cfg(&cfg, context, Some(&dominators), || {
-            analyze_function(ssa, context.budget(), context.models())
-        });
+        let dominators = cfg.dominators();
+        let analyses = FunctionAnalyses::new(ssa, context);
+        let memory = MemorySsa::build_with_cfg(
+            &cfg,
+            context,
+            || analyze_function(ssa, context),
+            || analyses.ranges(),
+        );
         Self {
             ssa,
             memory,
@@ -654,7 +670,7 @@ impl<'a, T: Target> Dependencies<'a, T> {
             oracle,
             cfg,
             dominators,
-            analyses: FunctionAnalyses::new(ssa, context),
+            analyses,
             tracing: true,
             sources: FxHashMap::default(),
             control: FxHashMap::default(),
@@ -674,6 +690,13 @@ impl<'a, T: Target> Dependencies<'a, T> {
         self.memory.exhaustion()
     }
 
+    /// Why the canonical memory analysis stopped short, when it did: its
+    /// retained-cell refusal, or the host's interrupt.
+    #[must_use]
+    pub const fn unfinished(&self) -> Option<Unfinished> {
+        self.memory.unfinished()
+    }
+
     /// Computes scalar binding times from the same dependency producer.
     pub fn binding_times(mut self) -> Vec<BindingTime> {
         self.tracing = false;
@@ -689,14 +712,14 @@ impl<'a, T: Target> Dependencies<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns invalid observations or canonical memory exhaustion without
-    /// publishing a partial signature.
+    /// Returns invalid observations, or canonical memory exhaustion or
+    /// interruption, without publishing a partial signature.
     pub fn request(
         &mut self,
         observation: Observation<'_, T>,
     ) -> Result<DependencySignature<T>, DependencyRefusal> {
-        if let Some(exhaustion) = self.memory.exhaustion() {
-            return Err(DependencyRefusal::Memory(exhaustion));
+        if let Some(unfinished) = self.memory.unfinished() {
+            return Err(unfinished.into());
         }
         let root = self.observation_source(observation)?;
         self.trace(root)
@@ -717,8 +740,8 @@ impl<'a, T: Target> Dependencies<'a, T> {
         &mut self,
         observations: &[Observation<'_, T>],
     ) -> Result<DependencySignature<T>, DependencyRefusal> {
-        if let Some(exhaustion) = self.memory.exhaustion() {
-            return Err(DependencyRefusal::Memory(exhaustion));
+        if let Some(unfinished) = self.memory.unfinished() {
+            return Err(unfinished.into());
         }
         if let [observation] = observations {
             return self.request(observation.clone());
@@ -764,8 +787,8 @@ impl<'a, T: Target> Dependencies<'a, T> {
                 block,
                 instruction,
             } => {
-                if let Some(exhaustion) = self.memory.exhaustion() {
-                    return Err(DependencyRefusal::Memory(exhaustion));
+                if let Some(unfinished) = self.memory.unfinished() {
+                    return Err(unfinished.into());
                 }
                 let Some(id) = self.memory.location_id(location) else {
                     return Err(DependencyRefusal::InvalidObservation);
@@ -812,13 +835,13 @@ impl<'a, T: Target> Dependencies<'a, T> {
             let closure = self.closure((input.value, input.role))?;
             match (&mut union, &members) {
                 (Some(union), _) => {
-                    union.union_growing(&closure);
+                    union.union_with(&closure);
                 }
                 // The first input's closure, shared while it is the only one.
                 (None, None) => members = Some(closure),
                 (None, Some(first)) => {
                     let mut joined = BitSet::clone(first);
-                    joined.union_growing(&closure);
+                    joined.union_with(&closure);
                     union = Some(joined);
                 }
             }
@@ -994,11 +1017,11 @@ impl<'a, T: Target> Dependencies<'a, T> {
             let mut closure = BitSet::new(0);
             for member in &members {
                 if let Some(mine) = own.get(member) {
-                    closure.union_growing(mine);
+                    closure.union_with(mine);
                 }
                 for read in reads.get(member).into_iter().flatten() {
                     if let Some(theirs) = self.closures.get(read) {
-                        closure.union_growing(theirs);
+                        closure.union_with(theirs);
                     }
                 }
             }
@@ -1100,7 +1123,7 @@ impl<'a, T: Target> Dependencies<'a, T> {
                 call.args
                     .iter()
                     .copied()
-                    .chain(call.implicit_inputs.iter().map(|input| input.value)),
+                    .chain(call.handed_inputs().map(|input| input.value)),
             );
             self.remember(&mut source, Cause::Call(block, instruction));
             return source;
@@ -1196,7 +1219,7 @@ impl<'a, T: Target> Dependencies<'a, T> {
                 .enumerate()
                 .filter(|(position, _)| *position != argument)
                 .map(|(_, value)| *value)
-                .chain(call.implicit_inputs.iter().map(|input| input.value)),
+                .chain(call.handed_inputs().map(|input| input.value)),
         );
         source.contents = true;
         self.remember(&mut source, Cause::Call(block, instr));
@@ -1304,18 +1327,33 @@ impl<'a, T: Target> Dependencies<'a, T> {
                     }
                 }
                 Some(MemoryDefSite::Phi { block }) => {
-                    self.remember(
-                        source,
-                        Cause::Memory(id, version, MemoryOrigin::Merge { block }),
-                    );
                     let mut operands = None;
+                    let mut thrown = false;
                     for phi in self.memory.memory_phis(block) {
                         if phi.location == *location && phi.result_version == version {
                             let mut versions = Vec::new();
                             versions.extend(phi.operands.iter().map(|operand| operand.version));
                             operands = Some(versions);
+                            thrown = phi.operands.iter().any(|operand| operand.exceptional);
                             break;
                         }
+                    }
+                    // A merge a throw brings versions into is entered from
+                    // wherever in its block the throw happened: which version
+                    // the contents are depends on that point, as well as on
+                    // each version merged.
+                    if thrown {
+                        self.remember(
+                            source,
+                            Cause::Memory(id, version, MemoryOrigin::Exception { block }),
+                        );
+                        source.dynamic = true;
+                        self.remember(source, Cause::Exception(block));
+                    } else {
+                        self.remember(
+                            source,
+                            Cause::Memory(id, version, MemoryOrigin::Merge { block }),
+                        );
                     }
                     source.absorb(self.control(block));
                     if let Some(operands) = operands {
@@ -1515,6 +1553,8 @@ impl<'a, T: Target> Dependencies<'a, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use rustc_hash::FxHashSet;
 
     use super::*;
@@ -1614,7 +1654,7 @@ mod tests {
     /// closure is found on a 256 KiB thread and names the chain's one input.
     #[test]
     fn a_long_chain_is_walked_on_a_small_stack() {
-        let reached = std::thread::Builder::new()
+        let reached = thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
                 let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);

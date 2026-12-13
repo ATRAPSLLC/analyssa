@@ -41,11 +41,12 @@ use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData};
 
 use crate::{
     analysis::{
+        budget::{Budget, Exhaustion, Unfinished},
+        context::AnalysisContext,
         dataflow::{
             framework::{AnalysisResults, DataFlowAnalysis, DataFlowCfg, Direction},
             lattice::MeetSemiLattice,
         },
-        exceptions::FunctionRoots,
     },
     bitset::BitSet,
     graph::NodeId,
@@ -64,6 +65,7 @@ use crate::{
 /// use analyssa::{
 ///     analysis::{
 ///         SsaCfg,
+///         context::AnalysisContext,
 ///         dataflow::{DataFlowSolver, ReachingDefinitions},
 ///     },
 ///     ir::SsaVarId,
@@ -75,7 +77,9 @@ use crate::{
 ///
 /// let analysis = ReachingDefinitions::new(&ssa);
 /// let solver = DataFlowSolver::new(analysis);
-/// let results = solver.solve(&ssa, &graph);
+/// let results = solver
+///     .solve(&ssa, &graph, &AnalysisContext::new(testing::MACHINE))
+///     .unwrap();
 ///
 /// // Access results: the branch condition defined in block 0 reaches block 1.
 /// let condition = SsaVarId::from_index(0);
@@ -109,19 +113,6 @@ pub struct DataFlowSolver<T: Target, A: DataFlowAnalysis<T>> {
     /// The backward boundary value, which every exit block's out-state starts
     /// from. `None` for a forward analysis.
     boundary: Option<A::Lattice>,
-    /// The function's exception entry points, for a backward analysis of a
-    /// function that has any.
-    ///
-    /// A block inside a protected region can leave through a throw from any of
-    /// its instructions, so its out-state also meets the in-states of the
-    /// handlers that throw reaches ([`FunctionRoots::exceptional_successors`]).
-    /// The graph's own exceptional edge runs from the region's guard only,
-    /// which is what dominance needs but not what a backward fact needs: a
-    /// value the handler reads is live at every block that can throw into it.
-    roots: Option<FunctionRoots>,
-    /// Per handler root, the blocks whose out-state meets its in-state, so a
-    /// change to the handler re-enqueues them.
-    exceptional_predecessors: Vec<Vec<usize>>,
     /// Number of iterations performed.
     iterations: usize,
     _phantom: PhantomData<T>,
@@ -141,8 +132,6 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
             order_priority: Vec::new(),
             exit_blocks: BitSet::new(0),
             boundary: None,
-            roots: None,
-            exceptional_predecessors: Vec::new(),
             iterations: 0,
             _phantom: PhantomData,
         }
@@ -152,10 +141,12 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
     ///
     /// Seeds every block with the analysis's initial value, stamps the boundary
     /// value onto the entry (forward) or exit blocks (backward), then drains a
-    /// priority worklist until no block's state changes. There is no iteration
-    /// cap: termination rests on the lattice having finite height, or on
-    /// [`DataFlowAnalysis::widen`] forcing convergence for an unbounded one. A
-    /// function with no blocks short-circuits to empty results, since the state
+    /// priority worklist until no block's state changes. Termination rests on
+    /// the lattice having finite height, or on [`DataFlowAnalysis::widen`]
+    /// forcing convergence for an unbounded one; `context`'s
+    /// [`Budget::DataflowVisits`] bound the visits all the same, so a lattice
+    /// that does neither stops, and its interrupt stops the run. A function
+    /// with no blocks short-circuits to empty results, since the state
     /// vectors would otherwise be indexed by a block that does not exist.
     ///
     /// # Arguments
@@ -163,34 +154,43 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
     /// * `ssa` - The SSA function whose blocks and variables the analysis reads.
     /// * `cfg` - The control flow graph supplying entry, exits, traversal order,
     ///   and the predecessor/successor edges the fixpoint propagates along.
+    /// * `context` - The host's context: its budget bounds the visits and its
+    ///   interrupt stops them.
     ///
     /// # Returns
     ///
     /// Per-block input and output states at the fixpoint.
+    ///
+    /// # Errors
+    ///
+    /// [`Unfinished::Exhausted`] when the visits ran out before the fixpoint,
+    /// [`Unfinished::Interrupted`] when the interrupt stopped them: no state
+    /// is a fixpoint then, and none is returned.
     pub fn solve<C: DataFlowCfg>(
         mut self,
         ssa: &SsaFunction<T>,
         cfg: &C,
-    ) -> AnalysisResults<A::Lattice>
+        context: &AnalysisContext<'_>,
+    ) -> Result<AnalysisResults<A::Lattice>, Unfinished>
     where
         A::Lattice: Clone,
     {
         let num_blocks = ssa.block_count();
         if num_blocks == 0 {
-            return AnalysisResults::new(Vec::new(), Vec::new());
+            return Ok(AnalysisResults::new(Vec::new(), Vec::new()));
         }
 
         // Initialize states
         self.initialize(ssa, cfg);
 
         // Main iteration loop
-        self.iterate(ssa, cfg);
+        self.iterate(ssa, cfg, context)?;
 
         // Finalize
         self.analysis
             .finalize(&self.in_states, &self.out_states, ssa);
 
-        AnalysisResults::new(self.in_states, self.out_states)
+        Ok(AnalysisResults::new(self.in_states, self.out_states))
     }
 
     /// Returns the number of iterations performed.
@@ -254,19 +254,6 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
                 }
                 self.exit_blocks = exit_blocks;
                 self.boundary = Some(boundary);
-
-                let roots = FunctionRoots::of(ssa);
-                self.exceptional_predecessors = vec![Vec::new(); num_blocks];
-                if roots.has_flow_roots() {
-                    for block in 0..num_blocks {
-                        for &handler in roots.exceptional_successors(block) {
-                            if let Some(preds) = self.exceptional_predecessors.get_mut(handler) {
-                                preds.push(block);
-                            }
-                        }
-                    }
-                    self.roots = Some(roots);
-                }
             }
         }
 
@@ -308,15 +295,38 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
     ///
     /// * `ssa` - The SSA function passed through to the transfer function.
     /// * `cfg` - The control flow graph supplying the edges to propagate along.
-    fn iterate<C: DataFlowCfg>(&mut self, ssa: &SsaFunction<T>, cfg: &C)
+    /// * `context` - What bounds the visits and stops them ([`Self::solve`]).
+    ///
+    /// # Errors
+    ///
+    /// Why the fixpoint was not reached ([`Self::solve`]).
+    fn iterate<C: DataFlowCfg>(
+        &mut self,
+        ssa: &SsaFunction<T>,
+        cfg: &C,
+        context: &AnalysisContext<'_>,
+    ) -> Result<(), Unfinished>
     where
         A::Lattice: Clone,
     {
+        let per_block = context.budget().limit(Budget::DataflowVisits);
+        let bound = per_block.saturating_mul(ssa.block_count().saturating_add(1));
+        let probe = context.probe();
         while let Some(Reverse((_, block_idx))) = self.worklist.pop() {
             if let Some(slot) = self.in_worklist.get_mut(block_idx) {
                 *slot = false;
             }
             self.iterations = self.iterations.saturating_add(1);
+            if probe.interrupted_at(self.iterations) {
+                return Err(Unfinished::Interrupted);
+            }
+            if self.iterations > bound {
+                return Err(Unfinished::Exhausted(Exhaustion {
+                    budget: Budget::DataflowVisits,
+                    limit: per_block,
+                    demand: per_block.saturating_add(1),
+                }));
+            }
 
             let changed = match A::DIRECTION {
                 Direction::Forward => self.process_forward(block_idx, ssa, cfg),
@@ -328,6 +338,7 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
                 self.add_affected_to_worklist(block_idx, cfg);
             }
         }
+        Ok(())
     }
 
     /// Processes a block in the forward direction.
@@ -362,22 +373,21 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
     {
         // Compute input by meeting all predecessor outputs
         let node = NodeId::new(block_idx);
-        let Some(current_in) = self.in_states.get(block_idx).cloned() else {
+        if block_idx >= self.in_states.len() {
             return false;
-        };
+        }
         // Meet all predecessor outputs. The accumulator is seeded once and the
-        // rest are folded in place, so the whole fold costs one clone rather
-        // than one per predecessor.
+        // rest are folded in place, so the whole fold costs at most one clone
+        // rather than one per predecessor (and zero extra clones on write-back).
         //
         // The entry block starts from its boundary value and meets its
-        // predecessors into it. A well-formed function gives the entry none
-        // (the verifier's `EntryHasPredecessors`), so this is the boundary
-        // alone; one that does not still gets its loop's state instead of
-        // having it silently replaced by the boundary. Meeting into the
-        // previous in-state is exact because the boundary is where it started
-        // and meet is idempotent.
+        // predecessors into it.
         let is_entry = node == cfg.entry();
-        let mut result: Option<A::Lattice> = is_entry.then(|| current_in.clone());
+        let mut result: Option<A::Lattice> = if is_entry {
+            self.in_states.get(block_idx).cloned()
+        } else {
+            None
+        };
         for pred in cfg.predecessors(node) {
             let Some(pred_out) = self.out_states.get(pred.index()) else {
                 continue;
@@ -388,18 +398,21 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
             }
         }
         // A block with no predecessors (the entry, or an unreachable block)
-        // keeps its current in-state.
-        let input = result.unwrap_or_else(|| current_in.clone());
-
-        if let Some(slot) = self.in_states.get_mut(block_idx) {
-            *slot = input.clone();
+        // keeps its existing in-state in place without cloning.
+        if let Some(input) = result
+            && let Some(slot) = self.in_states.get_mut(block_idx)
+        {
+            *slot = input;
         }
 
-        // Apply transfer function
+        // Apply transfer function borrowing the updated in-state in place.
         let Some(block) = ssa.block(block_idx) else {
             return false;
         };
-        let output = self.analysis.transfer(block_idx, block, &input, ssa);
+        let Some(input) = self.in_states.get(block_idx) else {
+            return false;
+        };
+        let output = self.analysis.transfer(block_idx, block, input, ssa);
 
         // Check if output changed
         let visit = self.bump_visit(block_idx);
@@ -454,21 +467,19 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
         A::Lattice: Clone,
     {
         let node = NodeId::new(block_idx);
+        if block_idx >= self.out_states.len() {
+            return false;
+        }
         // An exit starts from the boundary; any other block from its first
-        // successor. The rest are folded in place, so the whole meet costs one
-        // clone rather than one per edge.
-        let mut result: Option<A::Lattice> = if self.exit_blocks.contains_checked(block_idx) {
+        // successor. `cfg.successors(node)` already carries both terminator
+        // and exceptional edges on `SsaCfg`.
+        let mut result: Option<A::Lattice> = if self.exit_blocks.contains(block_idx) {
             self.boundary.clone()
         } else {
             None
         };
-        let handlers = self
-            .roots
-            .as_ref()
-            .map_or(&[][..], |roots| roots.exceptional_successors(block_idx));
-        let successors = cfg.successors(node).map(NodeId::index);
-        for succ in successors.chain(handlers.iter().copied()) {
-            let Some(succ_in) = self.in_states.get(succ) else {
+        for succ in cfg.successors(node) {
+            let Some(succ_in) = self.in_states.get(succ.index()) else {
                 continue;
             };
             match result.as_mut() {
@@ -477,20 +488,21 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
             }
         }
         // A dead end (no successor of either kind, not an exit) keeps its
-        // current out-state.
-        let Some(output) = result.or_else(|| self.out_states.get(block_idx).cloned()) else {
-            return false;
-        };
-
-        if let Some(slot) = self.out_states.get_mut(block_idx) {
-            *slot = output.clone();
+        // existing out-state in place without cloning.
+        if let Some(output) = result
+            && let Some(slot) = self.out_states.get_mut(block_idx)
+        {
+            *slot = output;
         }
 
-        // Apply transfer function (backward: input = transfer(output))
+        // Apply transfer function borrowing the updated out-state in place.
         let Some(block) = ssa.block(block_idx) else {
             return false;
         };
-        let input = self.analysis.transfer(block_idx, block, &output, ssa);
+        let Some(output) = self.out_states.get(block_idx) else {
+            return false;
+        };
+        let input = self.analysis.transfer(block_idx, block, output, ssa);
 
         // Check if input changed
         let visit = self.bump_visit(block_idx);
@@ -539,14 +551,10 @@ impl<T: Target, A: DataFlowAnalysis<T>> DataFlowSolver<T, A> {
                 }
             }
             Direction::Backward => {
-                // Backward: predecessors are affected, and so is every block
-                // that can throw into this one.
+                // Backward: predecessors (including exceptional predecessors on
+                // `SsaCfg`) are affected.
                 for pred in cfg.predecessors(node) {
                     enqueue(pred.index(), &mut self.in_worklist, &mut self.worklist);
-                }
-                let thrower_lists = self.exceptional_predecessors.get(block_idx);
-                for &pred in thrower_lists.map_or(&[][..], Vec::as_slice) {
-                    enqueue(pred, &mut self.in_worklist, &mut self.worklist);
                 }
             }
         }

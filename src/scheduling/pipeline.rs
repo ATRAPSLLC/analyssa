@@ -18,49 +18,36 @@
 //! away". One of those is a healthy function and the other is a defect in a
 //! pass, and a host that cannot see the difference finds out much later.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use crate::{
     analysis::{VerifyLevel, budget::Budget},
     ir::function::SsaFunction,
     scheduling::{
         env::{FunctionPass, PassEnv, run_pass_with_repair},
-        transaction::{GroupOutcome, PassTransaction},
+        transaction::{GROUP_VERIFY_LEVEL, GroupOutcome, PassTransaction, Verify},
     },
     target::Target,
 };
 
-/// How much a group's failure is allowed to cost.
+/// How a group's passes are snapshotted and what its failure costs.
 ///
-/// Two questions, and they are worth separating. *Whether* a group's work was
-/// discarded is known the moment it happens and costs nothing to record.
-/// *Which* pass discarded it is only answerable by running the passes again,
-/// one at a time - and the answer is for whoever is reading the report, not for
-/// the run producing it, which can do nothing with a name.
-///
-/// So the default records and moves on, and naming the pass is asked for.
+/// A failure never costs the work of the passes that did not fail: the
+/// passes that succeed alone are kept, and the one that failed is named in the
+/// report, whatever the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GroupPolicy {
-    /// One snapshot for the group; if it fails, restore and record it.
+    /// One snapshot for the group; if it fails, restore it and re-run the
+    /// passes one at a time under their own snapshots.
     ///
-    /// The default. A rollback appears in the report against the group, with
-    /// no pass named, and the run continues - the function is back as it was,
-    /// which is the guarantee the snapshot exists for. Nothing is re-run, so a
-    /// failure costs one restore.
+    /// The default. The re-run is paid only on a failure, which should not
+    /// happen at all, and buys the two things a group-level restore alone
+    /// cannot: the work of the passes that succeed alone, which the restore
+    /// discarded along with the rest, and the name of the pass whose own run
+    /// is rejected. A failing pass stops the group's run where it fails: the
+    /// passes after it would only run on what it left.
     #[default]
     Group,
-    /// [`Group`](Self::Group), and on a failure re-run the passes one at a
-    /// time under their own snapshots.
-    ///
-    /// For diagnosis. It buys two things the cheap policy cannot: the name of
-    /// the pass whose own run is rejected, and the work of the passes that
-    /// would have succeeded, which the group-level rollback discarded along
-    /// with the rest. Both are paid for with a second run of every pass in the
-    /// group, on a path that should not be taken at all.
-    ///
-    /// [`PipelineSpec::diagnose`] turns this on for every group at once, which
-    /// is how a host re-runs something its report flagged.
-    GroupThenIsolate,
     /// A snapshot per pass, always.
     ///
     /// For a group whose passes are known to be able to break each other, where
@@ -156,7 +143,7 @@ impl<T: Target> PipelineSpec<T> {
     pub const fn new(groups: Vec<PassGroup<T>>) -> Self {
         Self {
             groups,
-            verify: Some(VerifyLevel::Standard),
+            verify: Some(GROUP_VERIFY_LEVEL),
             telemetry: false,
         }
     }
@@ -179,29 +166,12 @@ impl<T: Target> PipelineSpec<T> {
         self
     }
 
-    /// Turns the spec into the one a host re-runs to explain a report.
-    ///
-    /// Records the per-pass trace, and upgrades every
-    /// [`GroupPolicy::Group`] to [`GroupPolicy::GroupThenIsolate`] so a
-    /// rollback names the pass responsible instead of only the group.
-    ///
-    /// Both cost, which is why neither is on for an ordinary run: the trace is
-    /// an entry per pass per iteration, and isolation runs every pass in a
-    /// failing group a second time. A host reaches for this once its report
-    /// says something was discarded - not before, when there is nothing to
-    /// explain.
-    ///
-    /// [`GroupPolicy::PerPass`] and [`GroupPolicy::Unguarded`] are left as they
-    /// are: both are deliberate choices about a particular group, and neither
-    /// hides which pass did what.
+    /// Turns the spec into the one a host re-runs to explain a report: it
+    /// records the per-pass trace, an entry per pass per iteration, which an
+    /// ordinary run does not pay for.
     #[must_use]
-    pub fn diagnose(mut self) -> Self {
+    pub const fn diagnose(mut self) -> Self {
         self.telemetry = true;
-        for group in &mut self.groups {
-            if matches!(group.policy, GroupPolicy::Group) {
-                group.policy = GroupPolicy::GroupThenIsolate;
-            }
-        }
         self
     }
 }
@@ -244,9 +214,8 @@ pub struct Rollback {
     pub group: &'static str,
     /// The pass, when isolation identified one.
     ///
-    /// `None` for a group rolled back as a whole, which is the
-    /// [`GroupPolicy::GroupThenIsolate`] case where re-running the passes
-    /// individually found none that failed on its own.
+    /// `None` for a group rolled back as a whole: re-running its passes one at
+    /// a time found none that failed on its own, so it was their combination.
     pub pass: Option<&'static str>,
     /// Which iteration of the fixpoint it happened in, counting from one.
     pub iteration: usize,
@@ -298,6 +267,24 @@ impl PipelineReport {
     #[must_use]
     pub fn clean(&self) -> bool {
         self.converged && self.rollbacks.is_empty()
+    }
+
+    /// The iterations in which both `first` and `second` rewrote the
+    /// function, by pass name, as the trace records them ([`PassRun`]): how
+    /// often two opposite passes, one undoing the shape the other makes,
+    /// both moved in one round. Two that undo each other move together every
+    /// round until the cap, so a count above one or two shows the pair going
+    /// round long before the cap would. Zero without telemetry.
+    #[must_use]
+    pub fn rounds_changed_by_both(&self, first: &str, second: &str) -> usize {
+        let changed = |pass: &str| {
+            self.trace
+                .iter()
+                .filter(|run| run.changed && run.pass == pass)
+                .map(|run| run.iteration)
+                .collect::<BTreeSet<_>>()
+        };
+        changed(first).intersection(&changed(second)).count()
     }
 }
 
@@ -418,9 +405,11 @@ impl<T: Target> FunctionPipeline<T> {
     ///
     /// What the run did, including everything it discarded.
     pub fn run(&mut self, ir: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> PipelineReport {
-        // Whatever the environment holds was computed before this run, of a
-        // function the caller may have edited since.
-        env.ranges().invalidate();
+        // The passes read the function's edges and dominators again and
+        // again; they are kept until the run ends ([`Analysis::DURING_RUNS`]).
+        //
+        // [`Analysis::DURING_RUNS`]: crate::ir::store::Analysis::DURING_RUNS
+        let _run = ir.analyses().run();
         let mut progress = Progress {
             report: PipelineReport {
                 converged: true,
@@ -455,6 +444,7 @@ impl<T: Target> FunctionPipeline<T> {
                     transaction: &mut self.transaction,
                     progress: &mut progress,
                     env,
+                    verify: self.spec.verify,
                 }
                 .run_group(group, ir);
                 if progress.stopped(env) {
@@ -484,6 +474,8 @@ struct GroupRun<'a, 'e, T: Target> {
     progress: &'a mut Progress,
     /// What the passes run under.
     env: &'a PassEnv<'e, T>,
+    /// The level a changed result is verified at ([`PipelineSpec::verify`]).
+    verify: Option<VerifyLevel>,
 }
 
 impl<T: Target> GroupRun<'_, '_, T> {
@@ -519,42 +511,35 @@ impl<T: Target> GroupRun<'_, '_, T> {
                 changed
             }
             GroupPolicy::PerPass => self.run_each(group, ir),
-            GroupPolicy::Group | GroupPolicy::GroupThenIsolate => {
-                let isolate = matches!(group.policy, GroupPolicy::GroupThenIsolate);
-                let mut failed = false;
+            GroupPolicy::Group => {
                 let quiet_before = self.progress.quiet;
                 // What each pass reported, for the trace: a group kept whole
                 // still has passes that rewrote nothing, and naming those as
                 // changed would point a host at the wrong pass.
                 let mut rewrites = Vec::new();
-                let outcome = self.transaction.run_group(ir, |ir| {
-                    let mut changed = false;
-                    for pass in &group.passes {
-                        if self.progress.settled() {
-                            break;
-                        }
-                        let rewrote = match run_pass_with_repair(pass.as_ref(), ir, self.env) {
-                            Ok(ran) => ran,
-                            // A failure must not read as "changed nothing". An
-                            // unchanged group is accepted *without
-                            // verification* - a group that rewrote nothing
-                            // cannot have broken anything - so reporting false
-                            // here would keep whatever the failed pass left
-                            // behind, unchecked. Reporting the change is what
-                            // makes the self.transaction look, and roll back.
-                            Err(_) => {
-                                failed = true;
-                                true
+                let verify = self.verify.map_or(Verify::Never, Verify::Changed);
+                let (outcome, failure) =
+                    GroupOutcome::of(self.transaction.run_guarded::<(), _>(ir, verify, |ir| {
+                        let mut changed = false;
+                        for pass in &group.passes {
+                            if self.progress.settled() {
+                                break;
                             }
-                        };
-                        changed |= rewrote;
-                        self.progress.note(rewrote);
-                        if self.progress.telemetry {
-                            rewrites.push(rewrote);
+                            // A failing pass rolls the group back whatever
+                            // the verifier would say of what it left, and
+                            // stops the group's run: the passes after it
+                            // would only run on that.
+                            let rewrote = run_pass_with_repair(pass.as_ref(), ir, self.env)
+                                .map_err(|_| ())?;
+                            changed |= rewrote;
+                            self.progress.note(rewrote);
+                            if self.progress.telemetry {
+                                rewrites.push(rewrote);
+                            }
                         }
-                    }
-                    changed
-                });
+                        Ok(changed)
+                    }));
+                let failed = failure.is_some();
                 if self.progress.stopped(self.env) {
                     return false;
                 }
@@ -572,10 +557,6 @@ impl<T: Target> GroupRun<'_, '_, T> {
                     // pay for isolation, and only here, where something has
                     // already gone wrong.
                     GroupOutcome::RolledBack => {
-                        // The function is back as it was before the group,
-                        // and a pass inside it may have computed facts about
-                        // what the group left.
-                        self.env.ranges().invalidate();
                         // The passes before the group saw the function it is
                         // back to.
                         self.progress.quiet = quiet_before;
@@ -584,18 +565,6 @@ impl<T: Target> GroupRun<'_, '_, T> {
                         } else {
                             RollbackReason::Rejected
                         };
-
-                        // The cheap answer: the group's work is gone and the
-                        // function is back as it was. That is the whole fact,
-                        // and it is already in hand.
-                        if !isolate {
-                            self.progress.rollback(group.name, None, reason);
-                            for pass in &group.passes {
-                                self.progress.note(false);
-                                self.progress.trace(group.name, pass.name(), false);
-                            }
-                            return false;
-                        }
 
                         let before = self.progress.report.rollbacks.len();
                         let changed = self.run_each(group, ir);
@@ -632,21 +601,11 @@ impl<T: Target> GroupRun<'_, '_, T> {
         pass: &dyn FunctionPass<T>,
         ir: &mut SsaFunction<T>,
     ) -> bool {
-        let mut failed = false;
-        let outcome =
-            self.transaction
-                .run_group(ir, |ir| match run_pass_with_repair(pass, ir, self.env) {
-                    Ok(changed) => changed,
-                    Err(_) => {
-                        failed = true;
-                        // Report the change so the self.transaction verifies and restores
-                        // rather than keeping whatever a failed pass left behind.
-                        true
-                    }
-                });
-        if matches!(outcome, GroupOutcome::RolledBack) {
-            self.env.ranges().invalidate();
-        }
+        let verify = self.verify.map_or(Verify::Never, Verify::Changed);
+        let (outcome, failure) = GroupOutcome::of(self.transaction.run_guarded(ir, verify, |ir| {
+            run_pass_with_repair(pass, ir, self.env).map_err(|_| ())
+        }));
+        let failed = failure.is_some();
         if self.progress.stopped(self.env) {
             return false;
         }
@@ -677,14 +636,41 @@ mod tests {
     use super::*;
     use crate::{
         Error, Result,
-        analysis::{budget::WorkBudget, context::AnalysisContext},
+        analysis::{budget::WorkBudget, context::AnalysisContext, ranges::ValueRanges},
         events::NullListener,
-        interrupt::Interrupt,
         ir::{instruction::SsaInstruction, ops::SsaOp},
-        passes::ranges::ValueRanges,
         scheduling::{ModificationScope, PassEnv},
-        testing::{MACHINE, MockTarget, const_i32_return},
+        testing::{MACHINE, MockTarget, TripsAt, const_i32_return},
     };
+
+    /// **Two passes moving in one round are counted per round.** `a` and
+    /// `b` both rewrite in rounds 1 and 3, `a` alone in round 2, a pass that
+    /// left the function alone counts for nothing, and a pair with an unknown
+    /// pass moves together in no round.
+    #[test]
+    fn rounds_changed_by_both_counts_the_rounds_two_passes_moved_in() {
+        let run = |pass, iteration, changed| PassRun {
+            group: "group",
+            pass,
+            iteration,
+            changed,
+        };
+        let report = PipelineReport {
+            trace: vec![
+                run("a", 1, true),
+                run("b", 1, true),
+                run("a", 2, true),
+                run("b", 2, false),
+                run("a", 3, true),
+                run("b", 3, true),
+                run("b", 3, true),
+            ],
+            ..PipelineReport::default()
+        };
+        assert_eq!(report.rounds_changed_by_both("a", "b"), 2);
+        assert_eq!(report.rounds_changed_by_both("b", "a"), 2);
+        assert_eq!(report.rounds_changed_by_both("a", "c"), 0);
+    }
 
     /// Every answer the readers of one pipeline run were given, in order.
     type Reads = Arc<Mutex<Vec<Arc<ValueRanges>>>>;
@@ -902,19 +888,49 @@ mod tests {
         );
     }
 
-    /// Ranges an environment held before the run describe a function the
-    /// caller may have changed since; the run starts without them.
+    /// **A run reads the ranges of the function as it stands.** Ranges read
+    /// before the run describe the function then: changed since, however
+    /// the caller changed it, the run computes them again; unchanged, the
+    /// run reads the ones the function keeps.
     #[test]
-    fn a_run_does_not_trust_ranges_from_before_it() {
-        let reads = Reads::default();
-        let spec = PipelineSpec::new(vec![PassGroup::new("reads", vec![reader(&reads, false)])]);
-        let mut ssa = const_i32_return(1);
-        let env = rounds(1);
-        let held = env.ranges().get(&ssa).expect("a constant return converges");
+    fn a_run_reads_the_ranges_of_the_function_as_it_stands() {
+        let run = |change: bool| {
+            let reads = Reads::default();
+            let spec =
+                PipelineSpec::new(vec![PassGroup::new("reads", vec![reader(&reads, false)])]);
+            let mut ssa = const_i32_return(1);
+            let env = rounds(1);
+            let held = env.ranges().get(&ssa).expect("a constant return converges");
+            if change && let Some(block) = ssa.block_mut(0) {
+                block
+                    .instructions_mut()
+                    .insert(0, SsaInstruction::synthetic(SsaOp::Nop));
+            }
+            let _ = FunctionPipeline::new(spec).run(&mut ssa, &env);
+            let reads = recorded(&reads);
+            reads.first().is_some_and(|read| Arc::ptr_eq(&held, read))
+        };
+        assert!(!run(true), "a changed function's ranges are computed again");
+        assert!(run(false), "an unchanged function's are the ones it keeps");
+    }
 
-        let _ = FunctionPipeline::new(spec).run(&mut ssa, &env);
-        let reads = recorded(&reads);
-        assert!(!Arc::ptr_eq(&held, &reads[0]));
+    /// **A group's result is verified at the level its spec states.** A pass
+    /// that leaves a jump to a block that does not exist is rolled back under
+    /// the default level, and kept where the spec verifies nothing.
+    #[test]
+    fn a_group_is_verified_at_its_specs_level() {
+        for verify in [Some(GROUP_VERIFY_LEVEL), None] {
+            let spec = PipelineSpec::new(vec![PassGroup::new("break", vec![Box::new(BreakIt)])])
+                .verifying(verify);
+            let mut ssa = const_i32_return(1);
+            let report = FunctionPipeline::new(spec).run(&mut ssa, &rounds(1));
+            let kept = ssa
+                .block(0)
+                .and_then(|block| block.instructions().first())
+                .is_some_and(|row| matches!(row.op(), SsaOp::Jump { target: 99 }));
+            assert_eq!(report.rollbacks.is_empty(), verify.is_none(), "{verify:?}");
+            assert_eq!(kept, verify.is_none(), "{verify:?}");
+        }
     }
 
     #[test]
@@ -935,21 +951,6 @@ mod tests {
         assert_eq!(report.iterations, 4);
     }
 
-    /// An interrupt that trips on its `at`th ask, counting from one, and
-    /// stays tripped.
-    struct TripAt {
-        /// The ask it trips on.
-        at: usize,
-        /// Asks so far.
-        asks: AtomicUsize,
-    }
-
-    impl Interrupt for TripAt {
-        fn interrupted(&self) -> bool {
-            self.asks.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= self.at
-        }
-    }
-
     /// **An interrupted run stops at the pass it was asked before, and says
     /// so.** A function that would change for a hundred rounds, under an
     /// interrupt that trips on its `at`th ask: the run asks no more after
@@ -967,17 +968,14 @@ mod tests {
         };
         let mut passes = Vec::new();
         for at in 1..=12 {
-            let probe = TripAt {
-                at,
-                asks: AtomicUsize::new(0),
-            };
+            let probe = TripsAt::new(at);
             let env = rounds(50).with_interrupt(&probe);
             let mut ssa = const_i32_return(1);
             let report = FunctionPipeline::new(spec()).run(&mut ssa, &env);
             assert!(report.interrupted, "tripped on ask {at}");
             assert!(!report.converged, "tripped on ask {at}");
             assert_eq!(
-                probe.asks.load(Ordering::Relaxed),
+                probe.asks(),
                 at,
                 "nothing is asked after the ask that tripped"
             );
@@ -1033,17 +1031,13 @@ mod tests {
             GroupPolicy::Unguarded,
             GroupPolicy::PerPass,
             GroupPolicy::Group,
-            GroupPolicy::GroupThenIsolate,
         ] {
             let spec = PipelineSpec::new(vec![
                 PassGroup::new("stopping", vec![Box::new(StopsPartWay)]).with_policy(policy),
             ]);
             // The run asks before the group (the first ask) and the pass asks
             // inside it (the second), which trips.
-            let probe = TripAt {
-                at: 2,
-                asks: AtomicUsize::new(0),
-            };
+            let probe = TripsAt::new(2);
             let env = rounds(4).with_interrupt(&probe);
             let mut ssa = const_i32_return(1);
             let report = FunctionPipeline::new(spec).run(&mut ssa, &env);
@@ -1075,11 +1069,77 @@ mod tests {
         assert!(!report.clean());
     }
 
+    /// Returns an error without touching the function.
+    struct Fails;
+
+    impl FunctionPass<MockTarget> for Fails {
+        fn name(&self) -> &'static str {
+            "fails"
+        }
+
+        fn modification_scope(&self) -> ModificationScope {
+            ModificationScope::UsesOnly
+        }
+
+        fn run(
+            &self,
+            _ssa: &mut SsaFunction<MockTarget>,
+            _env: &PassEnv<'_, MockTarget>,
+        ) -> Result<bool> {
+            Err(Error::new("failed"))
+        }
+    }
+
+    /// Counts its runs and changes nothing.
+    struct Counts(Arc<AtomicUsize>);
+
+    impl FunctionPass<MockTarget> for Counts {
+        fn name(&self) -> &'static str {
+            "counts"
+        }
+
+        fn modification_scope(&self) -> ModificationScope {
+            ModificationScope::UsesOnly
+        }
+
+        fn run(
+            &self,
+            _ssa: &mut SsaFunction<MockTarget>,
+            _env: &PassEnv<'_, MockTarget>,
+        ) -> Result<bool> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(false)
+        }
+    }
+
+    /// **A failing pass stops its group's run.** `Fails` then `Counts`: the
+    /// group's run ends at the failure, since `Counts` would only run on what
+    /// `Fails` left, and the re-run a pass at a time runs `Counts` once.
     #[test]
-    fn a_discarded_rewrite_is_reported_without_a_second_run() {
-        // The failure this exists for: the bad pass is rolled back, so the
-        // pipeline looks like it simply had nothing to do. Reporting that the
-        // work was discarded needs no re-run and so is always done.
+    fn a_failing_pass_stops_its_groups_run() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let spec = PipelineSpec::new(vec![PassGroup::new(
+            "group",
+            vec![Box::new(Fails), Box::new(Counts(Arc::clone(&runs)))],
+        )]);
+        let report = FunctionPipeline::new(spec).run(&mut const_i32_return(1), &rounds(1));
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "{report:?}");
+        assert!(
+            report
+                .rollbacks
+                .iter()
+                .any(|rollback| rollback.pass == Some("fails")),
+            "{report:?}"
+        );
+    }
+
+    /// **A group's failure costs only the pass that failed.** `AddNop` and
+    /// `BreakIt` in one group under the default policy: the group is rolled
+    /// back, re-run a pass at a time, and `BreakIt` is named while `AddNop`'s
+    /// work is kept; the report is not clean, so a host cannot read the run as
+    /// a function with nothing left to do.
+    #[test]
+    fn a_failing_pass_is_named_and_the_rest_of_its_group_kept() {
         let spec = PipelineSpec::new(vec![PassGroup::new(
             "normalize",
             vec![Box::new(AddNop::new(4)), Box::new(BreakIt)],
@@ -1094,52 +1154,11 @@ mod tests {
             report
                 .rollbacks
                 .iter()
-                .all(|rollback| rollback.pass.is_none()),
-            "naming a pass costs a second run, which this policy does not pay: {report:?}"
-        );
-        assert!(
-            report
-                .rollbacks
-                .iter()
-                .all(|rollback| rollback.group == "normalize"),
-            "{report:?}"
-        );
-        // The function is back as it was, which is what the snapshot is for.
-        assert!(ssa.validate().is_ok(), "{ssa}");
-    }
-
-    #[test]
-    fn diagnosing_a_discarded_rewrite_names_the_pass() {
-        // Re-run with diagnostics, which is what a host does once its report
-        // says something was discarded. Isolation both names the pass and
-        // keeps the work of the one that was fine.
-        let spec = PipelineSpec::new(vec![PassGroup::new(
-            "normalize",
-            vec![Box::new(AddNop::new(4)), Box::new(BreakIt)],
-        )])
-        .diagnose();
-        let mut pipeline = FunctionPipeline::new(spec);
-        let mut ssa = const_i32_return(1);
-        let env = rounds(4);
-
-        let report = pipeline.run(&mut ssa, &env);
-        assert!(!report.rollbacks.is_empty(), "{report:?}");
-        assert!(
-            report
-                .rollbacks
-                .iter()
-                .any(|rollback| rollback.pass == Some("break-it")),
+                .all(|rollback| rollback.group == "normalize" && rollback.pass == Some("break-it")),
             "isolation names the pass that broke it: {report:?}"
         );
-        assert!(
-            report
-                .rollbacks
-                .iter()
-                .all(|rollback| rollback.group == "normalize"),
-            "{report:?}"
-        );
-        // And the good pass's work survived.
-        assert!(report.changed);
+        assert!(report.changed, "the good pass's work survived");
+        assert!(!report.clean());
         assert!(ssa.validate().is_ok(), "{ssa}");
     }
 
@@ -1190,7 +1209,6 @@ mod tests {
     fn a_run_stops_once_every_pass_has_seen_the_function() {
         for policy in [
             GroupPolicy::Group,
-            GroupPolicy::GroupThenIsolate,
             GroupPolicy::PerPass,
             GroupPolicy::Unguarded,
         ] {

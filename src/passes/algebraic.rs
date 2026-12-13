@@ -16,7 +16,7 @@
 //!    wins. An op with a second definition is considered only when that
 //!    definition is a flags output nothing reads, since every replacement
 //!    either has no flags output or sets its flags differently.
-//!    1. **Constant folding** ([`Machine::evaluate`]): every value operand is
+//!    1. **Constant folding** ([`Machine::evaluate`](crate::analysis::consts::Machine::evaluate)): every value operand is
 //!       a known constant, so the op is a literal. A computation over lanes
 //!       whose restart is at or beyond its length executes no element, so
 //!       each of its results is what it leaves ([`executing_nothing`](crate::analysis::algebraic::executing_nothing)).
@@ -82,21 +82,27 @@ mod site;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use self::{apply::apply_simplifications, site::Site};
+use self::{
+    apply::apply_simplifications,
+    site::{Scan, Site},
+};
 use crate::{
     Error, Result,
     analysis::{
         address::AddressWalk,
+        budget::Allowance,
         cfg::SsaCfg,
-        consts::Machine,
         convert::{NarrowPhiOperand, NarrowValue, Readers, narrowable_phis},
         distribute::Factoring,
-        doubleword::{DoublewordFold, Regrouping, StorePair, WideLoad},
+        doubleword::{
+            Bitwise, DoublewordFold, HalvesRelation, Product, Regrouping, Shifted, StorePair,
+            WideLoad,
+        },
         reshape::{ReshapedPhis, SourceOperand},
     },
     events::EventKind,
     facts::Substitution,
-    graph::{NodeId, algorithms::compute_dominators},
+    graph::NodeId,
     ir::{
         function::{SsaEditOptions, SsaFunction},
         instruction::SsaInstruction,
@@ -140,7 +146,7 @@ where
     T: Target,
 {
     let cfg = SsaCfg::from_ssa(ssa);
-    let dominators = compute_dominators(&cfg, NodeId::new(0));
+    let dominators = cfg.dominators();
     // Each phi joining one place, the place, and the predecessors whose
     // operands name it another way.
     let mut joined: Vec<(usize, usize, SsaVarId, Vec<usize>)> = Vec::new();
@@ -204,8 +210,8 @@ where
     }
     // Every edge carries the place itself: the phi is then the trivial one
     // the phi passes collapse, by their own checks of what may read it.
-    let mut rewritten = false;
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+        let mut rewritten = false;
         for (block_idx, phi_idx, place, other) in joined {
             for predecessor in other {
                 if editor.set_phi_operand(block_idx, phi_idx, predecessor, place)? {
@@ -216,9 +222,9 @@ where
                 .location(block_idx)
                 .message("a phi of one place is that place".to_string());
         }
-        Ok(())
+        Ok(rewritten)
     });
-    rewritten && result.is_ok()
+    env.settle(outcome, "joining phis of one place", false)
 }
 
 /// Rewrites every web of phis joining one reshape of values as that reshape
@@ -238,21 +244,25 @@ where
 ///
 /// # Returns
 ///
-/// `true` if any web was rewritten, or the edit failed, leaving the function
-/// to be cleaned; else `false`.
+/// `true` if any web was rewritten; an edit the verifier refuses is undone,
+/// recorded declined, and substitutes nothing.
 fn unreshape_phis<T>(ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> bool
 where
     T: Target,
 {
     let readers = Readers::of(ssa);
-    let webs = ReshapedPhis::of(ssa, &readers);
+    let allowance = Allowance::new(*env.context().budget());
+    let webs = ReshapedPhis::of(ssa, &readers, &allowance);
+    for exhaustion in allowance.exhausted() {
+        env.exhausted(exhaustion);
+    }
     if webs.is_empty() {
         return false;
     }
     let sources = ReshapedPhis::released(&webs, &readers);
     // Each phi's result and the source phi standing for it.
     let mut unreshaped: Vec<(SsaVarId, SsaVarId)> = Vec::new();
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for web in webs {
             let mut source_phis = BTreeMap::new();
             for phi in &web.phis {
@@ -293,12 +303,7 @@ where
                 let index = editor
                     .function()
                     .block(phi.block)
-                    .and_then(|block| {
-                        block
-                            .phi_nodes()
-                            .iter()
-                            .position(|node| node.result() == phi.result)
-                    })
+                    .and_then(|block| block.phi_position(phi.result))
                     .ok_or_else(|| Error::new("a web phi is missing from its block"))?;
                 editor.remove_phi(phi.block, index)?;
                 editor.add_phi(phi.block, node)?;
@@ -329,14 +334,18 @@ where
                     .message("a phi of reshaped values is the reshape of their phi".to_string());
             }
         }
+        // The source phi holds what the phi held, in the register the joined
+        // values are in, and a reshape it no longer joins holds its source:
+        // noted before the session's repair removes the one and renumbers
+        // the other.
+        for (reshaped, source) in unreshaped.into_iter().chain(sources) {
+            editor.note_substitution(reshaped, source, Substitution::Algebraic);
+        }
         Ok(())
     });
-    // A failed edit leaves the function mutated; see `apply_simplifications`.
-    let _ = result;
-    // The source phi holds what the phi held, in the register the joined
-    // values are in, and a reshape it no longer joins holds its source.
-    for (reshaped, source) in unreshaped.into_iter().chain(sources) {
-        ssa.note_substitution(reshaped, source, Substitution::Algebraic);
+    if let Err(error) = result {
+        env.declined("unreshaping phis", &error);
+        return false;
     }
     true
 }
@@ -362,8 +371,8 @@ where
 ///
 /// # Returns
 ///
-/// `true` if any phi was narrowed, or the edit failed, leaving the function
-/// to be cleaned; else `false`.
+/// `true` if any phi was narrowed; an edit the verifier refuses is undone,
+/// recorded declined, and substitutes nothing.
 pub fn narrow_phis<T>(
     ssa: &mut SsaFunction<T>,
     env: &PassEnv<'_, T>,
@@ -384,12 +393,10 @@ where
     let mut sources: Vec<(SsaVarId, SsaVarId)> = Vec::new();
     let mut planned = Vec::with_capacity(plans.len());
     for plan in plans {
-        let Some(phi) = ssa.block(plan.block).and_then(|block| {
-            block
-                .phi_nodes()
-                .iter()
-                .find(|phi| phi.result() == plan.result)
-        }) else {
+        let Some(phi) = ssa
+            .block(plan.block)
+            .and_then(|block| block.find_phi_defining(plan.result))
+        else {
             continue;
         };
         for (operand, (_, narrow)) in phi.operands().iter().zip(&plan.operands) {
@@ -410,7 +417,7 @@ where
     }
     // Each wide phi's result and the narrow phi standing for it.
     let mut narrowed: Vec<(SsaVarId, SsaVarId)> = Vec::new();
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         // Every narrow phi first, as the phis of a web join each other's.
         let mut narrow_of: BTreeMap<SsaVarId, SsaVarId> = BTreeMap::new();
         for (_, _, plan) in &planned {
@@ -477,12 +484,7 @@ where
             let index = editor
                 .function()
                 .block(block_idx)
-                .and_then(|block| {
-                    block
-                        .phi_nodes()
-                        .iter()
-                        .position(|phi| phi.result() == wide)
-                })
+                .and_then(|block| block.phi_position(wide))
                 .ok_or_else(|| Error::new("a narrowed phi is missing from its block"))?;
             editor.remove_phi(block_idx, index)?;
             editor.add_phi(block_idx, node)?;
@@ -527,20 +529,20 @@ where
                 .location(0)
                 .message("a phi of extended values is the extension of their phi".to_string());
         }
+        // The narrow phi holds what the wide one held, at its width: the
+        // registers the joined values are in, which the wide phi's extension no
+        // longer is once its readers read the narrow phi. And a joined
+        // extension dies with the wide phi, its narrow value read in its place:
+        // the register the extension was written to holds that value. Noted
+        // before the session's repair removes the replaced values.
+        for (old, new) in narrowed.into_iter().chain(sources) {
+            editor.note_substitution(old, new, Substitution::Algebraic);
+        }
         Ok(())
     });
-    // A failed edit leaves the function mutated; see `apply_simplifications`.
-    let _ = result;
-    // The narrow phi holds what the wide one held, at its width: the
-    // registers the joined values are in, which the wide phi's extension no
-    // longer is once its readers read the narrow phi.
-    for (wide, narrow) in narrowed {
-        ssa.note_substitution(wide, narrow, Substitution::Algebraic);
-    }
-    // And a joined extension dies with the wide phi, its narrow value read in
-    // its place: the register the extension was written to holds that value.
-    for (extension, source) in sources {
-        ssa.note_substitution(extension, source, Substitution::Algebraic);
+    if let Err(error) = result {
+        env.declined("narrowing phis", &error);
+        return false;
     }
     true
 }
@@ -600,6 +602,29 @@ enum Simplification<T: Target> {
     /// is left of each high half are built from their halves and the terms
     /// summed just before it.
     Regrouped(Box<Regrouping>),
+    /// Replace a composition of two halves with the double-width `and`, `or`
+    /// or `xor` they compute ([`Doubleword::bitwise`](crate::analysis::doubleword::Doubleword::bitwise)): each operand is composed
+    /// from its halves just before it.
+    Bitwise(Bitwise),
+    /// Replace a composition of two halves with the double-width product
+    /// they compute ([`Doubleword::product`](crate::analysis::doubleword::Doubleword::product)): each operand is composed
+    /// from its halves just before it.
+    Product(Product),
+    /// Replace a composition of two halves with the double-width shift they
+    /// compute ([`Doubleword::shifted`](crate::analysis::doubleword::Doubleword::shifted)): the value composed from its halves,
+    /// shifted by the count's bits the shifts read where they stay below the
+    /// double width, and zero past it.
+    Shifted(Shifted),
+    /// Replace a comparison of double-width values computed in halves with
+    /// the comparison of the values its sides' halves are
+    /// ([`Doubleword::compared`](crate::analysis::doubleword::Doubleword::compared)): an equality is the values' equality, the signed
+    /// order the negation of the values' signed `<`, defined just before it.
+    Compared {
+        /// What the comparison tests of its first side against its second.
+        relation: HalvesRelation,
+        /// The first side's value and the second's.
+        values: [SsaVarId; 2],
+    },
     /// Replace two stores of a double-width value's halves with one store of
     /// the value ([`Doubleword::store_pair`](crate::analysis::doubleword::Doubleword::store_pair)): the halves are composed just
     /// before the later store, which stores the composition, and the earlier
@@ -697,9 +722,9 @@ struct SimplificationCandidate<T: Target> {
 /// * `constants` - Constant-valued variables from [`SsaFunction::find_constants`],
 ///   consulted by the identity and constant-fold checks, and extended with
 ///   each constant a candidate folds to.
-/// * `uses` - Use counts from [`SsaFunction::count_uses`], for the dead-flags
-///   checks.
-/// * `ptr_size` - Target pointer width, used when folding pointer-typed operands.
+/// * `scan` - What every site shares: the use counts from
+///   [`SsaFunction::count_uses`], for the dead-flags checks, the target, and
+///   the work each rule may do, where what it was refused is kept.
 ///
 /// # Returns
 ///
@@ -707,8 +732,7 @@ struct SimplificationCandidate<T: Target> {
 fn find_candidates<T: Target>(
     ssa: &SsaFunction<T>,
     constants: &mut BTreeMap<SsaVarId, ConstValue<T>>,
-    uses: &BTreeMap<SsaVarId, usize>,
-    machine: Machine,
+    scan: &Scan<'_>,
 ) -> Vec<SimplificationCandidate<T>> {
     let mut candidates = Vec::new();
     // The stores a store pair takes, by block and position: a store is one
@@ -718,7 +742,7 @@ fn find_candidates<T: Target>(
     for (block_idx, instr_idx, instr) in ssa.iter_instructions() {
         let op = instr.op();
         if let Some(candidate) =
-            Site::new(ssa, op, block_idx, instr_idx, constants, uses, machine).simplification()
+            Site::new(ssa, op, block_idx, instr_idx, constants, scan).simplification()
         {
             if let Simplification::StorePair(pair) = &candidate.simplification {
                 if paired.contains(&(block_idx, pair.first)) {
@@ -812,7 +836,11 @@ where
         // collected before any edit. Counting per operation would make the scan
         // quadratic in the function's size.
         let uses = ssa.count_uses();
-        let candidates = find_candidates(ssa, &mut constants, &uses, machine);
+        let scan = Scan::new(&uses, machine, *env.context().budget());
+        let candidates = find_candidates(ssa, &mut constants, &scan);
+        for exhaustion in scan.allowance.exhausted() {
+            env.exhausted(exhaustion);
+        }
         let simplified = apply_simplifications(ssa, candidates, env);
         let narrowed = narrow_phis(ssa, env, |_| false);
         let joined = join_one_place(ssa, env, machine.ptr_size);
@@ -826,7 +854,8 @@ mod tests {
     use crate::{
         Error, NullListener, Result,
         analysis::{
-            consts::{ConstEvaluator, Destination},
+            budget::WorkBudget,
+            consts::{ConstEvaluator, Destination, Machine},
             context::AnalysisContext,
             doubleword,
             execution::StaticExecution,
@@ -851,8 +880,8 @@ mod tests {
         pointer::PointerSize,
         target::{Endianness, VectorShuffleLane, VectorShuffleMask},
         testing::{
-            MACHINE, MockConvLink, MockConversionChain, MockTarget, MockType, mock_i32, mock_i64,
-            mock_op_at, mock_ptr, run_mock_pass_boundary,
+            FactfulTarget, MACHINE, MockConvLink, MockConversionChain, MockOrigin, MockTarget,
+            MockType, mock_i32, mock_i64, mock_op_at, mock_ptr, run_mock_pass_boundary,
         },
     };
 
@@ -909,6 +938,184 @@ mod tests {
         f.add_block(block);
         f.recompute_uses();
         f
+    }
+
+    /// **The rows a rewrite adds stand at the instruction it rewrites.** Each
+    /// rewrite that adds rows does part of one instruction's work in them: a
+    /// product of constants' second half placed after it, a part a shift
+    /// pair keeps extended ahead of the shift down, a narrowed product's
+    /// constant ahead of the product, a mask shared by two operands taken out
+    /// ahead of the join, and a sum computed in halves and stored as them
+    /// composed ahead of the one store. Lifted with an address for every instruction, the function
+    /// the pass leaves has no row that stands for none, and the instruction
+    /// rewritten, the last of its kind, stands with the rows added for it.
+    /// Stated at no instruction, a host placed those at the instruction
+    /// before.
+    #[test]
+    fn the_rows_a_rewrite_adds_stand_at_the_instruction_it_rewrites() {
+        type Body = fn(&mut SsaBlockBuilder<'_, FactfulTarget>) -> Result<(), Error>;
+        let rewrites =
+            |label: &str, args: usize, body: Body, rewritten: fn(&SsaOp<FactfulTarget>) -> bool| {
+                let mut builder = SsaFunctionBuilder::<FactfulTarget>::new(args, 0);
+                builder.in_block(0, body).expect("build block");
+                let mut ssa = builder.finish().expect("finish");
+                FactfulTarget::lift(&mut ssa);
+                let anchor = ssa
+                    .blocks()
+                    .iter()
+                    .flat_map(|block| block.instructions())
+                    .rfind(|row| rewritten(row.op()))
+                    .map(|row| *row.original());
+                assert!(anchor.is_some(), "{label}: the instruction rewritten");
+                let log: EventLog<FactfulTarget> = EventLog::new();
+                // A byte order, so the halves stored apart are a value's.
+                let machine = Machine {
+                    byte_order: Some(Endianness::Little),
+                    ..MACHINE
+                };
+                assert_eq!(
+                    AlgebraicSimplificationPass.run(
+                        &mut ssa,
+                        &PassEnv::new(&0u32, &log, AnalysisContext::new(machine))
+                    ),
+                    Ok(true),
+                    "{label}"
+                );
+                let unsourced = FactfulTarget::unsourced(&ssa);
+                assert!(
+                    unsourced.is_empty(),
+                    "{label}: rows of no instruction: {unsourced:?}\n{ssa}"
+                );
+                let at_anchor = ssa
+                    .blocks()
+                    .iter()
+                    .flat_map(|block| block.instructions())
+                    .filter(|row| Some(*row.original()) == anchor)
+                    .count();
+                assert!(
+                    at_anchor > 1,
+                    "{label}: {at_anchor} rows stand at the rewrite\n{ssa}"
+                );
+            };
+        fn u64d() -> SsaDefSpec<FactfulTarget> {
+            SsaDefSpec::tmp(MockType::U64)
+        }
+        fn u32d() -> SsaDefSpec<FactfulTarget> {
+            SsaDefSpec::tmp(MockType::U32)
+        }
+        fn i64d() -> SsaDefSpec<FactfulTarget> {
+            SsaDefSpec::tmp(MockType::I64)
+        }
+        fn i32d() -> SsaDefSpec<FactfulTarget> {
+            SsaDefSpec::tmp(MockType::I32)
+        }
+        rewrites(
+            "a product of constants",
+            0,
+            |block| {
+                let a = block.const_value(u64d(), ConstValue::U64(u64::MAX))?;
+                let b = block.const_value(u64d(), ConstValue::U64(3))?;
+                let (low, high) = block.wide_mul(u64d(), u64d(), a, b, true)?;
+                let both = block.xor(u64d(), low, high)?;
+                block.ret(Some(both))
+            },
+            |op| matches!(op, SsaOp::WideMul { .. }),
+        );
+        rewrites(
+            "a part a shift pair keeps",
+            1,
+            |block| {
+                let value = block.load_arg(i64d(), 0)?;
+                let up = block.const_value(i64d(), ConstValue::I64(32))?;
+                let shifted = block.shl(i64d(), value, up)?;
+                let down = block.const_value(i64d(), ConstValue::I64(32))?;
+                let part = block.shr(i64d(), shifted, down, true)?;
+                block.ret(Some(part))
+            },
+            |op| matches!(op, SsaOp::Shr { .. }),
+        );
+        rewrites(
+            "a narrowed product",
+            1,
+            |block| {
+                let a = block.load_arg(i32d(), 0)?;
+                let wide = block.conv(i64d(), a, MockType::I64, false, false)?;
+                let five = block.const_value(i64d(), ConstValue::I64(5))?;
+                let product = block.mul(i64d(), wide, five)?;
+                let narrow = block.conv(i32d(), product, MockType::I32, false, false)?;
+                block.ret(Some(narrow))
+            },
+            |op| {
+                matches!(
+                    op,
+                    SsaOp::IntConv {
+                        target: MockType::I32,
+                        ..
+                    }
+                )
+            },
+        );
+        rewrites(
+            "a shared mask",
+            3,
+            |block| {
+                let a = block.load_arg(i32d(), 0)?;
+                let b = block.load_arg(i32d(), 1)?;
+                let mask = block.load_arg(i32d(), 2)?;
+                let left = block.and(i32d(), a, mask)?;
+                let right = block.and(i32d(), b, mask)?;
+                let joined = block.or(i32d(), left, right)?;
+                block.ret(Some(joined))
+            },
+            |op| matches!(op, SsaOp::Or { .. }),
+        );
+        rewrites(
+            "a sum computed in halves and stored as them",
+            2,
+            |block| {
+                let a = block.load_arg(u64d(), 0)?;
+                let b = block.load_arg(u64d(), 1)?;
+                let shift = block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(32))?;
+                let split = |block: &mut SsaBlockBuilder<'_, FactfulTarget>, value| {
+                    let low = block.conv(u32d(), value, MockType::U32, false, true)?;
+                    let shifted = block.shr(u64d(), value, shift, true)?;
+                    let high = block.conv(u32d(), shifted, MockType::U32, false, true)?;
+                    Ok::<_, Error>((low, high))
+                };
+                let (al, ah) = split(block, a)?;
+                let (bl, bh) = split(block, b)?;
+                let low = block.add(u32d(), al, bl)?;
+                let carry = block.clt(SsaDefSpec::tmp(MockType::I1), low, al, true)?;
+                let carry = block.conv(u32d(), carry, MockType::U32, false, true)?;
+                let high = block.add(u32d(), ah, bh)?;
+                let high = block.add(u32d(), high, carry)?;
+                let base = block.const_value(u64d(), ConstValue::U64(0x1000))?;
+                let at = |block: &mut SsaBlockBuilder<'_, FactfulTarget>, offset| {
+                    block.emit_def(u64d(), |dest| SsaOp::PtrAdd {
+                        dest,
+                        base,
+                        index: None,
+                        stride: 1,
+                        offset,
+                        result_type: MockType::U64,
+                    })
+                };
+                let up = at(block, 4)?;
+                block.store_indirect(up, high, MockType::U32)?;
+                let down = at(block, 0)?;
+                block.store_indirect(down, low, MockType::U32)?;
+                block.ret(None)
+            },
+            |op| {
+                matches!(
+                    op,
+                    SsaOp::StoreIndirect {
+                        value_type: MockType::U32,
+                        ..
+                    }
+                )
+            },
+        );
     }
 
     /// **A double-width product of constants is two constants, and a fold below
@@ -1168,9 +1375,16 @@ mod tests {
                     },
                     ..MACHINE
                 };
-                match Site::new(&ssa, op, 0, 0, &constants, &BTreeMap::new(), machine)
-                    .simplification()?
-                    .simplification
+                match Site::new(
+                    &ssa,
+                    op,
+                    0,
+                    0,
+                    &constants,
+                    &Scan::new(&BTreeMap::new(), machine, WorkBudget::DEFAULT),
+                )
+                .simplification()?
+                .simplification
                 {
                     Simplification::Constant(value) => value.integer_pattern(PointerSize::Bit64),
                     _ => None,
@@ -1250,9 +1464,16 @@ mod tests {
             },
         ] {
             assert!(
-                Site::new(&ssa, &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-                    .simplification()
-                    .is_none(),
+                Site::new(
+                    &ssa,
+                    &op,
+                    0,
+                    0,
+                    &constants,
+                    &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT)
+                )
+                .simplification()
+                .is_none(),
                 "{op:?} must not fold on a float operand"
             );
         }
@@ -1273,9 +1494,16 @@ mod tests {
             right: x,
             flags: None,
         };
-        let candidate = Site::new(&ssa, &sub, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("x - x folds for integers");
+        let candidate = Site::new(
+            &ssa,
+            &sub,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("x - x folds for integers");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -1297,15 +1525,94 @@ mod tests {
             right: x,
             flags: None,
         };
-        let candidate = Site::new(&ssa, &xor, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("x ^ x folds for integers");
+        let candidate = Site::new(
+            &ssa,
+            &xor,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("x ^ x folds for integers");
         assert!(
             matches!(
                 candidate.simplification,
                 Simplification::Constant(ConstValue::I64(0))
             ),
             "a 64-bit operand must yield a 64-bit zero, got {:?}",
+            candidate.simplification
+        );
+    }
+
+    /// A truth value is stored in a byte but holds only `False` or `True`:
+    /// `b ^ b` is `False`, not the byte-wide integer zero its storage width
+    /// would name.
+    #[test]
+    fn self_cancellation_of_a_truth_value_is_false() {
+        let ssa = typed_fn(&[MockType::Bool, MockType::Bool, MockType::Bool]);
+        let b = SsaVarId::from_index(0);
+        let dest = SsaVarId::from_index(2);
+        let constants: BTreeMap<SsaVarId, ConstValue<MockTarget>> = BTreeMap::new();
+
+        let xor: SsaOp<MockTarget> = SsaOp::Xor {
+            dest,
+            left: b,
+            right: b,
+            flags: None,
+        };
+        let candidate = Site::new(
+            &ssa,
+            &xor,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("b ^ b folds for a truth value");
+        assert!(
+            matches!(
+                candidate.simplification,
+                Simplification::Constant(ConstValue::False)
+            ),
+            "a truth value must yield False, got {:?}",
+            candidate.simplification
+        );
+    }
+
+    /// The zero `x - x` folds to is of `x`'s type, its sign included: an
+    /// unsigned byte's is `U8(0)`, which the destination of that type holds,
+    /// not the signed byte its width alone would name.
+    #[test]
+    fn self_cancellation_of_an_unsigned_byte_is_an_unsigned_zero() {
+        let ssa = typed_fn(&[MockType::U8, MockType::U8, MockType::U8]);
+        let x = SsaVarId::from_index(0);
+        let dest = SsaVarId::from_index(2);
+        let constants: BTreeMap<SsaVarId, ConstValue<MockTarget>> = BTreeMap::new();
+
+        let sub: SsaOp<MockTarget> = SsaOp::Sub {
+            dest,
+            left: x,
+            right: x,
+            flags: None,
+        };
+        let candidate = Site::new(
+            &ssa,
+            &sub,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("x - x folds for integers");
+        assert!(
+            matches!(
+                candidate.simplification,
+                Simplification::Constant(ConstValue::U8(0))
+            ),
+            "an unsigned byte must yield U8(0), got {:?}",
             candidate.simplification
         );
     }
@@ -1731,7 +2038,15 @@ mod tests {
         let op = and_op.expect("and op");
         let constants = ssa.find_constants();
         let check = |uses: &BTreeMap<SsaVarId, usize>| {
-            Site::new(&ssa, &op, 0, 0, &constants, uses, MACHINE).simplification()
+            Site::new(
+                &ssa,
+                &op,
+                0,
+                0,
+                &constants,
+                &Scan::new(uses, MACHINE, WorkBudget::DEFAULT),
+            )
+            .simplification()
         };
         assert!(
             check(&ssa.count_uses()).is_none(),
@@ -1812,8 +2127,7 @@ mod tests {
             0,
             0,
             &constants,
-            &ssa.count_uses(),
-            MACHINE,
+            &Scan::new(&ssa.count_uses(), MACHINE, WorkBudget::DEFAULT),
         )
         .simplification()
         .expect("an identity whose flags nothing reads must fold");
@@ -1858,8 +2172,7 @@ mod tests {
                 0,
                 0,
                 &constants,
-                &ssa.count_uses(),
-                MACHINE,
+                &Scan::new(&ssa.count_uses(), MACHINE, WorkBudget::DEFAULT),
             )
             .simplification()
             .is_none(),
@@ -2506,8 +2819,15 @@ mod tests {
             unsigned: false,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("div-by-1 should simplify");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == left));
     }
@@ -2527,9 +2847,16 @@ mod tests {
             unsigned: false,
             flags: None,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("rem-by-1 simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("rem-by-1 simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -2548,9 +2875,16 @@ mod tests {
             right: x,
             signaling: false,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("ceq(x,x) simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("ceq(x,x) simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(1))
@@ -2570,9 +2904,16 @@ mod tests {
             unsigned: false,
             signaling: false,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("clt(x,x) simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("clt(x,x) simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -2592,9 +2933,16 @@ mod tests {
             unsigned: false,
             signaling: false,
         };
-        let candidate = Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-            .simplification()
-            .expect("cgt(x,x) simplifies");
+        let candidate = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification()
+        .expect("cgt(x,x) simplifies");
         assert!(matches!(
             candidate.simplification,
             Simplification::Constant(ConstValue::I32(0))
@@ -2614,8 +2962,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x + 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2633,8 +2988,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x * 1 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2652,8 +3014,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x * 0 should simplify to 0");
         assert!(matches!(
             candidate.simplification,
@@ -2673,8 +3042,15 @@ mod tests {
             right: x,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x - x should simplify to 0");
         assert!(matches!(
             candidate.simplification,
@@ -2772,9 +3148,16 @@ mod tests {
                     }
                 }
             }
-            let found = Site::new(&ssa, &op, 0, 0, &constants, &ssa.count_uses(), MACHINE)
-                .simplification()
-                .map(|candidate| candidate.simplification);
+            let found = Site::new(
+                &ssa,
+                &op,
+                0,
+                0,
+                &constants,
+                &Scan::new(&ssa.count_uses(), MACHINE, WorkBudget::DEFAULT),
+            )
+            .simplification()
+            .map(|candidate| candidate.simplification);
             (x, y, found)
         };
         let (x, _, found) = candidate(Absorbing::AndOfOr);
@@ -2825,8 +3208,15 @@ mod tests {
             right: x,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x & x should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2843,8 +3233,15 @@ mod tests {
             right: x,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x | x should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2862,8 +3259,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x & -1 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2881,8 +3285,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x | 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2900,8 +3311,15 @@ mod tests {
             right: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x ^ 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2919,8 +3337,15 @@ mod tests {
             amount: SsaVarId::from_index(1),
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x << 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -2928,16 +3353,27 @@ mod tests {
     /// **A leading-zero count shifted by its width's bits is the zero test.**
     /// ARM's `clz r0, r1; lsr r0, r0, #5` lifts as `(v == 0 ? 32 : 31 -
     /// bsr(v)) >> 5`, which is `zext(v == 0)`; shifted by any other amount it
-    /// is a number of leading zeros, and stays.
+    /// is a number of leading zeros, and stays. So does the same shape over a
+    /// 64-bit value: `31 - bsr(v)` of a value at or past `2^32` wraps, and the
+    /// shift leaves it nonzero.
     #[test]
     fn a_leading_zero_count_shifted_by_its_width_is_a_zero_test() {
-        let folded = |shift: i32| {
+        let folded_over = |shift: i32, wide: bool| {
             let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
             let mut ids = Vec::new();
             builder
                 .in_block(0, |block| {
-                    let value = block.load_arg(mock_i32(), 0)?;
-                    let zero = block.const_value(mock_i32(), ConstValue::I32(0))?;
+                    let (value, zero) = if wide {
+                        (
+                            block.load_arg(mock_i64(), 0)?,
+                            block.const_value(mock_i64(), ConstValue::I64(0))?,
+                        )
+                    } else {
+                        (
+                            block.load_arg(mock_i32(), 0)?,
+                            block.const_value(mock_i32(), ConstValue::I32(0))?,
+                        )
+                    };
                     let test = block.ceq(mock_i32(), value, zero)?;
                     let width = block.const_value(mock_i32(), ConstValue::I32(32))?;
                     let top = block.const_value(mock_i32(), ConstValue::I32(31))?;
@@ -2965,12 +3401,16 @@ mod tests {
                 .is_some_and(|op| matches!(op, SsaOp::IntConv { operand, unsigned: true, .. } if operand == test))
         };
         assert!(
-            folded(5),
+            folded_over(5, false),
             "shifted by five, the count of 32 bits is the zero test"
         );
         assert!(
-            !folded(4),
+            !folded_over(4, false),
             "control: shifted by four, it is a count and stays"
+        );
+        assert!(
+            !folded_over(5, true),
+            "a 64-bit value's count past 32 bits stays"
         );
     }
 
@@ -3131,8 +3571,15 @@ mod tests {
             unsigned: false,
             flags: None,
         };
-        let result =
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE).simplification();
+        let result = Site::new(
+            &int_fn(),
+            &op,
+            0,
+            0,
+            &constants,
+            &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT),
+        )
+        .simplification();
         let candidate = result.expect("x >> 0 should simplify to x");
         assert!(matches!(candidate.simplification, Simplification::Copy(v) if v == x));
     }
@@ -3151,9 +3598,16 @@ mod tests {
             flags: None,
         };
         assert!(
-            Site::new(&int_fn(), &op, 0, 0, &constants, &BTreeMap::new(), MACHINE)
-                .simplification()
-                .is_none()
+            Site::new(
+                &int_fn(),
+                &op,
+                0,
+                0,
+                &constants,
+                &Scan::new(&BTreeMap::new(), MACHINE, WorkBudget::DEFAULT)
+            )
+            .simplification()
+            .is_none()
         );
     }
 
@@ -3345,6 +3799,9 @@ mod tests {
             MockType::U16 => ConstValue::U16(value as u16),
             MockType::U32 => ConstValue::U32(value as u32),
             MockType::U64 => ConstValue::U64(value as u64),
+            // A word whose type the host leaves unstated, as a 32-bit
+            // target's argument on the stack is.
+            MockType::Unknown => ConstValue::U32(value as u32),
             _ => ConstValue::I64(value),
         }
     }
@@ -3395,6 +3852,13 @@ mod tests {
             -1,
             2,
             3,
+            // The counts at which a shift of a half or of a double-width
+            // value starts and stops reading the other half.
+            0x1f,
+            0x20,
+            0x21,
+            0x3f,
+            0x40,
             0x7f,
             0x80,
             0xff,
@@ -3560,6 +4024,14 @@ mod tests {
                     values.insert(*dest, converted);
                 }
                 op => {
+                    // An operation of several results, a widening product
+                    // among them, defines each.
+                    if let Some(results) =
+                        MACHINE.evaluate_results(op, |var| values.get(&var).cloned())
+                    {
+                        values.extend(results);
+                        continue;
+                    }
                     let folded = MACHINE.evaluate(op, Destination::of_operation(ssa, op), |var| {
                         values.get(&var).cloned()
                     });
@@ -3583,18 +4055,23 @@ mod tests {
         ssa.get_definition(*value)
     }
 
-    /// Runs the pass over `case` and checks the function computes the same
-    /// value before and after for every sampled input: the function after.
+    /// Runs the pass over `case` to its fixpoint, as the pipeline runs it, and
+    /// checks the function computes the same value before and after for every
+    /// sampled input: the function after.
     fn assert_preserves(case: &Case) -> SsaFunction<MockTarget> {
         let before = build_case(case);
         let mut after = before.clone();
         let method = 0u32;
-        run_mock_pass_boundary(&mut after, &case.name, |ssa| {
-            AlgebraicSimplificationPass.run(
-                ssa,
-                &PassEnv::new(&method, &NullListener, AnalysisContext::new(MACHINE)),
-            ) == Ok(true)
-        });
+        for _ in 0..8 {
+            if !run_mock_pass_boundary(&mut after, &case.name, |ssa| {
+                AlgebraicSimplificationPass.run(
+                    ssa,
+                    &PassEnv::new(&method, &NullListener, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            }) {
+                break;
+            }
+        }
         if let Some(folded) = case.folds_to {
             let op = returned_op(&after);
             assert!(
@@ -4140,8 +4617,9 @@ mod tests {
     }
 
     /// A double-width sum or difference computed in halves and composed back
-    /// is the sum or difference, in every spelling of the carry and every
-    /// association of the high half, and keeps its value on every sample. The
+    /// is the sum or difference, in every spelling of the carry (ARM's borrow
+    /// the carry flag negated twice among them) and every association of the
+    /// high half, and keeps its value on every sample. The
     /// controls: a signed carry, a carry against neither addend and a borrow
     /// the wrong way round are no carry, and the composition stays.
     #[test]
@@ -4163,6 +4641,11 @@ mod tests {
         };
         let borrow_gt = |block: &mut SsaBlockBuilder<'_, MockTarget>, _low, al, bl| {
             block.cgt(SsaDefSpec::tmp(MockType::I1), bl, al, true)
+        };
+        let borrow_negated_twice = |block: &mut SsaBlockBuilder<'_, MockTarget>, _low, al, bl| {
+            let borrow = block.clt(SsaDefSpec::tmp(MockType::I1), al, bl, true)?;
+            let carry = block.bool_not(SsaDefSpec::tmp(MockType::I1), borrow)?;
+            block.bool_not(SsaDefSpec::tmp(MockType::I1), carry)
         };
         let backwards = |block: &mut SsaBlockBuilder<'_, MockTarget>, _low, al, bl| {
             block.clt(SsaDefSpec::tmp(MockType::I1), bl, al, true)
@@ -4188,12 +4671,688 @@ mod tests {
             halves_case("borrow first", true, Carried::Before, borrow, true),
             halves_case("borrow inside", true, Carried::Inside, borrow, true),
             halves_case("borrow spelled cgt", true, Carried::After, borrow_gt, true),
+            halves_case(
+                "borrow negated twice",
+                true,
+                Carried::After,
+                borrow_negated_twice,
+                true,
+            ),
             halves_case("constant subtrahend", true, Carried::Alone, borrow, true),
             halves_case("signed carry", false, Carried::After, signed, false),
             halves_case("unrelated carry", false, Carried::After, unrelated, false),
             halves_case("backwards borrow", true, Carried::After, backwards, false),
         ] {
             assert_preserves(&case);
+        }
+    }
+
+    /// **A double-width `and`, `or` or `xor` computed in halves is the
+    /// operation of the values.** `(ah & bh) << 32 | (al & bl)` reads `a & b`
+    /// whole once its compositions fold away, with the low halves read in
+    /// either order (the halves then paired across, as the values hold them),
+    /// and every shape keeps its value on every sample. The controls read no
+    /// value whole: the halves combined by two different operations, and the
+    /// halves of three values, which still fold to one operation of two
+    /// compositions.
+    #[test]
+    fn a_double_width_bitwise_operation_computed_in_halves_is_the_operation() {
+        #[derive(Clone, Copy, Debug)]
+        enum Shape {
+            /// `(ah op bh) << 32 | (al op bl)`.
+            Straight,
+            /// `(ah op bh) << 32 | (bl op al)`.
+            Crossed,
+            /// `(ah & bh) << 32 | (al | bl)`.
+            Mixed,
+            /// `(ah op bh) << 32 | (al op cl)`.
+            ThreeValues,
+        }
+        let case = |kind: BinaryOpKind, shape: Shape| Case {
+            name: format!("{kind} {shape:?}"),
+            args: vec![MockType::U64, MockType::U64, MockType::U64],
+            body: Box::new(move |block, args| {
+                let u32d = || SsaDefSpec::tmp(MockType::U32);
+                let u64d = || SsaDefSpec::tmp(MockType::U64);
+                let shift = block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(32))?;
+                let split = |block: &mut SsaBlockBuilder<'_, MockTarget>, value| {
+                    let low = block.conv(u32d(), value, MockType::U32, false, true)?;
+                    let shifted = block.shr(u64d(), value, shift, true)?;
+                    let high = block.conv(u32d(), shifted, MockType::U32, false, true)?;
+                    Ok::<_, Error>((low, high))
+                };
+                let (al, ah) = split(block, args[0])?;
+                let (bl, bh) = split(block, args[1])?;
+                let (cl, _) = split(block, args[2])?;
+                let high = block.binary_op(u32d(), kind, ah, bh, false)?;
+                let low = match shape {
+                    Shape::Straight => block.binary_op(u32d(), kind, al, bl, false)?,
+                    Shape::Crossed => block.binary_op(u32d(), kind, bl, al, false)?,
+                    Shape::Mixed => {
+                        let other = if kind == BinaryOpKind::Or {
+                            BinaryOpKind::Xor
+                        } else {
+                            BinaryOpKind::Or
+                        };
+                        block.binary_op(u32d(), other, al, bl, false)?
+                    }
+                    Shape::ThreeValues => block.binary_op(u32d(), kind, al, cl, false)?,
+                };
+                let high = block.conv(u64d(), high, MockType::U64, false, true)?;
+                let high = block.shl(u64d(), high, shift)?;
+                let low = block.conv(u64d(), low, MockType::U64, false, true)?;
+                block.or(u64d(), high, low)
+            }),
+            folds_to: None,
+        };
+        for kind in [BinaryOpKind::And, BinaryOpKind::Or, BinaryOpKind::Xor] {
+            for (shape, whole) in [
+                (Shape::Straight, true),
+                (Shape::Crossed, true),
+                (Shape::Mixed, false),
+                (Shape::ThreeValues, false),
+            ] {
+                let case = case(kind, shape);
+                let after = assert_preserves(&case);
+                let read_whole = returned_op(&after)
+                    .and_then(SsaOp::as_binary_op)
+                    .is_some_and(|operation| {
+                        operation.kind == kind
+                            && [operation.left, operation.right].iter().all(|operand| {
+                                matches!(
+                                    after.get_definition(after.peeled(*operand)),
+                                    Some(SsaOp::LoadArg { .. })
+                                )
+                            })
+                    });
+                assert_eq!(read_whole, whole, "{}\n{after}", case.name);
+            }
+        }
+    }
+
+    /// **A double-width shift computed in halves is the shift of the value.**
+    /// ARM shifts a half by a register's bottom byte, which the lifter writes
+    /// `(r & 255) < 32 ? v op ((r & 255) & 31) : fill`. A left shift's high
+    /// half `or`s the high half shifted by `n`, the low half by `n - 32` and
+    /// the low half shifted right by `32 - n`, a logical right shift the
+    /// mirror: each is `n & 255 < 64 ? a op (n & 255 & 63) : 0`, with the
+    /// count masked or not. Every shape keeps its value on every sample. An
+    /// arithmetic right shift decides its low half on the sign of `n - 32`
+    /// and is read, but not folded. The controls are not read: a cross term
+    /// shifted by `33 - n`, a mask that does not reach the double width, and
+    /// a sign test adding the low half's own shift.
+    #[test]
+    fn a_double_width_shift_computed_in_halves_is_the_shift() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Shape {
+            /// `a << n`.
+            Left,
+            /// `a << n`, each count read whole.
+            LeftUnmasked,
+            /// `a >> n`, zeros in.
+            LogicalRight,
+            /// `a >> n`, the sign in.
+            ArithmeticRight,
+            /// `a << n`, the right shifted cross term by `33 - n`.
+            WrongCross,
+            /// `a << n`, the counts masked to 31.
+            NarrowMask,
+            /// `a >> n`, the sign in, the sign test adding the low half's own
+            /// shift rather than the high half's by `n - 32`.
+            WrongAdded,
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Op {
+            Shl,
+            Lshr,
+            Ashr,
+        }
+        // `untyped`: the count a word of no stated type, as a 32-bit
+        // target's argument on the stack is.
+        let case = |shape: Shape, untyped: bool| Case {
+            name: format!("{shape:?}"),
+            args: vec![
+                MockType::U64,
+                if untyped {
+                    MockType::Unknown
+                } else {
+                    MockType::U64
+                },
+            ],
+            body: Box::new(move |block, args| {
+                let u32d = || SsaDefSpec::tmp(MockType::U32);
+                let u64d = || SsaDefSpec::tmp(MockType::U64);
+                let truth = || SsaDefSpec::tmp(MockType::Bool);
+                let word = |block: &mut SsaBlockBuilder<'_, MockTarget>, value: u32| {
+                    block.const_value(u32d(), ConstValue::U32(value))
+                };
+                let shift = block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(32))?;
+                let low_of = |block: &mut SsaBlockBuilder<'_, MockTarget>, value| {
+                    block.conv(u32d(), value, MockType::U32, false, true)
+                };
+                let al = low_of(block, args[0])?;
+                let shifted = block.shr(u64d(), args[0], shift, true)?;
+                let ah = low_of(block, shifted)?;
+                let n = if untyped {
+                    args[1]
+                } else {
+                    low_of(block, args[1])?
+                };
+                let mask = match shape {
+                    Shape::LeftUnmasked => None,
+                    Shape::NarrowMask => Some(word(block, 31)?),
+                    _ => Some(word(block, 255)?),
+                };
+                let half = word(block, 32)?;
+                let low_bits = word(block, 31)?;
+                let zero = word(block, 0)?;
+                // One ARM shift of a half by a count register.
+                let guarded = |block: &mut SsaBlockBuilder<'_, MockTarget>,
+                               value: SsaVarId,
+                               op: Op,
+                               count: SsaVarId| {
+                    let tested = match mask {
+                        Some(mask) => block.and(u32d(), count, mask)?,
+                        None => count,
+                    };
+                    let inside = block.clt(truth(), tested, half, true)?;
+                    let amount = block.and(u32d(), tested, low_bits)?;
+                    let (moved, fill) = match op {
+                        Op::Shl => (block.shl(u32d(), value, amount)?, zero),
+                        Op::Lshr => (block.shr(u32d(), value, amount, true)?, zero),
+                        Op::Ashr => (
+                            block.shr(u32d(), value, amount, false)?,
+                            block.shr(u32d(), value, low_bits, false)?,
+                        ),
+                    };
+                    block.select(u32d(), inside, moved, fill)
+                };
+                let less = block.sub(u32d(), n, half)?;
+                let from = if shape == Shape::WrongCross {
+                    let past = word(block, 33)?;
+                    block.sub(u32d(), past, n)?
+                } else {
+                    block.sub(u32d(), half, n)?
+                };
+                let (low, high) = match shape {
+                    Shape::Left | Shape::LeftUnmasked | Shape::WrongCross | Shape::NarrowMask => {
+                        let low = guarded(block, al, Op::Shl, n)?;
+                        let own = guarded(block, ah, Op::Shl, n)?;
+                        let up = guarded(block, al, Op::Shl, less)?;
+                        let across = guarded(block, al, Op::Lshr, from)?;
+                        let high = block.or(u32d(), own, up)?;
+                        (low, block.or(u32d(), high, across)?)
+                    }
+                    Shape::LogicalRight => {
+                        let high = guarded(block, ah, Op::Lshr, n)?;
+                        let own = guarded(block, al, Op::Lshr, n)?;
+                        let down = guarded(block, ah, Op::Lshr, less)?;
+                        let across = guarded(block, ah, Op::Shl, from)?;
+                        let low = block.or(u32d(), across, own)?;
+                        (block.or(u32d(), down, low)?, high)
+                    }
+                    Shape::ArithmeticRight | Shape::WrongAdded => {
+                        let high = guarded(block, ah, Op::Ashr, n)?;
+                        let own = guarded(block, al, Op::Lshr, n)?;
+                        let across = guarded(block, ah, Op::Shl, from)?;
+                        let down = guarded(block, ah, Op::Ashr, less)?;
+                        let negative_low = if shape == Shape::WrongAdded {
+                            block.or(u32d(), down, across)?
+                        } else {
+                            block.or(u32d(), own, across)?
+                        };
+                        let low = if shape == Shape::WrongAdded {
+                            block.or(u32d(), negative_low, own)?
+                        } else {
+                            block.or(u32d(), negative_low, down)?
+                        };
+                        let negative = block.clt(truth(), less, zero, false)?;
+                        let not_negative = block.bool_not(truth(), negative)?;
+                        (block.select(u32d(), not_negative, low, negative_low)?, high)
+                    }
+                };
+                let high = block.conv(u64d(), high, MockType::U64, false, true)?;
+                let high = block.shl(u64d(), high, shift)?;
+                let low = block.conv(u64d(), low, MockType::U64, false, true)?;
+                block.or(u64d(), high, low)
+            }),
+            folds_to: None,
+        };
+        for (shape, read, folds) in [
+            (Shape::Left, Some(doubleword::ShiftKind::Left), true),
+            (Shape::LeftUnmasked, Some(doubleword::ShiftKind::Left), true),
+            (
+                Shape::LogicalRight,
+                Some(doubleword::ShiftKind::LogicalRight),
+                true,
+            ),
+            (
+                Shape::ArithmeticRight,
+                Some(doubleword::ShiftKind::ArithmeticRight),
+                false,
+            ),
+            (Shape::WrongCross, None, false),
+            (Shape::NarrowMask, None, false),
+            (Shape::WrongAdded, None, false),
+        ] {
+            let built = build_case(&case(shape, false));
+            let constants = built.find_constants();
+            let allowance = Allowance::new(WorkBudget::DEFAULT);
+            let accesses = doubleword::WholeAccesses::new();
+            let words =
+                doubleword::Doubleword::new(&built, &constants, MACHINE, &allowance, &accesses);
+            let found = returned_op(&built).and_then(|op| words.shifted(op));
+            assert_eq!(
+                found.as_ref().map(|found| found.kind),
+                read,
+                "{shape:?}\n{built}"
+            );
+            let after = assert_preserves(&case(shape, false));
+            let shifted = matches!(
+                returned_op(&after),
+                Some(SsaOp::Select { true_val, .. })
+                    if matches!(
+                        after.get_definition(*true_val),
+                        Some(SsaOp::Shl { value, .. } | SsaOp::Shr { value, .. })
+                            if matches!(
+                                after.get_definition(after.peeled(*value)),
+                                Some(SsaOp::LoadArg { .. })
+                            )
+                    )
+            );
+            assert_eq!(shifted, folds, "{shape:?}\n{after}");
+            // The folded shift counts by the count's word, read through the
+            // values it computes from it alone.
+            let constants = after.find_constants();
+            let words =
+                doubleword::Doubleword::new(&after, &constants, MACHINE, &allowance, &accesses);
+            let counted = returned_op(&after).and_then(|op| words.shift_by_word(op));
+            let by_count = counted.as_ref().is_some_and(|counted| {
+                // The count argument, or its low word.
+                let argument = match after.get_definition(counted.count) {
+                    Some(SsaOp::IntConv { operand, .. }) => after.peeled(*operand),
+                    _ => counted.count,
+                };
+                matches!(
+                    after.get_definition(argument),
+                    Some(SsaOp::LoadArg { arg_index: 1, .. })
+                ) && counted.counted.len()
+                    == if matches!(shape, Shape::LeftUnmasked) {
+                        2
+                    } else {
+                        3
+                    }
+            });
+            assert_eq!(by_count, folds, "{shape:?} counted\n{after}");
+        }
+        // A count of no stated width is read at the width of the shifts.
+        for (shape, read, folds) in [
+            (Shape::Left, doubleword::ShiftKind::Left, true),
+            (
+                Shape::ArithmeticRight,
+                doubleword::ShiftKind::ArithmeticRight,
+                false,
+            ),
+        ] {
+            let built = build_case(&case(shape, true));
+            let constants = built.find_constants();
+            let allowance = Allowance::new(WorkBudget::DEFAULT);
+            let accesses = doubleword::WholeAccesses::new();
+            let words =
+                doubleword::Doubleword::new(&built, &constants, MACHINE, &allowance, &accesses);
+            let found = returned_op(&built).and_then(|op| words.shifted(op));
+            assert_eq!(
+                found.map(|found| found.kind),
+                Some(read),
+                "{shape:?} untyped\n{built}"
+            );
+            let after = assert_preserves(&case(shape, true));
+            assert_eq!(
+                matches!(returned_op(&after), Some(SsaOp::Select { .. })),
+                folds,
+                "{shape:?} untyped\n{after}"
+            );
+        }
+    }
+
+    /// **A double-width product computed in halves is the product of the
+    /// values.** The low halves' full product with both cross products added
+    /// to its high word is `a * b`, the terms in any order, and with one
+    /// cross product left out it is `a * b` of a `b` whose high half is zero.
+    /// Every shape keeps its value on every sample. The controls fold
+    /// nothing: the low halves multiplied signed, a product of the high
+    /// halves among the terms, and the high word without the low product's.
+    #[test]
+    fn a_double_width_product_computed_in_halves_is_the_product() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Shape {
+            /// `c + al * bh + bl * ah`.
+            Full,
+            /// `al * bh + (bl * ah + c)`.
+            Reordered,
+            /// `c + bl * ah`: `b`'s high half zero.
+            OneCross,
+            /// The low halves' product signed.
+            Signed,
+            /// `c + ah * bh + bl * ah`.
+            HighProduct,
+            /// `al * bh + bl * ah`.
+            NoCarry,
+        }
+        let case = |shape: Shape| Case {
+            name: format!("{shape:?}"),
+            args: vec![MockType::U64, MockType::U64],
+            body: Box::new(move |block, args| {
+                let u32d = || SsaDefSpec::tmp(MockType::U32);
+                let u64d = || SsaDefSpec::tmp(MockType::U64);
+                let shift = block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(32))?;
+                let split = |block: &mut SsaBlockBuilder<'_, MockTarget>, value| {
+                    let low = block.conv(u32d(), value, MockType::U32, false, true)?;
+                    let shifted = block.shr(u64d(), value, shift, true)?;
+                    let high = block.conv(u32d(), shifted, MockType::U32, false, true)?;
+                    Ok::<_, Error>((low, high))
+                };
+                let (al, ah) = split(block, args[0])?;
+                let (bl, bh) = split(block, args[1])?;
+                let (low, carry) =
+                    block.wide_mul(u32d(), u32d(), al, bl, shape != Shape::Signed)?;
+                let first_cross = if shape == Shape::HighProduct {
+                    block.mul(u32d(), ah, bh)?
+                } else {
+                    block.mul(u32d(), al, bh)?
+                };
+                let second_cross = block.mul(u32d(), bl, ah)?;
+                let high = match shape {
+                    Shape::Full | Shape::Signed | Shape::HighProduct => {
+                        let crosses = block.add(u32d(), first_cross, second_cross)?;
+                        block.add(u32d(), carry, crosses)?
+                    }
+                    Shape::Reordered => {
+                        let inner = block.add(u32d(), second_cross, carry)?;
+                        block.add(u32d(), first_cross, inner)?
+                    }
+                    Shape::OneCross => block.add(u32d(), carry, second_cross)?,
+                    Shape::NoCarry => block.add(u32d(), first_cross, second_cross)?,
+                };
+                let high = block.conv(u64d(), high, MockType::U64, false, true)?;
+                let high = block.shl(u64d(), high, shift)?;
+                let low = block.conv(u64d(), low, MockType::U64, false, true)?;
+                block.or(u64d(), high, low)
+            }),
+            folds_to: None,
+        };
+        for (shape, folds) in [
+            (Shape::Full, true),
+            (Shape::Reordered, true),
+            (Shape::OneCross, true),
+            (Shape::Signed, false),
+            (Shape::HighProduct, false),
+            (Shape::NoCarry, false),
+        ] {
+            let after = assert_preserves(&case(shape));
+            let multiplied = matches!(
+                returned_op(&after),
+                Some(SsaOp::Mul { left, right, .. })
+                    if after.bit_width(*left) == Some(64)
+                        && after.bit_width(*right) == Some(64)
+                        && matches!(
+                            after.get_definition(after.peeled(*left)),
+                            Some(SsaOp::LoadArg { .. })
+                        )
+            );
+            assert_eq!(multiplied, folds, "{shape:?}\n{after}");
+        }
+        // The second value's halves arguments of their own, as a 32-bit
+        // target passes a `long long` in two registers: the same product.
+        // And the second value's halves words of no stated type, as a 32-bit
+        // target's argument on the stack is: read at the product's width.
+        for second in [MockType::U32, MockType::Unknown] {
+            let apart = Case {
+                name: format!("Apart {second:?}"),
+                args: vec![MockType::U64, second, second],
+                body: Box::new(|block, args| {
+                    let u32d = || SsaDefSpec::tmp(MockType::U32);
+                    let u64d = || SsaDefSpec::tmp(MockType::U64);
+                    let shift =
+                        block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(32))?;
+                    let al = block.conv(u32d(), args[0], MockType::U32, false, true)?;
+                    let shifted = block.shr(u64d(), args[0], shift, true)?;
+                    let ah = block.conv(u32d(), shifted, MockType::U32, false, true)?;
+                    let (bl, bh) = (args[1], args[2]);
+                    let first_cross = block.mul(u32d(), al, bh)?;
+                    let (low, carry) = block.wide_mul(u32d(), u32d(), al, bl, true)?;
+                    let second_cross = block.mul(u32d(), bl, ah)?;
+                    let crosses = block.add(u32d(), first_cross, second_cross)?;
+                    let high = block.add(u32d(), carry, crosses)?;
+                    let low = block.conv(u64d(), low, MockType::U64, false, true)?;
+                    let high = block.conv(u64d(), high, MockType::U64, false, true)?;
+                    let high = block.shl(u64d(), high, shift)?;
+                    block.or(u64d(), high, low)
+                }),
+                folds_to: None,
+            };
+            let after = assert_preserves(&apart);
+            assert!(
+                matches!(returned_op(&after), Some(SsaOp::Mul { .. })),
+                "Apart {second:?}\n{after}"
+            );
+        }
+    }
+
+    /// **A comparison of double-width values computed in halves is the
+    /// comparison of the values.** `al == bl && ah == bh` is `a == b` with
+    /// the equalities and their operands in either order, and the sign and
+    /// overflow of the high halves' difference with the low halves' borrow,
+    /// ARM's `cmp` and `sbcs` read by `ge`, is `a >=s b`, negated `a <s b`.
+    /// Every shape keeps its value on every sample. The controls fold
+    /// nothing: an equality of the halves of three values, and a difference
+    /// borrowing from another value's low half.
+    #[test]
+    fn a_comparison_in_halves_of_two_values_is_their_comparison() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Shape {
+            /// `al == bl && ah == bh`.
+            Equal,
+            /// `ah == bh && bl == al`.
+            EqualHighFirst,
+            /// `al == bl && ah == ch`.
+            EqualThreeValues,
+            /// `N == V`: `a >=s b`.
+            AtLeast,
+            /// `!(N == V)`: `a <s b`.
+            Below,
+            /// `N == V` borrowing from `cl`.
+            AtLeastOtherBorrow,
+            /// `(al | ah) == 0`.
+            Zero,
+            /// `(ah | al) == 0`.
+            ZeroHighFirst,
+            /// `(al | bh) == 0`.
+            ZeroTwoValues,
+        }
+        let case = |shape: Shape| Case {
+            name: format!("{shape:?}"),
+            args: vec![MockType::U64, MockType::U64, MockType::U64],
+            body: Box::new(move |block, args| {
+                let u32d = || SsaDefSpec::tmp(MockType::U32);
+                let u64d = || SsaDefSpec::tmp(MockType::U64);
+                let truth = || SsaDefSpec::tmp(MockType::Bool);
+                let shift = block.const_value(SsaDefSpec::tmp(MockType::U8), ConstValue::U8(32))?;
+                let split = |block: &mut SsaBlockBuilder<'_, MockTarget>, value| {
+                    let low = block.conv(u32d(), value, MockType::U32, false, true)?;
+                    let shifted = block.shr(u64d(), value, shift, true)?;
+                    let high = block.conv(u32d(), shifted, MockType::U32, false, true)?;
+                    Ok::<_, Error>((low, high))
+                };
+                let (al, ah) = split(block, args[0])?;
+                let (bl, bh) = split(block, args[1])?;
+                let (cl, ch) = split(block, args[2])?;
+                match shape {
+                    Shape::Zero | Shape::ZeroHighFirst | Shape::ZeroTwoValues => {
+                        let either = match shape {
+                            Shape::Zero => block.or(u32d(), al, ah)?,
+                            Shape::ZeroHighFirst => block.or(u32d(), ah, al)?,
+                            _ => block.or(u32d(), al, bh)?,
+                        };
+                        let zero = block.const_value(u32d(), ConstValue::U32(0))?;
+                        block.ceq(truth(), either, zero)
+                    }
+                    Shape::Equal | Shape::EqualHighFirst | Shape::EqualThreeValues => {
+                        let other = if shape == Shape::EqualThreeValues {
+                            ch
+                        } else {
+                            bh
+                        };
+                        let low = block.ceq(truth(), al, bl)?;
+                        let high = block.ceq(truth(), ah, other)?;
+                        if shape == Shape::EqualHighFirst {
+                            let low = block.ceq(truth(), bl, al)?;
+                            block.and(truth(), high, low)
+                        } else {
+                            block.and(truth(), low, high)
+                        }
+                    }
+                    Shape::AtLeast | Shape::Below | Shape::AtLeastOtherBorrow => {
+                        let lender = if shape == Shape::AtLeastOtherBorrow {
+                            cl
+                        } else {
+                            al
+                        };
+                        let borrow = block.clt(truth(), lender, bl, true)?;
+                        let borrow = block.conv(u32d(), borrow, MockType::U32, false, true)?;
+                        let partial = block.sub(u32d(), ah, bh)?;
+                        let difference = block.sub(u32d(), partial, borrow)?;
+                        let zero = block.const_value(u32d(), ConstValue::U32(0))?;
+                        let sign = block.clt(truth(), difference, zero, false)?;
+                        let with_difference = block.xor(u32d(), ah, difference)?;
+                        let with_second = block.xor(u32d(), ah, bh)?;
+                        let both = block.and(u32d(), with_difference, with_second)?;
+                        let overflow = block.clt(truth(), both, zero, false)?;
+                        let at_least = block.ceq(truth(), sign, overflow)?;
+                        if shape == Shape::Below {
+                            block.bool_not(truth(), at_least)
+                        } else {
+                            Ok(at_least)
+                        }
+                    }
+                }
+            }),
+            folds_to: None,
+        };
+        let reads_arguments = |ssa: &SsaFunction<MockTarget>, operands: [SsaVarId; 2]| {
+            operands.iter().all(|operand| {
+                matches!(
+                    ssa.get_definition(ssa.peeled(*operand)),
+                    Some(SsaOp::LoadArg { .. })
+                )
+            })
+        };
+        for (shape, folds) in [
+            (Shape::Equal, true),
+            (Shape::EqualHighFirst, true),
+            (Shape::EqualThreeValues, false),
+            (Shape::AtLeast, true),
+            (Shape::Below, true),
+            (Shape::AtLeastOtherBorrow, false),
+            (Shape::Zero, true),
+            (Shape::ZeroHighFirst, true),
+            (Shape::ZeroTwoValues, false),
+        ] {
+            let after = assert_preserves(&case(shape));
+            let Some(SsaOp::Return {
+                value: Some(returned),
+                ..
+            }) = after.block(0).and_then(|block| block.control_terminator())
+            else {
+                panic!("{shape:?}: no value returned\n{after}");
+            };
+            // The whole comparison, under the negations an order takes.
+            let mut value = after.peeled(*returned);
+            while let Some(SsaOp::BoolNot { value: negated, .. }) = after.get_definition(value) {
+                value = after.peeled(*negated);
+            }
+            let compared = match after.get_definition(value) {
+                Some(SsaOp::Ceq { left, right, .. })
+                    if matches!(
+                        shape,
+                        Shape::Zero | Shape::ZeroHighFirst | Shape::ZeroTwoValues
+                    ) =>
+                {
+                    reads_arguments(&after, [*left, *left])
+                        && after
+                            .get_var_constant(after.peeled(*right))
+                            .and_then(|zero| zero.as_u64_bits())
+                            == Some(0)
+                        && after.bit_width(*right) == Some(64)
+                }
+                Some(
+                    SsaOp::Ceq { left, right, .. }
+                    | SsaOp::Clt {
+                        left,
+                        right,
+                        unsigned: false,
+                        ..
+                    },
+                ) => reads_arguments(&after, [*left, *right]),
+                _ => false,
+            };
+            assert_eq!(compared, folds, "{shape:?}\n{after}");
+        }
+        // The second value's halves words of no stated type, as a 32-bit
+        // target's argument on the stack is: read at the comparison's width.
+        for (shape, relation) in [
+            (Shape::Equal, HalvesRelation::Equal),
+            (Shape::AtLeast, HalvesRelation::SignedAtLeast),
+            (Shape::Zero, HalvesRelation::Zero),
+        ] {
+            let untyped = Case {
+                name: format!("{shape:?} untyped"),
+                args: vec![
+                    MockType::U32,
+                    MockType::U32,
+                    MockType::Unknown,
+                    MockType::Unknown,
+                ],
+                body: Box::new(move |block, args| {
+                    let u32d = || SsaDefSpec::tmp(MockType::U32);
+                    let truth = || SsaDefSpec::tmp(MockType::Bool);
+                    let (al, ah, bl, bh) = (args[0], args[1], args[2], args[3]);
+                    if shape == Shape::Equal {
+                        let low = block.ceq(truth(), al, bl)?;
+                        let high = block.ceq(truth(), ah, bh)?;
+                        return block.and(truth(), low, high);
+                    }
+                    if shape == Shape::Zero {
+                        let either = block.or(u32d(), bl, bh)?;
+                        let zero = block.const_value(u32d(), ConstValue::U32(0))?;
+                        return block.ceq(truth(), either, zero);
+                    }
+                    let borrow = block.clt(truth(), al, bl, true)?;
+                    let borrow = block.conv(u32d(), borrow, MockType::U32, false, true)?;
+                    let partial = block.sub(u32d(), ah, bh)?;
+                    let difference = block.sub(u32d(), partial, borrow)?;
+                    let zero = block.const_value(u32d(), ConstValue::U32(0))?;
+                    let sign = block.clt(truth(), difference, zero, false)?;
+                    let with_difference = block.xor(u32d(), ah, difference)?;
+                    let with_second = block.xor(u32d(), ah, bh)?;
+                    let both = block.and(u32d(), with_difference, with_second)?;
+                    let overflow = block.clt(truth(), both, zero, false)?;
+                    block.ceq(truth(), sign, overflow)
+                }),
+                folds_to: None,
+            };
+            let built = build_case(&untyped);
+            let constants = built.find_constants();
+            let allowance = Allowance::new(WorkBudget::DEFAULT);
+            let accesses = doubleword::WholeAccesses::new();
+            let words =
+                doubleword::Doubleword::new(&built, &constants, MACHINE, &allowance, &accesses);
+            let found = returned_op(&built).and_then(|op| words.compared(op));
+            assert_eq!(
+                found.map(|found| found.relation),
+                Some(relation),
+                "{shape:?} untyped\n{built}"
+            );
         }
     }
 
@@ -4332,7 +5491,7 @@ mod tests {
     fn a_double_width_sum_adding_a_values_halves_apart_adds_the_value() {
         for (shape, whole) in [
             (Apart::Added, vec![1, 2]),
-            (Apart::Subtracted, vec![1]),
+            (Apart::Subtracted, vec![0, 1]),
             (Apart::Alone, vec![0, 1]),
             (Apart::OppositeSigns, vec![]),
             (Apart::TwoValues, vec![]),
@@ -4556,14 +5715,7 @@ mod tests {
         ];
         for (name, constant, borrowed, unsigned, borrow, apart, folds) in cases {
             let case = comparison_case(name, constant, borrowed, unsigned, borrow, apart);
-            assert_preserves(&case);
-            let mut after = build_case(&case);
-            run_mock_pass_boundary(&mut after, name, |ssa| {
-                AlgebraicSimplificationPass.run(
-                    ssa,
-                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
-                ) == Ok(true)
-            });
+            let after = assert_preserves(&case);
             let whole = match returned_op(&after) {
                 Some(SsaOp::Clt { left, right, .. }) => {
                     after.bit_width(*left) == Some(64) && after.bit_width(*right) == Some(64)
@@ -5076,6 +6228,7 @@ mod tests {
                     handler_range: BlockRange::new(1, 2),
                     filter_range: None,
                     selector: None,
+                    guards_itself: false,
                 }]);
             }
             ssa
@@ -5589,6 +6742,86 @@ mod tests {
         }
     }
 
+    /// **An operation that is its own inverse, applied to its own result, is
+    /// its operand.** A negation, a complement, a byte swap and a bit
+    /// reversal undone, at 32 and 64 bits, and a logical not of a logical not
+    /// of a boolean or a one-bit value (ARM's borrow `!!(a <u b)`, the carry
+    /// `sbc` inverts back),
+    /// each leave the value they were first applied to and keep it on every
+    /// sample. The controls fold nothing to an operand: two different
+    /// operations, and a logical not of a logical not of an integer, which is
+    /// `1` for `5`.
+    #[test]
+    fn an_operation_undoing_itself_is_its_operand() {
+        type Unary =
+            fn(&mut SsaBlockBuilder<'_, MockTarget>, MockType, SsaVarId) -> Result<SsaVarId>;
+        let neg: Unary = |block, ty, value| block.neg(SsaDefSpec::tmp(ty), value);
+        let not: Unary = |block, ty, value| block.not(SsaDefSpec::tmp(ty), value);
+        let bswap: Unary = |block, ty, value| block.bswap(SsaDefSpec::tmp(ty), value);
+        let brev: Unary = |block, ty, value| block.brev(SsaDefSpec::tmp(ty), value);
+        let twice = |name: &str, ty: MockType, first: Unary, second: Unary, folds: bool| {
+            (
+                Case {
+                    name: format!("{name} at {ty:?}"),
+                    args: vec![ty],
+                    body: Box::new(move |block, args| {
+                        let once = first(block, ty, args[0])?;
+                        second(block, ty, once)
+                    }),
+                    folds_to: None,
+                },
+                folds,
+            )
+        };
+        let mut cases = Vec::new();
+        for ty in [MockType::I32, MockType::I64] {
+            cases.push(twice("--a", ty, neg, neg, true));
+            cases.push(twice("~~a", ty, not, not, true));
+            cases.push(twice("bswap(bswap(a))", ty, bswap, bswap, true));
+            cases.push(twice("brev(brev(a))", ty, brev, brev, true));
+            cases.push(twice("-~a", ty, not, neg, false));
+            cases.push(twice("bswap(brev(a))", ty, brev, bswap, false));
+        }
+        let truth = |name: &str, ty: MockType, compared: bool| {
+            (
+                Case {
+                    name: format!("{name} at {ty:?}"),
+                    args: vec![MockType::I32, MockType::I32],
+                    body: Box::new(move |block, args| {
+                        let value = if compared {
+                            block.clt(SsaDefSpec::tmp(ty), args[0], args[1], true)?
+                        } else {
+                            args[0]
+                        };
+                        let once = block.bool_not(SsaDefSpec::tmp(ty), value)?;
+                        block.bool_not(SsaDefSpec::tmp(ty), once)
+                    }),
+                    folds_to: None,
+                },
+                compared,
+            )
+        };
+        cases.push(truth("!!(a <u b)", MockType::Bool, true));
+        cases.push(truth("!!(a <u b)", MockType::I1, true));
+        cases.push(truth("!!a of an integer", MockType::Bool, false));
+        for (case, folds) in cases {
+            let after = assert_preserves(&case);
+            let Some(SsaOp::Return {
+                value: Some(value), ..
+            }) = after.block(0).and_then(|block| block.control_terminator())
+            else {
+                panic!("{}: no value returned\n{after}", case.name);
+            };
+            let left = after.get_definition(after.peeled(*value));
+            assert_eq!(
+                matches!(left, Some(SsaOp::LoadArg { .. } | SsaOp::Clt { .. })),
+                folds,
+                "{}: the result is defined by {left:?}\n{after}",
+                case.name
+            );
+        }
+    }
+
     /// The shapes a 64-bit machine computing 32-bit values leaves - an
     /// operation at the register's width truncated to the value's, a
     /// complement spelled as `xor` with all ones, a negation spelled as a
@@ -5801,24 +7034,6 @@ mod tests {
                 folds_to: None,
             },
             Case {
-                name: "--a".to_string(),
-                args: vec![MockType::I64],
-                body: Box::new(move |block, args| {
-                    let once = block.neg(i64d(), args[0])?;
-                    block.neg(i64d(), once)
-                }),
-                folds_to: Some(|op| matches!(op, SsaOp::Copy { .. })),
-            },
-            Case {
-                name: "~~a".to_string(),
-                args: vec![MockType::I64],
-                body: Box::new(move |block, args| {
-                    let once = block.not(i64d(), args[0])?;
-                    block.not(i64d(), once)
-                }),
-                folds_to: Some(|op| matches!(op, SsaOp::Copy { .. })),
-            },
-            Case {
                 name: "trunc32(a ^ b) + (trunc32(a & b) << 1) over I64 terms".to_string(),
                 args: vec![MockType::I64, MockType::I64],
                 body: Box::new(move |block, args| {
@@ -5926,6 +7141,84 @@ mod tests {
             } else {
                 assert_eq!(phi_type, Some(MockType::I64), "{ssa}");
             }
+        }
+    }
+
+    /// **The narrow phi holds the wide one's storage, however the session's
+    /// repair renumbered them.** The facts move inside the session that
+    /// narrows the phi, while both ids name the values the plan read: once
+    /// as built, and once behind a variable nothing defines or reads, which
+    /// the repair removes, moving every value after it.
+    #[test]
+    fn a_narrowed_phi_takes_the_wide_ones_storage_across_renumbering() {
+        let i32_spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I32);
+        let i64_spec = || SsaDefSpec::<FactfulTarget>::tmp(MockType::I64);
+        for orphan in [false, true] {
+            let mut builder = SsaFunctionBuilder::<FactfulTarget>::new(2, 0);
+            if orphan {
+                builder.function_mut().create_variable(
+                    VariableOrigin::Phi,
+                    0,
+                    DefSite::phi(0),
+                    MockType::I32,
+                );
+            }
+            builder
+                .in_block(0, |block| {
+                    let flag = block.load_arg(i32_spec(), 1)?;
+                    block.branch(flag, 1, 2)
+                })
+                .expect("entry");
+            let mut wide = None;
+            builder
+                .in_block(1, |block| {
+                    let x = block.load_arg(i32_spec(), 0)?;
+                    wide = Some(block.conv(i64_spec(), x, MockType::I64, false, false)?);
+                    block.jump(3)
+                })
+                .expect("extending arm");
+            let mut konst = None;
+            builder
+                .in_block(2, |block| {
+                    konst = Some(block.const_i64(i64_spec(), -1)?);
+                    block.jump(3)
+                })
+                .expect("constant arm");
+            builder
+                .in_block(3, |block| {
+                    let joined = block.phi(
+                        i64_spec(),
+                        [(1, wide.expect("wide")), (2, konst.expect("constant"))],
+                    )?;
+                    let read = block.conv(i32_spec(), joined, MockType::I32, false, false)?;
+                    block.ret(Some(read))
+                })
+                .expect("join");
+            let mut ssa = builder.finish().expect("finish");
+            let joined = ssa
+                .block(3)
+                .and_then(|block| block.phi_nodes().first())
+                .map(PhiNode::result)
+                .expect("the join");
+            if let Some(variable) = ssa.variable_mut(joined) {
+                variable.set_facts(MockOrigin(Some(9)));
+            }
+            let method = 0u32;
+            let env = PassEnv::new(&method, &NullListener, AnalysisContext::new(MACHINE));
+
+            assert!(narrow_phis(&mut ssa, &env, |_| false), "orphan {orphan}");
+
+            let narrow = ssa
+                .block(3)
+                .and_then(|block| block.phi_nodes().first())
+                .map(PhiNode::result)
+                .expect("the narrow phi");
+            assert_eq!(
+                ssa.variable(narrow)
+                    .map(|variable| (*variable.var_type(), *variable.facts())),
+                Some((MockType::I32, MockOrigin(Some(9)))),
+                "orphan {orphan}: {ssa}"
+            );
         }
     }
 
@@ -6214,6 +7507,684 @@ mod tests {
         );
     }
 
+    /// The equalities with a constant whose other operand is computed by
+    /// steps the constant takes back, each with whether the pass peels it to
+    /// an argument: `(a + 7) == 9` is `a == 2`, and RV64's flattened
+    /// dispatcher's `(int32_t)((zext64(b) ^ 1) + 2) == 2` is `b == 1`.
+    fn peeled_cases() -> Vec<(Case, bool)> {
+        let i32d = || SsaDefSpec::<MockTarget>::tmp(MockType::I32);
+        let i64d = || SsaDefSpec::<MockTarget>::tmp(MockType::I64);
+        let case = |name: &str, args: Vec<MockType>, peels: bool, body: Body| {
+            (
+                Case {
+                    name: name.to_owned(),
+                    args,
+                    body,
+                    folds_to: None,
+                },
+                peels,
+            )
+        };
+        let i32 = || vec![MockType::I32];
+        vec![
+            case(
+                "(a + 7) == 9",
+                i32(),
+                true,
+                Box::new(move |block, args| {
+                    let seven = block.const_i32(i32d(), 7)?;
+                    let sum = block.add(i32d(), args[0], seven)?;
+                    let nine = block.const_i32(i32d(), 9)?;
+                    block.ceq(mock_i32(), sum, nine)
+                }),
+            ),
+            case(
+                "9 == (a + 7)",
+                i32(),
+                true,
+                Box::new(move |block, args| {
+                    let seven = block.const_i32(i32d(), 7)?;
+                    let sum = block.add(i32d(), seven, args[0])?;
+                    let nine = block.const_i32(i32d(), 9)?;
+                    block.ceq(mock_i32(), nine, sum)
+                }),
+            ),
+            case(
+                "(a - 3) == -5",
+                i32(),
+                true,
+                Box::new(move |block, args| {
+                    let three = block.const_i32(i32d(), 3)?;
+                    let difference = block.sub(i32d(), args[0], three)?;
+                    let minus_five = block.const_i32(i32d(), -5)?;
+                    block.ceq(mock_i32(), difference, minus_five)
+                }),
+            ),
+            case(
+                "((a ^ 1) + 2) == 2",
+                i32(),
+                true,
+                Box::new(move |block, args| {
+                    let one = block.const_i32(i32d(), 1)?;
+                    let flipped = block.xor(i32d(), args[0], one)?;
+                    let two = block.const_i32(i32d(), 2)?;
+                    let state = block.add(i32d(), flipped, two)?;
+                    let compared = block.const_i32(i32d(), 2)?;
+                    block.ceq(mock_i32(), state, compared)
+                }),
+            ),
+            case(
+                "trunc32((zext64(b) ^ 1) + 2) == 2",
+                vec![MockType::U8],
+                true,
+                Box::new(move |block, args| {
+                    let wide = block.conv(i64d(), args[0], MockType::I64, false, true)?;
+                    let one = block.const_i64(i64d(), 1)?;
+                    let flipped = block.xor(i64d(), wide, one)?;
+                    let two = block.const_i64(i64d(), 2)?;
+                    let state = block.add(i64d(), flipped, two)?;
+                    let low = block.conv(i32d(), state, MockType::I32, false, false)?;
+                    let compared = block.const_i32(i32d(), 2)?;
+                    block.ceq(mock_i32(), low, compared)
+                }),
+            ),
+            // A constant no byte extends to: left for the constant passes.
+            case(
+                "trunc32(zext64(b) + 2) == 0x1000",
+                vec![MockType::U8],
+                false,
+                Box::new(move |block, args| {
+                    let wide = block.conv(i64d(), args[0], MockType::I64, false, true)?;
+                    let two = block.const_i64(i64d(), 2)?;
+                    let sum = block.add(i64d(), wide, two)?;
+                    let low = block.conv(i32d(), sum, MockType::I32, false, false)?;
+                    let compared = block.const_i32(i32d(), 0x1000)?;
+                    block.ceq(mock_i32(), low, compared)
+                }),
+            ),
+            // No value of the width compared to stop at below the truncation.
+            case(
+                "trunc32(a + 2) == 2",
+                vec![MockType::I64],
+                false,
+                Box::new(move |block, args| {
+                    let two = block.const_i64(i64d(), 2)?;
+                    let sum = block.add(i64d(), args[0], two)?;
+                    let low = block.conv(i32d(), sum, MockType::I32, false, false)?;
+                    let compared = block.const_i32(i32d(), 2)?;
+                    block.ceq(mock_i32(), low, compared)
+                }),
+            ),
+            // A step the constant cannot take back.
+            case(
+                "(a & 0xff) == 9",
+                i32(),
+                false,
+                Box::new(move |block, args| {
+                    let mask = block.const_i32(i32d(), 0xff)?;
+                    let masked = block.and(i32d(), args[0], mask)?;
+                    let nine = block.const_i32(i32d(), 9)?;
+                    block.ceq(mock_i32(), masked, nine)
+                }),
+            ),
+        ]
+    }
+
+    /// **An equality with a constant reads what the steps the constant takes
+    /// back started from**, keeping its value for every sampled input: a sum,
+    /// a difference and an exclusive or with a constant, through a
+    /// truncation to the width compared, down to the narrower value an
+    /// extension widened. The controls keep their operand: a constant no
+    /// narrow value extends to, a wide value below a truncation with no value
+    /// of the width compared to stop at, and a mask, which takes nothing back.
+    #[test]
+    fn an_equality_with_a_constant_reads_what_its_steps_started_from() {
+        for (case, peels) in peeled_cases() {
+            let after = assert_preserves(&case);
+            let Some(SsaOp::Ceq { left, right, .. }) = returned_op(&after) else {
+                panic!("{}: the equality stays\n{after}", case.name);
+            };
+            let reads_argument = [left, right].iter().any(|operand| {
+                matches!(after.get_definition(**operand), Some(SsaOp::LoadArg { .. }))
+            });
+            assert_eq!(reads_argument, peels, "{}\n{after}", case.name);
+        }
+    }
+
+    /// **A branch on an equality with a constant branches on what its steps
+    /// started from, where nothing else reads them.** The flattened
+    /// dispatcher's `(state = (b ^ 1) + 2) == 2` branches on `b == 1`; a
+    /// branch on an order is no equality, and keeps its operand (the control).
+    /// Where an arm returns the state too, the steps stay for it, and the
+    /// branch keeps testing the state: peeled, it would hold `b` alive beside
+    /// it, as `g = g - 1; if (g != 0)` would become `old = g; g = old - 1;
+    /// if (old != 1)`.
+    #[test]
+    fn a_branch_on_an_equality_peels_its_steps() {
+        let i32d = || SsaDefSpec::<MockTarget>::tmp(MockType::I32);
+        for (cmp, read_after, peels) in [
+            (CmpKind::Eq, false, true),
+            (CmpKind::Ne, false, true),
+            (CmpKind::Lt, false, false),
+            (CmpKind::Eq, true, false),
+            (CmpKind::Ne, true, false),
+        ] {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(1, 0);
+            let state = builder
+                .in_block(0, |block| {
+                    let b = block.load_arg(mock_i32(), 0)?;
+                    let one = block.const_i32(i32d(), 1)?;
+                    let flipped = block.xor(i32d(), b, one)?;
+                    let two = block.const_i32(i32d(), 2)?;
+                    let state = block.add(i32d(), flipped, two)?;
+                    let compared = block.const_i32(i32d(), 2)?;
+                    block.branch_cmp(state, compared, cmp, false, 1, 2)?;
+                    Ok(state)
+                })
+                .expect("branch");
+            for target in [1, 2] {
+                builder
+                    .in_block(target, |block| {
+                        if read_after && target == 1 {
+                            return block.ret(Some(state));
+                        }
+                        let result =
+                            block.const_i32(mock_i32(), i32::try_from(target).expect("small"))?;
+                        block.ret(Some(result))
+                    })
+                    .expect("arm");
+            }
+            let mut ssa = builder.finish().expect("finish");
+            run_mock_pass_boundary(&mut ssa, "equality peeling", |ssa| {
+                AlgebraicSimplificationPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            });
+            let Some(SsaOp::BranchCmp { left, right, .. }) =
+                ssa.block(0).and_then(|block| block.control_terminator())
+            else {
+                panic!("the branch stays: {ssa}");
+            };
+            let reads_argument = [left, right].iter().any(|operand| {
+                matches!(ssa.get_definition(**operand), Some(SsaOp::LoadArg { .. }))
+            });
+            assert_eq!(
+                reads_argument, peels,
+                "{cmp:?} read_after={read_after}\n{ssa}"
+            );
+        }
+    }
+
+    /// **One value read twice is the same bits in both operands.** `2 * a + 1`
+    /// written `a + a + 1` is odd for every `a`, so the opaque predicate
+    /// `((a + a + 1) & 1) == 0` is false, and `a ^ a` and `a - a` are zero,
+    /// each folding to its constant with its value kept. The control: `(a + b +
+    /// 1) & 1` knows no low bit, and stays.
+    #[test]
+    fn one_value_read_twice_is_the_same_bits_in_both_operands() {
+        let i32d = || SsaDefSpec::<MockTarget>::tmp(MockType::I32);
+        let constant: Folded = |op| matches!(op, SsaOp::Const { .. });
+        let lowbit = |same: bool| -> Body {
+            Box::new(move |block, args| {
+                let other = if same { args[0] } else { args[1] };
+                let twice = block.add(i32d(), args[0], other)?;
+                let one = block.const_i32(i32d(), 1)?;
+                let odd = block.add(i32d(), twice, one)?;
+                let low = block.and(i32d(), odd, one)?;
+                let zero = block.const_i32(i32d(), 0)?;
+                block.ceq(mock_i32(), low, zero)
+            })
+        };
+        for (name, body, folds) in [
+            ("((a + a + 1) & 1) == 0", lowbit(true), true),
+            ("((a + b + 1) & 1) == 0", lowbit(false), false),
+            (
+                "a ^ a",
+                Box::new(
+                    move |block: &mut SsaBlockBuilder<'_, MockTarget>, args: &[SsaVarId]| {
+                        block.xor(i32d(), args[0], args[0])
+                    },
+                ) as Body,
+                true,
+            ),
+            (
+                "a - a",
+                Box::new(
+                    move |block: &mut SsaBlockBuilder<'_, MockTarget>, args: &[SsaVarId]| {
+                        block.sub(i32d(), args[0], args[0])
+                    },
+                ) as Body,
+                true,
+            ),
+        ] {
+            let case = Case {
+                name: name.to_owned(),
+                args: vec![MockType::I32, MockType::I32],
+                body,
+                folds_to: folds.then_some(constant),
+            };
+            let after = assert_preserves(&case);
+            if !folds {
+                assert!(
+                    !returned_op(&after).is_some_and(constant),
+                    "{name}: control\n{after}"
+                );
+            }
+        }
+    }
+
+    /// `a` of `left` and `b` of `right`, each widened to 80 bits unless it is
+    /// 80 bits already, compared `a < b`: the function after the pass, and
+    /// `[a, b]`.
+    fn compared_widened(
+        left: MockType,
+        right: MockType,
+    ) -> (SsaFunction<MockTarget>, [SsaVarId; 2]) {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 0);
+        let a = ssa.create_variable(VariableOrigin::EntryLiveIn, 0, DefSite::entry(), left);
+        let b = ssa.create_variable(VariableOrigin::EntryLiveIn, 0, DefSite::entry(), right);
+        let mut ops = Vec::new();
+        let mut widen = |ssa: &mut SsaFunction<MockTarget>, value: SsaVarId, ty: MockType| {
+            if ty == MockType::F80 {
+                return value;
+            }
+            let index = ops.len();
+            let widened = ssa.create_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::instruction(0, index),
+                MockType::F80,
+            );
+            ops.push(SsaOp::FloatConv {
+                dest: widened,
+                operand: value,
+                target: MockType::F80,
+                rounding: None,
+                source: None,
+                environment: None,
+            });
+            widened
+        };
+        let wide_a = widen(&mut ssa, a, left);
+        let wide_b = widen(&mut ssa, b, right);
+        let less = ssa.create_variable(
+            VariableOrigin::Phi,
+            0,
+            DefSite::instruction(0, ops.len()),
+            MockType::Bool,
+        );
+        ops.push(SsaOp::Clt {
+            dest: less,
+            left: wide_a,
+            right: wide_b,
+            unsigned: false,
+            signaling: false,
+        });
+        ops.push(SsaOp::returns(Some(less)));
+        let mut block = SsaBlock::new(0);
+        for op in ops {
+            block.add_instruction(SsaInstruction::synthetic(op));
+        }
+        ssa.add_block(block);
+        ssa.refresh_def_sites();
+        ssa.recompute_uses();
+        let method = 0u32;
+        AlgebraicSimplificationPass
+            .run(
+                &mut ssa,
+                &PassEnv::new(&method, &NullListener, AnalysisContext::new(MACHINE)),
+            )
+            .expect("the pass runs");
+        (ssa, [a, b])
+    }
+
+    /// **A comparison of exact widenings compares what they widened.** Two
+    /// `double`s loaded onto the x87 stack and compared are compared as the
+    /// `double`s they are. The controls: a `double` against a value that is
+    /// 80 bits wide, and two values widened from different formats, keep
+    /// their widenings.
+    #[test]
+    fn a_comparison_of_exact_widenings_compares_what_they_widened() {
+        let compares = |ssa: &SsaFunction<MockTarget>| match returned_op(ssa) {
+            Some(SsaOp::Clt { left, right, .. }) => Some((*left, *right)),
+            _ => None,
+        };
+        let (doubles, [a, b]) = compared_widened(MockType::F64, MockType::F64);
+        assert_eq!(compares(&doubles), Some((a, b)), "{doubles}");
+        for (left, right) in [
+            (MockType::F64, MockType::F80),
+            (MockType::F64, MockType::BF16),
+        ] {
+            let (ssa, [a, b]) = compared_widened(left, right);
+            let (compared_left, compared_right) = compares(&ssa).expect("still a comparison");
+            assert!(compared_left != a, "{left:?} against {right:?}: {ssa}");
+            assert!(
+                right == MockType::F80 || compared_right != b,
+                "{left:?} against {right:?}: {ssa}"
+            );
+        }
+    }
+
+    /// **An equality of a choice between two constants with a constant tests
+    /// the choice's condition.** `(a < b ? 1 : 0) == 0` is `!(a < b)` and
+    /// `== 1` is `a < b`, either way round, and `!=` the reverse, each keeping
+    /// its value for every sampled input; a branch on `(c ? 1 : 0) != 0`
+    /// branches on `c`, and on `== 0` with its arms swapped. The control: a
+    /// constant matching neither arm is left to the constant passes, and the
+    /// equality stays.
+    #[test]
+    fn an_equality_of_a_choice_between_constants_tests_its_condition() {
+        let i32d = || SsaDefSpec::<MockTarget>::tmp(MockType::I32);
+        for (compared, negated) in [(0, Some(true)), (1, Some(false)), (5, None)] {
+            let case = Case {
+                name: format!("(a < b ? 1 : 0) == {compared}"),
+                args: vec![MockType::I32, MockType::I32],
+                body: Box::new(move |block, args| {
+                    let less = block.clt(mock_i32(), args[0], args[1], false)?;
+                    let one = block.const_i32(i32d(), 1)?;
+                    let zero = block.const_i32(i32d(), 0)?;
+                    let chosen = block.select(i32d(), less, one, zero)?;
+                    let k = block.const_i32(i32d(), compared)?;
+                    block.ceq(mock_i32(), chosen, k)
+                }),
+                folds_to: None,
+            };
+            let after = assert_preserves(&case);
+            let op = returned_op(&after);
+            match negated {
+                Some(true) => assert!(
+                    matches!(op, Some(SsaOp::BoolNot { .. })),
+                    "{}: the condition's negation\n{after}",
+                    case.name
+                ),
+                Some(false) => assert!(
+                    matches!(op, Some(SsaOp::Copy { src, .. })
+                        if matches!(after.get_definition(*src), Some(SsaOp::Clt { .. }))),
+                    "{}: the condition\n{after}",
+                    case.name
+                ),
+                None => assert!(
+                    matches!(op, Some(SsaOp::Ceq { .. })),
+                    "{}: left to the constant passes\n{after}",
+                    case.name
+                ),
+            }
+        }
+
+        for (cmp, compared, swapped) in [(CmpKind::Ne, 0, false), (CmpKind::Eq, 0, true)] {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(2, 0);
+            builder
+                .in_block(0, |block| {
+                    let a = block.load_arg(mock_i32(), 0)?;
+                    let b = block.load_arg(mock_i32(), 1)?;
+                    let less = block.clt(mock_i32(), a, b, false)?;
+                    let one = block.const_i32(i32d(), 1)?;
+                    let zero = block.const_i32(i32d(), 0)?;
+                    let chosen = block.select(i32d(), less, one, zero)?;
+                    let k = block.const_i32(i32d(), compared)?;
+                    block.branch_cmp(chosen, k, cmp, false, 1, 2)
+                })
+                .expect("branch");
+            for target in [1, 2] {
+                builder
+                    .in_block(target, |block| {
+                        let result =
+                            block.const_i32(mock_i32(), i32::try_from(target).expect("small"))?;
+                        block.ret(Some(result))
+                    })
+                    .expect("arm");
+            }
+            let mut ssa = builder.finish().expect("finish");
+            run_mock_pass_boundary(&mut ssa, "chosen equality", |ssa| {
+                AlgebraicSimplificationPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            });
+            let Some(SsaOp::Branch {
+                condition,
+                true_target,
+                false_target,
+            }) = ssa.block(0).and_then(|block| block.control_terminator())
+            else {
+                panic!("{cmp:?} branches on the condition: {ssa}");
+            };
+            assert!(
+                matches!(ssa.get_definition(*condition), Some(SsaOp::Clt { .. })),
+                "{cmp:?}: {ssa}"
+            );
+            assert_eq!(
+                (*true_target, *false_target),
+                if swapped { (2, 1) } else { (1, 2) },
+                "{cmp:?}: {ssa}"
+            );
+        }
+    }
+
+    /// The three-way comparisons the JVM and Dalvik lift
+    /// ([`operations::three_way_comparison`]): its operands' type, and its
+    /// outer and inner relations (0 less, 1 greater, 2 equal) with their
+    /// values, the last the value where neither holds.
+    type ThreeWayShape = (MockType, [(u8, i32); 2], i32);
+
+    /// `lcmp`, `fcmpl` (a NaN gives `-1`) and `fcmpg` (a NaN gives `1`).
+    const THREE_WAY: [(&str, ThreeWayShape); 3] = [
+        ("lcmp", (MockType::I64, [(0, -1), (1, 1)], 0)),
+        ("fcmpl", (MockType::F64, [(1, 1), (2, 0)], -1)),
+        ("fcmpg", (MockType::F64, [(0, -1), (2, 0)], 1)),
+    ];
+
+    /// Builds `shape`'s three-way comparison of `left` and `right`.
+    fn three_way(
+        block: &mut SsaBlockBuilder<'_, MockTarget>,
+        (_, [outer, inner], otherwise): ThreeWayShape,
+        left: SsaVarId,
+        right: SsaVarId,
+    ) -> Result<SsaVarId> {
+        let i32d = || SsaDefSpec::<MockTarget>::tmp(MockType::I32);
+        let relation = |block: &mut SsaBlockBuilder<'_, MockTarget>, which: u8| match which {
+            0 => block.clt(mock_i32(), left, right, false),
+            1 => block.cgt(mock_i32(), left, right, false),
+            _ => block.ceq(mock_i32(), left, right),
+        };
+        let outer_test = relation(block, outer.0)?;
+        let inner_test = relation(block, inner.0)?;
+        let outer_value = block.const_i32(i32d(), outer.1)?;
+        let inner_value = block.const_i32(i32d(), inner.1)?;
+        let otherwise = block.const_i32(i32d(), otherwise)?;
+        let rest = block.select(i32d(), inner_test, inner_value, otherwise)?;
+        block.select(i32d(), outer_test, outer_value, rest)
+    }
+
+    /// **A three-way comparison tested against a constant is the relation it
+    /// gives.** `lcmp`, `fcmpl` and `fcmpg` lift as a choice between `-1`, `0`
+    /// and `1`, which a branch then tests against zero: each test is the one
+    /// comparison of the operands that holds for the same outcomes, a NaN
+    /// included, which `fcmpl` counts as less and `fcmpg` as greater. The
+    /// oracle for the branches is the table the two instructions' definitions
+    /// give, written out (`fcmpl(a, b) <= 0` is `!(a > b)`, `a <= b`
+    /// unordered or); for a value, the function evaluated on floats a NaN,
+    /// the zeros and the infinities are among, before and after. The control:
+    /// a choice whose conditions compare different operands is no three-way
+    /// comparison, and its test stays.
+    #[test]
+    fn a_three_way_comparison_tested_against_a_constant_is_the_relation() {
+        let i32d = || SsaDefSpec::<MockTarget>::tmp(MockType::I32);
+        // (instruction, test, the relation and whether unordered-or).
+        let table = [
+            ("lcmp", CmpKind::Lt, (CmpKind::Lt, false)),
+            ("lcmp", CmpKind::Le, (CmpKind::Le, false)),
+            ("lcmp", CmpKind::Gt, (CmpKind::Gt, false)),
+            ("lcmp", CmpKind::Ge, (CmpKind::Ge, false)),
+            ("lcmp", CmpKind::Eq, (CmpKind::Eq, false)),
+            ("lcmp", CmpKind::Ne, (CmpKind::Ne, false)),
+            ("fcmpl", CmpKind::Lt, (CmpKind::Lt, true)),
+            ("fcmpl", CmpKind::Le, (CmpKind::Le, true)),
+            ("fcmpl", CmpKind::Gt, (CmpKind::Gt, false)),
+            ("fcmpl", CmpKind::Ge, (CmpKind::Ge, false)),
+            ("fcmpl", CmpKind::Eq, (CmpKind::Eq, false)),
+            ("fcmpl", CmpKind::Ne, (CmpKind::Ne, false)),
+            ("fcmpg", CmpKind::Lt, (CmpKind::Lt, false)),
+            ("fcmpg", CmpKind::Le, (CmpKind::Le, false)),
+            ("fcmpg", CmpKind::Gt, (CmpKind::Gt, true)),
+            ("fcmpg", CmpKind::Ge, (CmpKind::Ge, true)),
+            ("fcmpg", CmpKind::Eq, (CmpKind::Eq, false)),
+            ("fcmpg", CmpKind::Ne, (CmpKind::Ne, false)),
+        ];
+        let shape = |name: &str| {
+            THREE_WAY
+                .iter()
+                .find(|(instruction, _)| *instruction == name)
+                .map(|(_, shape)| *shape)
+                .expect("a three-way comparison")
+        };
+        for (name, test, expected) in table {
+            let compared = shape(name);
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(2, 0);
+            builder
+                .in_block(0, |block| {
+                    let a = block.load_arg(SsaDefSpec::tmp(compared.0), 0)?;
+                    let b = block.load_arg(SsaDefSpec::tmp(compared.0), 1)?;
+                    let result = three_way(block, compared, a, b)?;
+                    let zero = block.const_i32(i32d(), 0)?;
+                    block.branch_cmp(result, zero, test, false, 1, 2)
+                })
+                .expect("branch");
+            for target in [1, 2] {
+                builder
+                    .in_block(target, |block| {
+                        let result =
+                            block.const_i32(mock_i32(), i32::try_from(target).expect("small"))?;
+                        block.ret(Some(result))
+                    })
+                    .expect("arm");
+            }
+            let mut ssa = builder.finish().expect("finish");
+            run_mock_pass_boundary(&mut ssa, "three-way comparison", |ssa| {
+                AlgebraicSimplificationPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            });
+            let Some(SsaOp::BranchCmp {
+                left,
+                right,
+                cmp,
+                unsigned,
+                ..
+            }) = ssa.block(0).and_then(|block| block.control_terminator())
+            else {
+                panic!("{name} {test:?} 0 is a comparison: {ssa}");
+            };
+            assert!(
+                matches!(ssa.get_definition(*left), Some(SsaOp::LoadArg { .. }))
+                    && matches!(ssa.get_definition(*right), Some(SsaOp::LoadArg { .. })),
+                "{name} {test:?} 0 compares the operands: {ssa}"
+            );
+            assert_eq!((*cmp, *unsigned), expected, "{name} {test:?} 0: {ssa}");
+        }
+
+        let floats: Vec<ConstValue<MockTarget>> = [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            -1.5,
+            -0.0,
+            0.0,
+            1.5,
+            2.0,
+            f64::INFINITY,
+        ]
+        .into_iter()
+        .map(|value| ConstValue::Float(FloatBits::from(value)))
+        .collect();
+        let integers: Vec<ConstValue<MockTarget>> = [i64::MIN, -3, -1, 0, 1, 3, i64::MAX]
+            .into_iter()
+            .map(ConstValue::I64)
+            .collect();
+        for (name, compared) in THREE_WAY {
+            for test in 0..3 {
+                for constant in [-1, 0, 1] {
+                    let case = Case {
+                        name: format!("{name} test {test} against {constant}"),
+                        args: vec![compared.0, compared.0],
+                        body: Box::new(move |block, args| {
+                            let result = three_way(block, compared, args[0], args[1])?;
+                            let k = block.const_i32(i32d(), constant)?;
+                            match test {
+                                0 => block.clt(mock_i32(), result, k, false),
+                                1 => block.cgt(mock_i32(), result, k, false),
+                                _ => block.ceq(mock_i32(), result, k),
+                            }
+                        }),
+                        folds_to: None,
+                    };
+                    let before = build_case(&case);
+                    let mut after = before.clone();
+                    run_mock_pass_boundary(&mut after, &case.name, |ssa| {
+                        AlgebraicSimplificationPass.run(
+                            ssa,
+                            &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                        ) == Ok(true)
+                    });
+                    let values = if compared.0 == MockType::F64 {
+                        &floats
+                    } else {
+                        &integers
+                    };
+                    for a in values {
+                        for b in values {
+                            let input = [a.clone(), b.clone()];
+                            assert_eq!(
+                                interpret(&before, &input),
+                                interpret(&after, &input),
+                                "{}: {input:?}\nbefore:\n{before}\nafter:\n{after}",
+                                case.name
+                            );
+                        }
+                    }
+                    // Against zero, each test is one comparison of the
+                    // operands, or the negation of one the choice has.
+                    if constant == 0 {
+                        let op = returned_op(&after);
+                        assert!(
+                            matches!(
+                                op,
+                                Some(SsaOp::Clt { left, .. } | SsaOp::Cgt { left, .. } | SsaOp::Ceq { left, .. })
+                                    if matches!(after.get_definition(*left), Some(SsaOp::LoadArg { .. }))
+                            ),
+                            "{}: the relation\n{after}",
+                            case.name
+                        );
+                    }
+                }
+            }
+        }
+
+        // The control: the inner relation compares other operands.
+        let case = Case {
+            name: "a choice over two pairs".to_owned(),
+            args: vec![MockType::I64, MockType::I64, MockType::I64],
+            body: Box::new(move |block, args| {
+                let less = block.clt(mock_i32(), args[0], args[1], false)?;
+                let greater = block.cgt(mock_i32(), args[0], args[2], false)?;
+                let minus = block.const_i32(i32d(), -1)?;
+                let one = block.const_i32(i32d(), 1)?;
+                let zero = block.const_i32(i32d(), 0)?;
+                let rest = block.select(i32d(), greater, one, zero)?;
+                let result = block.select(i32d(), less, minus, rest)?;
+                block.clt(mock_i32(), result, zero, false)
+            }),
+            folds_to: None,
+        };
+        let after = assert_preserves(&case);
+        assert!(
+            matches!(returned_op(&after), Some(SsaOp::Clt { left, .. })
+                if matches!(after.get_definition(*left), Some(SsaOp::Select { .. }))),
+            "the test stays\n{after}"
+        );
+    }
+
     /// **A phi a comparison reads against a constant its extension gives back
     /// is narrowed, and so is the comparison.** RV64's `int` loop counter is
     /// a phi of sign-extended `addw` results, which its 64-bit `blt` compares
@@ -6403,6 +8374,118 @@ mod tests {
                 );
             } else {
                 assert!(!narrowed, "{ssa}");
+            }
+        }
+    }
+
+    /// **A value extended from a wider width joins a narrower web
+    /// truncated.** A byte loaded zero-extended and an `int` sign-extended,
+    /// joined where only the byte is read, are a byte phi, the `int`
+    /// truncated in its arm: an RV64 `lbu` and `addiw` stored back with
+    /// `sb`. The controls: read at the `int`'s width, the byte arm is
+    /// narrower than the `int` and the phi stays wide; read whole, it stays
+    /// wide too.
+    #[test]
+    fn a_wider_extension_joins_a_narrower_web_truncated() {
+        let spec = |ty| SsaDefSpec::<MockTarget>::tmp(ty);
+        #[derive(Clone, Copy, PartialEq)]
+        enum Read {
+            Byte,
+            Int,
+            Whole,
+        }
+        for (read, narrows) in [(Read::Byte, true), (Read::Int, false), (Read::Whole, false)] {
+            let mut builder = SsaFunctionBuilder::<MockTarget>::new(3, 0);
+            builder
+                .in_block(0, |block| {
+                    let flag = block.load_arg(mock_i32(), 1)?;
+                    block.branch(flag, 1, 2)
+                })
+                .expect("entry");
+            let mut byte = None;
+            let mut byte_arm = None;
+            builder
+                .in_block(1, |block| {
+                    let loaded = block.load_arg(spec(MockType::U8), 0)?;
+                    byte = Some(loaded);
+                    byte_arm = Some(block.conv(
+                        spec(MockType::I64),
+                        loaded,
+                        MockType::I64,
+                        false,
+                        true,
+                    )?);
+                    block.jump(3)
+                })
+                .expect("byte arm");
+            let mut int_arm = None;
+            builder
+                .in_block(2, |block| {
+                    let word = block.load_arg(mock_i32(), 2)?;
+                    int_arm =
+                        Some(block.conv(spec(MockType::I64), word, MockType::I64, false, false)?);
+                    block.jump(3)
+                })
+                .expect("int arm");
+            builder
+                .in_block(3, |block| {
+                    let joined = block.phi(
+                        mock_i64(),
+                        [
+                            (1, byte_arm.expect("byte arm")),
+                            (2, int_arm.expect("int arm")),
+                        ],
+                    )?;
+                    let result = match read {
+                        Read::Byte => {
+                            block.conv(spec(MockType::U8), joined, MockType::U8, false, true)?
+                        }
+                        Read::Int => block.conv(mock_i32(), joined, MockType::I32, false, true)?,
+                        Read::Whole => joined,
+                    };
+                    block.ret(Some(result))
+                })
+                .expect("join");
+            let mut ssa = builder.finish().expect("finish");
+            run_mock_pass_boundary(&mut ssa, "wider extension phi narrowing", |ssa| {
+                AlgebraicSimplificationPass.run(
+                    ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                ) == Ok(true)
+            });
+            let join = ssa.block(3).expect("join block");
+            let byte_phi = join
+                .phi_nodes()
+                .iter()
+                .find(|phi| ssa.bit_width(phi.result()) == Some(8));
+            if narrows {
+                let byte_phi = byte_phi.unwrap_or_else(|| panic!("a byte phi: {ssa}"));
+                assert!(
+                    byte_phi
+                        .operands()
+                        .iter()
+                        .any(|operand| Some(operand.value()) == byte),
+                    "the byte joins as itself: {ssa}"
+                );
+                assert!(
+                    ssa.block(2)
+                        .is_some_and(|block| block.instructions().iter().any(|instr| matches!(
+                            instr.op(),
+                            SsaOp::IntConv {
+                                target: MockType::U8,
+                                ..
+                            }
+                        ))),
+                    "the int joins truncated in its arm: {ssa}"
+                );
+            } else {
+                assert!(byte_phi.is_none(), "{ssa}");
+                assert!(
+                    join.phi_nodes()
+                        .iter()
+                        .all(|phi| ssa.bit_width(phi.result()) == Some(64)),
+                    "{ssa}"
+                );
             }
         }
     }
@@ -7419,10 +9502,15 @@ mod tests {
     /// the second pass, so the exit joins the head's register and the body's.
     ///
     /// `entry` is the register's value entering the loop; `whole`, whether the
-    /// exit returns the register rather than the `double` read out of it.
-    fn lane_loop(entry: ConstValue<MockTarget>, whole: bool) -> SsaFunction<MockTarget> {
-        let tmp = SsaDefSpec::<MockTarget>::tmp;
-        let unpack = |block: &mut SsaBlockBuilder<'_, MockTarget>, register: SsaVarId| {
+    /// exit returns the register rather than the `double` read out of it;
+    /// `orphan`, whether a variable nothing defines or reads comes first.
+    fn lane_loop<T: Target<Type = MockType>>(
+        entry: ConstValue<T>,
+        whole: bool,
+        orphan: bool,
+    ) -> SsaFunction<T> {
+        let tmp = SsaDefSpec::<T>::tmp;
+        let unpack = |block: &mut SsaBlockBuilder<'_, T>, register: SsaVarId| {
             let lanes = block.emit_def(tmp(MockType::V2I64), |dest| SsaOp::VectorReinterpret {
                 dest,
                 value: register,
@@ -7442,7 +9530,15 @@ mod tests {
                 target: MockType::F64,
             })
         };
-        let mut builder = SsaFunctionBuilder::<MockTarget>::new(0, 0);
+        let mut builder = SsaFunctionBuilder::<T>::new(0, 0);
+        if orphan {
+            builder.function_mut().create_variable(
+                VariableOrigin::Phi,
+                0,
+                DefSite::phi(0),
+                MockType::I32,
+            );
+        }
         builder.ensure_block(3);
         let (start, counter_start) = builder
             .in_block(0, |block| {
@@ -7523,18 +9619,68 @@ mod tests {
     }
 
     /// The constant `ssa` returns, executed.
-    fn returned(ssa: &SsaFunction<MockTarget>) -> Option<ConstValue<MockTarget>> {
+    fn returned<T: Target<Type = MockType>>(ssa: &SsaFunction<T>) -> Option<ConstValue<T>> {
         let context = AnalysisContext::new(MACHINE);
         let facts = StaticExecution::new(ssa, &context).run();
         facts.returned().and_then(|value| value.constant().cloned())
     }
 
     /// A 128-bit register constant of two 64-bit lanes.
-    fn register(low: u64, high: u64) -> ConstValue<MockTarget> {
+    fn register<T: Target>(low: u64, high: u64) -> ConstValue<T> {
         ConstValue::Vector(
             VectorConst::from_lanes(128, [u128::from(low) | (u128::from(high) << 64)])
                 .expect("one lane"),
         )
+    }
+
+    /// **The `double` phis hold the register phis' storage, however the
+    /// session's repair renumbered them.** The facts move inside the session
+    /// that joins the reshapes, while every id names the value the plan read:
+    /// once as built, and once behind a variable nothing defines or reads,
+    /// which the repair removes, moving every value after it.
+    #[test]
+    fn an_unreshaped_phi_takes_the_registers_storage_across_renumbering() {
+        for orphan in [false, true] {
+            let mut ssa = lane_loop::<FactfulTarget>(register(0, 0), false, orphan);
+            let registers: Vec<SsaVarId> = [1, 3]
+                .into_iter()
+                .filter_map(|block| ssa.block(block))
+                .flat_map(|block| block.phi_nodes())
+                .map(PhiNode::result)
+                .filter(|&result| {
+                    ssa.variable(result)
+                        .is_some_and(|variable| *variable.var_type() == MockType::V1I128)
+                })
+                .collect();
+            assert_eq!(registers.len(), 2, "orphan {orphan}");
+            for register in registers {
+                if let Some(variable) = ssa.variable_mut(register) {
+                    variable.set_facts(MockOrigin(Some(9)));
+                }
+            }
+
+            assert!(
+                unreshape_phis(
+                    &mut ssa,
+                    &PassEnv::new(&0u32, &NullListener, AnalysisContext::new(MACHINE)),
+                ),
+                "orphan {orphan}"
+            );
+
+            let doubles: Vec<MockOrigin> = [1, 3]
+                .into_iter()
+                .filter_map(|block| ssa.block(block))
+                .flat_map(|block| block.phi_nodes())
+                .filter_map(|phi| ssa.variable(phi.result()))
+                .filter(|variable| *variable.var_type() == MockType::F64)
+                .map(|variable| *variable.facts())
+                .collect();
+            assert_eq!(
+                doubles,
+                [MockOrigin(Some(9)), MockOrigin(Some(9))],
+                "orphan {orphan}: {ssa}"
+            );
+        }
     }
 
     /// **A phi of a value's reshapes is the reshape of the value's phi.** The
@@ -7558,7 +9704,7 @@ mod tests {
             (register(two, 1), false, None),
             (register(0, 0), true, None),
         ] {
-            let mut ssa = lane_loop(entry, whole);
+            let mut ssa = lane_loop::<MockTarget>(entry, whole, false);
             let before = returned(&ssa);
             let changed = run_mock_pass_boundary(&mut ssa, "reshaped phis", |ssa| {
                 unreshape_phis(

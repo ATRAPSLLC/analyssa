@@ -47,7 +47,8 @@
 //! [`DirtySet`] provide storage and dirty-tracking.
 //!
 //! **Utilities**: [`BitSet`] for efficient bit-vector operations in dataflow
-//! analyses, [`PointerSize`] for target pointer width, and event logging
+//! analyses, [`Runs`] for coordinates held as merged half-open runs,
+//! [`PointerSize`] for target pointer width, and event logging
 //! ([`Event`], [`EventLog`], [`EventKind`], [`DerivedStats`]) for observing
 //! pass transformations.
 //!
@@ -109,28 +110,38 @@
         clippy::expect_used,
         clippy::panic,
         clippy::arithmetic_side_effects,
-        clippy::indexing_slicing
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
     )
 )]
 
 pub mod analysis;
 pub mod bitset;
+pub mod budget;
+pub mod capability;
 pub mod classes;
 mod encoder;
 mod error;
 pub mod events;
 pub mod facts;
 pub mod graph;
+pub mod heap;
 pub mod host;
+pub mod image;
 pub mod interproc;
 pub mod interrupt;
 pub mod ir;
 pub mod metadata;
+pub mod model;
 pub mod parallel;
 pub mod passes;
 mod pointer;
+pub mod runs;
 pub mod scheduling;
 pub mod target;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod vartables;
 pub mod world;
@@ -142,15 +153,18 @@ pub use events::{
     DerivedStats, Event, EventBuilder, EventKind, EventListener, EventLog, NullListener,
 };
 pub use facts::{
-    Derivation, FunctionFacts, InstructionFacts, Join, Rewrite, Substitution, VariableFacts,
+    Derivation, FrameObject, FrameSave, FunctionFacts, InstructionFacts, Join, Rewrite,
+    StackArguments, Substitution, VariableFacts,
 };
 pub use host::{DirtySet, SsaStore};
 pub use interproc::{CallGraph, SummaryStore, SummaryTransfer};
 pub use pointer::PointerSize;
+pub use runs::Runs;
 pub use scheduling::{
     DeobfuscationCapability, ModificationScope, PassScheduler, PipelineConfig, SsaPass,
     SsaPassHost, Verify,
 };
-pub use target::{Endianness, Target};
+pub use target::{Endianness, Target, TargetManaged, TargetSymbols, TargetTypes, TargetVectors};
+#[cfg(any(test, feature = "testing"))]
 pub use testing::{MockTarget, MockType};
 pub use world::World;

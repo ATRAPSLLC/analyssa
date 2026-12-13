@@ -1,8 +1,8 @@
 //! Rules for the identities of one operation: a negation or complement and its
-//! own spellings, a mask that keeps every bit, a field read back, a value
-//! moved back, and a choice already made.
+//! own spellings, an operation undoing itself, a mask that keeps every bit, a
+//! field read back, a value moved back, and a choice already made.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem::discriminant};
 
 use crate::{
     analysis::{bits::Reader, select},
@@ -179,20 +179,36 @@ pub fn negation_fold<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCand
     None
 }
 
-/// The negation of a negation is its operand.
-pub fn double_negation<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
-    let Site { op, .. } = *site;
+/// An operation that is its own inverse, applied to its own result, is the
+/// value it was first applied to: the negation of a negation, the complement
+/// of a complement (MPX's `bndcu` complements back the upper bound `bndmk`
+/// holds complemented, and the check then compares with the address it was
+/// made from), a byte swap or a bit reversal undone, and a logical not of a
+/// logical not of a truth value (ARM's borrow, the carry flag `sbc` inverts
+/// back). Only the very same operation undoes itself, and a logical not only
+/// of a value that holds nothing but `0` and one other: a boolean or a
+/// one-bit integer, of the type the logical not gives, where `!!5` is `1`.
+/// See [`SsaOp::self_inverse_operand`].
+pub fn undone<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
+    let Site { ssa, op, .. } = *site;
     let dest = site.dest?;
-    if let SsaOp::Neg { operand, .. } = op
-        && let Some(negated) = site.negated(operand)
-    {
-        return Some(site.candidate(
-            dest,
-            Simplification::Copy(negated),
-            "the negation of a negation is its operand",
-        ));
+    let applied = ssa.get_definition(op.self_inverse_operand()?)?;
+    let original = applied.self_inverse_operand()?;
+    let truth = ssa
+        .variable(original)
+        .zip(ssa.variable(dest))
+        .is_some_and(|(original, dest)| {
+            let ty = original.var_type();
+            dest.var_type() == ty && (T::is_boolean(ty) || T::bit_width(ty) == Some(1))
+        });
+    if discriminant(op) != discriminant(applied) || matches!(op, SsaOp::BoolNot { .. }) && !truth {
+        return None;
     }
-    None
+    Some(site.candidate(
+        dest,
+        Simplification::Copy(original),
+        "an operation that is its own inverse, applied to its own result, is its operand",
+    ))
 }
 
 /// Authenticating a pointer signed with the same modifier and the same key
@@ -232,27 +248,6 @@ pub fn authenticated_signature<T: Target>(
         })
 }
 
-/// So is the complement of a complement: MPX's `bndcu` complements back
-/// the upper bound `bndmk` holds complemented, and the check then compares
-/// with the address it was made from.
-pub fn double_complement<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
-    let Site { ssa, op, .. } = *site;
-    let dest = site.dest?;
-    if let SsaOp::Not { operand, .. } = op
-        && let Some(SsaOp::Not {
-            operand: complemented,
-            ..
-        }) = ssa.get_definition(*operand)
-    {
-        return Some(site.candidate(
-            dest,
-            Simplification::Copy(*complemented),
-            "the complement of a complement is its operand",
-        ));
-    }
-    None
-}
-
 /// A mask that keeps every bit its operand can have is its operand - a
 /// shift count masked by the program and again by the ISA's count rule.
 /// Tried before the idioms, so a rotate's amounts reach them in the shape
@@ -262,7 +257,9 @@ pub fn kept_mask<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidat
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(operand) = Reader::new(ssa, constants).redundant_mask(op) {
+    if let Some(operand) =
+        Reader::new(ssa, constants, site.allowance, site.machine).redundant_mask(op)
+    {
         return Some(site.candidate(
             dest,
             Simplification::Copy(operand),
@@ -279,7 +276,9 @@ pub fn field_read_back<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(rewrite) = Reader::new(ssa, constants).demanded_field(op) {
+    if let Some(rewrite) =
+        Reader::new(ssa, constants, site.allowance, site.machine).demanded_field(op)
+    {
         return Some(site.candidate(
             dest,
             Simplification::Rewrite(Box::new(rewrite)),
@@ -297,7 +296,9 @@ pub fn bits_moved_back<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
         ssa, op, constants, ..
     } = *site;
     let dest = site.dest?;
-    if let Some(rewrite) = Reader::new(ssa, constants).copied_value(op) {
+    if let Some(rewrite) =
+        Reader::new(ssa, constants, site.allowance, site.machine).copied_value(op)
+    {
         return Some(site.candidate(
             dest,
             match rewrite {
@@ -316,7 +317,7 @@ pub fn bits_moved_back<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCa
 pub fn select_choice<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCandidate<T>> {
     let Site { ssa, op, .. } = *site;
     let dest = site.dest?;
-    if let Some(fold) = select::fold(ssa, op) {
+    if let Some(fold) = select::fold(ssa, op, site.allowance) {
         return Some(site.candidate(
             dest,
             match fold {
@@ -333,8 +334,10 @@ pub fn select_choice<T: Target>(site: &Site<'_, T>) -> Option<SimplificationCand
 /// its width's bits: `(v == 0 ? W : (W - 1) - bsr(v)) >> log2(W)`, a lifted
 /// `clz` shifted by `lsr #5` at 32 bits, is `zext(v == 0)`.
 ///
-/// Exact: the count is `W` only for zero and at most `W - 1` otherwise, so the
-/// shift leaves one for zero and nothing for any other value. The shape is the
+/// Exact where the tested value is `W` bits wide: the count is `W` only for
+/// zero and at most `W - 1` otherwise, so the shift leaves one for zero and
+/// nothing for any other value. A wider value's scan can pass `W - 1`, and
+/// `(W - 1) - bsr(v)` then wraps to a count the shift does not clear. The shape is the
 /// lift's own, a [`SsaOp::Select`] on [`SsaOp::Ceq`] against zero between `W`
 /// and `W - 1` less [`SsaOp::BitScanReverse`] of the same value.
 fn zero_test_of<T: Target>(
@@ -393,7 +396,7 @@ fn zero_test_of<T: Target>(
         (Some(0), _) => right,
         _ => return None,
     };
-    if tested != src {
+    if tested != src || ssa.bit_width(*src) != u32::try_from(width).ok() {
         return None;
     }
     Some(SsaOp::IntConv {

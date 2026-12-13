@@ -4,7 +4,7 @@
 //!
 //! # Algorithm
 //!
-//! Each iteration performs three steps:
+//! Each iteration performs four steps:
 //!
 //! 1. **Jump threading** - resolves block references through trampoline
 //!    chains using [`SsaFunction::find_trampoline_blocks`] and
@@ -13,9 +13,9 @@
 //! 2. **Branch-to-same-target simplification** - detects two-way branches
 //!    (`Branch`, `BranchCmp`, `BranchFlags`) and `Switch` terminators where
 //!    all targets (after trampoline resolution)
-//!    point to the same block, reducing them to a `Jump`. Also handles
-//!    CFF-style self-loop switches that degenerate to a single non-self
-//!    target.
+//!    point to the same block, reducing them to a `Jump`. An arm that loops
+//!    back to the block is a real arm: a switch whose other cases loop is a
+//!    loop, and stays one.
 //! 3. **Dead tail removal** - removes instructions that follow a terminator
 //!    in the same block (shared with [`crate::passes::deadcode`]).
 //! 4. **Truth tests** - a branch comparing a truth value extended to an
@@ -25,7 +25,7 @@
 //! The outer loop iterates until convergence (no changes) or
 //! `max_iterations` is reached.
 
-use std::{collections::BTreeMap, iter};
+use std::collections::BTreeMap;
 
 use crate::{
     Result,
@@ -140,41 +140,15 @@ fn find_same_target_branches<T: Target>(
                             None
                         }
                     }
-                    (
-                        SsaOp::Switch {
-                            targets, default, ..
-                        },
-                        None,
-                    ) => {
-                        if targets.iter().all(|t| *t == *default) {
+                    (SsaOp::Switch { cases, default, .. }, None) => {
+                        if cases.targets().all(|t| t == *default) {
                             return Some((block_idx, *default));
                         }
                         let default_ultimate = resolve_chain(trampolines, *default);
-                        if targets
-                            .iter()
-                            .all(|t| resolve_chain(trampolines, *t) == default_ultimate)
-                        {
-                            return Some((block_idx, default_ultimate));
-                        }
-                        // Self-loop elimination: residual CFF in exception
-                        // handlers can leave a switch where all cases except one
-                        // are self-loops. Degenerates to a jump to the single
-                        // non-self target.
-                        let non_self: Vec<usize> = targets
-                            .iter()
-                            .chain(iter::once(default))
-                            .copied()
-                            .filter(|&t| t != block_idx)
-                            .collect();
-                        if let Some(&first) = non_self.first() {
-                            if non_self.iter().all(|t| *t == first) {
-                                Some((block_idx, first))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        cases
+                            .targets()
+                            .all(|t| resolve_chain(trampolines, t) == default_ultimate)
+                            .then_some((block_idx, default_ultimate))
                     }
                     _ => None,
                 })
@@ -207,8 +181,6 @@ where
 ///
 /// An arm reaches `target` directly or through a chain of trampolines; what it
 /// brings is the phi's operand for `block_idx` or for the chain's last block.
-/// Arms that loop back to `block_idx` itself are allowed when `allow_self` is
-/// set; they bring nothing to `target`.
 ///
 /// # Returns
 ///
@@ -220,14 +192,10 @@ fn agreed_arrivals<T: Target>(
     block_idx: usize,
     target: usize,
     trampolines: &BTreeMap<usize, usize>,
-    allow_self: bool,
 ) -> Option<Vec<SsaVarId>> {
     let arms = ssa.block(block_idx)?.control_terminator()?.successors();
     let mut arrivals: Vec<usize> = Vec::new();
     for arm in arms {
-        if allow_self && arm == block_idx {
-            continue;
-        }
         let from = if arm == target {
             block_idx
         } else {
@@ -293,16 +261,8 @@ where
         if !names_target {
             continue;
         }
-        // Residual flattening can leave a switch whose every other case loops
-        // straight back to the block; those arms bring nothing to `target`.
-        let allow_self = target != block_idx;
-        let Some(agreed) = agreed_arrivals(
-            editor.function(),
-            block_idx,
-            target,
-            trampolines,
-            allow_self,
-        ) else {
+        let Some(agreed) = agreed_arrivals(editor.function(), block_idx, target, trampolines)
+        else {
             continue;
         };
         editor.fold_terminator_pruning_phis(block_idx, SsaOp::Jump { target })?;
@@ -415,14 +375,16 @@ impl ControlFlowSimplificationPass {
         // Step 3: find dead tails.
         let dead_tails = find_dead_tails(ssa);
 
-        let result = ssa.edit(SsaEditOptions::new(), |editor| {
+        // One session: the same-target branches resolve through the
+        // trampolines it threads, so a refusal declines the three steps whole.
+        let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
+            let mut changes = 0usize;
             if !trampolines.is_empty() {
-                total_changes =
-                    total_changes.saturating_add(apply_jump_threading(editor, &trampolines, env)?);
+                changes = changes.saturating_add(apply_jump_threading(editor, &trampolines, env)?);
             }
 
             if !same_target_branches.is_empty() {
-                total_changes = total_changes.saturating_add(simplify_same_target_branches(
+                changes = changes.saturating_add(simplify_same_target_branches(
                     editor,
                     &same_target_branches,
                     &trampolines,
@@ -431,51 +393,29 @@ impl ControlFlowSimplificationPass {
             }
 
             if !dead_tails.is_empty() {
-                total_changes =
-                    total_changes.saturating_add(remove_dead_tails(editor, &dead_tails, env));
+                changes = changes.saturating_add(remove_dead_tails(editor, &dead_tails, env));
             }
 
-            Ok(())
+            Ok(changes)
         });
-
-        if result.is_err() {
-            // The session runs under [`SsaRollbackPolicy::Never`], so a failure in
-            // boundary repair or rebuild leaves the edits already applied - the
-            // function is mutated, and possibly mid-repair.
-            //
-            // Reporting zero here would say the opposite. `run` would then report
-            // `changed == false` to its caller, and a pass-group transaction treats
-            // "nothing changed" as "nothing to check": its `Unchanged` arm returns
-            // **without verifying and without rolling back**, on the reasoning that a
-            // pass which changed nothing cannot have broken anything. That reasoning
-            // holds only while this return value is truthful, so a zero here keeps
-            // damaged IR and hides it from the one check that would have caught it.
-            //
-            // Report the edits that were applied instead. `total_changes` is exact -
-            // the closure itself is infallible, so any error comes from the repair
-            // that runs *after* the counted mutations - and the floor of one covers
-            // a mutation no counter observed. Non-zero is what makes the transaction
-            // verify this function and roll it back.
-            return total_changes.max(1);
-        }
+        total_changes = total_changes.saturating_add(env.settle(
+            outcome,
+            "threading trampolines, folding same-target branches and dead tails",
+            0,
+        ));
 
         // Step 4, over the graph the steps above left: the branches that test a
         // truth value through its integer.
         let truth_tests = find_truth_tests(ssa);
         if !truth_tests.is_empty() {
-            let mut rewritten = 0usize;
-            let result = ssa.edit(SsaEditOptions::new(), |editor| {
+            let outcome = env.edit(ssa, SsaEditOptions::new(), |editor| {
                 for (block_idx, branch) in &truth_tests {
                     editor.replace_terminator_op(*block_idx, branch.clone())?;
-                    rewritten = rewritten.saturating_add(1);
                 }
-                Ok(())
+                Ok(truth_tests.len())
             });
-            total_changes = total_changes.saturating_add(if result.is_err() {
-                rewritten.max(1)
-            } else {
-                rewritten
-            });
+            total_changes =
+                total_changes.saturating_add(env.settle(outcome, "branching on truth values", 0));
         }
 
         total_changes
@@ -522,7 +462,7 @@ where
     /// `true` if any transformation fired.
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let mut changed = false;
-        let mut rounds = env.context().budget().rounds(Budget::ControlFlowRounds);
+        let mut rounds = env.context().rounds(Budget::ControlFlowRounds);
         while rounds.next_round() {
             if self.run_iteration(ssa, env) == 0 {
                 rounds.settle();
@@ -544,6 +484,7 @@ mod tests {
         analysis::context::AnalysisContext,
         events::EventLog,
         ir::{
+            SwitchCases,
             block::SsaBlock,
             exception::{BlockRange, SsaExceptionHandler},
             instruction::SsaInstruction,
@@ -640,6 +581,7 @@ mod tests {
                     handler_range: BlockRange::new(handler.0, handler.1),
                     filter_range: None,
                     selector: None,
+                    guards_itself: false,
                 };
             ssa.set_exception_handlers(vec![finally((7, 8), (8, 9)), finally((3, 9), (9, 10))]);
         }
@@ -684,7 +626,7 @@ mod tests {
         assert!(
             ssa.block(4)
                 .and_then(SsaBlock::control_terminator)
-                .is_some_and(|op| op.successors() == [10]),
+                .is_some_and(|op| op.successors()[..] == [10]),
             "control: {ssa}"
         );
     }
@@ -761,7 +703,7 @@ mod tests {
                 &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
             ) == Ok(true)
         });
-        assert!(ssa.take_edit_failure().is_none());
+        assert!(!log.has(EventKind::EditDeclined));
         assert!(
             ssa.block(0)
                 .and_then(SsaBlock::control_terminator)
@@ -806,7 +748,7 @@ mod tests {
                 &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
             ) == Ok(true)
         }));
-        assert!(ssa.take_edit_failure().is_none());
+        assert!(!log.has(EventKind::EditDeclined));
         assert!(
             matches!(
                 ssa.block(0).and_then(SsaBlock::control_terminator),
@@ -897,7 +839,7 @@ mod tests {
                 &PassEnv::new(&0u32, &log, AnalysisContext::new(MACHINE)),
             ) == Ok(true)
         }));
-        assert!(ssa.take_edit_failure().is_none());
+        assert!(!log.has(EventKind::EditDeclined));
         assert!(
             matches!(
                 ssa.block(5).and_then(SsaBlock::control_terminator),
@@ -967,6 +909,7 @@ mod tests {
             handler_range: BlockRange::new(PROTECTED_END, PROTECTED_END + 1),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1047,6 +990,7 @@ mod tests {
             handler_range: BlockRange::new(2, 3),
             filter_range: None,
             selector: None,
+            guards_itself: false,
         }]);
         ssa.recompute_uses();
 
@@ -1436,7 +1380,7 @@ mod tests {
         }));
         b0.add_instruction(instr(SsaOp::Switch {
             value: val,
-            targets: vec![1, 1, 1],
+            cases: SwitchCases::dense(vec![1, 1, 1]),
             default: 1,
         }));
         ssa.add_block(b0);

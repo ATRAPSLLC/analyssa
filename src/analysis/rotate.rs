@@ -16,7 +16,7 @@
 //! bits the left shift displaced. Both shifts, the `or` and the value must
 //! share one known width, the width the rotate is taken at: a conversion
 //! between them changes which bits are shifted in, so the operands are only
-//! looked through `operands::peel`, which crosses no width change. And the two amounts
+//! looked through [`SsaFunction::peeled`], which crosses no width change. And the two amounts
 //! must be complementary modulo the width, in one of the two spellings a
 //! compiler emits:
 //!
@@ -41,7 +41,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    analysis::operands::{const_amount, peel, word_width},
+    analysis::operands::{const_amount, word_width},
     ir::{SsaFunction, ops::SsaOp, value::ConstValue, variable::SsaVarId},
     target::Target,
 };
@@ -60,7 +60,19 @@ fn masked<T: Target>(
     constants: &BTreeMap<SsaVarId, ConstValue<T>>,
     var: SsaVarId,
 ) -> Option<(SsaVarId, u32)> {
-    let SsaOp::And { left, right, .. } = ssa.get_definition(amount_source(ssa, var))? else {
+    // A shift amount's definition, seen through the conversions an ISA
+    // imposes on a shift count ([`SsaFunction::unconverted`]). x86 takes a
+    // variable count in `cl`, so a 32-bit rotate's amount reaches the shift
+    // as an 8-bit value and the masking that produced it sits on the far side
+    // of a narrowing conversion. [`SsaFunction::peeled`] refuses that
+    // crossing, and is right to in general - a narrowing drops bits. For an
+    // amount it does not, and the check below is the one condition that
+    // makes it so: the value is masked to `width - 1`, which needs six bits
+    // at the widest rotate any ISA has, and the narrowest count operand is a
+    // byte. Without this the masked-negation spelling - the one every
+    // compiler emits at `-O0`, and the reason this recogniser exists - never
+    // matched on x86 at all.
+    let SsaOp::And { left, right, .. } = ssa.get_definition(ssa.unconverted(var))? else {
         return None;
     };
     let (source, mask) = if let Some(mask) = const_amount(ssa, constants, *right) {
@@ -68,7 +80,7 @@ fn masked<T: Target>(
     } else {
         (*right, const_amount(ssa, constants, *left)?)
     };
-    // The crossing `amount_source` made is only sound because the amount that
+    // The crossing made is only sound because the amount that
     // reaches the shift still holds the masked value. It does whenever the
     // amount's own type is wide enough for the mask, which is the check, not an
     // assumption: a type narrower than the mask would have dropped bits the
@@ -81,34 +93,11 @@ fn masked<T: Target>(
     }
 }
 
-/// A shift amount's definition, seen through the conversions an ISA imposes on
-/// a shift count.
-///
-/// x86 takes a variable count in `cl`, so a 32-bit rotate's amount reaches the
-/// shift as an 8-bit value and the masking that produced it sits on the far
-/// side of a narrowing conversion. [`peel`] refuses that crossing, and is right
-/// to in general - a narrowing drops bits. For an amount it does not, and
-/// [`masked`] checks the one condition that makes it so before returning: the
-/// value is masked to `width - 1`, which needs six bits at the widest rotate
-/// any ISA has, and the narrowest count operand is a byte. Without this the
-/// masked-negation spelling - the one every compiler emits at `-O0`, and the
-/// reason this recogniser exists - never matched on x86 at all.
-fn amount_source<T: Target>(ssa: &SsaFunction<T>, var: SsaVarId) -> SsaVarId {
-    let mut var = peel(ssa, var);
-    for _ in 0..8 {
-        match ssa.get_definition(var) {
-            Some(SsaOp::Copy { src, .. } | SsaOp::IntConv { operand: src, .. }) => var = *src,
-            _ => break,
-        }
-    }
-    var
-}
-
 /// Whether `negated` is defined as the negation of `source`.
 fn is_negation<T: Target>(ssa: &SsaFunction<T>, source: SsaVarId, negated: SsaVarId) -> bool {
     matches!(
-        ssa.get_definition(peel(ssa, negated)),
-        Some(SsaOp::Neg { operand, .. }) if peel(ssa, *operand) == peel(ssa, source)
+        ssa.get_definition(ssa.peeled(negated)),
+        Some(SsaOp::Neg { operand, .. }) if ssa.peeled(*operand) == ssa.peeled(source)
     )
 }
 
@@ -134,15 +123,12 @@ pub fn fold<T: Target>(
     uses: &BTreeMap<SsaVarId, usize>,
 ) -> Option<RotateFold<T>> {
     let SsaOp::Or {
-        dest,
-        left,
-        right,
-        flags,
+        dest, left, right, ..
     } = op
     else {
         return None;
     };
-    if flags.is_some_and(|flags| uses.get(&flags).copied().unwrap_or(0) != 0) {
+    if op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) != 0) {
         return None;
     }
 
@@ -153,7 +139,7 @@ pub fn fold<T: Target>(
             value: left_value,
             amount: left_amount,
             ..
-        }) = ssa.get_definition(peel(ssa, shifted_left))
+        }) = ssa.get_definition(ssa.peeled(shifted_left))
         else {
             continue;
         };
@@ -164,11 +150,11 @@ pub fn fold<T: Target>(
             amount: right_amount,
             unsigned: true,
             ..
-        }) = ssa.get_definition(peel(ssa, shifted_right))
+        }) = ssa.get_definition(ssa.peeled(shifted_right))
         else {
             continue;
         };
-        if peel(ssa, *left_value) != peel(ssa, *right_value) {
+        if ssa.peeled(*left_value) != ssa.peeled(*right_value) {
             continue;
         }
         // One width for the `or`, both shifts and both shifted values: the

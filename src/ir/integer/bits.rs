@@ -168,6 +168,49 @@ impl IntegerBits {
         ))
     }
 
+    /// The bits known of the sum of two values of the same width and a
+    /// carry into the lowest bit, wrapping at the width, refusing operands of
+    /// different widths.
+    ///
+    /// A bit of the sum is known where both operands and the carry into it
+    /// are: the carry is read off the least and the greatest sums the
+    /// operands admit, which agree on it wherever no unknown bit below can
+    /// change it. A value whose known high bits pin it to the last page keeps
+    /// them past a small displacement.
+    #[must_use]
+    pub const fn added(self, other: Self, carry: bool) -> Option<Self> {
+        if self.width != other.width {
+            return None;
+        }
+        let mask = self.mask();
+        let carry = carry as u128;
+        // The greatest sum sets every bit not known clear, the least every
+        // bit known set.
+        let greatest = (!self.zeros() & mask)
+            .wrapping_add(!other.zeros() & mask)
+            .wrapping_add(carry)
+            & mask;
+        let least = self.ones().wrapping_add(other.ones()).wrapping_add(carry) & mask;
+        // The carry into each bit, where the two sums agree on it.
+        let carry_clear = !(greatest ^ self.zeros() ^ other.zeros()) & mask;
+        let carry_set = (least ^ self.ones() ^ other.ones()) & mask;
+        let known = (self.zeros() | self.ones())
+            & (other.zeros() | other.ones())
+            & (carry_clear | carry_set);
+        Some(Self::parts(
+            self.width(),
+            !greatest & known & mask,
+            least & known,
+        ))
+    }
+
+    /// The bits known of `self - other` at their width, wrapping: the sum
+    /// of `self`, the complement of `other` and a carry of one.
+    #[must_use]
+    pub const fn subtracted(self, other: Self) -> Option<Self> {
+        self.added(other.inverted(), true)
+    }
+
     /// Complements each known bit.
     #[must_use]
     pub const fn inverted(self) -> Self {
@@ -240,6 +283,54 @@ impl IntegerBits {
             CmpKind::Ge if high < other_low => Some(false),
             CmpKind::Lt | CmpKind::Le | CmpKind::Gt | CmpKind::Ge => None,
         }
+    }
+
+    /// The least number from `bound` up that these bits admit, read unsigned
+    /// in the low `width` bits: `None` where none is, or `bound` lies past
+    /// the width.
+    ///
+    /// `bound` itself where its known bits agree; otherwise the number that
+    /// keeps `bound`'s bits above the lowest place a bit clear in `bound`
+    /// may be set without contradicting a known bit above it, sets that
+    /// bit, and holds only the known ones below it.
+    #[must_use]
+    pub const fn least_at_least(self, bound: u128) -> Option<u128> {
+        let all = self.mask();
+        let (zeros, ones) = (self.zeros(), self.ones());
+        if bound & !all != 0 {
+            return None;
+        }
+        if bound & zeros == 0 && bound & ones == ones {
+            return Some(bound);
+        }
+        let mut place = 0;
+        while place < self.width() {
+            let bit = 1_u128 << place;
+            // The bits above `place`, kept from `bound`, contradict no
+            // known bit.
+            let above = all & !(bit | bit.wrapping_sub(1));
+            let kept = bound & above;
+            if bound & bit == 0
+                && zeros & bit == 0
+                && kept & zeros == 0
+                && ones & above & !kept == 0
+            {
+                return Some(kept | bit | (ones & bit.wrapping_sub(1)));
+            }
+            place = place.saturating_add(1);
+        }
+        None
+    }
+
+    /// Whether a number from `low` to `high`, both read unsigned in the low
+    /// `width` bits, is one these bits admit.
+    #[must_use]
+    pub const fn admits_between(self, low: u128, high: u128) -> bool {
+        low <= high
+            && match self.least_at_least(low) {
+                Some(least) => least <= high,
+                None => false,
+            }
     }
 
     /// What is known of a value once `value cmp bound` is known to hold:
@@ -396,6 +487,44 @@ mod tests {
 
     use super::IntegerBits;
     use crate::ir::ops::CmpKind;
+
+    /// **The least admitted number from a bound is the first a count from
+    /// it meets.** Every pattern of known bits at six bits wide, from every
+    /// bound in and past the width: the least number from the bound these
+    /// bits admit is the first number a count from the bound reaches whose
+    /// bits agree with every known one, and a range admits a number exactly
+    /// where it holds one such.
+    #[test]
+    fn the_least_admitted_number_from_a_bound_is_the_first_a_count_meets() {
+        let width = 6;
+        let admits =
+            |zeros: u128, ones: u128, value: u128| value & zeros == 0 && value & ones == ones;
+        for zeros in 0..64_u128 {
+            for ones in (0..64_u128).filter(|ones| ones & zeros == 0) {
+                let Some(bits) = IntegerBits::new(width, zeros, ones) else {
+                    panic!("{zeros:#b} {ones:#b}");
+                };
+                for bound in 0..70_u128 {
+                    let first = (bound..64).find(|value| admits(zeros, ones, *value));
+                    assert_eq!(
+                        bits.least_at_least(bound),
+                        first,
+                        "{zeros:#b} {ones:#b} {bound}"
+                    );
+                }
+                for low in 0..64_u128 {
+                    for high in low.saturating_sub(1)..64 {
+                        let held = (low..=high).any(|value| admits(zeros, ones, value));
+                        assert_eq!(
+                            bits.admits_between(low, high),
+                            held,
+                            "{zeros:#b} {ones:#b} {low} {high}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// An abstract bit's independently enumerated concrete values.
     fn allowed(state: u8) -> &'static [bool] {
@@ -703,6 +832,63 @@ mod tests {
         assert!(below.bounded(CmpKind::Ge, true, 8).is_none());
         assert_eq!(
             below.meet(IntegerBits::constant(32, 9).expect("supported")),
+            None
+        );
+    }
+
+    /// **Sums and differences keep exactly the bits every admitted pair of
+    /// values agrees on, or fewer, never a wrong one.** Over every pair of
+    /// four-bit facts and both carries, each concrete sum and difference of
+    /// admitted values satisfies the computed facts; two constants give the
+    /// one constant; and a known high run survives an unknown low bit (the
+    /// last page's error values displaced by one).
+    #[test]
+    fn sums_and_differences_keep_only_the_bits_every_pair_agrees_on() {
+        let facts = descriptions(4);
+        for left in &facts {
+            for right in &facts {
+                for carry in [false, true] {
+                    let sum = left.added(*right, carry).expect("one width");
+                    let difference = left.subtracted(*right).expect("one width");
+                    for a in admitted(*left) {
+                        for b in admitted(*right) {
+                            let concrete = (a + b + u128::from(carry)) & 0xf;
+                            assert_eq!(concrete & sum.zeros(), 0, "{left:?} + {right:?}");
+                            assert_eq!(concrete & sum.ones(), sum.ones(), "{left:?} + {right:?}");
+                            let concrete = a.wrapping_sub(b) & 0xf;
+                            assert_eq!(concrete & difference.zeros(), 0, "{left:?} - {right:?}");
+                            assert_eq!(
+                                concrete & difference.ones(),
+                                difference.ones(),
+                                "{left:?} - {right:?}"
+                            );
+                        }
+                    }
+                    if let (Some(a), Some(b)) = (left.value(), right.value()) {
+                        assert_eq!(sum.value(), Some((a + b + u128::from(carry)) & 0xf));
+                        assert_eq!(difference.value(), Some(a.wrapping_sub(b) & 0xf));
+                    }
+                }
+            }
+        }
+        // `0xffff_ffff_ffff_fxxx`, an error a system call returns, plus one.
+        let error = IntegerBits::new(64, 0, 0xffff_ffff_ffff_f000).expect("consistent");
+        let one = IntegerBits::constant(64, 1).expect("fits");
+        let displaced = error.added(one, false).expect("one width");
+        assert_eq!(
+            displaced.ones(),
+            0,
+            "the carry out of the low bits may reach the top"
+        );
+        let aligned = IntegerBits::new(64, 1, 0xffff_ffff_ffff_f000).expect("consistent");
+        let displaced = aligned.added(one, false).expect("one width");
+        assert_eq!(
+            displaced.ones(),
+            0xffff_ffff_ffff_f001,
+            "an even value plus one"
+        );
+        assert_eq!(
+            IntegerBits::constant(8, 1).and_then(|one| one.added(error, false)),
             None
         );
     }

@@ -8,7 +8,7 @@
 # Operands come from disjoint id spaces: definitions are v90 to v93 and uses
 # v80 to v82 in the `sample` blocks, so a transposed role is legible here as well
 # as caught by `payload_roles_are_not_transposed`. The `battery` blocks use
-# v0..v7 and exist for the operand shapes `all_sample_ops` does not have.
+# v0..v7 and exist for the operand shapes `sample_ops` does not have.
 #
 # Regenerate with `scripts/update-golden.sh` and review the diff; it is the
 # record that a change to the operand matches was behaviour-preserving.
@@ -466,7 +466,7 @@ display  v90, v91 = vload.faulting.Normal.Merge.i32 v80, v81, v80
 visit    Def:v90 Def:v91 Use:v80 Use:v81 Use:v80
 defs     v90 v91
 uses     v80 v81 v80
-stack    pops=3 pushes=1
+stack    pops=3 pushes=2
 rename   true v99, v91 = vload.faulting.Normal.Merge.i32 v80, v81, v80
 
 ## sample[57] vector.segment.load
@@ -662,20 +662,20 @@ stack    pops=2 pushes=0
 rename   false stfld 0, v80, v81
 
 ## sample[81] load.static.field
-display  v90 = ldsfld 0
+display  v90 = ldsfld 1073741824
 visit    Def:v90
 defs     v90
 uses     -
 stack    pops=0 pushes=1
-rename   true v99 = ldsfld 0
+rename   true v99 = ldsfld 1073741824
 
 ## sample[82] store.static.field
-display  stsfld 0, v80
+display  stsfld 1073741824, v80
 visit    Use:v80
 defs     -
 uses     v80
 stack    pops=1 pushes=0
-rename   false stsfld 0, v80
+rename   false stsfld 1073741824, v80
 
 ## sample[83] load.field.addr
 display  v90 = ldflda 0, v80
@@ -686,12 +686,12 @@ stack    pops=1 pushes=1
 rename   true v99 = ldflda 0, v80
 
 ## sample[84] load.static.field.addr
-display  v90 = ldsflda 0
+display  v90 = ldsflda 1073741824
 visit    Def:v90
 defs     v90
 uses     -
 stack    pops=0 pushes=1
-rename   true v99 = ldsflda 0
+rename   true v99 = ldsflda 1073741824
 
 ## sample[85] load.element
 display  v90 = ldelem.i32 v80[v81]
@@ -765,7 +765,39 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = newarr 0[v80]
 
-## sample[94] cast.class
+## sample[94] alloc.obj
+display  v90 = allocobj 0
+visit    Def:v90
+defs     v90
+uses     -
+stack    pops=0 pushes=1
+rename   true v99 = allocobj 0
+
+## sample[95] array.fill
+display  arrayfill v80, {1, 2}
+visit    Use:v80
+defs     -
+uses     v80
+stack    pops=1 pushes=0
+rename   false arrayfill v80, {1, 2}
+
+## sample[96] monitor.enter
+display  monitorenter v80
+visit    Use:v80
+defs     -
+uses     v80
+stack    pops=1 pushes=0
+rename   false monitorenter v80
+
+## sample[97] monitor.exit
+display  monitorexit v80
+visit    Use:v80
+defs     -
+uses     v80
+stack    pops=1 pushes=0
+rename   false monitorexit v80
+
+## sample[98] cast.class
 display  v90 = castclass 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -773,7 +805,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = castclass 0, v80
 
-## sample[95] is.inst
+## sample[99] is.inst
 display  v90 = isinst 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -781,7 +813,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = isinst 0, v80
 
-## sample[96] box
+## sample[100] box
 display  v90 = box 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -789,7 +821,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = box 0, v80
 
-## sample[97] unbox
+## sample[101] unbox
 display  v90 = unbox 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -797,7 +829,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = unbox 0, v80
 
-## sample[98] unbox.any
+## sample[102] unbox.any
 display  v90 = unbox.any 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -805,7 +837,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = unbox.any 0, v80
 
-## sample[99] sizeof
+## sample[103] sizeof
 display  v90 = sizeof 0
 visit    Def:v90
 defs     v90
@@ -813,7 +845,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = sizeof 0
 
-## sample[100] load.token
+## sample[104] load.token
 display  v90 = ldtoken 0
 visit    Def:v90
 defs     v90
@@ -821,7 +853,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = ldtoken 0
 
-## sample[101] call
+## sample[105] call
 display  v90 = call 0(v80)
 visit    Def:v90 Use:v80
 defs     v90
@@ -829,7 +861,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = call 0(v80)
 
-## sample[102] call.virt
+## sample[106] call.virt
 display  v90 = callvirt 0(v80)
 visit    Def:v90 Use:v80
 defs     v90
@@ -837,7 +869,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = callvirt 0(v80)
 
-## sample[103] call.constrained
+## sample[107] call.constrained
 display  v90 = constrained(0) callvirt 0(v80)
 visit    Def:v90 Use:v80
 defs     v90
@@ -845,7 +877,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = constrained(0) callvirt 0(v80)
 
-## sample[104] call.constrained.static
+## sample[108] call.constrained.static
 display  v90 = constrained(0) call 0()
 visit    Def:v90
 defs     v90
@@ -853,7 +885,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = constrained(0) call 0()
 
-## sample[105] call.indirect
+## sample[109] call.indirect
 display  v90 = calli v80(v81)
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -861,7 +893,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = calli v80(v81)
 
-## sample[106] load.function.ptr
+## sample[110] load.function.ptr
 display  v90 = ldftn 0
 visit    Def:v90
 defs     v90
@@ -869,7 +901,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = ldftn 0
 
-## sample[107] load.function.ptr.constrained
+## sample[111] load.function.ptr.constrained
 display  v90 = constrained(0) ldftn 0
 visit    Def:v90
 defs     v90
@@ -877,7 +909,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = constrained(0) ldftn 0
 
-## sample[108] load.virt.function.ptr
+## sample[112] load.virt.function.ptr
 display  v90 = ldvirtftn 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -885,7 +917,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = ldvirtftn 0, v80
 
-## sample[109] load.arg
+## sample[113] load.arg
 display  v90 = ldarg 0
 visit    Def:v90
 defs     v90
@@ -893,7 +925,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = ldarg 0
 
-## sample[110] load.local
+## sample[114] load.local
 display  v90 = ldloc 0
 visit    Def:v90
 defs     v90
@@ -901,7 +933,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = ldloc 0
 
-## sample[111] load.arg.addr
+## sample[115] load.arg.addr
 display  v90 = ldarga 0
 visit    Def:v90
 defs     v90
@@ -909,7 +941,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = ldarga 0
 
-## sample[112] load.local.addr
+## sample[116] load.local.addr
 display  v90 = ldloca 0
 visit    Def:v90
 defs     v90
@@ -917,7 +949,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = ldloca 0
 
-## sample[113] copy
+## sample[117] copy
 display  v90 = v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -925,7 +957,7 @@ uses     v80
 stack    pops=0 pushes=0
 rename   true v99 = v80
 
-## sample[114] pop
+## sample[118] pop
 display  pop v80
 visit    Use:v80
 defs     -
@@ -933,7 +965,7 @@ uses     v80
 stack    pops=1 pushes=0
 rename   false pop v80
 
-## sample[115] throw
+## sample[119] throw
 display  throw v80
 visit    Use:v80
 defs     -
@@ -941,7 +973,7 @@ uses     v80
 stack    pops=1 pushes=0
 rename   false throw v80
 
-## sample[116] rethrow
+## sample[120] rethrow
 display  rethrow
 visit    -
 defs     -
@@ -949,7 +981,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false rethrow
 
-## sample[117] end.finally
+## sample[121] end.finally
 display  endfinally
 visit    -
 defs     -
@@ -957,7 +989,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false endfinally
 
-## sample[118] end.filter
+## sample[122] end.filter
 display  endfilter v80
 visit    Use:v80
 defs     -
@@ -965,7 +997,7 @@ uses     v80
 stack    pops=1 pushes=0
 rename   false endfilter v80
 
-## sample[119] runtime.exception
+## sample[123] runtime.exception
 display  v90 = runtime exception
 visit    Def:v90
 defs     v90
@@ -973,7 +1005,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = runtime exception
 
-## sample[120] interrupt.return
+## sample[124] interrupt.return
 display  iret
 visit    -
 defs     -
@@ -981,7 +1013,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false iret
 
-## sample[121] unreachable
+## sample[125] unreachable
 display  unreachable
 visit    -
 defs     -
@@ -989,7 +1021,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false unreachable
 
-## sample[122] leave
+## sample[126] leave
 display  leave B0
 visit    -
 defs     -
@@ -997,7 +1029,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false leave B0
 
-## sample[123] init.blk
+## sample[127] init.blk
 display  initblk v80, v81, v80
 visit    Use:v80 Use:v81 Use:v80
 defs     -
@@ -1005,7 +1037,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=0
 rename   false initblk v80, v81, v80
 
-## sample[124] copy.blk
+## sample[128] copy.blk
 display  cpblk v80, v81, v80
 visit    Use:v80 Use:v81 Use:v80
 defs     -
@@ -1013,7 +1045,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=0
 rename   false cpblk v80, v81, v80
 
-## sample[125] move.blk
+## sample[129] move.blk
 display  mvblk v80, v81, v80
 visit    Use:v80 Use:v81 Use:v80
 defs     -
@@ -1021,7 +1053,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=0
 rename   false mvblk v80, v81, v80
 
-## sample[126] fence
+## sample[130] fence
 display  fence full
 visit    -
 defs     -
@@ -1029,7 +1061,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false fence full
 
-## sample[127] system.cpuid
+## sample[131] system.cpuid
 display  v90, v91 = system.cpuid  v80, v81 effects=RuntimeDefined
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1037,7 +1069,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = system.cpuid  v80, v81 effects=RuntimeDefined
 
-## sample[128] compute.pdep
+## sample[132] compute.pdep
 display  v90, v91 = compute.bit.deposit.e64 v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1045,7 +1077,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = compute.bit.deposit.e64 v80, v81
 
-## sample[129] contract.madd52lo
+## sample[133] contract.madd52lo
 display  v90, v91 = contract.muladd52.lo v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1053,7 +1085,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = contract.muladd52.lo v80, v81
 
-## sample[130] vector.while
+## sample[134] vector.while
 display  v90, v91 = vector.while v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1061,7 +1093,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = vector.while v80, v81
 
-## sample[131] vector.xtl
+## sample[135] vector.xtl
 display  v90, v91 = vector.uxt i0->i0 v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1069,7 +1101,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = vector.uxt i0->i0 v80, v81
 
-## sample[132] vector.cnt
+## sample[136] vector.cnt
 display  v90, v91 = vector.cnt e0 all x0 streaming=v80
 visit    Def:v90 Def:v91 Use:v80
 defs     v90 v91
@@ -1077,7 +1109,7 @@ uses     v80
 stack    pops=1 pushes=2
 rename   true v99, v91 = vector.cnt e0 all x0 streaming=v80
 
-## sample[133] vector.ldNr
+## sample[137] vector.ldNr
 display  v90, v91 = vector.ldNr v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1085,7 +1117,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = vector.ldNr v80, v81
 
-## sample[134] vector.sve.compute
+## sample[138] vector.sve.compute
 display  v90, v91 = vector.sve.compute v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1093,7 +1125,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = vector.sve.compute v80, v81
 
-## sample[135] compare.blk
+## sample[139] compare.blk
 display  v90, v91, v92, v93 = compare.blk.1.eq v80, v81, v82, v80 backward=v81
 visit    Def:v90 Def:v91 Def:v92 Def:v93 Use:v80 Use:v81 Use:v82 Use:v80 Use:v81
 defs     v90 v91 v92 v93
@@ -1101,7 +1133,7 @@ uses     v80 v81 v82 v80 v81
 stack    pops=5 pushes=4
 rename   true v99, v91, v92, v93 = compare.blk.1.eq v80, v81, v82, v80 backward=v81
 
-## sample[136] scan.blk
+## sample[140] scan.blk
 display  v90, v91, v92 = scan.blk.2.ne v80, v81, v82, v80
 visit    Def:v90 Def:v91 Def:v92 Use:v80 Use:v81 Use:v82 Use:v80
 defs     v90 v91 v92
@@ -1109,7 +1141,7 @@ uses     v80 v81 v82 v80
 stack    pops=4 pushes=3
 rename   true v99, v91, v92 = scan.blk.2.ne v80, v81, v82, v80
 
-## sample[137] load.blk
+## sample[141] load.blk
 display  v90, v91 = load.blk.4 v80, v81, v82
 visit    Def:v90 Def:v91 Use:v80 Use:v81 Use:v82
 defs     v90 v91
@@ -1117,7 +1149,7 @@ uses     v80 v81 v82
 stack    pops=3 pushes=2
 rename   true v99, v91 = load.blk.4 v80, v81, v82
 
-## sample[138] flags.merge
+## sample[142] flags.merge
 display  v90 = mergeflags v80, v81, CF
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -1125,7 +1157,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = mergeflags v80, v81, CF
 
-## sample[139] flags.insert
+## sample[143] flags.insert
 display  v90 = insertflag v80, v81, CF
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -1133,7 +1165,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = insertflag v80, v81, CF
 
-## sample[140] call.clobber
+## sample[144] call.clobber
 display  v90, v91 = call.clobber
 visit    Def:v90 Def:v91
 defs     v90 v91
@@ -1141,7 +1173,15 @@ uses     -
 stack    pops=0 pushes=2
 rename   true v99, v91 = call.clobber
 
-## sample[141] atomic.cond.rmw
+## sample[145] call.clobber.callee
+display  v90, v91 = call.clobber.callee
+visit    Def:v90 Def:v91
+defs     v90 v91
+uses     -
+stack    pops=0 pushes=2
+rename   true v99, v91 = call.clobber.callee
+
+## sample[146] atomic.cond.rmw
 display  v90 = atomicrmw.cond.add.overflow.seqcst.i32 v80, v81, v80
 visit    Def:v90 Use:v80 Use:v81 Use:v80
 defs     v90
@@ -1149,7 +1189,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=1
 rename   true v99 = atomicrmw.cond.add.overflow.seqcst.i32 v80, v81, v80
 
-## sample[142] atomic.load
+## sample[147] atomic.load
 display  v90 = atomicload.reserve.relaxed.i8 i32, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1157,7 +1197,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = atomicload.reserve.relaxed.i8 i32, v80
 
-## sample[143] atomic.store
+## sample[148] atomic.store
 display  atomicstore.relaxed.i8 i32, v80, v81
 visit    Use:v80 Use:v81
 defs     -
@@ -1165,7 +1205,7 @@ uses     v80 v81
 stack    pops=2 pushes=0
 rename   false atomicstore.relaxed.i8 i32, v80, v81
 
-## sample[144] atomic.store.conditional
+## sample[149] atomic.store.conditional
 display  v90 = atomicstore.conditional.relaxed/relaxed.i8.status(Unspecified) i32, v80, v81
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -1173,7 +1213,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = atomicstore.conditional.relaxed/relaxed.i8.status(Unspecified) i32, v80, v81
 
-## sample[145] atomic.pair.load
+## sample[150] atomic.pair.load
 display  v90, v91 = atomicload.pair.relaxed.i8 i32/i32, v80
 visit    Def:v90 Def:v91 Use:v80
 defs     v90 v91
@@ -1181,7 +1221,7 @@ uses     v80
 stack    pops=1 pushes=2
 rename   true v99, v91 = atomicload.pair.relaxed.i8 i32/i32, v80
 
-## sample[146] atomic.pair.store.conditional
+## sample[151] atomic.pair.store.conditional
 display  v90 = atomicstore.conditional.pair.relaxed/relaxed.i8.status(Unspecified) i32/i32, v80, v81, v80
 visit    Def:v90 Use:v80 Use:v81 Use:v80
 defs     v90
@@ -1189,7 +1229,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=1
 rename   true v99 = atomicstore.conditional.pair.relaxed/relaxed.i8.status(Unspecified) i32/i32, v80, v81, v80
 
-## sample[147] atomic.exchange
+## sample[152] atomic.exchange
 display  v90 = atomicxchg.relaxed.i8 v80, v81
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -1197,7 +1237,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = atomicxchg.relaxed.i8 v80, v81
 
-## sample[148] atomic.lock.rmw
+## sample[153] atomic.lock.rmw
 display  v90 = lock.atomicrmw.xchg.relaxed.i8 v80, v81
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -1205,7 +1245,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = lock.atomicrmw.xchg.relaxed.i8 v80, v81
 
-## sample[149] atomic.cmpxchg
+## sample[154] atomic.cmpxchg
 display  v90, v91 = cmpxchg.relaxed/relaxed.i8 v80, v81, v80
 visit    Def:v90 Def:v91 Use:v80 Use:v81 Use:v80
 defs     v90 v91
@@ -1213,7 +1253,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=2
 rename   true v99, v91 = cmpxchg.relaxed/relaxed.i8 v80, v81, v80
 
-## sample[150] atomic.pair.cmpxchg
+## sample[155] atomic.pair.cmpxchg
 display  v90, v91 = cmpxchg.pair.relaxed/relaxed.i8 v80, v81, v80, v81, v80
 visit    Def:v90 Def:v91 Use:v80 Use:v81 Use:v80 Use:v81 Use:v80
 defs     v90 v91
@@ -1221,7 +1261,7 @@ uses     v80 v81 v80 v81 v80
 stack    pops=5 pushes=2
 rename   true v99, v91 = cmpxchg.pair.relaxed/relaxed.i8 v80, v81, v80, v81, v80
 
-## sample[151] atomic.pair.rmw
+## sample[156] atomic.pair.rmw
 display  v90, v91 = atomicrmw.pair.or.relaxed.i8 v80, v81, v80
 visit    Def:v90 Def:v91 Use:v80 Use:v81 Use:v80
 defs     v90 v91
@@ -1229,7 +1269,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=2
 rename   true v99, v91 = atomicrmw.pair.or.relaxed.i8 v80, v81, v80
 
-## sample[152] atomic.checked.rmw
+## sample[157] atomic.checked.rmw
 display  v90, v91 = atomicrmw.checked.xchg.soft.regime.relaxed.i64 v80, v81, v80, v81, v80
 visit    Def:v90 Def:v91 Use:v80 Use:v81 Use:v80 Use:v81 Use:v80
 defs     v90 v91
@@ -1237,7 +1277,7 @@ uses     v80 v81 v80 v81 v80
 stack    pops=5 pushes=2
 rename   true v99, v91 = atomicrmw.checked.xchg.soft.regime.relaxed.i64 v80, v81, v80, v81, v80
 
-## sample[153] init.obj
+## sample[158] init.obj
 display  initobj 0, v80
 visit    Use:v80
 defs     -
@@ -1245,7 +1285,7 @@ uses     v80
 stack    pops=1 pushes=0
 rename   false initobj 0, v80
 
-## sample[154] copy.obj
+## sample[159] copy.obj
 display  cpobj 0, v80, v81
 visit    Use:v80 Use:v81
 defs     -
@@ -1253,7 +1293,7 @@ uses     v80 v81
 stack    pops=2 pushes=0
 rename   false cpobj 0, v80, v81
 
-## sample[155] load.obj
+## sample[160] load.obj
 display  v90 = ldobj 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1261,7 +1301,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = ldobj 0, v80
 
-## sample[156] store.obj
+## sample[161] store.obj
 display  stobj 0, v80, v81
 visit    Use:v80 Use:v81
 defs     -
@@ -1269,7 +1309,7 @@ uses     v80 v81
 stack    pops=2 pushes=0
 rename   false stobj 0, v80, v81
 
-## sample[157] nop
+## sample[162] nop
 display  nop
 visit    -
 defs     -
@@ -1277,7 +1317,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false nop
 
-## sample[158] break.undefined
+## sample[163] break.undefined
 display  undefined
 visit    -
 defs     -
@@ -1285,7 +1325,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false undefined
 
-## sample[159] ckfinite
+## sample[164] ckfinite
 display  v90 = ckfinite v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1293,7 +1333,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = ckfinite v80
 
-## sample[160] fpclassify
+## sample[165] fpclassify
 display  v90 = fpclassify.riscv v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1301,7 +1341,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = fpclassify.riscv v80
 
-## sample[161] float.raise
+## sample[166] float.raise
 display  v90 = float.raise invalid@4 (fcmp.flags.signaling v80, v81)
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -1309,7 +1349,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = float.raise invalid@4 (fcmp.flags.signaling v80, v81)
 
-## sample[162] float.function
+## sample[167] float.function
 display  v90, v91 = float.sin v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1317,7 +1357,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = float.sin v80, v81
 
-## sample[163] fpu.restore.ext
+## sample[168] fpu.restore.ext
 display  v90, v91 = fpu.restore.ext v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1325,7 +1365,7 @@ uses     v80 v81
 stack    pops=2 pushes=2
 rename   true v99, v91 = fpu.restore.ext v80, v81
 
-## sample[164] local.alloc
+## sample[169] local.alloc
 display  v90 = localloc v80 zeroed
 visit    Def:v90 Use:v80
 defs     v90
@@ -1333,15 +1373,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = localloc v80 zeroed
 
-## sample[165] phi
-display  v90 = phi(B0: v80)
-visit    Def:v90 Use:v80
-defs     v90
-uses     v80
-stack    pops=0 pushes=0
-rename   true v99 = phi(B0: v80)
-
-## sample[166] arglist
+## sample[170] arglist
 display  v90 = arglist
 visit    Def:v90
 defs     v90
@@ -1349,7 +1381,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = arglist
 
-## sample[167] arg.next
+## sample[171] arg.next
 display  v90 = arg.next.i32 v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1357,7 +1389,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = arg.next.i32 v80
 
-## sample[168] arg.step
+## sample[172] arg.step
 display  v90, v91 = arg.step.i32 v80
 visit    Def:v90 Def:v91 Use:v80
 defs     v90 v91
@@ -1365,7 +1397,7 @@ uses     v80
 stack    pops=1 pushes=2
 rename   true v99, v91 = arg.step.i32 v80
 
-## sample[169] make.typedref
+## sample[173] make.typedref
 display  v90 = mkrefany 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1373,7 +1405,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = mkrefany 0, v80
 
-## sample[170] typedref.value
+## sample[174] typedref.value
 display  v90 = refanyval 0, v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1381,7 +1413,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = refanyval 0, v80
 
-## sample[171] typedref.type
+## sample[175] typedref.type
 display  v90 = refanytype v80
 visit    Def:v90 Use:v80
 defs     v90
@@ -1389,7 +1421,7 @@ uses     v80
 stack    pops=1 pushes=1
 rename   true v99 = refanytype v80
 
-## sample[172] vector.slice
+## sample[176] vector.slice
 display  v90 = vslice.v4i32 v80, v81, v80
 visit    Def:v90 Use:v80 Use:v81 Use:v80
 defs     v90
@@ -1397,7 +1429,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=1
 rename   true v99 = vslice.v4i32 v80, v81, v80
 
-## sample[173] vector.insert.slice
+## sample[177] vector.insert.slice
 display  v90 = vinsert.slice.v4i32 v80, v81, v80
 visit    Def:v90 Use:v80 Use:v81 Use:v80
 defs     v90
@@ -1405,7 +1437,7 @@ uses     v80 v81 v80
 stack    pops=3 pushes=1
 rename   true v99 = vinsert.slice.v4i32 v80, v81, v80
 
-## sample[174] vector.concat
+## sample[178] vector.concat
 display  v90 = vconcat.v4i32 v80, v81
 visit    Def:v90 Use:v80 Use:v81
 defs     v90
@@ -1413,7 +1445,7 @@ uses     v80 v81
 stack    pops=2 pushes=1
 rename   true v99 = vconcat.v4i32 v80, v81
 
-## sample[175] lanes.binary
+## sample[179] lanes.binary
 display  v90, v91 = compute.binary.e32 Binary(Add) predicate=Packed LaneControl { mask_tail: false, tail: Undisturbed, inactive: None, no_passthrough: false } v80, v81
 visit    Def:v90 Def:v91 Use:v80 Use:v81
 defs     v90 v91
@@ -1570,7 +1602,7 @@ display  v0 = call 3(v1) staged[sp+8: v2, sp+12: v3]
 visit    Def:v0 Use:v1 Use:v2 Use:v3
 defs     v0
 uses     v1 v2 v3
-stack    pops=1 pushes=1
+stack    pops=3 pushes=1
 rename   true v99 = call 3(v1) staged[sp+8: v2, sp+12: v3]
 
 ## battery[19] return
@@ -1589,15 +1621,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false ret
 
-## battery[21] phi
-display  v0 = phi(B0: v1, B1: v2)
-visit    Def:v0 Use:v1 Use:v2
-defs     v0
-uses     v1 v2
-stack    pops=0 pushes=0
-rename   true v99 = phi(B0: v1, B1: v2)
-
-## battery[22] system.cpuid
+## battery[21] system.cpuid
 display  v0, v1 = system.cpuid cpuid v2, v3 effects=RuntimeDefined
 visit    Def:v0 Def:v1 Use:v2 Use:v3
 defs     v0 v1
@@ -1605,7 +1629,7 @@ uses     v2 v3
 stack    pops=2 pushes=2
 rename   true v99, v1 = system.cpuid cpuid v2, v3 effects=RuntimeDefined
 
-## battery[23] bcd.aam
+## battery[22] bcd.aam
 display  v0, v1 = compute.ascii.adjust.mul.e64 base=10 v2
 visit    Def:v0 Def:v1 Use:v2
 defs     v0 v1
@@ -1613,7 +1637,7 @@ uses     v2
 stack    pops=1 pushes=2
 rename   true v99, v1 = compute.ascii.adjust.mul.e64 base=10 v2
 
-## battery[24] contract.dpps
+## battery[23] contract.dpps
 display  v0 = contract.dot.masked v1, v2 e32 control=0xff
 visit    Def:v0 Use:v1 Use:v2
 defs     v0
@@ -1621,7 +1645,7 @@ uses     v1 v2
 stack    pops=2 pushes=1
 rename   true v99 = contract.dot.masked v1, v2 e32 control=0xff
 
-## battery[25] compute.mpsadbw
+## battery[24] compute.mpsadbw
 display  v0 = compute.sad.multi.e64 offsets=0x05 v1, v2
 visit    Def:v0 Use:v1 Use:v2
 defs     v0
@@ -1629,7 +1653,7 @@ uses     v1 v2
 stack    pops=2 pushes=1
 rename   true v99 = compute.sad.multi.e64 offsets=0x05 v1, v2
 
-## battery[26] compute.pcmpstr
+## battery[25] compute.pcmpstr
 display  v0, v1 = compute.string.cmp.len.index.e64 control=0x0c v2, v3
 visit    Def:v0 Def:v1 Use:v2 Use:v3
 defs     v0 v1
@@ -1637,7 +1661,7 @@ uses     v2 v3
 stack    pops=2 pushes=2
 rename   true v99, v1 = compute.string.cmp.len.index.e64 control=0x0c v2, v3
 
-## battery[27] compute.phminposuw
+## battery[26] compute.phminposuw
 display  v0 = compute.min.pos.e64 v1
 visit    Def:v0 Use:v1
 defs     v0
@@ -1645,7 +1669,7 @@ uses     v1
 stack    pops=1 pushes=1
 rename   true v99 = compute.min.pos.e64 v1
 
-## battery[28] compute.p2intersect
+## battery[27] compute.p2intersect
 display  v0, v1 = compute.intersect.e64 v2, v3
 visit    Def:v0 Def:v1 Use:v2 Use:v3
 defs     v0 v1
@@ -1653,7 +1677,7 @@ uses     v2 v3
 stack    pops=2 pushes=2
 rename   true v99, v1 = compute.intersect.e64 v2, v3
 
-## battery[29] compute.shufbitqmb
+## battery[28] compute.shufbitqmb
 display  v0 = compute.shuffle.bits.e64 v1, v2
 visit    Def:v0 Use:v1 Use:v2
 defs     v0
@@ -1661,7 +1685,7 @@ uses     v1 v2
 stack    pops=2 pushes=1
 rename   true v99 = compute.shuffle.bits.e64 v1, v2
 
-## battery[30] compute.bitfield
+## battery[29] compute.bitfield
 display  v0 = compute.field.extract.e64 index=4 length=8 v1
 visit    Def:v0 Use:v1
 defs     v0
@@ -1669,7 +1693,7 @@ uses     v1
 stack    pops=1 pushes=1
 rename   true v99 = compute.field.extract.e64 index=4 length=8 v1
 
-## battery[31] jump
+## battery[30] jump
 display  jump B4
 visit    -
 defs     -
@@ -1677,7 +1701,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false jump B4
 
-## battery[32] nop
+## battery[31] nop
 display  nop
 visit    -
 defs     -
@@ -1685,7 +1709,7 @@ uses     -
 stack    pops=0 pushes=0
 rename   false nop
 
-## battery[33] arglist
+## battery[32] arglist
 display  v0 = arglist
 visit    Def:v0
 defs     v0
@@ -1693,7 +1717,7 @@ uses     -
 stack    pops=0 pushes=1
 rename   true v99 = arglist
 
-## battery[34] arg.next
+## battery[33] arg.next
 display  v0 = arg.next.i32 v1
 visit    Def:v0 Use:v1
 defs     v0
@@ -1701,7 +1725,7 @@ uses     v1
 stack    pops=1 pushes=1
 rename   true v99 = arg.next.i32 v1
 
-## battery[35] arg.step
+## battery[34] arg.step
 display  v0, v1 = arg.step.i32 v2
 visit    Def:v0 Def:v1 Use:v2
 defs     v0 v1
@@ -1709,7 +1733,7 @@ uses     v2
 stack    pops=1 pushes=2
 rename   true v99, v1 = arg.step.i32 v2
 
-## battery[36] make.typedref
+## battery[35] make.typedref
 display  v0 = mkrefany 0, v1
 visit    Def:v0 Use:v1
 defs     v0
@@ -1717,7 +1741,7 @@ uses     v1
 stack    pops=1 pushes=1
 rename   true v99 = mkrefany 0, v1
 
-## battery[37] typedref.value
+## battery[36] typedref.value
 display  v0 = refanyval 0, v1
 visit    Def:v0 Use:v1
 defs     v0
@@ -1725,7 +1749,7 @@ uses     v1
 stack    pops=1 pushes=1
 rename   true v99 = refanyval 0, v1
 
-## battery[38] typedref.type
+## battery[37] typedref.type
 display  v0 = refanytype v1
 visit    Def:v0 Use:v1
 defs     v0

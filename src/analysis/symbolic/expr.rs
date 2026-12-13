@@ -25,7 +25,7 @@
 //!   and simplify
 //! - `substitute_named(name, replacement)`: Replace with an expression
 
-use std::{fmt, sync::Arc};
+use std::{fmt, mem, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -46,8 +46,10 @@ use crate::{
 /// to SSA operations and can be translated to Z3 for constraint solving.
 ///
 /// Operands are shared: a relation built over an operand's expression holds it
-/// without copying, so cloning an expression copies one node.
-#[derive(Debug, Clone, PartialEq)]
+/// without copying, so cloning an expression copies one node. An expression
+/// is as deep as the code that built it: every walk of one, its comparison,
+/// its debug form and its drop included, keeps a stack of its own.
+#[derive(Clone)]
 pub enum SymbolicExpr<T: Target> {
     /// A typed constant value preserving CIL type information.
     Constant(ConstValue<T>),
@@ -100,24 +102,6 @@ pub enum SymbolicExpr<T: Target> {
         right: Arc<SymbolicExpr<T>>,
     },
 }
-
-/// Maximum depth admitted to recursive simplification and display.
-const MAX_RECURSIVE_EXPR_DEPTH: usize = 512;
-
-/// Maximum node count before an expression is replaced by an opaque variable.
-///
-/// Depth alone does not bound an expression. `v = x op x` holds its operand
-/// twice, so it *doubles* the node count while adding exactly 1 to the depth - a
-/// straight-line run of such instructions reaches 2^n nodes at depth n. Shared
-/// operands keep the memory small, but every walk (evaluation, simplification,
-/// display, substitution) visits all 2^n nodes. The depth cap of 512 is
-/// therefore unreachable in practice, and `simplify` does not collapse `x + x`,
-/// so nothing shrinks the tree either.
-///
-/// A few thousand nodes is far past anything a real dispatch expression needs,
-/// and stopping there degrades precision (the value becomes an opaque variable)
-/// rather than exhausting time.
-const MAX_EXPR_NODES: usize = 4096;
 
 /// One pending leaf visit or numeric operation in iterative evaluation.
 enum EvalTask<'a, T: Target> {
@@ -297,37 +281,36 @@ impl<T: Target> SymbolicExpr<T> {
         count
     }
 
-    /// Returns `true` when a parent over `operands` would exceed the node or
-    /// depth budget, so the caller should substitute an opaque variable instead.
+    /// Returns `true` when a parent over `operands` would hold `most_nodes`
+    /// nodes or more, so the caller should substitute an opaque variable
+    /// instead ([`Budget::SymbolicNodes`](crate::analysis::budget::Budget::SymbolicNodes)).
     ///
-    /// The node budget counts every operand node together; the depth budget
-    /// holds for each operand, where deeper recursive combination risks stack
-    /// exhaustion. Checked on the operands rather than the result, so the
-    /// oversized tree is never built. Depth alone does not bound an expression:
-    /// `v = x op x` doubles the node count while adding one to the depth, so the
-    /// node budget is a few thousand. One iterative walk stops at the first
-    /// budget reached, so the cost is bounded by the budgets, not the operands.
+    /// The nodes of every operand count together, checked on the operands
+    /// rather than the result, so the oversized tree is never built. Depth
+    /// alone does not bound an expression: `v = x op x` holds its operand
+    /// twice, so it doubles the node count while adding one to the depth, and
+    /// every walk visits all of them. One iterative walk stops at the limit,
+    /// so the cost is bounded by it, not by the operands.
     #[must_use]
-    pub fn combining_reaches_limits(operands: &[&Self]) -> bool {
+    pub fn combining_exceeds(operands: &[&Self], most_nodes: usize) -> bool {
         if operands.iter().all(|operand| operand.is_leaf()) {
-            return operands.len() >= MAX_EXPR_NODES;
+            return operands.len() >= most_nodes;
         }
         let mut nodes = 0usize;
-        let mut stack: Vec<(&Self, usize)> = operands.iter().map(|operand| (*operand, 0)).collect();
-        while let Some((expr, depth)) = stack.pop() {
+        let mut stack: Vec<&Self> = operands.to_vec();
+        while let Some(expr) = stack.pop() {
             nodes = nodes.saturating_add(1);
-            if nodes >= MAX_EXPR_NODES || depth >= MAX_RECURSIVE_EXPR_DEPTH {
+            if nodes >= most_nodes {
                 return true;
             }
-            let child = depth.saturating_add(1);
             match expr {
                 Self::Constant(_) | Self::Variable(_) | Self::NamedVar(_) | Self::Instance(_) => {}
                 Self::Unary { operand, .. } | Self::TypedUnary { operand, .. } => {
-                    stack.push((operand, child));
+                    stack.push(operand);
                 }
                 Self::Binary { left, right, .. } | Self::TypedBinary { left, right, .. } => {
-                    stack.push((right, child));
-                    stack.push((left, child));
+                    stack.push(right);
+                    stack.push(left);
                 }
             }
         }
@@ -926,21 +909,58 @@ impl<T: Target> SymbolicExpr<T> {
     /// the supplied pointer width.
     #[must_use]
     pub fn simplify(&self, ptr_size: PointerSize) -> Self {
-        if self.depth() > MAX_RECURSIVE_EXPR_DEPTH {
-            return self.clone();
-        }
         self.simplified(ptr_size).unwrap_or_else(|| self.clone())
     }
 
-    /// Folds constant subexpressions bottom-up, or returns `None` when nothing folds.
+    /// Folds constant subexpressions bottom-up, or returns `None` when nothing
+    /// folds: each node folded from what its operands folded to, on a stack of
+    /// the fold's own, so a tree as deep as the code that built it folds.
     ///
     /// Unchanged subtrees stay shared; only the path to a folded node is
-    /// rebuilt. Callers bound the depth first.
+    /// rebuilt.
     fn simplified(&self, ptr_size: PointerSize) -> Option<Self> {
+        // Each node is entered, its operands folded, and then left, when its
+        // own fold reads what its operands folded to, popped in order.
+        let mut pending: Vec<(&Self, bool)> = vec![(self, false)];
+        let mut folded: Vec<Option<Self>> = Vec::new();
+        while let Some((node, left)) = pending.pop() {
+            if !left {
+                pending.push((node, true));
+                match node {
+                    Self::Constant(_)
+                    | Self::Variable(_)
+                    | Self::NamedVar(_)
+                    | Self::Instance(_) => {}
+                    Self::Unary { operand, .. } | Self::TypedUnary { operand, .. } => {
+                        pending.push((operand, false));
+                    }
+                    Self::Binary { left, right, .. } | Self::TypedBinary { left, right, .. } => {
+                        pending.push((right, false));
+                        pending.push((left, false));
+                    }
+                }
+                continue;
+            }
+            let operands = match node {
+                Self::Constant(_) | Self::Variable(_) | Self::NamedVar(_) | Self::Instance(_) => 0,
+                Self::Unary { .. } | Self::TypedUnary { .. } => 1,
+                Self::Binary { .. } | Self::TypedBinary { .. } => 2,
+            };
+            let changed = folded.split_off(folded.len().saturating_sub(operands));
+            folded.push(node.folded_from(changed, ptr_size));
+        }
+        folded.pop().flatten()
+    }
+
+    /// This node folded, `changed` holding what each operand folded to, in
+    /// order (`None` for one that folded to nothing new).
+    fn folded_from(&self, changed: Vec<Option<Self>>, ptr_size: PointerSize) -> Option<Self> {
+        let mut changed = changed.into_iter();
+        let mut next = || changed.next().flatten();
         match self {
             Self::Constant(_) | Self::Variable(_) | Self::NamedVar(_) | Self::Instance(_) => None,
             Self::TypedUnary { op, operand } => {
-                let changed = operand.simplified(ptr_size);
+                let changed = next();
                 if let Self::Constant(value) = changed.as_ref().unwrap_or(operand)
                     && let Evaluation::Value(result) = op.evaluate(Some(value.clone()), None)
                 {
@@ -952,7 +972,7 @@ impl<T: Target> SymbolicExpr<T> {
                 })
             }
             Self::TypedBinary { op, left, right } => {
-                let changed = (left.simplified(ptr_size), right.simplified(ptr_size));
+                let changed = (next(), next());
                 if let (Self::Constant(l), Self::Constant(r)) = (
                     changed.0.as_ref().unwrap_or(left),
                     changed.1.as_ref().unwrap_or(right),
@@ -968,7 +988,7 @@ impl<T: Target> SymbolicExpr<T> {
                 })
             }
             Self::Unary { op, operand } => {
-                let changed = operand.simplified(ptr_size);
+                let changed = next();
                 if let Self::Constant(value) = changed.as_ref().unwrap_or(operand)
                     && let Some(result) = (*op).evaluate_unary(value, ptr_size)
                 {
@@ -980,7 +1000,7 @@ impl<T: Target> SymbolicExpr<T> {
                 })
             }
             Self::Binary { op, left, right } => {
-                let changed = (left.simplified(ptr_size), right.simplified(ptr_size));
+                let changed = (next(), next());
                 if let (Self::Constant(l), Self::Constant(r)) = (
                     changed.0.as_ref().unwrap_or(left),
                     changed.1.as_ref().unwrap_or(right),
@@ -1013,47 +1033,81 @@ impl<T: Target> SymbolicExpr<T> {
         }
     }
 
-    /// Writes the tree whose depth [`fmt::Display`] has already bounded.
-    fn write_tree(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-    where
-        T::TypeRef: fmt::Display,
-        T::MethodRef: fmt::Display,
-        T::FieldRef: fmt::Display,
-        T::SymbolRef: fmt::Display,
-    {
+    /// Writes the tree, on a stack of the writer's own: each node opens
+    /// before its operands, the operator of a binary node between them, and
+    /// closes after them; `constant` writes each constant.
+    fn write_tree(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        constant: impl Fn(&ConstValue<T>, &mut fmt::Formatter<'_>) -> fmt::Result,
+    ) -> fmt::Result {
+        /// What is written next.
+        enum Piece<'e, T: Target> {
+            /// A node, opened and its operands written.
+            Node(&'e SymbolicExpr<T>),
+            /// The operator of a binary node, between its operands.
+            Between(&'e SymbolicExpr<T>),
+            /// The close of a node.
+            Close,
+        }
+        let mut pending = vec![Piece::Node(self)];
+        while let Some(piece) = pending.pop() {
+            match piece {
+                Piece::Close => f.write_str(")")?,
+                Piece::Between(node) => match node {
+                    Self::TypedBinary { op, .. } => write!(f, " {op:?} ")?,
+                    Self::Binary { op, .. } => write!(f, " {op} ")?,
+                    _ => {}
+                },
+                Piece::Node(node) => match node {
+                    Self::Constant(v) => constant(v, f)?,
+                    Self::Variable(var) => write!(f, "v{}", var.index())?,
+                    Self::NamedVar(name) => write!(f, "{name}")?,
+                    Self::Instance(instance) => write!(
+                        f,
+                        "v{}@{}",
+                        instance.source().index(),
+                        instance.generation()
+                    )?,
+                    Self::TypedUnary { op, operand } => {
+                        write!(f, "({op:?} ")?;
+                        pending.push(Piece::Close);
+                        pending.push(Piece::Node(operand));
+                    }
+                    Self::Unary { op, operand } => {
+                        write!(f, "({op}")?;
+                        pending.push(Piece::Close);
+                        pending.push(Piece::Node(operand));
+                    }
+                    Self::TypedBinary { left, right, .. } | Self::Binary { left, right, .. } => {
+                        f.write_str("(")?;
+                        pending.push(Piece::Close);
+                        pending.push(Piece::Node(right));
+                        pending.push(Piece::Between(node));
+                        pending.push(Piece::Node(left));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves each operand only this node holds, and that has operands of its
+    /// own, into `pending`, a leaf left in its place ([`Drop`]).
+    fn release_operands(&mut self, pending: &mut Vec<Self>) {
+        let mut release = |operand: &mut Arc<Self>| {
+            if !operand.is_leaf()
+                && let Some(held) = Arc::get_mut(operand)
+            {
+                pending.push(mem::replace(held, Self::Variable(SsaVarId::from_index(0))));
+            }
+        };
         match self {
-            Self::Constant(v) => write!(f, "{v}"),
-            Self::Variable(var) => write!(f, "v{}", var.index()),
-            Self::NamedVar(name) => write!(f, "{name}"),
-            Self::Instance(instance) => write!(
-                f,
-                "v{}@{}",
-                instance.source().index(),
-                instance.generation()
-            ),
-            Self::TypedUnary { op, operand } => {
-                write!(f, "({op:?} ")?;
-                operand.write_tree(f)?;
-                f.write_str(")")
-            }
-            Self::TypedBinary { op, left, right } => {
-                f.write_str("(")?;
-                left.write_tree(f)?;
-                write!(f, " {op:?} ")?;
-                right.write_tree(f)?;
-                f.write_str(")")
-            }
-            Self::Unary { op, operand } => {
-                write!(f, "({op}")?;
-                operand.write_tree(f)?;
-                f.write_str(")")
-            }
-            Self::Binary { op, left, right } => {
-                f.write_str("(")?;
-                left.write_tree(f)?;
-                write!(f, " {op} ")?;
-                right.write_tree(f)?;
-                f.write_str(")")
+            Self::Constant(_) | Self::Variable(_) | Self::NamedVar(_) | Self::Instance(_) => {}
+            Self::Unary { operand, .. } | Self::TypedUnary { operand, .. } => release(operand),
+            Self::Binary { left, right, .. } | Self::TypedBinary { left, right, .. } => {
+                release(left);
+                release(right);
             }
         }
     }
@@ -1098,11 +1152,101 @@ where
     T::SymbolRef: fmt::Display,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let depth = self.depth();
-        if depth > MAX_RECURSIVE_EXPR_DEPTH {
-            return write!(f, "<symbolic-expr depth {depth}>");
+        self.write_tree(f, |value, f| write!(f, "{value}"))
+    }
+}
+
+/// The tree written as [`fmt::Display`] writes it, each constant in its
+/// debug form.
+impl<T: Target> fmt::Debug for SymbolicExpr<T>
+where
+    ConstValue<T>: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_tree(f, |value, f| write!(f, "{value:?}"))
+    }
+}
+
+/// Two expressions are equal where they are the same tree: compared node
+/// by node on a stack of the comparison's own, an operand both share once.
+impl<T: Target> PartialEq for SymbolicExpr<T> {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some((left, right)) = pending.pop() {
+            match (left, right) {
+                (Self::Constant(a), Self::Constant(b)) if a == b => {}
+                (Self::Variable(a), Self::Variable(b)) if a == b => {}
+                (Self::Instance(a), Self::Instance(b)) if a == b => {}
+                (Self::NamedVar(a), Self::NamedVar(b)) if a == b => {}
+                (
+                    Self::Unary { op, operand },
+                    Self::Unary {
+                        op: other_op,
+                        operand: other_operand,
+                    },
+                ) if op == other_op => {
+                    if !Arc::ptr_eq(operand, other_operand) {
+                        pending.push((operand, other_operand));
+                    }
+                }
+                (
+                    Self::TypedUnary { op, operand },
+                    Self::TypedUnary {
+                        op: other_op,
+                        operand: other_operand,
+                    },
+                ) if op == other_op => {
+                    if !Arc::ptr_eq(operand, other_operand) {
+                        pending.push((operand, other_operand));
+                    }
+                }
+                (
+                    Self::Binary { op, left, right },
+                    Self::Binary {
+                        op: other_op,
+                        left: other_left,
+                        right: other_right,
+                    },
+                ) if op == other_op => {
+                    for (mine, theirs) in [(left, other_left), (right, other_right)] {
+                        if !Arc::ptr_eq(mine, theirs) {
+                            pending.push((mine, theirs));
+                        }
+                    }
+                }
+                (
+                    Self::TypedBinary { op, left, right },
+                    Self::TypedBinary {
+                        op: other_op,
+                        left: other_left,
+                        right: other_right,
+                    },
+                ) if op == other_op => {
+                    for (mine, theirs) in [(left, other_left), (right, other_right)] {
+                        if !Arc::ptr_eq(mine, theirs) {
+                            pending.push((mine, theirs));
+                        }
+                    }
+                }
+                _ => return false,
+            }
         }
-        self.write_tree(f)
+        true
+    }
+}
+
+impl<T: Target> Eq for SymbolicExpr<T> {}
+
+/// An expression drops on a stack of its own: each operand only it holds
+/// is taken out, a leaf left in its place, before the node drops, so no
+/// drop reaches below the node it drops.
+impl<T: Target> Drop for SymbolicExpr<T> {
+    fn drop(&mut self) {
+        let mut pending: Vec<Self> = Vec::new();
+        self.release_operands(&mut pending);
+        while let Some(mut node) = pending.pop() {
+            node.release_operands(&mut pending);
+        }
     }
 }
 
@@ -1193,19 +1337,22 @@ impl<T: Target> ExpressionOutcome<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, num::NonZeroU64, sync::Arc};
+    use std::{mem, num::NonZeroU64, sync::Arc, thread};
 
     use rustc_hash::FxHashMap;
 
     use crate::{
         PointerSize,
-        analysis::symbolic::{
-            SymbolicInstance,
-            expr::{MAX_EXPR_NODES, MAX_RECURSIVE_EXPR_DEPTH, SymbolicExpr},
+        analysis::{
+            budget::{Budget, WorkBudget},
+            symbolic::{SymbolicInstance, expr::SymbolicExpr},
         },
         ir::{evaluation::NumericOp, value::ConstValue, variable::SsaVarId},
         testing::MockTarget,
     };
+
+    /// The default node budget an evaluator builds expressions within.
+    const NODES: usize = WorkBudget::DEFAULT.limit(Budget::SymbolicNodes);
 
     /// Unknown leaves cannot acquire the simplifier's preferred carrier width.
     #[test]
@@ -1267,16 +1414,36 @@ mod tests {
         expr
     }
 
-    /// Depth, variable collection, and `Display` all handle a 1024-deep tree
-    /// without recursing on the call stack (and `Display` prints a placeholder).
+    /// Depth, variable collection, both written forms, simplification,
+    /// comparison and drop all handle a tree a hundred thousand deep without
+    /// recursing on the call stack, on a thread of 256 KiB: the forms write
+    /// the whole tree, and the simplification of a tree of nothing to fold is
+    /// a tree equal to one built apart.
     #[test]
     fn deep_expression_queries_do_not_recurse_on_call_stack() {
-        let expr = deep_named_add_chain(1_024);
-
-        assert_eq!(expr.depth(), 1_024);
-        assert!(expr.named_variables().contains("state"));
-        assert!(expr.variables().is_empty());
-        assert_eq!(format!("{expr}"), "<symbolic-expr depth 1024>");
+        let (depth, named, written, simplified) = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let expr = deep_named_add_chain(100_000);
+                let written = format!("{expr}");
+                let debugged = format!("{expr:?}");
+                let simplified = expr.simplify(PointerSize::Bit64) == deep_named_add_chain(100_000);
+                (
+                    expr.depth(),
+                    expr.named_variables().contains("state") && expr.variables().is_empty(),
+                    [written, debugged].iter().all(|form| {
+                        form.starts_with(&"(".repeat(100_000)) && form.contains("state")
+                    }),
+                    simplified,
+                )
+            })
+            .expect("the thread starts")
+            .join()
+            .expect("the walks keep within the stack");
+        assert_eq!(depth, 100_000);
+        assert!(named);
+        assert!(written, "both forms write the whole tree");
+        assert!(simplified, "nothing folds");
     }
 
     /// Substituting into and then evaluating a 1024-deep tree stays iterative
@@ -1371,15 +1538,11 @@ mod tests {
             assert_eq!(expr.depth(), step as usize, "one step adds one level");
         }
 
-        // 2^13 - 1 nodes at depth 12: the depth cap of 512 is nowhere near.
+        // 2^13 - 1 nodes at depth 12: no depth bound would see this.
         assert_eq!(expr.node_count(), (1usize << 13) - 1);
         assert!(
-            expr.depth() < MAX_RECURSIVE_EXPR_DEPTH,
-            "the depth guard cannot see this"
-        );
-        assert!(
-            SymbolicExpr::combining_reaches_limits(&[&expr, &SymbolicExpr::named("y")]),
-            "but the size guard must, or memory is the only limit"
+            SymbolicExpr::combining_exceeds(&[&expr, &SymbolicExpr::named("y")], NODES),
+            "but the size budget must, or memory is the only limit"
         );
     }
 
@@ -1394,31 +1557,29 @@ mod tests {
 
         let binary = SymbolicExpr::binary(NumericOp::Add, leaf.clone(), leaf);
         assert_eq!(binary.node_count(), 3);
-        assert!(!SymbolicExpr::combining_reaches_limits(&[&binary, &binary]));
+        assert!(!SymbolicExpr::combining_exceeds(&[&binary, &binary], NODES));
     }
 
-    /// The budgets hold at their exact boundaries: the node budget over all
-    /// operands together, the depth budget per operand, leaves included.
+    /// The budget holds at its exact boundary over all operands together,
+    /// leaves included, however deep: a chain longer than any depth bound
+    /// holds no more nodes than it has links.
     #[test]
     fn combination_limits_hold_at_their_boundaries() {
         let leaf: SymbolicExpr<MockTarget> = SymbolicExpr::named("a");
-        assert!(!SymbolicExpr::combining_reaches_limits(&[&leaf, &leaf]));
+        assert!(!SymbolicExpr::combining_exceeds(&[&leaf, &leaf], NODES));
         let mut deep = leaf.clone();
-        for _ in 0..MAX_RECURSIVE_EXPR_DEPTH - 1 {
+        for _ in 0..1_000 {
             deep = SymbolicExpr::unary(NumericOp::Neg, deep);
         }
-        assert_eq!(deep.depth(), MAX_RECURSIVE_EXPR_DEPTH - 1);
-        assert!(!SymbolicExpr::combining_reaches_limits(&[&deep, &leaf]));
-        let deeper = SymbolicExpr::unary(NumericOp::Neg, deep.clone());
-        assert!(SymbolicExpr::combining_reaches_limits(&[&leaf, &deeper]));
+        assert!(!SymbolicExpr::combining_exceeds(&[&deep, &leaf], NODES));
         // Eleven doublings of a leaf hold one node fewer than the budget.
         let mut wide = leaf.clone();
         for _ in 0..11 {
             wide = SymbolicExpr::binary(NumericOp::Add, wide.clone(), wide);
         }
-        assert_eq!(wide.node_count(), MAX_EXPR_NODES - 1);
-        assert!(!SymbolicExpr::combining_reaches_limits(&[&wide]));
-        assert!(SymbolicExpr::combining_reaches_limits(&[&wide, &leaf]));
+        assert_eq!(wide.node_count(), NODES - 1);
+        assert!(!SymbolicExpr::combining_exceeds(&[&wide], NODES));
+        assert!(SymbolicExpr::combining_exceeds(&[&wide, &leaf], NODES));
     }
     /// Instance bindings stay independent from their source and from other executions.
     #[test]
@@ -1563,6 +1724,7 @@ mod tests {
             replaced.evaluate(&FxHashMap::default(), PointerSize::Bit64),
             Some(ConstValue::I32(7))
         );
-        assert_eq!(format!("{expr}"), "<symbolic-expr depth 1024>");
+        let written = format!("{expr}");
+        assert!(written.starts_with(&"(".repeat(1_024)) && written.contains("v0@1"));
     }
 }

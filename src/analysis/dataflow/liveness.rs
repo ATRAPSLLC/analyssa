@@ -45,6 +45,8 @@
 //! - **Boundary**: At function exit, no variables are live
 //! - **Initial**: All blocks start with empty live sets
 
+use std::collections::BTreeMap;
+
 use crate::{
     analysis::dataflow::{
         framework::{DataFlowAnalysis, Direction},
@@ -67,6 +69,7 @@ use crate::{
 /// use analyssa::{
 ///     analysis::{
 ///         SsaCfg,
+///         context::AnalysisContext,
 ///         dataflow::{DataFlowSolver, LiveVariables},
 ///     },
 ///     ir::SsaVarId,
@@ -79,7 +82,9 @@ use crate::{
 ///
 /// let analysis = LiveVariables::new(&ssa);
 /// let solver = DataFlowSolver::new(analysis);
-/// let results = solver.solve(&ssa, &graph);
+/// let results = solver
+///     .solve(&ssa, &graph, &AnalysisContext::new(testing::MACHINE))
+///     .unwrap();
 ///
 /// // The counter is live on entry to block 2, because block 2 returns it.
 /// let counter = SsaVarId::from_index(1);
@@ -89,6 +94,7 @@ use crate::{
 /// // Nothing is live after the return terminator.
 /// assert_eq!(results.out_state(2).unwrap().variables().count(), 0);
 /// ```
+#[derive(Debug, Clone)]
 pub struct LiveVariables {
     /// Number of variables in the function.
     num_vars: usize,
@@ -103,6 +109,9 @@ pub struct LiveVariables {
     /// See [`LiveVariables::live_out`] for why this cannot be recovered from the
     /// solver's `out_state`.
     phi_out: Vec<BitSet>,
+    /// Values read at an instruction by a reader its operands do not show
+    /// ([`LiveVariables::read_at`]), by `(block, index)`.
+    read: BTreeMap<(usize, usize), Vec<SsaVarId>>,
 }
 
 impl LiveVariables {
@@ -174,34 +183,121 @@ impl LiveVariables {
         // predecessor's outgoing edge). Placing the use in the predecessor
         // ensures backward dataflow propagates liveness from the predecessor
         // back through all intermediate blocks to the definition.
-        let mut phi_out = vec![BitSet::new(num_vars); num_blocks];
-        for block in ssa.blocks() {
-            for phi in block.phi_nodes() {
-                for op in phi.operands() {
-                    let pred = op.predecessor();
-                    if let Some(var_idx) = ssa.var_index(op.value()) {
-                        // Recorded unconditionally, unlike the USE insert below:
-                        // the value crosses the edge whether or not `pred`
-                        // defines it, and a value `pred` defines is precisely the
-                        // case the USE set must exclude but live-out must not.
-                        if let Some(slot) = phi_out.get_mut(pred) {
-                            slot.insert_checked(var_idx);
-                        }
-                        let already_def = def_sets.get(pred).is_some_and(|s| s.contains(var_idx));
-                        if !already_def && let Some(slot) = use_sets.get_mut(pred) {
-                            slot.insert(var_idx);
-                        }
-                    }
-                }
-            }
-        }
-
-        Self {
+        let mut live = Self {
             num_vars,
             use_sets,
             def_sets,
-            phi_out,
+            phi_out: vec![BitSet::new(num_vars); num_blocks],
+            read: BTreeMap::new(),
+        };
+        for block in ssa.blocks() {
+            for phi in block.phi_nodes() {
+                for op in phi.operands() {
+                    live.read_on_exit(ssa, op.predecessor(), op.value());
+                }
+            }
         }
+        live
+    }
+
+    /// Records that `value` is read on every edge out of `block`, after the
+    /// block's last instruction, as a successor's phi reads its operand:
+    /// live out of `block`, and live into it unless `block` defines it.
+    ///
+    /// Call it before the solve, for a reader the function's instructions do
+    /// not show, such as an observer of the values an edge carries.
+    pub fn read_on_exit<T: Target>(&mut self, ssa: &SsaFunction<T>, block: usize, value: SsaVarId) {
+        let Some(index) = ssa.var_index(value) else {
+            return;
+        };
+        // Recorded unconditionally, unlike the USE insert below: the value
+        // crosses the edge whether or not `block` defines it, and a value
+        // `block` defines is precisely the case the USE set must exclude but
+        // live-out must not.
+        if let Some(slot) = self.phi_out.get_mut(block) {
+            slot.insert(index);
+        }
+        let defined = self
+            .def_sets
+            .get(block)
+            .is_some_and(|set| set.contains(index));
+        if !defined && let Some(slot) = self.use_sets.get_mut(block) {
+            slot.insert(index);
+        }
+    }
+
+    /// Records that `value` is read at instruction `index` of `block`, as one
+    /// of its operands is: live into the block unless the block defines it
+    /// before, and live from `index` back ([`Self::live_from`]). An `index`
+    /// past the last instruction reads it on the block's way out
+    /// ([`Self::read_on_exit`]).
+    ///
+    /// Call it before the solve, for a reader the function's instructions do
+    /// not show, such as one that takes the registers a transfer hands on.
+    pub fn read_at<T: Target>(
+        &mut self,
+        ssa: &SsaFunction<T>,
+        (block, index): (usize, usize),
+        value: SsaVarId,
+    ) {
+        let Some(var) = ssa.var_index(value) else {
+            return;
+        };
+        let Some(held) = ssa.block(block) else {
+            return;
+        };
+        if index >= held.instructions().len() {
+            self.read_on_exit(ssa, block, value);
+            return;
+        }
+        let defined = held.phi_nodes().iter().any(|phi| phi.result() == value)
+            || held
+                .instructions()
+                .iter()
+                .take(index)
+                .any(|instruction| instruction.defs().any(|def| def == value));
+        if !defined && let Some(slot) = self.use_sets.get_mut(block) {
+            slot.insert(var);
+        }
+        self.read.entry((block, index)).or_default().push(value);
+    }
+
+    /// Returns the values that may be read at or after instruction `index`
+    /// of `block`: its phis have run, and the instructions from `index` on
+    /// have yet to. Walks back from what is live out of the block
+    /// ([`Self::live_out`]), each instruction from the last to `index`
+    /// ending what it defines and reading what it uses, and what is read at
+    /// it besides ([`Self::read_at`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa` - The function these sets were made of.
+    /// * `block` - The block.
+    /// * `index` - The first instruction still to run; past the last, what
+    ///   leaves the block.
+    /// * `out_state` - The solver's raw `out_state` for the block.
+    #[must_use]
+    pub fn live_from<T: Target>(
+        &self,
+        ssa: &SsaFunction<T>,
+        block: usize,
+        index: usize,
+        out_state: &LivenessResult,
+    ) -> LivenessResult {
+        let mut live = self.live_out(block, out_state);
+        let instructions = ssa
+            .block(block)
+            .map_or(&[][..], |block| block.instructions());
+        for (at, instruction) in instructions.iter().enumerate().skip(index).rev() {
+            for def in instruction.defs() {
+                live.remove(def);
+            }
+            instruction.for_each_use(|used| live.add(used));
+            for read in self.read.get(&(block, at)).into_iter().flatten() {
+                live.add(*read);
+            }
+        }
+        live
     }
 
     /// Returns the values live on `block`'s outgoing edges.
@@ -322,6 +418,16 @@ impl LivenessResult {
     pub fn new(num_vars: usize) -> Self {
         Self {
             live: BitSet::new(num_vars),
+        }
+    }
+
+    /// Creates a result in which every one of `num_vars` variables is live:
+    /// the answer of a liveness that knows nothing, which keeps every value
+    /// apart from every other.
+    #[must_use]
+    pub fn all(num_vars: usize) -> Self {
+        Self {
+            live: BitSet::full(num_vars),
         }
     }
 
@@ -465,6 +571,98 @@ mod tests {
             live_out.is_live(value),
             "live_out must report a value the successor's phi consumes"
         );
+    }
+
+    /// **What may be read from a position is what the rest of the block
+    /// reads before defining it, and what leaves the block.** B0 runs
+    /// `a = 1; b = 2; c = a + b; d = c + a`, then jumps to B1, whose phis
+    /// take `m` from `d` and `n` from `a`, and which returns `m` alone. From
+    /// each instruction of B0 the oracle is read off the listing by hand; in
+    /// B1, after its phis, `m` is read and `n`, defined there, is not. A value
+    /// an outside reader takes on B0's exit ([`LiveVariables::read_on_exit`])
+    /// is read from every position of B0 after it is defined; one it takes
+    /// at an instruction ([`LiveVariables::read_at`]) is read up to that
+    /// instruction and not after, and is read into the block only where the
+    /// block does not define it first.
+    #[test]
+    fn what_may_be_read_from_a_position_is_what_the_rest_reads() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 6);
+        let local = |ssa: &mut SsaFunction<MockTarget>, index: u16, site: DefSite| {
+            ssa.create_variable(VariableOrigin::Local(index), 0, site, MockType::I32)
+        };
+        let a = local(&mut ssa, 0, DefSite::instruction(0, 0));
+        let b = local(&mut ssa, 1, DefSite::instruction(0, 1));
+        let c = local(&mut ssa, 2, DefSite::instruction(0, 2));
+        let d = local(&mut ssa, 3, DefSite::instruction(0, 3));
+        let m = local(&mut ssa, 4, DefSite::phi(1));
+        let n = local(&mut ssa, 5, DefSite::phi(1));
+        let mut b0 = SsaBlock::new(0);
+        for (dest, value) in [(a, 1), (b, 2)] {
+            b0.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                dest,
+                value: ConstValue::I32(value),
+            }));
+        }
+        for (dest, left, right) in [(c, a, b), (d, c, a)] {
+            b0.add_instruction(SsaInstruction::synthetic(SsaOp::Add {
+                dest,
+                left,
+                right,
+                flags: None,
+            }));
+        }
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+        let mut b1 = SsaBlock::new(1);
+        for (result, operand, index) in [(m, d, 4), (n, a, 5)] {
+            let mut phi = PhiNode::new(result, VariableOrigin::Local(index));
+            phi.add_operand(PhiOperand::new(operand, 0));
+            b1.add_phi(phi);
+        }
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(m))));
+        ssa.add_block(b1);
+        ssa.recompute_uses();
+
+        let mut analysis = LiveVariables::new(&ssa);
+        let nothing = LivenessResult::new(analysis.num_variables());
+        let read = |analysis: &LiveVariables, block: usize, index: usize| {
+            let mut read: Vec<SsaVarId> = analysis
+                .live_from(&ssa, block, index, &nothing)
+                .variables()
+                .collect();
+            read.sort();
+            read
+        };
+        assert_eq!(read(&analysis, 0, 0), []);
+        assert_eq!(read(&analysis, 0, 2), [a, b]);
+        assert_eq!(read(&analysis, 0, 3), [a, c]);
+        assert_eq!(read(&analysis, 0, 4), [a, d], "both cross to B1's phis");
+        assert_eq!(
+            read(&analysis, 1, 0),
+            [m],
+            "a phi result read, not one unread"
+        );
+
+        analysis.read_at(&ssa, (0, 3), b);
+        assert_eq!(read(&analysis, 0, 3), [a, b, c], "read as an operand is");
+        assert_eq!(read(&analysis, 0, 4), [a, d], "and not after");
+        let index = |value: SsaVarId| ssa.var_index(value).unwrap_or(usize::MAX);
+        assert!(!analysis.use_sets[0].contains(index(b)), "B0 defines it");
+        analysis.read_at(&ssa, (1, 0), n);
+        analysis.read_at(&ssa, (1, 0), a);
+        assert!(!analysis.use_sets[1].contains(index(n)), "a phi defines it");
+        assert!(analysis.use_sets[1].contains(index(a)), "read into B1");
+        assert_eq!(read(&analysis, 1, 0), [a, m, n]);
+
+        analysis.read_on_exit(&ssa, 0, b);
+        assert_eq!(read(&analysis, 0, 2), [a, b]);
+        assert_eq!(read(&analysis, 0, 4), [a, b, d]);
+        assert_eq!(
+            read(&analysis, 0, 5),
+            [a, b, d],
+            "past the last instruction"
+        );
+        assert_eq!(read(&analysis, 0, 1), [a], "b is not yet defined");
     }
 
     /// Exercises the `LivenessResult` set operations: add, remove, membership, count.

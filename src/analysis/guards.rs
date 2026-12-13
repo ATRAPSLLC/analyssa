@@ -11,8 +11,10 @@
 //! facts; a type analysis reads what a phi joins on each edge.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     iter,
+    sync::Arc,
 };
 
 use rustc_hash::FxHashSet;
@@ -20,20 +22,24 @@ use rustc_hash::FxHashSet;
 use crate::{
     analysis::{
         SsaCfg,
+        cache::DefUseOf,
+        context::{AnalysisContext, ContextKey},
         defuse::DefUseIndex,
         memory::{MemoryOp, MemorySsa},
+        numbering::ConstantNumbers,
     },
     graph::{
         NodeId, RootedGraph,
-        algorithms::{DominatorTree, compute_dominators, reverse_postorder},
+        algorithms::{DominatorTree, reverse_postorder},
     },
     ir::{
         block::SsaBlock,
         exception::ExceptionBlocks,
-        function::SsaFunction,
+        function::{PartSet, SsaFunction},
         integer::BitWidth,
         ops::{SsaOp, kinds::CmpKind, native::FlagCondition},
         phi::{PhiEdge, PhiNode, PhiOperand},
+        store::Analysis,
         value::ConstValue,
         variable::SsaVarId,
         varstore::{VarMap, VarSet},
@@ -62,8 +68,9 @@ pub struct JoinSelect {
 /// function's memory is read ([`Self::reading`]), which loads read one cell in
 /// one state.
 pub struct Definitions<T: Target> {
-    /// Index mapping variables to their defining block, instruction, and op.
-    pub index: DefUseIndex<T>,
+    /// Index mapping variables to their defining block, instruction, and op,
+    /// shared with the readers of the same function ([`Self::over`]).
+    pub index: Arc<DefUseIndex<T>>,
     /// Variables whose declared type is floating point, or unknown.
     ///
     /// Self-cancelling identities do not hold for floats: `x == x` is *false*
@@ -84,6 +91,11 @@ pub struct Definitions<T: Target> {
     reads: VarMap<(usize, u32)>,
     /// Each phi's operands, the values it joins.
     joins: VarMap<Vec<SsaVarId>>,
+    /// What each constant expression computes, by number: two computing one
+    /// value hold one value wherever they sit.
+    constants: ConstantNumbers<T>,
+    /// How many values the function numbers ([`Self::values`]).
+    values: usize,
 }
 
 impl<T: Target> Definitions<T> {
@@ -92,7 +104,7 @@ impl<T: Target> Definitions<T> {
     /// integer a guard tested may be `5`, which `true` is not.
     pub fn is_boolean(&self, value: SsaVarId) -> bool {
         let mut current = value;
-        for _ in 0..Question::DEPTH {
+        for _ in 0..self.values {
             match self.get_definition(current) {
                 Some(SsaOp::Copy { src, .. }) => current = *src,
                 Some(
@@ -139,9 +151,19 @@ impl<T: Target> Definitions<T> {
         }
     }
 
-    /// Reads the definitions of `ssa`'s values.
+    /// Reads the definitions of `ssa`'s values, over the definitions and
+    /// uses the function shares where a reader holds them ([`DefUseOf`]).
     #[must_use]
     pub fn of(ssa: &SsaFunction<T>) -> Self {
+        Self::over(ssa, DefUseOf::with_ops(ssa, None))
+    }
+
+    /// Reads the definitions of `ssa`'s values from `index`, `ssa`'s
+    /// definitions and uses with each value's defining operation
+    /// ([`DefUseIndex::build_with_ops`]), which another reader of the same
+    /// function built or will read too.
+    #[must_use]
+    pub fn over(ssa: &SsaFunction<T>, index: Arc<DefUseIndex<T>>) -> Self {
         let bound = ssa.var_id_bound();
         let mut maybe_float = VarSet::new(bound);
         let mut widths = VarMap::new(bound);
@@ -164,12 +186,24 @@ impl<T: Target> Definitions<T> {
             }
         }
         Self {
-            index: DefUseIndex::build_with_ops(ssa),
+            index,
             maybe_float,
             widths,
             reads: VarMap::new(bound),
             joins,
+            constants: ConstantNumbers::of(ssa),
+            values: bound,
         }
+    }
+
+    /// How many values the function numbers: the most steps a walk from a
+    /// value through definitions other than phis takes. Each step reaches the
+    /// value an operation was computed from, which in a well-formed function
+    /// is defined before it, so a walk never meets a value twice and a chain
+    /// is never cut short; in a malformed one the walk still ends.
+    #[must_use]
+    pub const fn values(&self) -> usize {
+        self.values
     }
 
     /// Reads what each load of `memory`, the function's memory, reads: the
@@ -243,21 +277,19 @@ impl<T: Target> Definitions<T> {
     pub fn get_definition(&self, var: SsaVarId) -> Option<&SsaOp<T>> {
         self.index.def_op(var)
     }
-    /// Whether `a` and `b` hold one value: one variable, two constants alike
-    /// ([`ConstValue`]'s equality: one arm, the same bits), or two loads of
-    /// one cell in one state ([`Self::same_read`]). A compiler materialises a
-    /// literal afresh before each test that reads it, and the two definitions
-    /// of `3` in two blocks are the one number; it loads a variable afresh
-    /// after a loop that loaded it last, and the two loads are the one value.
+    /// Whether `a` and `b` hold one value: one variable, two constant
+    /// expressions computing one value ([`ConstantNumbers`]: two constants
+    /// alike by [`ConstValue`]'s equality, one arm and the same bits, or one
+    /// computation over such), or two loads of one cell in one state
+    /// ([`Self::same_read`]). A compiler materialises a literal afresh before
+    /// each test that reads it, and the two definitions of `3` in two blocks
+    /// are the one number; a loop keeps the address a test compares with at
+    /// each test, and the two sums of one symbol and one offset are the one
+    /// address; a compiler loads a variable afresh after a loop that loaded it
+    /// last, and the two loads are the one value.
     #[must_use]
     pub fn same_value(&self, a: SsaVarId, b: SsaVarId) -> bool {
-        a == b
-            || matches!(
-                (self.get_definition(a), self.get_definition(b)),
-                (Some(SsaOp::Const { value: x, .. }), Some(SsaOp::Const { value: y, .. }))
-                    if x == y
-            )
-            || self.same_read(a, b)
+        a == b || self.constants.same(a, b) || self.same_read(a, b)
     }
 
     /// The bits and width of the integer literal `var`, when a constant with
@@ -266,6 +298,14 @@ impl<T: Target> Definitions<T> {
     /// loop's phi of `1` and itself never holds anything else.
     #[must_use]
     pub fn literal(&self, var: SsaVarId, ptr_size: PointerSize) -> Option<(u64, u32)> {
+        let constant = |value: SsaVarId| match self.get_definition(value)? {
+            SsaOp::Const { value, .. } => value.integer_pattern(ptr_size),
+            _ => None,
+        };
+        // Most values asked are no join: read them without a walk.
+        if self.joins.get(var).is_none() {
+            return constant(var);
+        }
         let mut seen = BTreeSet::from([var]);
         let mut pending = vec![var];
         let mut found = None;
@@ -274,10 +314,7 @@ impl<T: Target> Definitions<T> {
                 pending.extend(operands.iter().copied().filter(|value| seen.insert(*value)));
                 continue;
             }
-            let literal = match self.get_definition(next)? {
-                SsaOp::Const { value, .. } => value.integer_pattern(ptr_size)?,
-                _ => return None,
-            };
+            let literal = constant(next)?;
             if *found.get_or_insert(literal) != literal {
                 return None;
             }
@@ -344,9 +381,6 @@ impl Compared {
 }
 
 impl Question {
-    /// How many definitions [`Self::of_value`] reads through.
-    const DEPTH: usize = 16;
-
     /// The question asked of `value(v)` for each value `v` it asks of: the
     /// same question where a path holds another value in each one's place.
     #[must_use]
@@ -410,7 +444,7 @@ impl Question {
     pub fn of_value<T: Target>(value: SsaVarId, cache: &Definitions<T>) -> (Self, bool) {
         let mut current = value;
         let mut holds = true;
-        for _ in 0..Self::DEPTH {
+        for _ in 0..cache.values() {
             match cache.get_definition(current) {
                 Some(SsaOp::Copy { src, .. }) => current = *src,
                 Some(SsaOp::BoolNot { value, .. }) => {
@@ -601,7 +635,7 @@ impl Question {
             let fits = bits.checked_shr(narrow).unwrap_or(0) == 0;
             (narrow < wide && fits && !cache.maybe_float(*operand)).then_some((*operand, narrow))
         };
-        for _ in 0..Self::DEPTH {
+        for _ in 0..cache.values() {
             match (one, other) {
                 (Compared::Value(var), Compared::Literal(bits, _)) => {
                     let Some((inner, width)) = narrowed(var, bits) else {
@@ -739,9 +773,6 @@ impl Equality {
         self.bits == 0
     }
 
-    /// How many definitions [`Self::implied`] follows.
-    const DEPTH: usize = 16;
-
     /// This equality and those it implies through the value's definition: a
     /// value proved equal to a number proves what it was computed from
     /// equal to one wherever the computation can be undone exactly.
@@ -757,7 +788,7 @@ impl Equality {
     pub fn implied<T: Target>(self, cache: &Definitions<T>, ptr_size: PointerSize) -> Vec<Self> {
         let mut implied = Vec::new();
         let mut current = self;
-        for _ in 0..Self::DEPTH {
+        for _ in 0..cache.values() {
             if cache.literal(current.value, ptr_size).is_some() || cache.maybe_float(current.value)
             {
                 break;
@@ -870,7 +901,7 @@ impl Equality {
         let mut chain = Vec::new();
         let mut current = value;
         let source = loop {
-            if chain.len() >= Self::DEPTH {
+            if chain.len() >= cache.values() {
                 return None;
             }
             let operand = match cache.get_definition(current)? {
@@ -1320,8 +1351,8 @@ impl GuardFacts {
                 Some((predecessor, question, held))
             })
             .collect();
-        let inherit = exception_blocks.is_empty();
-        let dominators = compute_dominators(cfg, cfg.entry());
+        let no_exceptions = exception_blocks.is_empty();
+        let dominators = cfg.dominators();
         let entry = cfg.entry();
         // Each block keeps what it is entered knowing beyond the blocks it
         // inherits from - its own edge's answer, and what the ways into a
@@ -1347,14 +1378,18 @@ impl GuardFacts {
                 }
                 continue;
             }
+            // Non-handler blocks dominated by `entry` in the exception-aware
+            // CFG safely inherit guards from their immediate dominator even
+            // when the function contains exception handlers elsewhere.
+            let can_inherit = !exception_blocks.is_runtime_entry(block);
             let parent = match dominators.immediate_dominator(node) {
-                Some(next) if inherit && next != node => Some(next.index()),
+                Some(next) if can_inherit && next != node => Some(next.index()),
                 _ => None,
             };
             let mut facts: Vec<(Question, bool)> = Vec::new();
             if let Some((predecessor, question, held)) = own.get(block).copied().flatten() {
                 facts.push((question, held));
-                if inherit {
+                if no_exceptions {
                     let ways = Ways {
                         ssa,
                         cfg,
@@ -1509,6 +1544,135 @@ impl GuardFacts {
             }
         }
         taken
+    }
+
+    /// Whether no read sees `value`: it reaches its readers only as an
+    /// operand of phis, and every read of each such phi lies in a block
+    /// entered knowing a fact that the edge the operand comes in on answers
+    /// the other way.
+    ///
+    /// The phis of one block hold the values of its one latest entry wherever
+    /// they are read, so a phi holds the operand of the edge it was last
+    /// entered by exactly where another phi of the block holds that edge's
+    /// operand too. A fact asking only of the block's phis and of literals is
+    /// read on each edge with the phis' operands there in their place: on a
+    /// cycle as anywhere, since a fact about a value the block computes
+    /// would ask of another round than the edge's. dash's
+    /// `unwindlocalvars` keeps a local the source leaves unset in an argument
+    /// register and reads it only past `if (found)`, where `found` is a phi
+    /// of the loop's head that its entry edge brings in as `0`: no read sees
+    /// the register's entry value, and taken for a parameter it made every
+    /// caller pass a register nothing assigned.
+    ///
+    /// A fact asking of a value computed from those phis alone is read so
+    /// too, with each phi the edge brings a literal in proved that literal:
+    /// x86-64 tests a 32-bit flag through `conv.u32` of the 64-bit phi the
+    /// loop keeps it in.
+    ///
+    /// A join reading such a phi reads it on the edges it comes in on, at the
+    /// end of the blocks they leave. A use of `value` that is no phi operand
+    /// is a read the facts do not decide.
+    pub fn unseen<T: Target>(
+        &self,
+        ssa: &SsaFunction<T>,
+        value: SsaVarId,
+        cache: &Definitions<T>,
+    ) -> bool {
+        let Some(variable) = ssa.variable(value) else {
+            return false;
+        };
+        let uses = variable.uses();
+        !uses.is_empty()
+            && uses.iter().all(|site| {
+                if !site.is_phi_operand() {
+                    return false;
+                }
+                let at = site.block();
+                let Some(phi) = ssa
+                    .block(at)
+                    .and_then(|block| block.phi_nodes().get(site.index()))
+                else {
+                    return false;
+                };
+                let Some(read) = ssa.variable(phi.result()) else {
+                    return false;
+                };
+                let phis = ssa.block(at).map(SsaBlock::phi_nodes).unwrap_or_default();
+                // Each edge the value comes in on, against each read of the
+                // phi.
+                phi.operands()
+                    .iter()
+                    .filter(|operand| operand.value() == value)
+                    .all(|operand| {
+                        let from = operand.predecessor();
+                        // A phi of `at` on this edge is its operand there.
+                        let on_edge = |held: SsaVarId| {
+                            phis.iter()
+                                .find(|other| other.result() == held)
+                                .and_then(|other| other.operand_from(from))
+                                .map(|operand| operand.value())
+                        };
+                        // And the phis of `at` the edge brings literals in:
+                        // a value computed from them alone, as `conv.u32` of
+                        // a flag a 64-bit loop keeps, is what it computes of
+                        // those literals ([`Equality::read`]).
+                        let entered: BTreeMap<SsaVarId, Equality> = phis
+                            .iter()
+                            .filter_map(|other| {
+                                let operand = other.operand_from(from)?.value();
+                                let (bits, width) = cache.literal(operand, self.ptr_size)?;
+                                (cache.bit_width(other.result()) == Some(width)).then(|| {
+                                    (other.result(), Equality::new(other.result(), bits, width))
+                                })
+                            })
+                            .collect();
+                        let denied = |block: usize| {
+                            self.facts(block).any(|(question, held)| {
+                                if !entered.is_empty()
+                                    && Proved::of(&entered).evaluated(
+                                        question,
+                                        cache,
+                                        self.ptr_size,
+                                    ) == Some(!held)
+                                {
+                                    return true;
+                                }
+                                let asks_only_the_join = Cell::new(true);
+                                let asks_a_phi = Cell::new(false);
+                                let mapped = question.reading(|asked| {
+                                    if let Some(operand) = on_edge(asked) {
+                                        asks_a_phi.set(true);
+                                        operand
+                                    } else {
+                                        if cache.literal(asked, self.ptr_size).is_none() {
+                                            asks_only_the_join.set(false);
+                                        }
+                                        asked
+                                    }
+                                });
+                                asks_a_phi.get()
+                                    && asks_only_the_join.get()
+                                    && self.edge_answer(ssa, from, at, mapped, cache) == Some(!held)
+                            })
+                        };
+                        // A join reading it reads it on each edge it comes
+                        // in on, at the end of the block that edge leaves.
+                        !read.uses().is_empty()
+                            && read.uses().iter().all(|site| {
+                                if !site.is_phi_operand() {
+                                    return denied(site.block());
+                                }
+                                ssa.block(site.block())
+                                    .and_then(|block| block.phi_nodes().get(site.index()))
+                                    .is_some_and(|join| {
+                                        join.operands()
+                                            .iter()
+                                            .filter(|operand| operand.value() == phi.result())
+                                            .all(|operand| denied(operand.predecessor()))
+                                    })
+                            })
+                    })
+            })
     }
 
     /// What `asked` comes to on the edge from `from` into `to`: the answer of
@@ -1828,7 +1992,7 @@ impl GuardFacts {
                         return matches!(cache.get_definition(chosen), Some(SsaOp::Const { .. }))
                             .then_some(chosen);
                     }
-                    let joined = block.phi_nodes().iter().find(|phi| phi.result() == chosen);
+                    let joined = block.find_phi_defining(chosen);
                     match joined {
                         Some(phi) => {
                             let mut brought = phi
@@ -2002,7 +2166,9 @@ impl GuardFacts {
     /// it alone, and only through operations without effect: a value another
     /// reader uses is computed for both, and knows nothing, and a load or a
     /// division runs whatever the condition is. A decided select is followed
-    /// on into the arm it chooses.
+    /// on into the arm it chooses. Each value followed is read by one reader
+    /// alone, so the walk reaches it once, and it ends within as many steps
+    /// as the function holds values, round a malformed cycle of copies too.
     fn decide_alone<T: Target>(
         start: SsaVarId,
         known: impl Fn(Question) -> Option<bool>,
@@ -2010,14 +2176,17 @@ impl GuardFacts {
         seen: &mut BTreeSet<(usize, usize)>,
         decided: &mut Vec<(usize, usize, SsaVarId, SsaVarId)>,
     ) {
-        /// How many values a computation is followed through.
-        const WALK: usize = 64;
         let mut pending = vec![start];
+        // The values followed, not those met: a value with other readers is
+        // met once for each of them, and followed by none.
         let mut walked = 0usize;
         while let Some(value) = pending.pop() {
-            walked = walked.saturating_add(1);
-            if walked > WALK || cache.index.use_count(value) != 1 {
+            if cache.index.use_count(value) != 1 {
                 continue;
+            }
+            walked = walked.saturating_add(1);
+            if walked > cache.values() {
+                break;
             }
             let Some((at_block, at_instr, op)) = cache.index.full_definition(value) else {
                 continue;
@@ -2052,17 +2221,142 @@ impl GuardFacts {
     }
 }
 
+/// The phi operands the edge they come in on proves equal to a number
+/// ([`GuardFacts::phi_operand_equalities`]), each as `(block, phi,
+/// predecessor, equality)`.
+pub type PhiEqualities = Arc<[(usize, usize, usize, Equality)]>;
+
+/// A function's [`PhiEqualities`] as the function keeps them
+/// ([`AnalysisStore`](crate::ir::store::AnalysisStore)), by the key of the
+/// context they were read under ([`ContextKey`]): read once per state of the
+/// function and context key.
+///
+/// They read the function's memory, whose SSA a question kept here needs
+/// none of: the host's analyses of a function come and go, and each asks
+/// again of the same state.
+pub struct KeptPhiEqualities;
+
+impl Analysis for KeptPhiEqualities {
+    type Kept = Option<PhiEqualities>;
+    type Key = ContextKey;
+    const READS: PartSet = PartSet::COMPUTATION;
+}
+
+impl KeptPhiEqualities {
+    /// Returns `ssa`'s phi operand equalities under `context`: the ones kept
+    /// of its state under a context of the same key, else read over the
+    /// memory SSA `memory` gives, which is `ssa`'s under `context`. They are
+    /// kept unless the context has no key ([`AnalysisContext::key`]) or the
+    /// interrupt stopped the memory SSA they read.
+    ///
+    /// The facts are the guards' of every block, reading memory
+    /// ([`GuardFacts::of`]), so a test past a join that reads a cell again is
+    /// the test each way in made of it. A function no phi of which joins a
+    /// normal edge has none, and neither reads its memory nor keeps them.
+    pub fn of<'m, T: Target + 'm>(
+        ssa: &SsaFunction<T>,
+        context: &AnalysisContext<'_>,
+        memory: impl FnOnce() -> &'m MemorySsa<T>,
+    ) -> PhiEqualities {
+        let joins = ssa.iter_blocks().any(|(_, block)| {
+            block.phi_nodes().iter().any(|phi| {
+                phi.operands()
+                    .iter()
+                    .any(|operand| operand.edge() == PhiEdge::Normal)
+            })
+        });
+        if !joins {
+            return PhiEqualities::from([]);
+        }
+        let interrupted = Cell::new(false);
+        let read = || {
+            let memory = memory();
+            interrupted.set(memory.interrupted());
+            let definitions = Definitions::of(ssa).reading(memory);
+            let facts = GuardFacts::of(
+                ssa,
+                &SsaCfg::from_ssa(ssa),
+                &ssa.exception_blocks(),
+                &definitions,
+                context.machine().ptr_size,
+                Some(memory),
+            );
+            let equalities: PhiEqualities = facts.phi_operand_equalities(ssa, &definitions).into();
+            equalities
+        };
+        match context.key() {
+            Some(key) => ssa
+                .analyses()
+                .answer::<Self, _>(ssa.state(), key, read, |_| !interrupted.get()),
+            None => read(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::{
+        analysis::{
+            budget::{Budget, WorkBudget},
+            context::CallModels,
+            execution::LibraryModel,
+            image::ImageSnapshotId,
+        },
         ir::{
             instruction::SsaInstruction,
             phi::{PhiNode, PhiOperand},
             variable::{DefSite, VariableOrigin},
         },
-        testing::{MockTarget, MockType},
+        testing::{BytesImage, MACHINE, MockTarget, MockType, TripsAt, stored_then_jumps_fixture},
     };
+
+    /// A host's catalog of models, of no call, read apart from the function.
+    #[derive(Debug)]
+    struct Catalog;
+
+    impl CallModels for Catalog {
+        fn model(&self, _block: usize, _instruction: usize) -> Option<LibraryModel> {
+            None
+        }
+    }
+
+    /// **A walk through definitions ends in a malformed function too.** Two
+    /// copies of each other, which no well-formed function holds, ask no
+    /// question and are no boolean, and asking says so rather than walking
+    /// round them for ever.
+    #[test]
+    fn a_walk_round_a_cycle_of_copies_ends() {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 2);
+        let [one, other] = [0u16, 1].map(|index| {
+            ssa.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(0, usize::from(index)),
+                MockType::Bool,
+            )
+        });
+        let mut block = SsaBlock::new(0);
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
+            dest: one,
+            src: other,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::Copy {
+            dest: other,
+            src: one,
+        }));
+        block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+        ssa.add_block(block);
+        ssa.recompute_uses();
+        let cache = Definitions::of(&ssa);
+        assert!(!cache.is_boolean(one));
+        assert!(matches!(
+            Question::of_value(one, &cache),
+            (Question::Value(_), _)
+        ));
+    }
 
     /// **A value zero-extended and compared with a literal asks what the
     /// value itself does.** `c == 0` on a byte and `zext(c) != 0` on the
@@ -2369,13 +2663,9 @@ mod tests {
         assert!(held <= 4 * ssa.block_count(), "{held} facts held");
     }
 
-    /// **A phi operand its edge proves zero is zero there.** `b0` tests
-    /// `x == 0` and goes to `b2` on it, where a phi takes `x` from `b0` and
-    /// `y` from `b1`: on the edge from `b0` the operand is zero, which is the
-    /// null pointer a `return p == 0 ? p : q` joins. The operand from `b1`,
-    /// where nothing is known of `y`, is proved nothing.
-    #[test]
-    fn a_phi_operand_its_edge_proves_zero_is_zero_there() {
+    /// A function testing `x == 0` in `b0` and going to `b2` on it, where a
+    /// phi takes `x` from `b0` and `y` from `b1`; with `x`.
+    fn zero_tested_join() -> (SsaFunction<MockTarget>, SsaVarId) {
         let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 8);
         let local = |ssa: &mut SsaFunction<MockTarget>, index: u16, block: usize, at: usize| {
             ssa.create_variable(
@@ -2422,6 +2712,234 @@ mod tests {
         b2.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(joined))));
         ssa.add_block(b2);
         ssa.recompute_uses();
+        (ssa, x)
+    }
+
+    /// What the test past [`flagged_loop`]'s loop asks to be nonzero.
+    #[derive(Clone, Copy, Debug)]
+    enum ExitTest {
+        /// The flag the loop's head joins.
+        Flag,
+        /// The flag's low 16 bits, as x86-64 tests a 32-bit flag the loop
+        /// keeps in a 64-bit register.
+        NarrowedFlag,
+        /// The bound, which no phi of the head is.
+        Bound,
+    }
+
+    /// A loop whose head joins a flag `phi(0, 1)` and a value
+    /// `phi(entered, current)`, the entered value coming in beside the flag's
+    /// `0`; past the loop, `b3` tests what `exit_test` names against `0` and
+    /// `b4`, on the test holding, returns the joined value. Where
+    /// `read_unguarded`, `b5`, on the test failing, returns it too. Where
+    /// `rejoined`, the two return nothing but go on to `b6`, which returns a
+    /// join of what each would: the value from `b4`, and from `b5` the value
+    /// where `read_unguarded` and `0` otherwise. The function and the entered
+    /// value.
+    fn flagged_loop(
+        read_unguarded: bool,
+        rejoined: bool,
+        exit_test: ExitTest,
+    ) -> (SsaFunction<MockTarget>, SsaVarId) {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(0, 8);
+        let local = |ssa: &mut SsaFunction<MockTarget>, index: u16, block: usize, at: usize| {
+            ssa.create_variable(
+                VariableOrigin::Local(index),
+                0,
+                DefSite::instruction(block, at),
+                MockType::I32,
+            )
+        };
+        let phi = |ssa: &mut SsaFunction<MockTarget>, block: usize| {
+            ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(block), MockType::I32)
+        };
+        let bound = local(&mut ssa, 0, 0, 0);
+        let entered = local(&mut ssa, 1, 0, 1);
+        let zero = local(&mut ssa, 2, 0, 2);
+        let flag = phi(&mut ssa, 1);
+        let joined = phi(&mut ssa, 1);
+        let current = phi(&mut ssa, 1);
+        let one = local(&mut ssa, 3, 2, 0);
+        let next = local(&mut ssa, 4, 2, 1);
+
+        let mut b0 = SsaBlock::new(0);
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::LoadArg {
+            dest: bound,
+            arg_index: 0,
+        }));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::LoadArg {
+            dest: entered,
+            arg_index: 1,
+        }));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: zero,
+            value: ConstValue::I32(0),
+        }));
+        b0.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b0);
+
+        let mut b1 = SsaBlock::new(1);
+        for (result, from_entry, from_body) in [
+            (flag, zero, one),
+            (joined, entered, current),
+            (current, bound, next),
+        ] {
+            let mut node = PhiNode::new(result, VariableOrigin::Phi);
+            node.add_operand(PhiOperand::new(from_entry, 0));
+            node.add_operand(PhiOperand::new(from_body, 2));
+            b1.add_phi(node);
+        }
+        b1.add_instruction(SsaInstruction::synthetic(SsaOp::BranchCmp {
+            left: current,
+            right: bound,
+            cmp: CmpKind::Lt,
+            unsigned: false,
+            true_target: 2,
+            false_target: 3,
+        }));
+        ssa.add_block(b1);
+
+        let mut b2 = SsaBlock::new(2);
+        b2.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: one,
+            value: ConstValue::I32(1),
+        }));
+        b2.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+            dest: next,
+            value: ConstValue::I32(5),
+        }));
+        b2.add_instruction(SsaInstruction::synthetic(SsaOp::Jump { target: 1 }));
+        ssa.add_block(b2);
+
+        let mut b3 = SsaBlock::new(3);
+        let (tested, against) = match exit_test {
+            ExitTest::Flag => (flag, zero),
+            ExitTest::Bound => (bound, zero),
+            ExitTest::NarrowedFlag => {
+                let short = |ssa: &mut SsaFunction<MockTarget>, index: u16, at: usize| {
+                    ssa.create_variable(
+                        VariableOrigin::Local(index),
+                        0,
+                        DefSite::instruction(3, at),
+                        MockType::I16,
+                    )
+                };
+                let narrowed = short(&mut ssa, 5, 0);
+                let short_zero = short(&mut ssa, 6, 1);
+                b3.add_instruction(SsaInstruction::synthetic(SsaOp::IntConv {
+                    dest: narrowed,
+                    operand: flag,
+                    target: MockType::I16,
+                    overflow_check: false,
+                    unsigned: true,
+                }));
+                b3.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                    dest: short_zero,
+                    value: ConstValue::I16(0),
+                }));
+                (narrowed, short_zero)
+            }
+        };
+        b3.add_instruction(SsaInstruction::synthetic(SsaOp::BranchCmp {
+            left: tested,
+            right: against,
+            cmp: CmpKind::Ne,
+            unsigned: false,
+            true_target: 4,
+            false_target: 5,
+        }));
+        ssa.add_block(b3);
+        let leave = |returned: Option<SsaVarId>| {
+            SsaInstruction::synthetic(if rejoined {
+                SsaOp::Jump { target: 6 }
+            } else {
+                SsaOp::returns(returned)
+            })
+        };
+        let mut b4 = SsaBlock::new(4);
+        b4.add_instruction(leave(Some(joined)));
+        ssa.add_block(b4);
+        let mut b5 = SsaBlock::new(5);
+        b5.add_instruction(leave(read_unguarded.then_some(joined)));
+        ssa.add_block(b5);
+        if rejoined {
+            let last = phi(&mut ssa, 6);
+            let mut b6 = SsaBlock::new(6);
+            let mut node = PhiNode::new(last, VariableOrigin::Phi);
+            node.add_operand(PhiOperand::new(joined, 4));
+            node.add_operand(PhiOperand::new(
+                if read_unguarded { joined } else { zero },
+                5,
+            ));
+            b6.add_phi(node);
+            b6.add_instruction(SsaInstruction::synthetic(SsaOp::returns(Some(last))));
+            ssa.add_block(b6);
+        }
+        ssa.recompute_uses();
+        (ssa, entered)
+    }
+
+    /// Whether no read of `ssa` sees `value` ([`GuardFacts::unseen`]).
+    fn unseen_in(ssa: &SsaFunction<MockTarget>, value: SsaVarId) -> bool {
+        let definitions = Definitions::of(ssa);
+        let cfg = SsaCfg::from_ssa(ssa);
+        let exception_blocks = ssa.exception_blocks();
+        GuardFacts::of(
+            ssa,
+            &cfg,
+            &exception_blocks,
+            &definitions,
+            PointerSize::Bit32,
+            None,
+        )
+        .unseen(ssa, value, &definitions)
+    }
+
+    /// **A value a loop's head joins beside a flag's `0` is unseen where
+    /// every read of the join is past a test the flag fails.** dash's
+    /// `unwindlocalvars` keeps a local its source leaves unset in the register
+    /// its third argument would come in, and reads it only once its loop has
+    /// set it and its `found` flag with it: the flag and the local are phis
+    /// of the loop's head, which hold the values of one entry wherever both
+    /// are read, so on the way in from the entry, where the flag is `0`, a
+    /// read past `if (found)` never sees the register, and neither does a join
+    /// taking it on an edge past the test. Read past no such test, directly
+    /// or by a join, it is seen, and a test asking of no phi of the head says
+    /// nothing of the edge the value came in on. A test of the flag's low
+    /// bits, as x86-64 tests a 32-bit flag kept in a 64-bit register, asks of
+    /// what the edge's `0` computes.
+    #[test]
+    fn a_value_joined_beside_a_flags_zero_is_unseen_past_the_flags_test() {
+        for exit_test in [ExitTest::Flag, ExitTest::NarrowedFlag] {
+            for rejoined in [false, true] {
+                let (guarded, entered) = flagged_loop(false, rejoined, exit_test);
+                assert!(
+                    unseen_in(&guarded, entered),
+                    "read only past the {exit_test:?} test, rejoined {rejoined}"
+                );
+                let (unguarded, entered) = flagged_loop(true, rejoined, exit_test);
+                assert!(
+                    !unseen_in(&unguarded, entered),
+                    "control: read where the {exit_test:?} test fails, rejoined {rejoined}"
+                );
+            }
+        }
+
+        let (unjoined, entered) = flagged_loop(false, false, ExitTest::Bound);
+        assert!(
+            !unseen_in(&unjoined, entered),
+            "control: the test asks of no phi of the head"
+        );
+    }
+
+    /// **A phi operand its edge proves zero is zero there.** `b0` tests
+    /// `x == 0` and goes to `b2` on it, where a phi takes `x` from `b0` and
+    /// `y` from `b1`: on the edge from `b0` the operand is zero, which is the
+    /// null pointer a `return p == 0 ? p : q` joins. The operand from `b1`,
+    /// where nothing is known of `y`, is proved nothing.
+    #[test]
+    fn a_phi_operand_its_edge_proves_zero_is_zero_there() {
+        let (ssa, x) = zero_tested_join();
 
         let definitions = Definitions::of(&ssa);
         let cfg = SsaCfg::from_ssa(&ssa);
@@ -2448,6 +2966,153 @@ mod tests {
             })
             .collect();
         assert_eq!(decided, vec![(2, 0, 0, x, true)]);
+    }
+
+    /// **Phi operand equalities are read once for a state and a context.**
+    /// Asked again of the function, or of a copy of it, under the same
+    /// context, the equalities are the ones kept and no memory SSA is asked
+    /// for; under a context of another budget they are read again and kept
+    /// beside the first; a change of the function starts the store over.
+    #[test]
+    fn phi_operand_equalities_are_kept_for_a_state_and_a_context() {
+        let (mut ssa, x) = zero_tested_join();
+        let context = AnalysisContext::new(MACHINE);
+        let other = context.with_budget(WorkBudget::DEFAULT.with_limit(Budget::RangeRounds, 7));
+        let memory = MemorySsa::build(&ssa, &context);
+        let asked = Cell::new(0);
+        let read = |ssa: &SsaFunction<MockTarget>, context: &AnalysisContext<'_>| {
+            KeptPhiEqualities::of(ssa, context, || {
+                asked.set(asked.get() + 1);
+                &memory
+            })
+        };
+        let first = read(&ssa, &context);
+        let decided: Vec<(usize, usize, usize, SsaVarId, bool)> = first
+            .iter()
+            .map(|(block, phi, predecessor, equality)| {
+                (
+                    *block,
+                    *phi,
+                    *predecessor,
+                    equality.value(),
+                    equality.is_zero(),
+                )
+            })
+            .collect();
+        assert_eq!(decided, vec![(2, 0, 0, x, true)]);
+        assert!(Arc::ptr_eq(&first, &read(&ssa, &context)));
+        assert!(Arc::ptr_eq(&first, &read(&ssa.clone(), &context)));
+        assert_eq!(asked.get(), 1);
+        let second = read(&ssa, &other);
+        assert_eq!(asked.get(), 2);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &read(&ssa, &context)));
+        assert!(Arc::ptr_eq(&second, &read(&ssa, &other)));
+        assert_eq!(asked.get(), 2);
+        ssa.create_variable(VariableOrigin::Local(7), 0, DefSite::entry(), MockType::I32);
+        let changed = MemorySsa::build(&ssa, &context);
+        let again = Cell::new(0);
+        let _ = KeptPhiEqualities::of(&ssa, &context, || {
+            again.set(again.get() + 1);
+            &changed
+        });
+        assert_eq!(again.get(), 1, "a changed function is read again");
+    }
+
+    /// **A context of parts that do not compare keeps no equalities.**
+    /// Models read apart from the function, or an image of no identity,
+    /// give the context no key ([`AnalysisContext::key`]), and the
+    /// equalities are read at every question. Models of the function's own
+    /// facts, and an image of an identity, give it a key of its own, which
+    /// keeps them.
+    #[test]
+    fn a_context_of_no_key_keeps_no_phi_operand_equalities() {
+        let (ssa, _) = zero_tested_join();
+        let catalog = Catalog;
+        let unnamed = BytesImage::new();
+        let named = BytesImage::new().with_snapshot(ImageSnapshotId::from_bytes([7; 32]));
+        let base = AnalysisContext::new(MACHINE);
+        assert!(base.with_models(&catalog).key().is_none());
+        assert!(base.with_image(&unnamed).key().is_none());
+        assert!(base.with_own_models().key().is_some());
+        assert_ne!(base.with_own_models().key(), base.key());
+        assert_ne!(base.with_image(&named).key(), base.key());
+        let memory = MemorySsa::build(&ssa, &base);
+        let cases = [
+            (base.with_models(&catalog), 2),
+            (base.with_image(&unnamed), 2),
+            (base.with_own_models(), 1),
+            (base.with_image(&named), 1),
+        ];
+        for (context, reads) in cases {
+            let asked = Cell::new(0);
+            for _ in 0..2 {
+                let _ = KeptPhiEqualities::of(&ssa, &context, || {
+                    asked.set(asked.get() + 1);
+                    &memory
+                });
+            }
+            assert_eq!(asked.get(), reads, "{context:?}");
+        }
+    }
+
+    /// **Equalities read over a memory SSA the interrupt stopped are not
+    /// kept.** The stopped memory SSA is no answer of the function's, so
+    /// what it was read into is read again at the next question; read over
+    /// the whole memory SSA, they are kept. The last block joins the
+    /// argument over its normal edge, so there is a phi to read them of.
+    #[test]
+    fn equalities_read_over_a_stopped_memory_ssa_are_not_kept() {
+        let mut ssa = stored_then_jumps_fixture(600);
+        let pointer = ssa.argument_variables().next().unwrap().id();
+        let joined = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(599), MockType::Ptr);
+        let mut phi = PhiNode::new(joined, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(pointer, 598));
+        ssa.block_mut(599).unwrap().add_phi(phi);
+        let tripped = TripsAt::new(1);
+        let stopped = MemorySsa::build(
+            &ssa,
+            &AnalysisContext::new(MACHINE).with_interrupt(&tripped),
+        );
+        assert!(stopped.interrupted());
+        let context = AnalysisContext::new(MACHINE);
+        let whole = MemorySsa::build(&ssa, &context);
+        assert!(!whole.interrupted());
+        let asked = Cell::new(0);
+        for memory in [&stopped, &stopped, &whole, &whole] {
+            let _ = KeptPhiEqualities::of(&ssa, &context, || {
+                asked.set(asked.get() + 1);
+                memory
+            });
+        }
+        assert_eq!(asked.get(), 3);
+    }
+
+    /// **A function no phi of which joins a normal edge has no equalities,
+    /// and reads no memory for them.** Its blocks enter one from another
+    /// with nothing joined, so the memory SSA is never asked for and nothing
+    /// is kept: a phi added later is read at the next question.
+    #[test]
+    fn a_function_of_no_joins_reads_no_memory_for_equalities() {
+        let mut ssa = stored_then_jumps_fixture(3);
+        let context = AnalysisContext::new(MACHINE);
+        let memory = MemorySsa::build(&ssa, &context);
+        let asked = Cell::new(0);
+        let read = |ssa: &SsaFunction<MockTarget>| {
+            KeptPhiEqualities::of(ssa, &context, || {
+                asked.set(asked.get() + 1);
+                &memory
+            })
+        };
+        assert!(read(&ssa).is_empty());
+        assert_eq!(asked.get(), 0);
+        let pointer = ssa.argument_variables().next().unwrap().id();
+        let joined = ssa.create_variable(VariableOrigin::Phi, 0, DefSite::phi(2), MockType::Ptr);
+        let mut phi = PhiNode::new(joined, VariableOrigin::Phi);
+        phi.add_operand(PhiOperand::new(pointer, 1));
+        ssa.block_mut(2).unwrap().add_phi(phi);
+        let _ = read(&ssa);
+        assert_eq!(asked.get(), 1);
     }
 
     /// What `b1`'s `x != limit` comes to, entered from `b0` where `x == 3`
@@ -2708,6 +3373,98 @@ mod tests {
             None,
         )
         .decided_branch(&ssa, 3, &definitions)
+    }
+
+    /// What `b1`'s `x != symbol + 129` comes to, `b0` having gone on to it
+    /// where `x == 7 + 129` failed: each block states the sum with constants
+    /// of its own, as a loop keeping a test's address in it does.
+    fn decided_against_a_sum(symbol: u32) -> Option<(usize, bool)> {
+        let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 8);
+        let local = |ssa: &mut SsaFunction<MockTarget>, index: u16, site: DefSite| {
+            ssa.create_variable(VariableOrigin::Local(index), 0, site, MockType::I32)
+        };
+        let x = local(&mut ssa, 0, DefSite::instruction(0, 0));
+        let mut sums = Vec::new();
+        for (block, base) in [(0usize, 7), (1, symbol)] {
+            let at = if block == 0 { 1 } else { 0 };
+            let symbol = local(&mut ssa, 1, DefSite::instruction(block, at));
+            let offset = local(&mut ssa, 2, DefSite::instruction(block, at + 1));
+            let sum = local(&mut ssa, 3, DefSite::instruction(block, at + 2));
+            sums.push((block, base, symbol, offset, sum));
+        }
+        let mut blocks = vec![SsaBlock::new(0), SsaBlock::new(1)];
+        if let Some(b0) = blocks.first_mut() {
+            b0.add_instruction(SsaInstruction::synthetic(SsaOp::LoadArg {
+                dest: x,
+                arg_index: 0,
+            }));
+        }
+        for (block, base, symbol, offset, sum) in sums {
+            let Some(statement) = blocks.get_mut(block) else {
+                continue;
+            };
+            statement.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                dest: symbol,
+                value: ConstValue::Symbol(base),
+            }));
+            statement.add_instruction(SsaInstruction::synthetic(SsaOp::Const {
+                dest: offset,
+                value: ConstValue::I32(129),
+            }));
+            statement.add_instruction(SsaInstruction::synthetic(SsaOp::Add {
+                dest: sum,
+                left: symbol,
+                right: offset,
+                flags: None,
+            }));
+            let (cmp, true_target, false_target) = if block == 0 {
+                (CmpKind::Eq, 3, 1)
+            } else {
+                (CmpKind::Ne, 2, 3)
+            };
+            statement.add_instruction(SsaInstruction::synthetic(SsaOp::BranchCmp {
+                left: x,
+                right: sum,
+                cmp,
+                unsigned: false,
+                true_target,
+                false_target,
+            }));
+        }
+        for block in blocks {
+            ssa.add_block(block);
+        }
+        for index in [2, 3] {
+            let mut block = SsaBlock::new(index);
+            block.add_instruction(SsaInstruction::synthetic(SsaOp::returns(None)));
+            ssa.add_block(block);
+        }
+        ssa.recompute_uses();
+
+        let definitions = Definitions::of(&ssa);
+        let cfg = SsaCfg::from_ssa(&ssa);
+        let exception_blocks = ssa.exception_blocks();
+        GuardFacts::of(
+            &ssa,
+            &cfg,
+            &exception_blocks,
+            &definitions,
+            PointerSize::Bit32,
+            None,
+        )
+        .decided_branch(&ssa, 1, &definitions)
+    }
+
+    /// **An address stated again is the address its test compared with.**
+    /// `x == sym + 129` failed on the way to `b1`, whose own `sym + 129` is
+    /// the same address, so `x != sym + 129` holds there: dash's parser
+    /// tests a token against one GOT address in two blocks of its loop, each
+    /// computing the address itself. Over another symbol the address is
+    /// another, and the test is not decided.
+    #[test]
+    fn an_address_stated_again_is_the_one_its_test_compared_with() {
+        assert_eq!(decided_against_a_sum(7), Some((2, true)));
+        assert_eq!(decided_against_a_sum(8), None);
     }
 
     /// **A join of one literal is that literal.** Both ways into `b3` set

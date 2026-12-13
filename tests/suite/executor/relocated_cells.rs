@@ -1,6 +1,7 @@
 //! Typed image-cell evidence preserves named pointers without guessing from numeric bits.
 
 use std::{
+    borrow::Cow,
     error::Error,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -94,11 +95,11 @@ impl ImageData for Image {
             },
         })
     }
-    fn bytes(&self, at: u64, len: usize) -> Option<&[u8]> {
+    fn bytes(&self, at: u64, len: usize) -> Option<Cow<'_, [u8]>> {
         let start = usize::try_from(at.checked_sub(0x3000)?).ok()?;
         let end = start.checked_add(len)?;
         (end <= self.available).then_some(())?;
-        self.bytes.get(start..end)
+        self.bytes.get(start..end).map(Cow::Borrowed)
     }
     fn number_offset(&self) -> Option<i64> {
         Some(-0x400000)

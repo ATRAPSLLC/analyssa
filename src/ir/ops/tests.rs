@@ -13,17 +13,15 @@ use super::*;
 use crate::{
     ir::{
         aes,
-        float::{
-            FloatClassLayout, FloatExceptionLayout, FloatExceptions, FloatFormat, FloatRounding,
-        },
+        float::{FloatExceptionLayout, FloatExceptions, FloatFormat, FloatRounding},
         ghash,
         lanes::VectorConst,
         sha, sm3, sm4,
         value::ConstValue,
         variable::SsaVarId,
     },
-    target::{VectorShuffleLane, VectorShuffleMask, VectorTailPolicy},
-    testing::{MockTarget, MockType},
+    target::Target,
+    testing::{MOCK_FIELDS_INITIALIZED, MockTarget, MockType, sample_ops, whole_compute},
 };
 
 /// The coarse token deliberately merges variants a similarity fingerprint
@@ -152,7 +150,7 @@ fn the_environments_mode_is_a_use() {
         element: VectorElement::float(64).as_scalar(),
         environment: Some(mode),
     };
-    assert_eq!(divide.uses(), vec![left, right, mode]);
+    assert_eq!(divide.uses()[..], [left, right, mode]);
     assert_eq!(divide.stack_effect(), (3, 1));
     assert!(divide.to_string().ends_with(" mode=v2"), "{divide}");
     let raise: SsaOp<MockTarget> = SsaOp::FloatRaise {
@@ -162,7 +160,7 @@ fn the_environments_mode_is_a_use() {
         raises: FloatExceptions::IEEE,
         layout: FloatExceptionLayout::IEEE,
     };
-    assert_eq!(raise.uses(), vec![left, right, mode]);
+    assert_eq!(raise.uses()[..], [left, right, mode]);
     let mut renaming = divide;
     assert_eq!(renaming.replace_uses(mode, renamed), 1);
     assert_eq!(renaming.environment(), Some(renamed));
@@ -203,27 +201,27 @@ fn bit_manip_ops_dest_and_uses() {
 
     let bswap: SsaOp<MockTarget> = SsaOp::BSwap { dest: d, src: s };
     assert_eq!(bswap.dest(), Some(d));
-    assert_eq!(bswap.uses(), vec![s]);
+    assert_eq!(bswap.uses()[..], [s]);
 
     let brev: SsaOp<MockTarget> = SsaOp::BRev { dest: d, src: s };
     assert_eq!(brev.dest(), Some(d));
-    assert_eq!(brev.uses(), vec![s]);
+    assert_eq!(brev.uses()[..], [s]);
 
     let bsf: SsaOp<MockTarget> = SsaOp::BitScanForward { dest: d, src: s };
     assert_eq!(bsf.dest(), Some(d));
-    assert_eq!(bsf.uses(), vec![s]);
+    assert_eq!(bsf.uses()[..], [s]);
 
     let bsr: SsaOp<MockTarget> = SsaOp::BitScanReverse { dest: d, src: s };
     assert_eq!(bsr.dest(), Some(d));
-    assert_eq!(bsr.uses(), vec![s]);
+    assert_eq!(bsr.uses()[..], [s]);
 
     let popcnt: SsaOp<MockTarget> = SsaOp::Popcount { dest: d, src: s };
     assert_eq!(popcnt.dest(), Some(d));
-    assert_eq!(popcnt.uses(), vec![s]);
+    assert_eq!(popcnt.uses()[..], [s]);
 
     let parity: SsaOp<MockTarget> = SsaOp::Parity { dest: d, src: s };
     assert_eq!(parity.dest(), Some(d));
-    assert_eq!(parity.uses(), vec![s]);
+    assert_eq!(parity.uses()[..], [s]);
 }
 
 /// Select reports dest and three uses.
@@ -307,9 +305,10 @@ fn atomic_conditional_rmw_reports_defs_uses_effects_and_condition() {
         unsigned: true,
     });
     assert_eq!(below.dest(), Some(old));
-    assert_eq!(below.uses(), vec![addr, compare, value]);
+    assert_eq!(below.uses()[..], [addr, compare, value]);
     let effects = below.effects();
-    assert_eq!(effects.kind, SsaEffectKind::Atomic);
+    assert_eq!(effects.kind, SsaEffectKind::ReadWrite);
+    assert!(effects.is_atomic());
     assert_eq!(effects.ordering, Some(AtomicOrdering::SeqCst));
     let memory = below.memory_effect().expect("an atomic access");
     assert!(memory.reads && memory.writes);
@@ -334,7 +333,7 @@ fn atomic_conditional_rmw_reports_defs_uses_effects_and_condition() {
 
     let renamed = SsaVarId::from_index(9);
     let remapped = below.remap_variables(|var| (var == compare).then_some(renamed));
-    assert_eq!(remapped.uses(), vec![addr, renamed, value]);
+    assert_eq!(remapped.uses()[..], [addr, renamed, value]);
 }
 
 /// Native atomic compare-exchange and exchange report both output registers,
@@ -362,10 +361,10 @@ fn native_atomic_ops_report_defs_uses_and_effects() {
 
     assert_eq!(cmpxchg.dest(), Some(old));
     assert_eq!(cmpxchg.defs().collect::<Vec<_>>(), vec![old, success]);
-    assert_eq!(cmpxchg.uses(), vec![addr, expected, desired]);
+    assert_eq!(cmpxchg.uses()[..], [addr, expected, desired]);
     assert_eq!(cmpxchg.stack_effect(), (3, 2));
     let cmpxchg_effects = cmpxchg.effects();
-    assert_eq!(cmpxchg_effects.kind, SsaEffectKind::Atomic);
+    assert_eq!(cmpxchg_effects.kind, SsaEffectKind::ReadWrite);
     assert_eq!(
         cmpxchg_effects.memory_semantics,
         MemoryAccessSemantics::Atomic
@@ -383,7 +382,7 @@ fn native_atomic_ops_report_defs_uses_and_effects() {
         access: AccessQualifiers::FLAT.made_volatile(),
     };
     assert_eq!(xchg.defs().collect::<Vec<_>>(), vec![old]);
-    assert_eq!(xchg.uses(), vec![addr, desired]);
+    assert_eq!(xchg.uses()[..], [addr, desired]);
     assert_eq!(xchg.stack_effect(), (2, 1));
     assert_eq!(
         xchg.effects().memory_semantics,
@@ -406,16 +405,16 @@ fn boolean_ops_are_pure_and_remappable() {
     let op: SsaOp<MockTarget> = SsaOp::BoolAnd { dest, left, right };
 
     assert_eq!(op.dest(), Some(dest));
-    assert_eq!(op.uses(), vec![left, right]);
+    assert_eq!(op.uses()[..], [left, right]);
     assert_eq!(op.stack_effect(), (2, 1));
     assert!(op.is_pure());
     assert_eq!(format!("{op}"), "v0 = bool.and v1, v2");
 
     let remapped = op.remap_variables(|var| (var == right).then_some(replacement));
-    assert_eq!(remapped.uses(), vec![left, replacement]);
+    assert_eq!(remapped.uses()[..], [left, replacement]);
 
     let not: SsaOp<MockTarget> = SsaOp::BoolNot { dest, value: left };
-    assert_eq!(not.uses(), vec![left]);
+    assert_eq!(not.uses()[..], [left]);
     assert_eq!(not.stack_effect(), (1, 1));
     assert_eq!(format!("{not}"), "v0 = bool.not v1");
 }
@@ -437,7 +436,7 @@ fn wide_arithmetic_ops_report_secondary_defs() {
 
     assert_eq!(mul.dest(), Some(low));
     assert_eq!(mul.defs().collect::<Vec<_>>(), vec![low, high]);
-    assert_eq!(mul.uses(), vec![left, right]);
+    assert_eq!(mul.uses()[..], [left, right]);
     assert_eq!(mul.stack_effect(), (2, 2));
     assert_eq!(format!("{mul}"), "v0, v1 = widemul.un v2, v3");
 
@@ -454,7 +453,7 @@ fn wide_arithmetic_ops_report_secondary_defs() {
     };
 
     assert_eq!(div.defs().collect::<Vec<_>>(), vec![quotient, remainder]);
-    assert_eq!(div.uses(), vec![high, low, divisor]);
+    assert_eq!(div.uses()[..], [high, low, divisor]);
     assert_eq!(div.stack_effect(), (3, 2));
     assert!(div.may_throw());
     assert_eq!(format!("{div}"), "v4, v5 = widediv v1:v0, v6");
@@ -479,7 +478,7 @@ fn expanded_vector_ops_report_uses_effects_and_stack_shape() {
         mode: VectorMaskMode::Merge,
         access: AccessQualifiers::FLAT,
     };
-    assert_eq!(masked_load.uses(), vec![addr, mask, passthrough]);
+    assert_eq!(masked_load.uses()[..], [addr, mask, passthrough]);
     assert_eq!(masked_load.stack_effect(), (3, 1));
     assert_eq!(masked_load.effects().kind, SsaEffectKind::Read);
 
@@ -491,7 +490,7 @@ fn expanded_vector_ops_report_uses_effects_and_stack_shape() {
         vector_type: MockType::V4I32,
         access: AccessQualifiers::FLAT,
     };
-    assert_eq!(scatter.uses(), vec![addr, indices, dest, mask]);
+    assert_eq!(scatter.uses()[..], [addr, indices, dest, mask]);
     assert_eq!(scatter.stack_effect(), (4, 0));
     assert_eq!(scatter.effects().kind, SsaEffectKind::Write);
 
@@ -508,8 +507,9 @@ fn expanded_vector_ops_report_uses_effects_and_stack_shape() {
         access: AccessQualifiers::FLAT,
     };
     assert_eq!(faulting_load.defs().collect::<Vec<_>>(), vec![dest, fault]);
-    assert_eq!(faulting_load.uses(), vec![addr, mask, passthrough]);
-    assert_eq!(faulting_load.stack_effect(), (3, 1));
+    assert_eq!(faulting_load.uses()[..], [addr, mask, passthrough]);
+    // The loaded vector and the elements it read are both pushed.
+    assert_eq!(faulting_load.stack_effect(), (3, 2));
     assert_eq!(faulting_load.effects().kind, SsaEffectKind::Read);
 
     let second_dest = SsaVarId::from_index(6);
@@ -527,7 +527,7 @@ fn expanded_vector_ops_report_uses_effects_and_stack_shape() {
         segment_load.defs().collect::<Vec<_>>(),
         vec![dest, second_dest]
     );
-    assert_eq!(segment_load.uses(), vec![addr, mask]);
+    assert_eq!(segment_load.uses()[..], [addr, mask]);
     assert_eq!(segment_load.stack_effect(), (2, 2));
     assert_eq!(segment_load.effects().kind, SsaEffectKind::Read);
 
@@ -541,7 +541,7 @@ fn expanded_vector_ops_report_uses_effects_and_stack_shape() {
         access: AccessQualifiers::FLAT,
     };
     assert_eq!(segment_store.dest(), None);
-    assert_eq!(segment_store.uses(), vec![addr, dest, second_dest, mask]);
+    assert_eq!(segment_store.uses()[..], [addr, dest, second_dest, mask]);
     assert_eq!(segment_store.stack_effect(), (4, 0));
     assert_eq!(segment_store.effects().kind, SsaEffectKind::Write);
 
@@ -550,7 +550,7 @@ fn expanded_vector_ops_report_uses_effects_and_stack_shape() {
         value: passthrough,
         kind: VectorBitmaskKind::LaneMostSignificantBits,
     };
-    assert_eq!(bitmask.uses(), vec![passthrough]);
+    assert_eq!(bitmask.uses()[..], [passthrough]);
     assert_eq!(bitmask.stack_effect(), (1, 1));
     assert!(bitmask.is_pure());
 }
@@ -876,12 +876,12 @@ fn replace_uses_new_ops() {
         amount: other,
     };
     assert_eq!(op.replace_uses(old, new), 1);
-    assert_eq!(op.uses(), vec![new, other]);
+    assert_eq!(op.uses()[..], [new, other]);
 
     // Test bit-manip
     let mut op2: SsaOp<MockTarget> = SsaOp::BSwap { dest: d, src: old };
     assert_eq!(op2.replace_uses(old, new), 1);
-    assert_eq!(op2.uses(), vec![new]);
+    assert_eq!(op2.uses()[..], [new]);
 
     // Test Select
     let mut op3: SsaOp<MockTarget> = SsaOp::Select {
@@ -891,7 +891,7 @@ fn replace_uses_new_ops() {
         false_val: old,
     };
     assert_eq!(op3.replace_uses(old, new), 2);
-    assert_eq!(op3.uses(), vec![new, other, new]);
+    assert_eq!(op3.uses()[..], [new, other, new]);
 
     // Test AtomicCmpXchg
     let mut op4: SsaOp<MockTarget> = SsaOp::AtomicCmpXchg {
@@ -1071,6 +1071,8 @@ fn every_whole_value_kernel_is_an_identity() {
             | Kernel::PointerAuth(_)
             | Kernel::ScalarCipher(_)
             | Kernel::FloatToIntModular
+            | Kernel::DecimalToFloat
+            | Kernel::FloatToDecimal
             | Kernel::MemoryTag(_)
             | Kernel::VectorShapeSupported
             | Kernel::VectorLengthChoice
@@ -1110,6 +1112,8 @@ fn every_whole_value_kernel_is_an_identity() {
         Kernel::PointerAuth(PacKind::Sign),
         Kernel::ScalarCipher(ScalarCipherKind::Aes32EncryptByte),
         Kernel::FloatToIntModular,
+        Kernel::DecimalToFloat,
+        Kernel::FloatToDecimal,
         Kernel::MemoryTag(MemoryTagKind::Add),
         Kernel::VectorShapeSupported,
         Kernel::VectorLengthChoice,
@@ -1774,6 +1778,40 @@ fn flags_dest_returns_flags_on_flag_setting_ops() {
     };
 }
 
+/// **Dropping the flags takes the flags output and nothing else.** Across
+/// every variant: an operation defining flags beside its value gives up
+/// exactly the variable `flags_dest` names, keeps every other definition and
+/// every use in order, and defines no flags afterwards; one whose only output
+/// is its flags, and one defining none, is left as it was.
+#[test]
+fn dropping_the_flags_takes_the_flags_output_and_nothing_else() {
+    let mut dropped_any = 0usize;
+    for op in sample_ops() {
+        let mut stripped = op.clone();
+        let dropped = stripped.drop_flags();
+        let only_flags = op.flags_dest().is_some() && op.defs().count() == 1;
+        if only_flags || op.flags_dest().is_none() {
+            assert_eq!(dropped, None, "{op:?} gave up an output");
+            assert_eq!(stripped, op, "{op:?} changed");
+            continue;
+        }
+        dropped_any = dropped_any.saturating_add(1);
+        assert_eq!(dropped, op.flags_dest(), "{op:?} gave up another variable");
+        assert_eq!(stripped.flags_dest(), None, "{op:?} still defines flags");
+        let kept: Vec<SsaVarId> = op.defs().filter(|def| Some(*def) != dropped).collect();
+        assert_eq!(
+            stripped.defs().collect::<Vec<_>>(),
+            kept,
+            "{op:?} lost a definition"
+        );
+        assert_eq!(stripped.uses(), op.uses(), "{op:?} lost a use");
+    }
+    assert_eq!(
+        dropped_any, 15,
+        "every operation with optional flags is sampled with them"
+    );
+}
+
 /// `flags_dest` is `None` when a flag-capable op carries no `flags` operand.
 #[test]
 fn flags_dest_is_none_when_no_flags_set() {
@@ -1828,7 +1866,7 @@ fn read_flags_dest_and_uses() {
         mask: FlagsMask::ZERO,
     };
     assert_eq!(op.dest(), Some(d));
-    assert_eq!(op.uses(), vec![flags_var]);
+    assert_eq!(op.uses()[..], [flags_var]);
     assert!(op.is_pure());
     assert!(!op.is_terminator());
     assert!(!op.may_throw());
@@ -1861,7 +1899,7 @@ fn read_flags_replace_uses() {
         mask: FlagsMask::SIGN,
     };
     assert_eq!(op.replace_uses(old, new), 1);
-    assert_eq!(op.uses(), vec![new]);
+    assert_eq!(op.uses()[..], [new]);
 }
 
 /// `ReadFlags` remaps both its dest and its flags operand.
@@ -1887,7 +1925,7 @@ fn read_flags_remap_variables() {
         }
     });
     assert_eq!(remapped.dest(), Some(d99));
-    assert_eq!(remapped.uses(), vec![f55]);
+    assert_eq!(remapped.uses()[..], [f55]);
 }
 
 /// `ReadFlags` renders its dest, flags operand, and mask.
@@ -1919,8 +1957,8 @@ fn branch_flags_is_terminator_with_successors() {
     assert!(!op.is_pure());
     assert!(!op.may_throw());
     assert_eq!(op.dest(), None);
-    assert_eq!(op.uses(), vec![f]);
-    assert_eq!(op.successors(), vec![1, 2]);
+    assert_eq!(op.uses()[..], [f]);
+    assert_eq!(op.successors()[..], [1, 2]);
 }
 
 /// `BranchFlags` pops its flags operand and pushes nothing.
@@ -1947,7 +1985,7 @@ fn branch_flags_redirect_target() {
         false_target: 5,
     };
     assert!(op.redirect_target(3, 7));
-    assert_eq!(op.successors(), vec![7, 5]);
+    assert_eq!(op.successors()[..], [7, 5]);
     assert!(!op.redirect_target(99, 42)); // no-op
 }
 
@@ -1970,7 +2008,7 @@ fn branch_flags_remap_targets() {
             None
         }
     });
-    assert_eq!(op.successors(), vec![10, 20]);
+    assert_eq!(op.successors()[..], [10, 20]);
 }
 
 /// `BranchFlags` rewrites its flags operand under `replace_uses`.
@@ -1986,7 +2024,7 @@ fn branch_flags_replace_uses() {
         false_target: 2,
     };
     assert_eq!(op.replace_uses(old, new), 1);
-    assert_eq!(op.uses(), vec![new]);
+    assert_eq!(op.uses()[..], [new]);
 }
 
 /// `BranchFlags` renders its flags operand, condition, and both targets.
@@ -2159,7 +2197,7 @@ fn effect_summaries_classify_pure_memory_atomic_and_call_ops() {
         access: AccessQualifiers::FLAT,
     }
     .effects();
-    assert_eq!(atomic.kind, SsaEffectKind::Atomic);
+    assert_eq!(atomic.kind, SsaEffectKind::ReadWrite);
     assert_eq!(atomic.memory_semantics, MemoryAccessSemantics::Atomic);
     assert_eq!(atomic.ordering, Some(AtomicOrdering::SeqCst));
     assert!(atomic.reads_memory());
@@ -2590,14 +2628,6 @@ fn visitor_battery() -> Vec<(SsaOp<MockTarget>, usize, usize)> {
         (SsaOp::returns(Some(v[0])), 0, 1),
         (SsaOp::returns(None), 0, 0),
         (
-            SsaOp::Phi {
-                dest: v[0],
-                operands: vec![(0, v[1]), (1, v[2])],
-            },
-            1,
-            2,
-        ),
-        (
             SsaOp::SystemOp(Box::new(NativeKindedData {
                 kind: SystemOpKind::CpuId,
                 mnemonic: "cpuid".to_string(),
@@ -2783,7 +2813,7 @@ fn a_computation_keeps_its_kernel_through_a_remap() {
         let kind = Computation::whole(kernel, integer, VectorRounding::None);
         let op: SsaOp<MockTarget> = SsaOp::compute(kind, outputs.clone(), inputs.clone());
         assert_eq!(op.defs().collect::<Vec<_>>(), outputs, "{kernel:?}");
-        assert_eq!(op.uses(), inputs, "{kernel:?}");
+        assert_eq!(op.uses()[..], inputs[..], "{kernel:?}");
         assert_eq!(op.effects().kind, SsaEffectKind::Pure, "{kernel:?}");
         assert!(!op.effects().may_throw, "{kernel:?}");
         let moved = |vars: &[SsaVarId]| -> Vec<SsaVarId> {
@@ -2814,7 +2844,7 @@ fn a_contraction_defs_uses_effects_and_remap() {
     };
     let op: SsaOp<MockTarget> = SsaOp::contract(kind, vec![a], vec![b, c]);
     assert_eq!(op.defs().collect::<Vec<_>>(), vec![a]);
-    assert_eq!(op.uses(), vec![b, c]);
+    assert_eq!(op.uses()[..], [b, c]);
     assert_eq!(op.effects().kind, SsaEffectKind::Pure);
     let remapped = op.remap_variables(|v| match v {
         v if v == a => Some(SsaVarId::from_index(10)),
@@ -3096,7 +3126,7 @@ fn fp8_arithmetic_is_a_rule_of_its_own_and_raises_nothing() {
 /// build here until it is consciously handled. That is the signal to (1)
 /// classify it in the exhaustive `effects()` match, (2) cover its operands
 /// in `visit_operands` / `visit_operands_mut`, and (3) add a sample to
-/// `all_sample_ops` - and, for a new operand shape, to `visitor_battery`
+/// [`sample_ops`] - and, for a new operand shape, to `visitor_battery`
 /// with its operand census - so the invariant tests exercise it. Never
 /// executed - it exists purely for the exhaustiveness check.
 #[allow(dead_code)]
@@ -3198,6 +3228,10 @@ fn op_variant_exhaustiveness_sentinel(op: SsaOp<MockTarget>) {
         SsaOp::StoreIndirect { .. } => {}
         SsaOp::NewObj { .. } => {}
         SsaOp::NewArr { .. } => {}
+        SsaOp::AllocObj { .. } => {}
+        SsaOp::ArrayFill { .. } => {}
+        SsaOp::MonitorEnter { .. } => {}
+        SsaOp::MonitorExit { .. } => {}
         SsaOp::CastClass { .. } => {}
         SsaOp::IsInst { .. } => {}
         SsaOp::Box { .. } => {}
@@ -3269,1144 +3303,8 @@ fn op_variant_exhaustiveness_sentinel(op: SsaOp<MockTarget>) {
         SsaOp::FloatFunction(_) => {}
         SsaOp::FpuControl(_) => {}
         SsaOp::LocalAlloc { .. } => {}
-        SsaOp::Phi { .. } => {}
         SsaOp::RuntimeValue { .. } => {}
     }
-}
-
-/// A computation of `kernel` over a whole 64-bit integer, defining `outputs`
-/// from `inputs`.
-fn whole_compute(
-    kernel: Kernel,
-    outputs: Vec<SsaVarId>,
-    inputs: Vec<SsaVarId>,
-) -> SsaOp<MockTarget> {
-    SsaOp::compute(
-        Computation::whole(
-            kernel,
-            VectorElement::integer(64, None),
-            VectorRounding::None,
-        ),
-        outputs,
-        inputs,
-    )
-}
-
-/// Constructs one sample of every `SsaOp` variant.
-///
-/// Field values are placeholders chosen only to be type-valid; the tests
-/// assert structural invariants, not semantics. Kept complete by
-/// `op_variant_exhaustiveness_sentinel`: adding a variant breaks the build
-/// there until a sample is added here too.
-///
-/// Every operand is drawn from one of two disjoint id spaces according to its
-/// role: definitions from `{d0, d1}` (90, 91) and uses from `{u0, u1}` (80,
-/// 81). One id for every field would make a transposed role -- an input
-/// reported as a definition, or the reverse -- invisible to every test in this
-/// file, because the transposed operand would carry the id the correct one
-/// carries. Two ids per role additionally make an ordering change visible.
-/// `payload_roles_are_not_transposed` is the universal gate over that
-/// property; it needs no per-variant list.
-///
-/// Every payload-carrying sample gets two outputs and two inputs, so a
-/// truncating definition walk cannot pass by reporting the single output it
-/// happened to see.
-fn all_sample_ops() -> Vec<SsaOp<MockTarget>> {
-    // Definitions and uses occupy disjoint id spaces, so a transposed role --
-    // an input reported as a definition, or the reverse -- shows up as an id
-    // from the wrong space rather than as the same id in both lists. Two ids
-    // per role make an *ordering* change visible as well.
-    let [d0, d1, d2, d3] = [90, 91, 92, 93].map(SsaVarId::from_index);
-    let [u0, u1, u2] = [80, 81, 82].map(SsaVarId::from_index);
-    vec![
-        SsaOp::Const {
-            dest: d0,
-            value: ConstValue::I32(0),
-        },
-        SsaOp::Add {
-            dest: d0,
-            left: u0,
-            right: u1,
-            flags: Some(d1),
-        },
-        SsaOp::AddOvf {
-            dest: d0,
-            left: u0,
-            right: u1,
-            unsigned: false,
-            flags: Some(d1),
-        },
-        SsaOp::Sub {
-            dest: d0,
-            left: u0,
-            right: u1,
-            flags: Some(d1),
-        },
-        SsaOp::SubOvf {
-            dest: d0,
-            left: u0,
-            right: u1,
-            unsigned: false,
-            flags: Some(d1),
-        },
-        SsaOp::Mul {
-            dest: d0,
-            left: u0,
-            right: u1,
-            flags: Some(d1),
-        },
-        SsaOp::MulOvf {
-            dest: d0,
-            left: u0,
-            right: u1,
-            unsigned: false,
-            flags: Some(d1),
-        },
-        SsaOp::WideMul {
-            low: d0,
-            high: d1,
-            left: u0,
-            right: u1,
-            unsigned: false,
-        },
-        SsaOp::Div {
-            dest: d0,
-            left: u0,
-            right: u1,
-            unsigned: false,
-            flags: Some(d1),
-        },
-        SsaOp::Rem {
-            dest: d0,
-            left: u0,
-            right: u1,
-            unsigned: false,
-            flags: Some(d1),
-        },
-        SsaOp::FloatCompareFlags {
-            flags: d0,
-            left: u0,
-            right: u1,
-            signaling: false,
-        },
-        SsaOp::WideDiv {
-            quotient: d0,
-            remainder: d1,
-            high: u0,
-            low: u1,
-            divisor: u0,
-            unsigned: false,
-        },
-        SsaOp::Neg {
-            dest: d0,
-            operand: u0,
-            flags: Some(d1),
-        },
-        SsaOp::And {
-            dest: d0,
-            left: u0,
-            right: u1,
-            flags: Some(d1),
-        },
-        SsaOp::Or {
-            dest: d0,
-            left: u0,
-            right: u1,
-            flags: Some(d1),
-        },
-        SsaOp::Xor {
-            dest: d0,
-            left: u0,
-            right: u1,
-            flags: Some(d1),
-        },
-        SsaOp::Not {
-            dest: d0,
-            operand: u0,
-            flags: Some(d1),
-        },
-        SsaOp::Shl {
-            dest: d0,
-            value: u0,
-            amount: u1,
-            flags: Some(d1),
-        },
-        SsaOp::Shr {
-            dest: d0,
-            value: u0,
-            amount: u1,
-            unsigned: false,
-            flags: Some(d1),
-        },
-        SsaOp::Rol {
-            dest: d0,
-            value: u0,
-            amount: u1,
-        },
-        SsaOp::Ror {
-            dest: d0,
-            value: u0,
-            amount: u1,
-        },
-        SsaOp::BSwap { dest: d0, src: u0 },
-        SsaOp::BRev { dest: d0, src: u0 },
-        SsaOp::BitScanForward { dest: d0, src: u0 },
-        SsaOp::BitScanReverse { dest: d0, src: u0 },
-        SsaOp::Popcount { dest: d0, src: u0 },
-        SsaOp::Parity { dest: d0, src: u0 },
-        SsaOp::Ceq {
-            dest: d0,
-            left: u0,
-            right: u1,
-            signaling: false,
-        },
-        SsaOp::Clt {
-            dest: d0,
-            left: u0,
-            right: u1,
-            unsigned: false,
-            signaling: false,
-        },
-        SsaOp::Cgt {
-            dest: d0,
-            left: u0,
-            right: u1,
-            unsigned: false,
-            signaling: false,
-        },
-        SsaOp::BoolAnd {
-            dest: d0,
-            left: u0,
-            right: u1,
-        },
-        SsaOp::BoolOr {
-            dest: d0,
-            left: u0,
-            right: u1,
-        },
-        SsaOp::BoolXor {
-            dest: d0,
-            left: u0,
-            right: u1,
-        },
-        SsaOp::BoolNot {
-            dest: d0,
-            value: u0,
-        },
-        SsaOp::IntConv {
-            dest: d0,
-            operand: u0,
-            target: MockType::I32,
-            overflow_check: false,
-            unsigned: false,
-        },
-        SsaOp::IntToPtr {
-            dest: d0,
-            operand: u0,
-            target: MockType::I32,
-        },
-        SsaOp::PtrToInt {
-            dest: d0,
-            operand: u0,
-            target: MockType::I32,
-        },
-        SsaOp::IntToFloat {
-            dest: d0,
-            operand: u0,
-            target: MockType::I32,
-            unsigned: false,
-            rounding: None,
-            environment: None,
-        },
-        SsaOp::FloatToInt {
-            dest: d0,
-            operand: u0,
-            target: MockType::I32,
-            overflow_check: false,
-            unsigned: false,
-            source: None,
-        },
-        SsaOp::FloatConv {
-            dest: d0,
-            operand: u0,
-            target: MockType::I32,
-            rounding: None,
-            source: None,
-            environment: None,
-        },
-        SsaOp::Bitcast {
-            dest: d0,
-            operand: u0,
-            target: MockType::I32,
-        },
-        SsaOp::Select {
-            dest: d0,
-            condition: u0,
-            true_val: u1,
-            false_val: u0,
-        },
-        SsaOp::ReadFlags {
-            dest: d0,
-            flags: u0,
-            mask: FlagsMask::from_bits(0),
-        },
-        SsaOp::VectorUnary {
-            dest: d0,
-            value: u0,
-            kind: VectorUnaryKind::Neg,
-            element: VectorElement {
-                kind: VectorElementKind::Integer,
-                bits: 32,
-                scalar: false,
-                signed: None,
-                rounding: None,
-            },
-            environment: None,
-        },
-        SsaOp::VectorBinary {
-            dest: d0,
-            left: u0,
-            right: u1,
-            kind: VectorBinaryKind::Add,
-            element: VectorElement {
-                kind: VectorElementKind::Integer,
-                bits: 32,
-                scalar: false,
-                signed: None,
-                rounding: None,
-            },
-            environment: None,
-        },
-        SsaOp::VectorTernary {
-            dest: d0,
-            first: u0,
-            second: u1,
-            third: u0,
-            kind: VectorTernaryKind::Fma,
-            element: VectorElement::float(32),
-            environment: None,
-        },
-        SsaOp::VectorPredicatedUnary {
-            dest: d0,
-            value: u0,
-            mask: u1,
-            passthrough: Some(u0),
-            kind: VectorUnaryKind::Neg,
-            element: VectorElement::default(),
-            mode: VectorMaskMode::Merge,
-            environment: None,
-        },
-        SsaOp::VectorPredicatedBinary {
-            dest: d0,
-            left: u0,
-            right: u1,
-            mask: u0,
-            passthrough: Some(u1),
-            kind: VectorBinaryKind::Add,
-            element: VectorElement::default(),
-            mode: VectorMaskMode::Merge,
-            environment: None,
-        },
-        SsaOp::VectorPredicatedTernary {
-            dest: d0,
-            first: u0,
-            second: u1,
-            third: u0,
-            mask: u1,
-            passthrough: Some(u0),
-            kind: VectorTernaryKind::Fma,
-            element: VectorElement::float(32),
-            mode: VectorMaskMode::Merge,
-            environment: None,
-        },
-        SsaOp::VectorCompare {
-            dest: d0,
-            left: u0,
-            right: u1,
-            kind: VectorCompareKind::Eq,
-            element: VectorElement::default(),
-            signaling: false,
-        },
-        SsaOp::VectorLoad {
-            dest: d0,
-            addr: u0,
-            vector_type: MockType::I32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorStore {
-            addr: u0,
-            value: u1,
-            vector_type: MockType::I32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorMaskedLoad {
-            dest: d0,
-            addr: u0,
-            mask: u1,
-            passthrough: Some(u0),
-            vector_type: MockType::I32,
-            mode: VectorMaskMode::Merge,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorMaskedStore {
-            addr: u0,
-            value: u1,
-            mask: u0,
-            vector_type: MockType::I32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorBroadcastLoad {
-            dest: d0,
-            addr: u0,
-            vector_type: MockType::I32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorGather {
-            dest: d0,
-            base: u0,
-            indices: u1,
-            mask: u0,
-            passthrough: Some(u1),
-            vector_type: MockType::I32,
-            mode: VectorMaskMode::Merge,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorFaultingLoad {
-            dest: d0,
-            fault: Some(d1),
-            addr: u0,
-            mask: Some(u1),
-            passthrough: Some(u0),
-            vector_type: MockType::I32,
-            fault_mode: VectorFaultMode::Normal,
-            mask_mode: VectorMaskMode::Merge,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorSegmentLoad {
-            dests: vec![d0, d1],
-            base: u0,
-            mask: Some(u1),
-            vector_type: MockType::I32,
-            segments: 0,
-            layout: VectorSegmentLayout::Interleaved,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorScatter {
-            base: u0,
-            indices: u1,
-            value: u0,
-            mask: u1,
-            vector_type: MockType::I32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorSegmentStore {
-            base: u0,
-            values: vec![u1],
-            mask: Some(u0),
-            vector_type: MockType::I32,
-            segments: 0,
-            layout: VectorSegmentLayout::Interleaved,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorExtract {
-            dest: d0,
-            vector: u0,
-            lane: 0,
-        },
-        SsaOp::VectorInsert {
-            dest: d0,
-            vector: u0,
-            lane: 0,
-            value: u1,
-        },
-        SsaOp::VectorSplat {
-            dest: d0,
-            value: u0,
-            vector_type: MockType::I32,
-        },
-        SsaOp::VectorShuffle {
-            dest: d0,
-            left: u0,
-            right: Some(u1),
-            selector: VectorShuffleSelector::Mask(VectorShuffleMask::new(vec![
-                VectorShuffleLane::Zero,
-            ])),
-        },
-        SsaOp::VectorShuffle {
-            dest: d0,
-            left: u0,
-            right: Some(u1),
-            selector: VectorShuffleSelector::Index(u2),
-        },
-        SsaOp::VectorCast {
-            dest: d0,
-            value: u0,
-            target_type: MockType::I32,
-            from: VectorCastKind::Signed,
-            to: VectorCastKind::Signed,
-            rounding: None,
-            saturate: true,
-            environment: None,
-            format: None,
-        },
-        SsaOp::VectorReinterpret {
-            dest: d0,
-            value: u0,
-            target_type: MockType::I32,
-        },
-        SsaOp::VectorPack {
-            dest: d0,
-            value: u0,
-            mask: u1,
-            passthrough: Some(u0),
-            vector_type: MockType::I32,
-            element_bits: 0,
-            kind: VectorPackKind::Compress,
-            mode: VectorMaskMode::Merge,
-        },
-        SsaOp::VectorPackLoad {
-            dest: d0,
-            addr: u0,
-            mask: u1,
-            passthrough: Some(u0),
-            vector_type: MockType::I32,
-            element_bits: 0,
-            kind: VectorPackKind::Compress,
-            mode: VectorMaskMode::Merge,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorPackStore {
-            addr: u0,
-            value: u1,
-            mask: u0,
-            vector_type: MockType::I32,
-            element_bits: 0,
-            kind: VectorPackKind::Compress,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::VectorReduce {
-            dest: d0,
-            value: u0,
-            kind: VectorReduceKind::Add,
-            element: VectorElement::default(),
-            initial: None,
-            ordered: false,
-            groups: None,
-            environment: None,
-        },
-        SsaOp::VectorBitmask {
-            dest: d0,
-            value: u0,
-            kind: VectorBitmaskKind::LaneMostSignificantBits,
-        },
-        SsaOp::Jump { target: 0 },
-        SsaOp::Branch {
-            condition: u0,
-            true_target: 0,
-            false_target: 0,
-        },
-        SsaOp::BranchCmp {
-            left: u0,
-            right: u1,
-            cmp: CmpKind::Eq,
-            unsigned: false,
-            true_target: 0,
-            false_target: 0,
-        },
-        SsaOp::BranchFlags {
-            flags: u0,
-            condition: FlagCondition::Carry,
-            true_target: 0,
-            false_target: 0,
-        },
-        SsaOp::Switch {
-            value: u0,
-            targets: vec![0usize],
-            default: 0,
-        },
-        SsaOp::IndirectBranch {
-            target: u0,
-            resolved_targets: vec![0usize],
-            state: Box::default(),
-        },
-        SsaOp::returns(Some(u0)),
-        SsaOp::LoadField {
-            access: AccessQualifiers::FLAT,
-            dest: d0,
-            object: u0,
-            field: 0u32,
-        },
-        SsaOp::StoreField {
-            access: AccessQualifiers::FLAT,
-            object: u0,
-            field: 0u32,
-            value: u1,
-        },
-        SsaOp::LoadStaticField {
-            access: AccessQualifiers::FLAT,
-            dest: d0,
-            field: 0u32,
-        },
-        SsaOp::StoreStaticField {
-            access: AccessQualifiers::FLAT,
-            field: 0u32,
-            value: u0,
-        },
-        SsaOp::LoadFieldAddr {
-            dest: d0,
-            object: u0,
-            field: 0u32,
-        },
-        SsaOp::LoadStaticFieldAddr {
-            dest: d0,
-            field: 0u32,
-        },
-        SsaOp::LoadElement {
-            dest: d0,
-            array: u0,
-            index: u1,
-            elem_type: MockType::I32,
-        },
-        SsaOp::StoreElement {
-            array: u0,
-            index: u1,
-            value: u0,
-            elem_type: MockType::I32,
-        },
-        SsaOp::LoadElementAddr {
-            readonly: false,
-            dest: d0,
-            array: u0,
-            index: u1,
-            elem_type: 0u32,
-        },
-        SsaOp::PtrAdd {
-            dest: d0,
-            base: u0,
-            index: Some(u1),
-            stride: 4,
-            offset: 8,
-            result_type: MockType::I64,
-        },
-        SsaOp::ArrayLength {
-            dest: d0,
-            array: u0,
-        },
-        SsaOp::LoadIndirect {
-            dest: d0,
-            addr: u0,
-            value_type: MockType::I32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::StoreIndirect {
-            addr: u0,
-            value: u1,
-            value_type: MockType::I32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::NewObj {
-            dest: d0,
-            ctor: 0u32,
-            args: vec![u0],
-        },
-        SsaOp::NewArr {
-            dest: d0,
-            elem_type: 0u32,
-            length: u0,
-        },
-        SsaOp::CastClass {
-            dest: d0,
-            object: u0,
-            target_type: 0u32,
-        },
-        SsaOp::IsInst {
-            dest: d0,
-            object: u0,
-            target_type: 0u32,
-        },
-        SsaOp::Box {
-            dest: d0,
-            value: u0,
-            value_type: 0u32,
-        },
-        SsaOp::Unbox {
-            dest: d0,
-            object: u0,
-            value_type: 0u32,
-        },
-        SsaOp::UnboxAny {
-            dest: d0,
-            object: u0,
-            value_type: 0u32,
-        },
-        SsaOp::SizeOf {
-            dest: d0,
-            value_type: 0u32,
-        },
-        SsaOp::LoadToken {
-            dest: d0,
-            token: 0u32,
-        },
-        SsaOp::from(CallData::new(Some(d0), Callee::Direct(0u32), vec![u0])),
-        SsaOp::from(CallData::new(Some(d0), Callee::Virtual(0u32), vec![u0])),
-        SsaOp::from(CallData::new(
-            Some(d0),
-            Callee::Constrained {
-                method: 0u32,
-                constraint_type: 0u32,
-                instance: true,
-            },
-            vec![u0],
-        )),
-        SsaOp::from(CallData::new(
-            Some(d0),
-            Callee::Constrained {
-                method: 0u32,
-                constraint_type: 0u32,
-                instance: false,
-            },
-            vec![],
-        )),
-        SsaOp::from(CallData::new(
-            Some(d0),
-            Callee::Indirect {
-                fptr: u0,
-                signature: 0u32,
-            },
-            vec![u1],
-        )),
-        SsaOp::LoadFunctionPtr {
-            dest: d0,
-            method: 0u32,
-            constraint: None,
-        },
-        SsaOp::LoadFunctionPtr {
-            dest: d0,
-            method: 0u32,
-            constraint: Some(0u32),
-        },
-        SsaOp::LoadVirtFunctionPtr {
-            dest: d0,
-            object: u0,
-            method: 0u32,
-        },
-        SsaOp::LoadArg {
-            dest: d0,
-            arg_index: 0,
-        },
-        SsaOp::LoadLocal {
-            dest: d0,
-            local_index: 0,
-        },
-        SsaOp::LoadArgAddr {
-            dest: d0,
-            arg_index: 0,
-        },
-        SsaOp::LoadLocalAddr {
-            dest: d0,
-            local_index: 0,
-        },
-        SsaOp::Copy { dest: d0, src: u0 },
-        SsaOp::Pop { value: u0 },
-        SsaOp::Throw { exception: u0 },
-        SsaOp::Rethrow,
-        SsaOp::EndFinally,
-        SsaOp::EndFilter { result: u0 },
-        SsaOp::RuntimeValue {
-            dest: d0,
-            kind: RuntimeValueKind::ExceptionObject,
-        },
-        SsaOp::InterruptReturn,
-        SsaOp::Unreachable,
-        SsaOp::Leave { target: 0 },
-        SsaOp::InitBlk {
-            dest_addr: u0,
-            value: u1,
-            size: u0,
-            backward: None,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::CopyBlk {
-            dest_addr: u0,
-            src_addr: u1,
-            size: u0,
-            element_bytes: 1,
-            backward: None,
-            dest_access: AccessQualifiers::FLAT,
-            src_access: AccessQualifiers::FLAT,
-        },
-        SsaOp::MoveBlk {
-            dest_addr: u0,
-            src_addr: u1,
-            size: u0,
-            dest_access: AccessQualifiers::FLAT,
-            src_access: AccessQualifiers::FLAT,
-        },
-        SsaOp::Fence {
-            kind: FenceKind::Full,
-        },
-        SsaOp::SystemOp(Box::new(NativeKindedData {
-            kind: SystemOpKind::CpuId,
-            mnemonic: String::new(),
-            metadata: None,
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-        whole_compute(Kernel::BitDeposit, vec![d0, d1], vec![u0, u1]),
-        SsaOp::contract(
-            Contraction::MultiplyAdd52 { high: false },
-            vec![d0, d1],
-            vec![u0, u1],
-        ),
-        SsaOp::VectorPredicateWhile(Box::new(VectorPredicateWhileData {
-            kind: VectorCompareKind::Eq,
-            unsigned: false,
-            elements: 8,
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-        SsaOp::VectorExtendInLane(Box::new(VectorExtendInLaneData {
-            signed: false,
-            source_bits: 0,
-            element_bits: 0,
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-        SsaOp::VectorElementCount(Box::new(VectorElementCountData {
-            element_bits: 0,
-            multiplier: 0,
-            pattern: ElementPattern::All,
-            streaming: Some(u0),
-            outputs: vec![d0, d1],
-        })),
-        SsaOp::VectorStructLoadReplicate(Box::new(VectorStructLoadReplicateData {
-            count: 0,
-            element_bits: 0,
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-        SsaOp::VectorSveCompute(Box::new(VectorSveComputeData {
-            op: SveComputeKind::AddCarryBottom,
-            element_bits: 0,
-            rotation: 0,
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-        SsaOp::CompareBlk(Box::new(CompareBlkData {
-            remaining: d0,
-            left_next: d1,
-            right_next: d2,
-            flags: d3,
-            left: u0,
-            right: u1,
-            count: u2,
-            flags_in: Some(u0),
-            backward: Some(u1),
-            element_bytes: 1,
-            while_equal: true,
-            left_access: AccessQualifiers::FLAT,
-            right_access: AccessQualifiers::FLAT,
-        })),
-        SsaOp::ScanBlk {
-            remaining: d0,
-            next: d1,
-            flags: d2,
-            address: u0,
-            value: u1,
-            count: u2,
-            flags_in: Some(u0),
-            backward: None,
-            element_bytes: 2,
-            while_equal: false,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::LoadBlk {
-            value: d0,
-            next: d1,
-            address: u0,
-            count: u1,
-            value_in: Some(u2),
-            backward: None,
-            element_bytes: 4,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::MergeFlags {
-            dest: d0,
-            base: u0,
-            update: u1,
-            mask: FlagsMask::CARRY,
-        },
-        SsaOp::InsertFlag {
-            dest: d0,
-            base: u0,
-            bit: u1,
-            mask: FlagsMask::CARRY,
-        },
-        SsaOp::CallClobber {
-            outputs: vec![d0, d1],
-            machine: None,
-        },
-        SsaOp::AtomicCondRmw {
-            old: d0,
-            addr: u0,
-            compare: u1,
-            value: u0,
-            op: AtomicRmwOp::Add,
-            condition: CompareCondition::Flag(FlagCondition::Overflow),
-            ordering: AtomicOrdering::SeqCst,
-            width: AtomicAccessWidth::Bits32,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicLoad {
-            dest: d0,
-            addr: u0,
-            value_type: MockType::I32,
-            ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            reserves: true,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicStore {
-            addr: u0,
-            value: u1,
-            value_type: MockType::I32,
-            ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicStoreConditional {
-            status: d0,
-            status_encoding: AtomicStatus::Unspecified,
-            consumes_reservation: false,
-            addr: u0,
-            value: u1,
-            value_type: MockType::I32,
-            success_ordering: AtomicOrdering::Relaxed,
-            failure_ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicPairLoad {
-            first: d0,
-            second: d1,
-            addr: u0,
-            first_type: MockType::I32,
-            second_type: MockType::I32,
-            ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicPairStoreConditional {
-            status: d0,
-            status_encoding: AtomicStatus::Unspecified,
-            consumes_reservation: false,
-            addr: u0,
-            first_value: u1,
-            second_value: u0,
-            first_type: MockType::I32,
-            second_type: MockType::I32,
-            success_ordering: AtomicOrdering::Relaxed,
-            failure_ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicExchange {
-            dest: d0,
-            addr: u0,
-            value: u1,
-            ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicLockRmw {
-            dest: d0,
-            addr: u0,
-            value: u1,
-            op: AtomicRmwOp::Xchg,
-            ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicCmpXchg {
-            old: d0,
-            success: Some(d1),
-            addr: u0,
-            expected: u1,
-            desired: u0,
-            success_ordering: AtomicOrdering::Relaxed,
-            failure_ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            weak: false,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicPairCmpXchg {
-            old_first: d0,
-            old_second: d1,
-            addr: u0,
-            expected_first: u1,
-            expected_second: u0,
-            desired_first: u1,
-            desired_second: u0,
-            success_ordering: AtomicOrdering::Relaxed,
-            failure_ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            weak: false,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicPairRmw {
-            old_first: d0,
-            old_second: d1,
-            addr: u0,
-            value_first: u1,
-            value_second: u0,
-            op: AtomicRmwOp::Or,
-            ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits8,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::AtomicCheckedRmw {
-            old: d0,
-            status: d1,
-            addr: u0,
-            compare: Some(u1),
-            value: u0,
-            op: AtomicRmwOp::Xchg,
-            rcw_mask: u1,
-            rcws_mask: Some(u0),
-            protection: RcwProtection::Regime,
-            ordering: AtomicOrdering::Relaxed,
-            width: AtomicAccessWidth::Bits64,
-            access: AccessQualifiers::FLAT,
-        },
-        SsaOp::InitObj {
-            dest_addr: u0,
-            value_type: 0u32,
-        },
-        SsaOp::CopyObj {
-            dest_addr: u0,
-            src_addr: u1,
-            value_type: 0u32,
-        },
-        SsaOp::LoadObj {
-            access: AccessQualifiers::FLAT,
-            dest: d0,
-            src_addr: u0,
-            value_type: 0u32,
-        },
-        SsaOp::StoreObj {
-            access: AccessQualifiers::FLAT,
-            dest_addr: u0,
-            value: u1,
-            value_type: 0u32,
-        },
-        SsaOp::Nop,
-        SsaOp::Break(BreakpointOp::UndefinedInstruction),
-        SsaOp::Ckfinite {
-            dest: d0,
-            operand: u0,
-        },
-        SsaOp::FpClassify {
-            dest: d0,
-            operand: u0,
-            layout: FloatClassLayout::RiscV,
-        },
-        SsaOp::float_raise(
-            d0,
-            SsaOp::FloatCompareFlags {
-                flags: d1,
-                left: u0,
-                right: u1,
-                signaling: true,
-            },
-            None,
-            FloatExceptions::INVALID,
-            FloatExceptionLayout::IEEE,
-        ),
-        SsaOp::FloatFunction(Box::new(KindedVecData {
-            kind: FloatFunctionKind::Sin,
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-        SsaOp::FpuControl(Box::new(KindedVecData {
-            kind: FpuControlKind::RestoreExtended,
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-        SsaOp::LocalAlloc {
-            dest: d0,
-            size: u0,
-            zeroed: true,
-        },
-        SsaOp::Phi {
-            dest: d0,
-            operands: vec![(0usize, u0)],
-        },
-        SsaOp::ArgList { dest: d0 },
-        SsaOp::ArgNext {
-            dest: d0,
-            list: u0,
-            ty: MockType::I32,
-        },
-        SsaOp::ArgStep {
-            dest: d0,
-            next: d1,
-            list: u0,
-            ty: MockType::I32,
-        },
-        SsaOp::MakeTypedRef {
-            dest: d0,
-            address: u0,
-            value_type: 0u32,
-        },
-        SsaOp::TypedRefValue {
-            dest: d0,
-            typed_ref: u0,
-            value_type: 0u32,
-        },
-        SsaOp::TypedRefType {
-            dest: d0,
-            typed_ref: u0,
-        },
-        SsaOp::VectorSlice {
-            dest: d0,
-            vector: u0,
-            offset: u1,
-            length: u0,
-            target_type: MockType::V4I32,
-        },
-        SsaOp::VectorInsertSlice {
-            dest: d0,
-            vector: u0,
-            offset: u1,
-            value: u0,
-            target_type: MockType::V4I32,
-        },
-        SsaOp::VectorConcat {
-            dest: d0,
-            left: u0,
-            right: u1,
-            target_type: MockType::V4I32,
-        },
-        // A computation over lanes as well as the whole-value one above.
-        SsaOp::Compute(Box::new(KindedVecData {
-            kind: Computation {
-                canonical_nan: false,
-                kernel: Kernel::Binary(VectorBinaryKind::Add),
-                element: VectorElement::integer(32, None),
-                predicate: VectorPredicateLayout::Packed,
-                rounding: VectorRounding::None,
-                status: VectorStatus::None,
-                lanes: Some(LaneControl {
-                    mask_tail: false,
-                    tail: VectorTailPolicy::Undisturbed,
-                    inactive: None,
-                    no_passthrough: false,
-                }),
-            },
-            outputs: vec![d0, d1],
-            inputs: vec![u0, u1],
-        })),
-    ]
 }
 
 /// Across every variant, and a call once for each [`Callee`]: the operand
@@ -4416,10 +3314,10 @@ fn all_sample_ops() -> Vec<SsaOp<MockTarget>> {
 /// compile-time half).
 #[test]
 fn all_variants_visitor_defs_uses_and_opcode_are_consistent() {
-    let ops = all_sample_ops();
+    let ops = sample_ops();
     assert_eq!(
         ops.len(),
-        176,
+        180,
         "every SsaOp variant has one sample, a call or a function pointer one per form, a \
          computation one over a whole value and one over lanes, and a shuffle one per selector"
     );
@@ -4443,7 +3341,7 @@ fn all_variants_visitor_defs_uses_and_opcode_are_consistent() {
             op.defs().collect::<Vec<_>>(),
             "defs mismatch for {op}"
         );
-        assert_eq!(visitor_uses, op.uses(), "uses mismatch for {op}");
+        assert_eq!(visitor_uses[..], op.uses()[..], "uses mismatch for {op}");
         assert_eq!(op.dest(), first_def, "dest is not the first def for {op}");
         assert!(
             names.insert(op.opcode_name()),
@@ -4451,10 +3349,14 @@ fn all_variants_visitor_defs_uses_and_opcode_are_consistent() {
             op.opcode_name()
         );
     }
-    assert_eq!(names.len(), 176, "opcode_name must be unique per sample");
+    assert_eq!(
+        names.len(),
+        ops.len(),
+        "opcode_name must be unique per sample"
+    );
 }
 
-/// How many samples in `all_sample_ops` both pop two operands and push two.
+/// How many samples in [`sample_ops`] both pop two operands and push two.
 ///
 /// Every one of the boxed-payload variants is built with two inputs and two
 /// outputs, so this is their count plus the handful of non-payload variants
@@ -4465,7 +3367,7 @@ const PAYLOAD_SAMPLE_COUNT: usize = 12;
 
 /// No sample reports an operand in the wrong role.
 ///
-/// `all_sample_ops` draws definitions from `{d0, .., d3}` and uses from
+/// [`sample_ops`] draws definitions from `{d0, .., d3}` and uses from
 /// `{u0, u1, u2}`, two disjoint id spaces, so this one assertion covers every variant at once:
 /// a definition that is really an input, or an input reported as a definition,
 /// lands an id from the wrong space. It replaces a per-variant list of expected
@@ -4475,7 +3377,7 @@ const PAYLOAD_SAMPLE_COUNT: usize = 12;
 fn payload_roles_are_not_transposed() {
     let defs_space = [90, 91, 92, 93].map(SsaVarId::from_index);
     let uses_space = [80, 81, 82].map(SsaVarId::from_index);
-    for op in all_sample_ops() {
+    for op in sample_ops() {
         let defs: Vec<SsaVarId> = op.defs().collect();
         let uses = op.uses();
         for def in &defs {
@@ -4500,14 +3402,14 @@ fn payload_roles_are_not_transposed() {
 /// Every payload-carrying sample reports both of its outputs as definitions and
 /// both of its inputs as uses.
 ///
-/// `all_sample_ops` gives each of them two of each, so a definition walk that
+/// [`sample_ops`] gives each of them two of each, so a definition walk that
 /// truncates after the first output -- the failure mode a `_` fallback arm
 /// hides -- shows up here as a count of one. The population is pinned rather
 /// than listed: a new payload variant changes the number and forces a look.
 #[test]
 fn payload_variants_report_all_outputs_as_defs() {
     let mut two_by_two = 0_usize;
-    for op in all_sample_ops() {
+    for op in sample_ops() {
         if op.stack_effect() == (2, 2) {
             assert_eq!(op.defs().count(), 2, "{op} loses a definition");
             assert_eq!(op.uses().len(), 2, "{op} loses a use");
@@ -4528,7 +3430,7 @@ fn payload_variants_report_all_outputs_as_defs() {
 /// for instance, surface as a purity mismatch.)
 #[test]
 fn classification_methods_are_self_consistent() {
-    for op in all_sample_ops() {
+    for op in sample_ops() {
         let eff = op.effects();
         assert_eq!(
             op.is_pure(),
@@ -4554,7 +3456,7 @@ fn classification_methods_are_self_consistent() {
 #[test]
 fn visit_operands_agrees_with_defs_and_uses() {
     let census = visitor_battery();
-    let all = all_sample_ops()
+    let all = sample_ops()
         .into_iter()
         .map(|op| (op, None))
         .chain(census.into_iter().map(|(op, d, u)| (op, Some((d, u)))));
@@ -4568,7 +3470,7 @@ fn visit_operands_agrees_with_defs_and_uses() {
 
         let defs: Vec<SsaVarId> = op.defs().collect();
         assert_eq!(visited_defs, defs, "defs mismatch for {op}");
-        assert_eq!(visited_uses, op.uses(), "uses mismatch for {op}");
+        assert_eq!(visited_uses[..], op.uses()[..], "uses mismatch for {op}");
         if let Some((expected_defs, expected_uses)) = expected {
             assert_eq!(
                 defs.len(),
@@ -4590,28 +3492,52 @@ fn visit_operands_agrees_with_defs_and_uses() {
     }
 }
 
+/// **An operation pops the values it reads.** The stack effect counts the
+/// operand walk, so the battery's hand-written census of each operation's
+/// uses is the account it is checked against: every census entry pops its
+/// stated uses, and pushes its definitions but for the flags an operation
+/// sets beside a result. A copy and a phi move a value without touching the
+/// stack.
+#[test]
+fn the_stack_effect_pops_the_operations_census_of_uses() {
+    for (op, definitions, uses) in visitor_battery() {
+        let (pops, pushes) = op.stack_effect();
+        if matches!(op, SsaOp::Copy { .. }) {
+            assert_eq!((pops, pushes), (0, 0), "{op}");
+            continue;
+        }
+        assert_eq!(usize::try_from(pops).ok(), Some(uses), "{op}");
+        let flags = usize::from(op.flags_dest().is_some() && op.dest().is_some());
+        assert_eq!(
+            usize::try_from(pushes).ok(),
+            Some(definitions - flags),
+            "{op}"
+        );
+    }
+}
+
 /// `visit_operands_mut` must visit exactly the same operands, in the same
 /// order and with the same roles, as `visit_operands` - the invariant its
 /// doc comment states.
 ///
-/// The two are ~1200-line parallel matches over every `SsaOp` variant,
-/// and they are consumed for *different* purposes: the shared visitor feeds
-/// def-use index construction, while the mutable one performs variable
-/// substitution (`replace_uses`, `replace_def`). Drift between them is
-/// therefore silent SSA corruption rather than a crash - an operand visited
-/// by only the immutable arm is recorded as a use but never rewritten by a
-/// rename, leaving a dangling reference the verifier only catches later, if
-/// at all. The compile-time exhaustiveness sentinel forces a new variant to
-/// be *considered* in both, but cannot check that both got it right.
+/// The two are expansions of one walk, and they are consumed for
+/// *different* purposes: the shared visitor feeds def-use index
+/// construction, while the mutable one performs variable substitution
+/// (`replace_uses`, `replace_def`). Drift between them is therefore silent
+/// SSA corruption rather than a crash - an operand visited by only the
+/// immutable walk is recorded as a use but never rewritten by a rename,
+/// leaving a dangling reference the verifier only catches later, if at all.
+/// The walk's arms are written once; what this checks is the expansion, the
+/// mode helpers, and the `FloatRaise` arm each walk writes for itself.
 ///
-/// Runs over both batteries, which are complementary: `all_sample_ops()`
+/// Runs over both batteries, which are complementary: `sample_ops()`
 /// reaches every variant but populates optional operands, while
 /// `visitor_battery()` covers fewer variants and includes the absent shapes
 /// (`flags: None`) that exercise the visitors' skip paths.
 #[test]
 fn visit_operands_mut_agrees_with_visit_operands() {
     let battery = visitor_battery().into_iter().map(|(op, _, _)| op);
-    for mut op in all_sample_ops().into_iter().chain(battery) {
+    for mut op in sample_ops().into_iter().chain(battery) {
         let mut shared = Vec::new();
         op.visit_operands(|role, var| shared.push((role, var)));
 
@@ -4630,13 +3556,13 @@ fn visit_operands_mut_agrees_with_visit_operands() {
 /// `Vec` spelling answers `None` from an empty vector and this one answers it
 /// without building the vector at all.
 ///
-/// Runs over both batteries: `all_sample_ops()` reaches every variant with
+/// Runs over both batteries: `sample_ops()` reaches every variant with
 /// their optional operands populated, `visitor_battery()` adds the absent
 /// shapes (`flags: None`) that shift which operand comes first.
 #[test]
 fn first_use_agrees_with_uses_first() {
     let battery = visitor_battery().into_iter().map(|(op, _, _)| op);
-    for op in all_sample_ops().into_iter().chain(battery) {
+    for op in sample_ops().into_iter().chain(battery) {
         assert_eq!(
             op.first_use(),
             op.uses().first().copied(),
@@ -4761,7 +3687,7 @@ fn block_compare_and_load_defs_uses_effects_and_remap() {
         compare.defs().collect::<Vec<_>>(),
         vec![v(1), v(2), v(3), v(4)]
     );
-    assert_eq!(compare.uses(), vec![v(5), v(6), v(7), v(8), v(9)]);
+    assert_eq!(compare.uses()[..], [v(5), v(6), v(7), v(8), v(9)]);
     assert_eq!(compare.effects().kind, SsaEffectKind::Read);
     assert!(compare.may_throw());
     let load: SsaOp<MockTarget> = SsaOp::LoadBlk {
@@ -4775,7 +3701,7 @@ fn block_compare_and_load_defs_uses_effects_and_remap() {
         access: AccessQualifiers::FLAT,
     };
     assert_eq!(load.defs().collect::<Vec<_>>(), vec![v(1), v(2)]);
-    assert_eq!(load.uses(), vec![v(5), v(7), v(8)]);
+    assert_eq!(load.uses()[..], [v(5), v(7), v(8)]);
     let remapped = compare.remap_variables(|var| (var == v(9)).then(|| v(19)));
     let SsaOp::CompareBlk(data) = remapped else {
         unreachable!("remap keeps the block compare")
@@ -4843,6 +3769,7 @@ fn call_clobber_defs_uses_effects_and_remap() {
     let op: SsaOp<MockTarget> = SsaOp::CallClobber {
         outputs: vec![a, b],
         machine: None,
+        callee_defined: false,
     };
     assert_eq!(op.defs().collect::<Vec<_>>(), vec![a, b]);
     assert!(op.uses().is_empty());
@@ -4877,6 +3804,7 @@ fn defs_past_the_named_slots_are_all_reported() {
     let op: SsaOp<MockTarget> = SsaOp::CallClobber {
         outputs: outputs.clone(),
         machine: None,
+        callee_defined: false,
     };
     assert_eq!(op.defs().collect::<Vec<_>>(), outputs);
     assert_eq!(op.defs().count(), outputs.len());
@@ -4894,6 +3822,7 @@ fn an_op_defining_nothing_renders_no_assignment_prefix() {
     let op: SsaOp<MockTarget> = SsaOp::CallClobber {
         outputs: Vec::new(),
         machine: None,
+        callee_defined: false,
     };
     assert_eq!(format!("{op}"), "call.clobber");
     assert_eq!(op.defs().count(), 0);
@@ -4974,6 +3903,106 @@ fn payload_accessors_report_signedness_compare_and_memory() {
     assert!(effect.reads);
     assert!(effect.writes);
     assert_eq!(effect.value_type, None);
+}
+
+/// **A whole vector access moves its vector; a partial one names no type.**
+/// `ldr q2, [x0, #32]` and `vmovdqu xmm0, [rdi + 0x10]` read sixteen bytes,
+/// the vector the op states, and a store of one writes them: the width a
+/// row prints and a store kills. A masked or first-faulting access touches
+/// some of those bytes, a broadcast one element and a packing access
+/// narrower elements, so none of them states the vector as what it moves.
+#[test]
+fn a_whole_vector_access_moves_its_vector_and_a_partial_one_names_no_type() {
+    let dest = SsaVarId::from_index(0);
+    let addr = SsaVarId::from_index(1);
+    let mask = SsaVarId::from_index(2);
+    let vector_type = MockType::V4I32;
+    let access = AccessQualifiers::FLAT;
+    let moved = |op: &SsaOp<MockTarget>| {
+        let effect = op
+            .memory_effect()
+            .expect("a vector access has a memory effect");
+        (
+            effect.addr,
+            effect.reads,
+            effect.writes,
+            effect.value_type.copied(),
+        )
+    };
+    let whole = [
+        (
+            SsaOp::VectorLoad {
+                dest,
+                addr,
+                vector_type,
+                access,
+            },
+            (addr, true, false),
+        ),
+        (
+            SsaOp::VectorStore {
+                addr,
+                value: dest,
+                vector_type,
+                access,
+            },
+            (addr, false, true),
+        ),
+    ];
+    for (op, (address, reads, writes)) in whole {
+        assert_eq!(
+            moved(&op),
+            (address, reads, writes, Some(vector_type)),
+            "{op}"
+        );
+    }
+    let partial: [SsaOp<MockTarget>; 5] = [
+        SsaOp::VectorMaskedLoad {
+            dest,
+            addr,
+            mask,
+            passthrough: None,
+            vector_type,
+            mode: VectorMaskMode::Merge,
+            access,
+        },
+        SsaOp::VectorMaskedStore {
+            addr,
+            value: dest,
+            mask,
+            vector_type,
+            access,
+        },
+        SsaOp::VectorFaultingLoad {
+            dest,
+            fault: None,
+            addr,
+            mask: None,
+            passthrough: None,
+            vector_type,
+            fault_mode: VectorFaultMode::FaultOnlyFirst,
+            mask_mode: VectorMaskMode::Merge,
+            access,
+        },
+        SsaOp::VectorBroadcastLoad {
+            dest,
+            addr,
+            vector_type,
+            access,
+        },
+        SsaOp::VectorPackStore {
+            addr,
+            value: dest,
+            mask,
+            vector_type,
+            element_bits: 8,
+            kind: VectorPackKind::Compress,
+            access,
+        },
+    ];
+    for op in partial {
+        assert_eq!(moved(&op).3, None, "{op}");
+    }
 }
 
 /// `similarity_class` groups ops into the coarse families a feature fingerprint
@@ -5104,13 +4133,13 @@ fn feature_token_serializes_stable_target_generic_shape() {
     assert_eq!(token.opcode, "atomic.cmpxchg");
     assert_eq!(token.op_class, SsaOpClass::Atomic);
     assert_eq!(token.similarity_class, SsaSimilarityClass::Atomic);
-    assert_eq!(token.effect_kind, SsaEffectKind::Atomic);
+    assert_eq!(token.effect_kind, SsaEffectKind::ReadWrite);
     assert_eq!(token.def_count, 2);
     assert_eq!(token.use_count, 3);
     assert!(token.may_throw);
     assert_eq!(
         token.to_string(),
-        "op=atomic.cmpxchg;class=Atomic;sim=Atomic;effect=Atomic;defs=2;uses=3;throw=true"
+        "op=atomic.cmpxchg;class=Atomic;sim=Atomic;effect=ReadWrite;defs=2;uses=3;throw=true"
     );
 }
 
@@ -5174,7 +4203,7 @@ mod size_guards {
 /// `branchflags v5 zero` and `branchflags v9 zero` printed the same.
 #[test]
 fn display_renders_every_used_operand() {
-    for op in all_sample_ops() {
+    for op in sample_ops() {
         let rendered = format!("{op}");
         let mut missing: Vec<SsaVarId> = Vec::new();
         op.for_each_use(|used| {
@@ -5239,14 +4268,14 @@ fn join_or_dash(items: &[String]) -> String {
 }
 
 /// The variable the golden renames every first definition to. Outside both the
-/// definition space (90, 91) and the use space (80, 81) of `all_sample_ops`, so
+/// definition space (90, 91) and the use space (80, 81) of [`sample_ops`], so
 /// a rename that lands on the wrong operand is visible in the rendered form.
 const GOLDEN_RENAME: SsaVarId = SsaVarId::from_index(99);
 
 /// Renders the whole behaviour golden.
 fn golden_text() -> String {
     let mut out = String::from(GOLDEN_HEADER);
-    for (index, op) in all_sample_ops().iter().enumerate() {
+    for (index, op) in sample_ops().iter().enumerate() {
         out.push('\n');
         out.push_str(&golden_block("sample", index, op));
     }
@@ -5270,7 +4299,7 @@ const GOLDEN_HEADER: &str = "\
 # Operands come from disjoint id spaces: definitions are v90 to v93 and uses
 # v80 to v82 in the `sample` blocks, so a transposed role is legible here as well
 # as caught by `payload_roles_are_not_transposed`. The `battery` blocks use
-# v0..v7 and exist for the operand shapes `all_sample_ops` does not have.
+# v0..v7 and exist for the operand shapes `sample_ops` does not have.
 #
 # Regenerate with `scripts/update-golden.sh` and review the diff; it is the
 # record that a change to the operand matches was behaviour-preserving.
@@ -5323,7 +4352,8 @@ fn a_staged_value_is_a_use_and_no_argument() {
         ..CallData::new(Some(dest), Callee::Direct(3), vec![argument])
     };
     let op = SsaOp::from(call.clone());
-    assert_eq!(op.uses(), vec![argument, staged]);
+    assert_eq!(op.uses()[..], [argument, staged]);
+    assert_eq!(op.stack_effect(), (2, 1), "the staged value is popped too");
     assert_eq!(
         op.as_call().map(|call| call.args.clone()),
         Some(vec![argument])
@@ -5393,6 +4423,7 @@ fn ir_names() -> Vec<(&'static str, Vec<&'static str>)> {
         ("TlbMaintenanceOp", names_of(TlbMaintenanceOp::name)),
         ("BarrierOp", names_of(BarrierOp::name)),
         ("HardwareEngineOp", names_of(HardwareEngineOp::name)),
+        ("ThreadContextOp", names_of(ThreadContextOp::name)),
         ("HypervisorOp", names_of(HypervisorOp::name)),
         ("TrapOp", names_of(TrapOp::name)),
         ("BreakpointOp", names_of(BreakpointOp::name)),
@@ -5661,7 +4692,7 @@ fn a_reductions_initial_value_is_an_operand() {
         groups: None,
         environment: None,
     };
-    assert_eq!(reduce.uses(), vec![initial, vector]);
+    assert_eq!(reduce.uses()[..], [initial, vector]);
     assert_eq!(reduce.replace_uses(initial, other), 1);
     assert!(matches!(
         reduce,
@@ -6613,6 +5644,45 @@ fn a_conversion_prints_its_extension_and_its_check() {
     assert_eq!(to_int.to_string(), "v1 = floattoint.ovf.i32 v0");
 }
 
+/// **The operands an operation takes only as integers are its arithmetic's,
+/// not its addresses'.** A product's two factors, a shift's value and count, a
+/// wide quotient's dividend and divisor and a switch's selector; an addition,
+/// which address arithmetic computes with, and a load take none.
+#[test]
+fn the_operands_an_operation_takes_only_as_integers_are_its_arithmetics() {
+    let v = SsaVarId::from_index;
+    let mul: SsaOp<MockTarget> = SsaOp::Mul {
+        dest: v(0),
+        left: v(1),
+        right: v(2),
+        flags: None,
+    };
+    assert_eq!(mul.integer_operands().as_slice(), &[v(1), v(2)]);
+    let shl: SsaOp<MockTarget> = SsaOp::Shl {
+        dest: v(0),
+        value: v(3),
+        amount: v(4),
+        flags: None,
+    };
+    assert_eq!(shl.integer_operands().as_slice(), &[v(3), v(4)]);
+    let switch: SsaOp<MockTarget> = SsaOp::Switch {
+        value: v(5),
+        cases: SwitchCases::dense(vec![1, 2]),
+        default: 3,
+    };
+    assert_eq!(switch.integer_operands().as_slice(), &[v(5)]);
+    let add: SsaOp<MockTarget> = SsaOp::Add {
+        dest: v(0),
+        left: v(1),
+        right: v(2),
+        flags: None,
+    };
+    assert!(
+        add.integer_operands().is_empty(),
+        "an address computes with it"
+    );
+}
+
 /// A float raise defines its flags alone and reads what its operation reads:
 /// the constructor makes the operation's definition the raise's, a rename of
 /// an operand reaches into the operation, and the raise is pure.
@@ -6639,7 +5709,7 @@ fn a_float_raise_defines_its_flags_and_reads_its_operations_operands() {
         FloatExceptionLayout::IEEE,
     );
     assert_eq!(raise.defs().collect::<Vec<_>>(), vec![flags]);
-    assert_eq!(raise.uses(), vec![left, right]);
+    assert_eq!(raise.uses()[..], [left, right]);
     assert_eq!(
         raise.to_string(),
         format!("{flags} = float.raise inexact@0 invalid@4 (add {left}, {right})")
@@ -6647,7 +5717,7 @@ fn a_float_raise_defines_its_flags_and_reads_its_operations_operands() {
     assert!(raise.is_pure());
     assert!(!raise.may_throw());
     assert_eq!(raise.replace_uses(left, renamed), 1);
-    assert_eq!(raise.uses(), vec![renamed, right]);
+    assert_eq!(raise.uses()[..], [renamed, right]);
     assert!(
         !raise.replace_def(sum, renamed),
         "the operation's own definition is gone"
@@ -6666,7 +5736,7 @@ fn a_float_raise_defines_its_flags_and_reads_its_operations_operands() {
         FloatExceptions::INEXACT,
         FloatExceptionLayout::IEEE,
     );
-    assert_eq!(masked.uses(), vec![left, right, lanes]);
+    assert_eq!(masked.uses()[..], [left, right, lanes]);
     assert_eq!(
         masked.to_string(),
         format!("{flags} = float.raise inexact@0 (add {left}, {right}) lanes={lanes}")
@@ -6908,9 +5978,9 @@ fn return_targets_are_uses_and_clobber_keys_follow_fresh_defs() {
         results: Default::default(),
         transfer: Some(ReturnTransfer::through(input)),
     };
-    assert_eq!(returned.uses(), vec![input, input]);
+    assert_eq!(returned.uses()[..], [input, input]);
     assert_eq!(returned.replace_uses(input, changed), 2);
-    assert_eq!(returned.uses(), vec![changed, changed]);
+    assert_eq!(returned.uses()[..], [changed, changed]);
     assert!(returned.to_string().contains("[through "));
     let mut clobber = SsaOp::<MockTarget>::CallClobber {
         outputs: vec![input],
@@ -6921,6 +5991,7 @@ fn return_targets_are_uses_and_clobber_keys_follow_fresh_defs() {
             }]
             .into_boxed_slice(),
         ),
+        callee_defined: false,
     };
     assert!(clobber.replace_def(input, changed));
     assert_eq!(clobber.defs().collect::<Vec<_>>(), vec![changed]);
@@ -6941,7 +6012,7 @@ fn successor_visitation_stops_before_the_remaining_switch_or_indirect_targets() 
         } else {
             SsaOp::Switch {
                 value: SsaVarId::from_index(0),
-                targets: (0..4096).collect(),
+                cases: SwitchCases::dense((0..4096).collect()),
                 default: 5000,
             }
         };
@@ -6988,7 +6059,7 @@ fn successor_visitors_preserve_each_control_shape_and_error_position() {
         (
             SsaOp::Switch {
                 value: v,
-                targets: vec![2, 1, 2],
+                cases: SwitchCases::dense(vec![2, 1, 2]),
                 default: 4,
             },
             vec![2, 1, 2, 4],
@@ -7324,7 +6395,7 @@ fn a_class_test_sets_the_lanes_of_the_classes_its_control_names() {
 /// Fallible visitors preserve the independent mutable walk and stop at every operand boundary.
 #[test]
 fn fallible_operands_preserve_every_variant_and_error_prefix() {
-    let operations = all_sample_ops()
+    let operations = sample_ops()
         .into_iter()
         .chain(visitor_battery().into_iter().map(|(op, _, _)| op));
     for mut op in operations {
@@ -7420,7 +6491,7 @@ fn fallible_boxed_operand_lists_preserve_large_definition_order() {
         inputs: inputs.clone(),
     }));
     assert_eq!(op.defs().collect::<Vec<_>>(), outputs);
-    assert_eq!(op.uses(), inputs);
+    assert_eq!(op.uses()[..], inputs[..]);
     assert_eq!(op.dest(), Some(SsaVarId::from_index(0)));
     assert_eq!(op.first_use(), Some(SsaVarId::from_index(8192)));
     let mut seen = 0;
@@ -7437,16 +6508,16 @@ fn fallible_boxed_operand_lists_preserve_large_definition_order() {
 /// Every operation has distinct canonical content and stops at every possible refusal point.
 #[test]
 fn canonical_content_visits_all_variants_and_propagates_every_refusal_prefix() {
-    let ops = all_sample_ops();
+    let ops = sample_ops();
     assert_eq!(
         ops.len(),
-        176,
+        180,
         "every call and function-pointer form is represented"
     );
     let variants = ops.iter().map(mem::discriminant).collect::<FxHashSet<_>>();
     assert_eq!(
         variants.len(),
-        169,
+        172,
         "every operation variant is represented"
     );
     let mut identities = FxHashSet::default();
@@ -7571,7 +6642,13 @@ fn deeply_nested_raise_operands_use_constant_stack_and_exact_order() {
                 .map(|(role, var)| (*role, v(var.index() + 100_000)))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(effect, (2, 1));
+        // The raise pops the leaf's operands and every lane mask it reads.
+        let uses = expected
+            .iter()
+            .filter(|(role, _)| *role == OperandRole::Use)
+            .count();
+        assert_eq!(usize::try_from(effect.0).ok(), Some(uses));
+        assert_eq!(effect.1, 1);
         assert!(renamed);
     }
 }
@@ -7691,7 +6768,6 @@ fn memory_contract_queries_respect_explicit_no_memory() {
         (SsaEffectKind::Read, true, false),
         (SsaEffectKind::Write, false, true),
         (SsaEffectKind::ReadWrite, true, true),
-        (SsaEffectKind::Atomic, true, true),
         (SsaEffectKind::Call, true, true),
         (SsaEffectKind::Opaque, true, true),
         (SsaEffectKind::Fence, false, false),
@@ -7728,7 +6804,7 @@ fn memory_contract_control_flags_have_no_data_memory_access() {
         assert!(!effects.reads_memory());
         assert!(!effects.writes_memory());
         let returned = SsaOp::<MockTarget>::returns_with(None, vec![SsaVarId::from_index(2)]);
-        assert_eq!(returned.uses(), vec![SsaVarId::from_index(2)]);
+        assert_eq!(returned.uses()[..], [SsaVarId::from_index(2)]);
         assert!(!returned.effects().is_pure());
     }
 }
@@ -7775,7 +6851,7 @@ fn an_index_shuffle_reads_and_names_its_index() {
         right: Some(right),
         selector: VectorShuffleSelector::Index(index),
     };
-    assert_eq!(op.uses(), vec![left, right, index]);
+    assert_eq!(op.uses()[..], [left, right, index]);
     assert_eq!(op.stack_effect(), (3, 1));
     assert_eq!(op.to_string(), "v0 = vshuffle v1, v2 by v3");
     let replacement = SsaVarId::from_index(4);
@@ -7867,4 +6943,331 @@ fn a_read_check_write_check_is_arms_rcwcheck() {
     assert_eq!(wide.status(valid, valid | (1 << 60), u128::MAX, 0), 0b0110);
     assert_eq!(wide.status(valid, valid | (1 << 100), u128::MAX, 0), 0b0010);
     assert_eq!(wide.status(valid, valid | (1 << 40), 1 << 16, 0), 0b0010);
+}
+
+/// **Both classifications agree with the terminators and the effects, for
+/// every variant.** An operation is `Control` in either classification
+/// exactly where it ends a block, the debug break aside (a `Control`
+/// operation that falls through); and the similarity classes of memory follow
+/// the effect kinds: an atomic, a fence, a write and a read-write are classed
+/// as such and nothing else is, a call's effect is a call's class, and a read
+/// is classed a memory read, type flow (reading an argument or a local) or a
+/// conversion (a type test reading the object's type).
+#[test]
+fn both_classifications_agree_with_terminators_and_effects() {
+    for op in sample_ops() {
+        let breaks = matches!(op, SsaOp::Break(_));
+        let control = op.is_terminator() || breaks;
+        assert_eq!(op.class() == SsaOpClass::Control, control, "{op:?}");
+        assert_eq!(
+            op.similarity_class() == SsaSimilarityClass::Control,
+            control,
+            "{op:?}"
+        );
+        let kind = op.effects().kind;
+        let similarity = op.similarity_class();
+        let atomic = op.effects().is_atomic();
+        assert_eq!(atomic, similarity == SsaSimilarityClass::Atomic, "{op:?}");
+        assert_eq!(atomic, op.class() == SsaOpClass::Atomic, "{op:?}");
+        for (effect, class) in [
+            (SsaEffectKind::Fence, SsaSimilarityClass::Fence),
+            (SsaEffectKind::Write, SsaSimilarityClass::MemoryWrite),
+            (
+                SsaEffectKind::ReadWrite,
+                SsaSimilarityClass::MemoryReadWrite,
+            ),
+        ] {
+            assert_eq!(kind == effect && !atomic, similarity == class, "{op:?}");
+        }
+        if kind == SsaEffectKind::Call {
+            assert_eq!(similarity, SsaSimilarityClass::Call, "{op:?}");
+        }
+        if kind == SsaEffectKind::Read && !atomic {
+            assert!(
+                matches!(
+                    similarity,
+                    SsaSimilarityClass::MemoryRead
+                        | SsaSimilarityClass::TypeFlow
+                        | SsaSimilarityClass::Conversion
+                ),
+                "{op:?}"
+            );
+        }
+        if similarity == SsaSimilarityClass::MemoryRead {
+            assert!(
+                matches!(kind, SsaEffectKind::Read | SsaEffectKind::Pure),
+                "{op:?}"
+            );
+        }
+    }
+}
+
+/// **An atomic access reads and writes as it says, and is ordered.** Every
+/// atomic sample op's effect kind gives the direction its memory effect
+/// states of its own location - a load reads, a store or store-conditional
+/// writes, an exchange, read-modify-write or compare-exchange does both, and
+/// a monitor, whose lock state the IR names no location for, does both -
+/// with atomic semantics and an ordering. Whatever its direction, it may
+/// read and change memory, since another thread's stores may be seen
+/// across it, and it is an event in the order of the function's effects.
+#[test]
+fn an_atomic_access_reads_and_writes_as_it_says() {
+    let mut atomics = 0usize;
+    let mut loads = 0usize;
+    let mut stores = 0usize;
+    for op in sample_ops() {
+        let effects = op.effects();
+        if !effects.is_atomic() {
+            continue;
+        }
+        atomics = atomics.saturating_add(1);
+        // A location the IR names states the direction; one it names none
+        // for, a monitor's lock state, is read and written.
+        let direction = op
+            .memory_effect()
+            .map_or(SsaEffectKind::ReadWrite, |memory| {
+                match (memory.reads, memory.writes) {
+                    (true, false) => SsaEffectKind::Read,
+                    (false, true) => SsaEffectKind::Write,
+                    _ => SsaEffectKind::ReadWrite,
+                }
+            });
+        assert_eq!(effects.kind, direction, "{op:?}");
+        assert!(effects.reads_memory() && effects.writes_memory(), "{op:?}");
+        assert!(effects.ordering.is_some(), "{op:?}");
+        assert!(effects.is_ordered(), "{op:?}");
+        assert!(!effects.removable_when_unused(), "{op:?}");
+        match effects.kind {
+            SsaEffectKind::Read => loads = loads.saturating_add(1),
+            SsaEffectKind::Write => stores = stores.saturating_add(1),
+            SsaEffectKind::ReadWrite => {}
+            other => panic!("an atomic access of kind {other:?}: {op:?}"),
+        }
+    }
+    assert!(atomics > 2, "the samples hold atomic ops");
+    assert!(loads > 0, "an atomic load among them");
+    assert!(stores > 0, "an atomic store among them");
+}
+
+/// **Every reference-reading and heap-allocating operation may throw.** The
+/// family, one rule: a field, its address, an element, its address, an
+/// array's length and a virtual method's pointer read through a reference that
+/// may be null; an object, an array and a box allocate. A stack allocation
+/// does not throw, and so stays removable when unused.
+#[test]
+fn every_reference_reading_and_allocating_operation_may_throw() {
+    let v = SsaVarId::from_index(0);
+    let f = 0u32;
+    let throwing: Vec<SsaOp<MockTarget>> = vec![
+        SsaOp::LoadField {
+            dest: v,
+            object: v,
+            field: f,
+            access: AccessQualifiers::default(),
+        },
+        SsaOp::LoadFieldAddr {
+            dest: v,
+            object: v,
+            field: f,
+        },
+        SsaOp::LoadElementAddr {
+            dest: v,
+            array: v,
+            index: v,
+            elem_type: 0,
+            readonly: false,
+        },
+        SsaOp::ArrayLength { dest: v, array: v },
+        SsaOp::LoadVirtFunctionPtr {
+            dest: v,
+            object: v,
+            method: 0,
+        },
+        SsaOp::Box {
+            dest: v,
+            value: v,
+            value_type: 0,
+        },
+    ];
+    for op in &throwing {
+        assert!(op.may_throw(), "{op:?}");
+        assert!(!op.is_pure(), "{op:?}");
+    }
+    let alloca: SsaOp<MockTarget> = SsaOp::LocalAlloc {
+        dest: v,
+        size: v,
+        zeroed: false,
+    };
+    assert!(!alloca.may_throw());
+}
+
+/// **Every managed operation that can raise says so.** An access through a
+/// reference that may be null, an allocation, a class initializer a static
+/// access may run, a cast, a monitor, an array fill and a throw may throw; a
+/// type test, a token, a size and a function's own pointer do not.
+#[test]
+fn every_managed_operation_that_can_raise_may_throw() {
+    let raises = [
+        "load.field",
+        "store.field",
+        "load.field.addr",
+        "load.static.field",
+        "store.static.field",
+        "load.static.field.addr",
+        "load.element",
+        "store.element",
+        "load.element.addr",
+        "array.length",
+        "new.obj",
+        "new.arr",
+        "alloc.obj",
+        "array.fill",
+        "cast.class",
+        "box",
+        "unbox",
+        "unbox.any",
+        "monitor.enter",
+        "monitor.exit",
+        "throw",
+        "rethrow",
+    ];
+    let never = ["is.inst", "load.token", "sizeof", "load.function.ptr"];
+    let ops = sample_ops();
+    for (names, throws) in [(&raises[..], true), (&never[..], false)] {
+        for name in names {
+            let op = ops
+                .iter()
+                .find(|op| op.opcode_name() == *name)
+                .unwrap_or_else(|| panic!("no sample named {name}"));
+            assert_eq!(op.may_throw(), throws, "{name}");
+            assert_eq!(op.effects().may_throw, throws, "{name}");
+        }
+    }
+}
+
+/// **A static access may run code only where it may run an initializer.**
+/// The host says which fields a type initializer guards
+/// ([`Target::static_access_runs_initializer`]). A managed runtime's read,
+/// write and address of one may run the initializer, code that may raise and
+/// read and write any memory a call may, and are kept for that even when
+/// unused. A script's global runs nothing: its read only reads, its write only
+/// writes, and its address is a plain value a fold may drop. No static access
+/// faults as a memory access: the storage is the runtime's.
+#[test]
+fn a_static_access_runs_code_where_it_may_run_an_initializer() {
+    let v = SsaVarId::from_index(0);
+    let accesses = |field: u32| -> [SsaOp<MockTarget>; 3] {
+        [
+            SsaOp::LoadStaticField {
+                dest: v,
+                field,
+                access: AccessQualifiers::default(),
+            },
+            SsaOp::StoreStaticField {
+                field,
+                value: v,
+                access: AccessQualifiers::default(),
+            },
+            SsaOp::LoadStaticFieldAddr { dest: v, field },
+        ]
+    };
+    for (field, initializes) in [(MOCK_FIELDS_INITIALIZED.start, true), (0, false)] {
+        assert_eq!(
+            MockTarget::static_access_runs_initializer(&field),
+            initializes
+        );
+        let [load, store, address] = accesses(field);
+        for op in [&load, &store, &address] {
+            assert_eq!(op.static_field(), Some(&field), "{op:?}");
+            assert_eq!(op.runs_initializer(), initializes, "{op:?}");
+            assert_eq!(op.may_throw(), initializes, "{op:?}");
+            let effects = op.effects();
+            assert_eq!(effects.may_throw, initializes, "{op:?}");
+            let trap = if initializes {
+                TrapClass::Unknown
+            } else {
+                TrapClass::None
+            };
+            assert_eq!(effects.trap, trap, "{op:?}");
+            if initializes {
+                assert_eq!(effects.kind, SsaEffectKind::ReadWrite, "{op:?}");
+                assert_eq!(effects.memory, MemoryEffectLocation::Unknown, "{op:?}");
+            }
+        }
+        if !initializes {
+            assert_eq!(load.effects().kind, SsaEffectKind::Read, "{load:?}");
+            assert_eq!(store.effects().kind, SsaEffectKind::Write, "{store:?}");
+            assert_eq!(address.effects().kind, SsaEffectKind::Pure, "{address:?}");
+        }
+        assert_eq!(
+            address.effects().removable_when_unused(),
+            !initializes,
+            "{address:?}"
+        );
+    }
+    let other: SsaOp<MockTarget> = SsaOp::LoadField {
+        dest: v,
+        object: v,
+        field: 0,
+        access: AccessQualifiers::default(),
+    };
+    assert_eq!(other.static_field(), None);
+    assert!(!other.runs_initializer());
+}
+
+/// **A monitor is an ordered update of the object's lock state.** Taking one
+/// is an acquire and releasing one a release; both read and write memory the
+/// IR names no location for, trap on a null object, and are never removed for
+/// an unused result.
+#[test]
+fn monitors_are_ordered_lock_updates() {
+    let object = SsaVarId::from_index(3);
+    for (op, ordering) in [
+        (
+            SsaOp::<MockTarget>::MonitorEnter { object },
+            AtomicOrdering::Acquire,
+        ),
+        (SsaOp::MonitorExit { object }, AtomicOrdering::Release),
+    ] {
+        let effects = op.effects();
+        assert_eq!(effects.ordering, Some(ordering), "{op}");
+        assert!(effects.reads_memory() && effects.writes_memory(), "{op}");
+        assert!(!effects.removable_when_unused(), "{op}");
+        assert!(effects.may_throw && op.may_throw(), "{op}");
+        assert_eq!(effects.trap, TrapClass::NullAccess, "{op}");
+        assert_eq!(op.memory_effect(), None, "{op}");
+        assert_eq!(op.uses()[..], [object], "{op}");
+        assert_eq!(op.defs().count(), 0, "{op}");
+    }
+}
+
+/// **A constructor an allocation runs is invoked as a call is.** `new D(o,
+/// f)` runs `D`'s constructor with the two arguments it names and no
+/// receiver; a direct and a virtual call invoke their callee with every
+/// argument; a call through a pointer names no method, and an operation that
+/// calls nothing invokes nothing.
+#[test]
+fn a_constructor_an_allocation_runs_is_invoked_as_a_call_is() {
+    let [dest, object, pointer] = [0, 1, 2].map(SsaVarId::from_index);
+    let allocation: SsaOp<MockTarget> = SsaOp::NewObj {
+        dest,
+        ctor: 7,
+        args: vec![object, pointer],
+    };
+    assert_eq!(allocation.invoked(), Some((&7, &[object, pointer][..])));
+    for callee in [Callee::Direct(9), Callee::Virtual(9)] {
+        let call: SsaOp<MockTarget> = SsaOp::from(CallData::new(Some(dest), callee, vec![object]));
+        assert_eq!(call.invoked(), Some((&9, &[object][..])));
+    }
+    let through: SsaOp<MockTarget> = SsaOp::from(CallData::new(
+        Some(dest),
+        Callee::Indirect {
+            fptr: pointer,
+            signature: 0,
+        },
+        vec![object],
+    ));
+    assert_eq!(through.invoked(), None);
+    let copy: SsaOp<MockTarget> = SsaOp::Copy { dest, src: object };
+    assert_eq!(copy.invoked(), None);
 }

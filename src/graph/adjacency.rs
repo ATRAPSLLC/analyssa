@@ -27,6 +27,33 @@ pub struct Adjacency<V = usize> {
     values: Vec<V>,
 }
 
+/// The row of one node while [`Adjacency::from_rows`] fills it: values are
+/// appended to it, and the rows before it are out of its reach, so a fill can
+/// neither reorder nor drop another node's values.
+#[derive(Debug)]
+pub struct Row<'a, V> {
+    /// The buffer every row is written to; this row is its end.
+    values: &'a mut Vec<V>,
+}
+
+impl<V: Copy> Row<'_, V> {
+    /// Appends `value` to the row.
+    pub fn push(&mut self, value: V) {
+        self.values.push(value);
+    }
+
+    /// Appends `values` to the row, in order.
+    pub fn extend_from_slice(&mut self, values: &[V]) {
+        self.values.extend_from_slice(values);
+    }
+}
+
+impl<V> Extend<V> for Row<'_, V> {
+    fn extend<I: IntoIterator<Item = V>>(&mut self, values: I) {
+        self.values.extend(values);
+    }
+}
+
 impl<V> Default for Adjacency<V> {
     fn default() -> Self {
         Self {
@@ -38,18 +65,24 @@ impl<V> Default for Adjacency<V> {
 
 impl<V: Copy> Adjacency<V> {
     /// Builds the rows of `0..node_count` in order: `fill` is called once per
-    /// node and pushes that node's values.
+    /// node and appends that node's values to its [`Row`], which reaches no
+    /// other node's.
     ///
     /// # Arguments
     ///
     /// * `node_count` - The size of the domain.
-    /// * `fill` - Given a node and the buffer, appends the node's row.
-    pub fn from_rows(node_count: usize, mut fill: impl FnMut(usize, &mut Vec<V>)) -> Self {
+    /// * `fill` - Given a node and its row, appends the row's values.
+    pub fn from_rows(node_count: usize, mut fill: impl FnMut(usize, &mut Row<'_, V>)) -> Self {
         let mut offsets = Vec::with_capacity(node_count.saturating_add(1));
         let mut values = Vec::with_capacity(node_count.saturating_mul(2));
         offsets.push(0);
         for node in 0..node_count {
-            fill(node, &mut values);
+            fill(
+                node,
+                &mut Row {
+                    values: &mut values,
+                },
+            );
             offsets.push(values.len());
         }
         Self { offsets, values }
@@ -151,6 +184,20 @@ impl<V: Copy> Adjacency<V> {
 }
 
 impl Adjacency {
+    /// The predecessor relation of `graph`: row `m` lists each node whose
+    /// successors list `m`, once each time they do, ascending. Each edge of
+    /// the graph is read once.
+    ///
+    /// # Arguments
+    ///
+    /// * `graph` - The graph whose successor relation is inverted.
+    pub fn predecessors_of<G: Successors>(graph: &G) -> Self {
+        Self::from_rows(graph.node_count(), |from, row| {
+            row.extend(graph.successors(NodeId::new(from)).map(NodeId::index));
+        })
+        .inverse()
+    }
+
     /// The inverse relation over the same domain: `m` lists `n` once for each
     /// time `n` lists `m`.
     ///
@@ -208,6 +255,25 @@ mod tests {
         assert!(rows.row(3).is_empty());
         assert!(rows.row(usize::MAX).is_empty());
         assert_eq!(rows.entry_count(), 4);
+    }
+
+    /// **A graph's predecessors list each source once per edge, rows
+    /// ascending.** `0 -> 1` twice (a branch whose arms agree), `1 -> 1` (a
+    /// self-loop) and `1 -> 2`: node 1's predecessors are `0, 0, 1`, node 2's
+    /// `1`, and node 0 has none.
+    #[test]
+    fn a_graphs_predecessors_list_each_source_once_per_edge() {
+        let graph = Adjacency::from_rows(3, |node, row| {
+            row.extend_from_slice(match node {
+                0 => &[1, 1][..],
+                1 => &[1, 2][..],
+                _ => &[][..],
+            });
+        });
+        let predecessors = Adjacency::predecessors_of(&graph);
+        assert!(predecessors.row(0).is_empty());
+        assert_eq!(predecessors.row(1), [0, 0, 1]);
+        assert_eq!(predecessors.row(2), [1]);
     }
 
     /// Rows filled in order match the same rows given as pairs.

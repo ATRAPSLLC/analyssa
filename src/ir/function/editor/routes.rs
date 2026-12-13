@@ -5,7 +5,7 @@ use crate::{
     analysis::cfg::SsaCfg,
     error::{Error, Result},
     facts::Derivation,
-    graph::{NodeId, algorithms::compute_dominators},
+    graph::NodeId,
     ir::{
         block::{BlockProvenance, SsaBlock},
         function::editor::{SsaEditScope, SsaEditor},
@@ -196,7 +196,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         let arm = via.unwrap_or(through);
         let before = {
             let cfg = SsaCfg::from_ssa(&self.ssa);
-            compute_dominators(&cfg, NodeId::new(0))
+            cfg.dominators()
         };
         // The ways into `through` before the edges join them.
         let entered: Vec<usize> = self
@@ -279,7 +279,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
         if !rejoined.is_empty() {
             let cfg = SsaCfg::from_ssa(&self.ssa);
-            let dominators = compute_dominators(&cfg, NodeId::new(0));
+            let dominators = cfg.dominators();
             let beneath: Vec<usize> = (0..self.ssa.block_count())
                 .filter(|block| dominators.dominates(NodeId::new(through), NodeId::new(*block)))
                 .collect();
@@ -522,7 +522,7 @@ impl<'a, T: Target> SsaEditor<'a, T> {
         }
         if !carried.is_empty() {
             let cfg = SsaCfg::from_ssa(&self.ssa);
-            let dominators = compute_dominators(&cfg, NodeId::new(0));
+            let dominators = cfg.dominators();
             let beneath: Vec<usize> = (0..self.ssa.block_count())
                 .filter(|index| dominators.dominates(NodeId::new(split), NodeId::new(*index)))
                 .collect();
@@ -602,8 +602,9 @@ impl<'a, T: Target> SsaEditor<'a, T> {
             return Ok(0);
         }
 
-        let mut updated = 0usize;
-        for phi in block.phi_nodes_mut() {
+        // Every phi is judged before any is rewritten, so a refusal leaves
+        // the block as it was.
+        for phi in block.phi_nodes() {
             // The edge being replaced is a terminator's. An operand for a throw
             // from the same block describes a different arrival, which the
             // redirect does not touch.
@@ -648,6 +649,17 @@ impl<'a, T: Target> SsaEditor<'a, T> {
                     )));
                 }
             }
+        }
+
+        let mut updated = 0usize;
+        for phi in block.phi_nodes_mut() {
+            let Some(value) = phi
+                .normal_operands()
+                .find(|operand| operand.predecessor() == old_pred)
+                .map(|operand| operand.value())
+            else {
+                continue;
+            };
             phi.operands_mut()
                 .retain(|operand| operand.is_exceptional() || operand.predecessor() != old_pred);
             updated = updated.saturating_add(1);

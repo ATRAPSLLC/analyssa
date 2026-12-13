@@ -97,6 +97,9 @@ struct ReassociationCandidate<T: Target> {
     op_kind: OpKind,
     /// How the two constants fold, and into which of them.
     chain: Chain,
+    /// Where the constant the chain folds into is defined, as `(block,
+    /// instruction)`: the rewrite replaces it there.
+    folded_at: (usize, usize),
 }
 
 /// The shape of a chain of two constant operations, which says how its
@@ -298,58 +301,41 @@ fn get_op_kind<T: Target>(
     op: &SsaOp<T>,
     uses: &BTreeMap<SsaVarId, usize>,
 ) -> Option<(OpKind, SsaVarId, SsaVarId, SsaVarId)> {
-    let flags_are_dead =
-        |flags: &Option<SsaVarId>| flags.is_none_or(|f| uses.get(&f).copied().unwrap_or(0) == 0);
+    if op.sets_read_flags(|flags| uses.get(&flags).copied().unwrap_or(0) > 0) {
+        return None;
+    }
     match op {
         SsaOp::Add {
-            dest,
-            left,
-            right,
-            flags,
-        } if flags_are_dead(flags) => Some((OpKind::Add, *dest, *left, *right)),
+            dest, left, right, ..
+        } => Some((OpKind::Add, *dest, *left, *right)),
         SsaOp::Sub {
-            dest,
-            left,
-            right,
-            flags,
-        } if flags_are_dead(flags) => Some((OpKind::Sub, *dest, *left, *right)),
+            dest, left, right, ..
+        } => Some((OpKind::Sub, *dest, *left, *right)),
         SsaOp::Mul {
-            dest,
-            left,
-            right,
-            flags,
-        } if flags_are_dead(flags) => Some((OpKind::Mul, *dest, *left, *right)),
+            dest, left, right, ..
+        } => Some((OpKind::Mul, *dest, *left, *right)),
         SsaOp::And {
-            dest,
-            left,
-            right,
-            flags,
-        } if flags_are_dead(flags) => Some((OpKind::And, *dest, *left, *right)),
+            dest, left, right, ..
+        } => Some((OpKind::And, *dest, *left, *right)),
         SsaOp::Or {
-            dest,
-            left,
-            right,
-            flags,
-        } if flags_are_dead(flags) => Some((OpKind::Or, *dest, *left, *right)),
+            dest, left, right, ..
+        } => Some((OpKind::Or, *dest, *left, *right)),
         SsaOp::Xor {
-            dest,
-            left,
-            right,
-            flags,
-        } if flags_are_dead(flags) => Some((OpKind::Xor, *dest, *left, *right)),
+            dest, left, right, ..
+        } => Some((OpKind::Xor, *dest, *left, *right)),
         SsaOp::Shl {
             dest,
             value,
             amount,
-            flags,
-        } if flags_are_dead(flags) => Some((OpKind::Shl, *dest, *value, *amount)),
+            ..
+        } => Some((OpKind::Shl, *dest, *value, *amount)),
         SsaOp::Shr {
             dest,
             value,
             amount,
             unsigned,
-            flags,
-        } if flags_are_dead(flags) => Some((
+            ..
+        } => Some((
             OpKind::Shr {
                 unsigned: *unsigned,
             },
@@ -527,6 +513,22 @@ fn check_reassociation<T: Target>(
     let (inner_block, inner_instr, inner_op) = index.full_definition(outer_left)?;
     let (inner_kind, inner_dest, inner_left, inner_right) = get_op_kind(inner_op, uses)?;
 
+    // Integer arithmetic only: floating-point addition and multiplication
+    // round at each step, so `(x * c1) * c2` is not `x * (c1 * c2)`. Judged
+    // here, by type and by constant, rather than left to the constant fold
+    // declining a float.
+    let floating = |value: SsaVarId| {
+        ssa.variable(value)
+            .is_some_and(|variable| T::is_floating(variable.var_type()))
+            || constants.get(&value).is_some_and(ConstValue::is_float)
+    };
+    if [dest, inner_dest, inner_left, inner_right, outer_right]
+        .into_iter()
+        .any(floating)
+    {
+        return None;
+    }
+
     let chain = match (inner_kind, outer_kind) {
         (inner, outer) if inner == outer => Chain::Same,
         (OpKind::Mul, OpKind::Shl) => Chain::ProductShifted,
@@ -598,12 +600,25 @@ fn check_reassociation<T: Target>(
         Chain::ShiftMultiplied => const_is_private(outer_right),
         Chain::Same | Chain::ProductShifted => const_is_private(c1_var),
     };
+    // Where that constant is defined, found here from the def-use index
+    // rather than by the applier scanning the function for it per candidate.
+    let folded_definition = |c1_var: SsaVarId| {
+        let folded = match chain {
+            Chain::ShiftMultiplied => outer_right,
+            Chain::Same | Chain::ProductShifted => c1_var,
+        };
+        match index.full_definition(folded)? {
+            (block, instr, SsaOp::Const { .. }) => Some((block, instr)),
+            _ => None,
+        }
+    };
 
     if let Some(c1_value) = constants.get(&inner_right) {
         if !folded_is_private(inner_right) || !shift_stays_in_width(inner_left, c1_value, c2_value)
         {
             return None;
         }
+        let folded_at = folded_definition(inner_right)?;
         return Some(ReassociationCandidate {
             block_idx,
             instr_idx,
@@ -618,6 +633,7 @@ fn check_reassociation<T: Target>(
             inner_dest,
             op_kind,
             chain,
+            folded_at,
         });
     }
 
@@ -628,6 +644,7 @@ fn check_reassociation<T: Target>(
         {
             return None;
         }
+        let folded_at = folded_definition(inner_left)?;
         return Some(ReassociationCandidate {
             block_idx,
             instr_idx,
@@ -642,6 +659,7 @@ fn check_reassociation<T: Target>(
             inner_dest,
             op_kind,
             chain,
+            folded_at,
         });
     }
 
@@ -685,7 +703,7 @@ where
     let mut modified: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut changed = false;
 
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for candidate in candidates {
             // Skip if either position has already been rewritten by a prior
             // overlapping candidate. This avoids ambiguous chain rewrites.
@@ -730,26 +748,20 @@ where
             else {
                 continue;
             };
-            let Some((const_block, const_instr_idx)) = editor
+            // The constant's definition where detection found it: rewrites
+            // replace instructions in place, and the constant is private to
+            // this chain, so no earlier candidate moved or changed it.
+            let (const_block, const_instr_idx) = candidate.folded_at;
+            let still_defined = editor
                 .function()
-                .blocks()
-                .iter()
-                .enumerate()
-                .find_map(|(position, block)| {
-                    block
-                        .instructions()
-                        .iter()
-                        .position(|instr| {
-                            matches!(
-                                instr.op(),
-                                SsaOp::Const { dest, .. } if *dest == folded
-                            )
-                        })
-                        .map(|instr| (position, instr))
-                })
-            else {
+                .block(const_block)
+                .and_then(|block| block.instruction(const_instr_idx))
+                .is_some_and(
+                    |instr| matches!(instr.op(), SsaOp::Const { dest, .. } if *dest == folded),
+                );
+            if !still_defined {
                 continue;
-            };
+            }
 
             let inner_exists = editor
                 .function()
@@ -818,14 +830,9 @@ where
         Ok(())
     });
 
-    if result.is_err() {
-        // The session runs under `SsaRollbackPolicy::Never`, so a failed edit or
-        // boundary repair leaves the edits applied - the function is mutated and
-        // possibly mid-repair. Reporting "unchanged" would make the pass-group
-        // transaction skip **both** verification and rollback, keeping damaged
-        // IR and keeping it unchecked. Report the change so the transaction
-        // verifies this function and rolls it back.
-        return true;
+    if let Err(error) = result {
+        env.declined("reassociations", &error);
+        return false;
     }
 
     changed
@@ -897,7 +904,7 @@ where
     fn run(&self, ssa: &mut SsaFunction<T>, env: &PassEnv<'_, T>) -> Result<bool> {
         let ptr_size = env.context().machine().ptr_size;
         let constants = ssa.find_constants();
-        let index = DefUseIndex::<T>::build_with_ops(ssa);
+        let index = env.def_use_with_ops(ssa);
         let uses = ssa.count_uses();
         let candidates = find_candidates(ssa, &constants, &index, &uses);
         Ok(apply_reassociations(ssa, candidates, env, ptr_size))
@@ -925,6 +932,73 @@ mod tests {
         c2: ConstValue<MockTarget>,
     ) -> Option<ConstValue<MockTarget>> {
         OpKind::Add.combine(&c1, &c2, PointerSize::Bit64)
+    }
+
+    /// **Floating-point products are not reassociated.** `(x * 2.0) * 3.0`
+    /// rounds after each product, so it is not `x * 6.0`: no candidate. The
+    /// same chain over integers is one.
+    #[test]
+    fn floating_point_products_are_not_reassociated() {
+        let candidates =
+            |ty: MockType, two: ConstValue<MockTarget>, three: ConstValue<MockTarget>| {
+                let mut ssa: SsaFunction<MockTarget> = SsaFunction::new(1, 0);
+                let x = ssa.create_variable(VariableOrigin::Argument(0), 0, DefSite::entry(), ty);
+                let at = |ssa: &mut SsaFunction<MockTarget>, index: usize| {
+                    ssa.create_variable(VariableOrigin::Phi, 0, DefSite::instruction(0, index), ty)
+                };
+                let (c1, once, c2, twice) = (
+                    at(&mut ssa, 0),
+                    at(&mut ssa, 1),
+                    at(&mut ssa, 2),
+                    at(&mut ssa, 3),
+                );
+                let mut block = SsaBlock::new(0);
+                for op in [
+                    SsaOp::Const {
+                        dest: c1,
+                        value: two,
+                    },
+                    SsaOp::Mul {
+                        dest: once,
+                        left: x,
+                        right: c1,
+                        flags: None,
+                    },
+                    SsaOp::Const {
+                        dest: c2,
+                        value: three,
+                    },
+                    SsaOp::Mul {
+                        dest: twice,
+                        left: once,
+                        right: c2,
+                        flags: None,
+                    },
+                    SsaOp::returns(Some(twice)),
+                ] {
+                    block.add_instruction(SsaInstruction::synthetic(op));
+                }
+                ssa.add_block(block);
+                ssa.recompute_uses();
+                let method = 0u32;
+                let log = EventLog::new();
+                let env = PassEnv::new(&method, &log, AnalysisContext::new(MACHINE));
+                let index = env.def_use_with_ops(&ssa);
+                find_candidates(&ssa, &ssa.find_constants(), &index, &ssa.count_uses()).len()
+            };
+        assert_eq!(
+            candidates(
+                MockType::F64,
+                ConstValue::from(2.0f64),
+                ConstValue::from(3.0f64)
+            ),
+            0
+        );
+        assert_eq!(
+            candidates(MockType::I64, ConstValue::I64(2), ConstValue::I64(3)),
+            1,
+            "control: over integers it is one chain"
+        );
     }
 
     /// `combine` on `Add` sums the two constants.

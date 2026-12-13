@@ -3,7 +3,11 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    analysis::consts::Machine,
+    analysis::{
+        budget::{Allowance, WorkBudget},
+        consts::Machine,
+        doubleword::{Doubleword, WholeAccesses},
+    },
     ir::{function::SsaFunction, ops::SsaOp, value::ConstValue, variable::SsaVarId},
     passes::algebraic::{
         Simplification, SimplificationCandidate, addresses, constants, conversions, identities,
@@ -14,6 +18,39 @@ use crate::{
 
 /// A rule: the simplification it finds of the instruction at a site, if any.
 type Rule<T> = for<'s> fn(&Site<'s, T>) -> Option<SimplificationCandidate<T>>;
+
+/// What every site of one scan shares: how many uses each value has, what
+/// the rules know of the target, the work each rule may do, and the cells
+/// the function accesses, read once when a rule first asks.
+pub struct Scan<'a> {
+    /// How many uses each value has.
+    pub uses: &'a BTreeMap<SsaVarId, usize>,
+    /// What the rules know of the target.
+    pub machine: Machine,
+    /// The work each rule may do, and what it was refused.
+    pub allowance: Allowance,
+    /// The cells the function's loads and stores access: a scan reads the
+    /// function as it stands, editing it only once the scan is done.
+    pub accesses: WholeAccesses,
+}
+
+impl<'a> Scan<'a> {
+    /// A scan reading `uses`, of `machine`, its rules' work bounded by
+    /// `budget`.
+    #[must_use]
+    pub const fn new(
+        uses: &'a BTreeMap<SsaVarId, usize>,
+        machine: Machine,
+        budget: WorkBudget,
+    ) -> Self {
+        Self {
+            uses,
+            machine,
+            allowance: Allowance::new(budget),
+            accesses: WholeAccesses::new(),
+        }
+    }
+}
 
 /// One instruction the rules are asked about, and what is known around it.
 pub struct Site<'a, T: Target> {
@@ -31,6 +68,11 @@ pub struct Site<'a, T: Target> {
     pub uses: &'a BTreeMap<SsaVarId, usize>,
     /// What the rules know of the target.
     pub machine: Machine,
+    /// The work each rule may do, and what it was refused.
+    pub allowance: &'a Allowance,
+    /// The cells the function's loads and stores access, read once for the
+    /// scan.
+    pub accesses: &'a WholeAccesses,
     /// The value the operation defines, where it defines one.
     pub dest: Option<SsaVarId>,
 }
@@ -46,7 +88,7 @@ impl<T: Target> Copy for Site<'_, T> {}
 impl<'a, T: Target> Site<'a, T> {
     /// The rules for any operation, tried in order before an operation of
     /// more than one live value is turned away.
-    const OPERATIONS: [Rule<T>; 8] = [
+    const OPERATIONS: [Rule<T>; 12] = [
         operations::results,
         operations::idle_lanes,
         operations::clear_direction,
@@ -54,11 +96,15 @@ impl<'a, T: Target> Site<'a, T> {
         operations::known_shuffle,
         operations::store_pair,
         operations::narrowed_comparison,
+        operations::peeled_equality,
+        operations::chosen_equality,
+        operations::three_way_comparison,
         operations::never_empty,
+        operations::widened_comparison,
     ];
 
     /// The rules for an operation of one live value, tried in order.
-    const VALUES: [Rule<T>; 39] = [
+    const VALUES: [Rule<T>; 42] = [
         addresses::difference,
         addresses::round_trip,
         addresses::comparison,
@@ -72,8 +118,7 @@ impl<'a, T: Target> Site<'a, T> {
         identities::complement_xor,
         identities::negation_sub,
         identities::negation_fold,
-        identities::double_negation,
-        identities::double_complement,
+        identities::undone,
         identities::authenticated_signature,
         conversions::narrow_truncated,
         addresses::constant_index,
@@ -87,6 +132,10 @@ impl<'a, T: Target> Site<'a, T> {
         idioms::rotation,
         idioms::doubleword_sum,
         idioms::doubleword_regroup,
+        idioms::doubleword_bitwise,
+        idioms::doubleword_compared,
+        idioms::doubleword_product,
+        idioms::doubleword_shifted,
         idioms::doubleword_comparison,
         idioms::wide_load,
         idioms::complement_join,
@@ -101,15 +150,14 @@ impl<'a, T: Target> Site<'a, T> {
     ];
 
     /// The instruction `op` at `instr_idx` of block `block_idx` of `ssa`, with
-    /// the constants and use counts the rules read.
+    /// the constants the rules read and what the scan shares.
     pub fn new(
         ssa: &'a SsaFunction<T>,
         op: &'a SsaOp<T>,
         block_idx: usize,
         instr_idx: usize,
         constants: &'a BTreeMap<SsaVarId, ConstValue<T>>,
-        uses: &'a BTreeMap<SsaVarId, usize>,
-        machine: Machine,
+        scan: &'a Scan<'a>,
     ) -> Self {
         Self {
             ssa,
@@ -117,10 +165,25 @@ impl<'a, T: Target> Site<'a, T> {
             block_idx,
             instr_idx,
             constants,
-            uses,
-            machine,
+            uses: scan.uses,
+            machine: scan.machine,
+            allowance: &scan.allowance,
+            accesses: &scan.accesses,
             dest: op.dest(),
         }
+    }
+
+    /// The double-width arithmetic of the site's function, read within the
+    /// scan's allowance and over the cells the scan has read.
+    #[must_use]
+    pub const fn doubleword(&self) -> Doubleword<'a, T> {
+        Doubleword::new(
+            self.ssa,
+            self.constants,
+            self.machine,
+            self.allowance,
+            self.accesses,
+        )
     }
 
     /// The first simplification a rule finds of the instruction, in the
@@ -172,9 +235,9 @@ impl<'a, T: Target> Site<'a, T> {
     /// Whether nothing reads the flags the operation defines, where it
     /// defines any.
     pub fn flags_dead(&self) -> bool {
-        self.op
-            .flags_dest()
-            .is_none_or(|flags| self.uses.get(&flags).copied().unwrap_or(0) == 0)
+        !self
+            .op
+            .sets_read_flags(|flags| self.uses.get(&flags).copied().unwrap_or(0) != 0)
     }
 
     /// What `var` negates, where a negation defines it.

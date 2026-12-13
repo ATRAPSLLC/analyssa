@@ -50,16 +50,15 @@
 //! the exit. Reach for [`PostDominatorTree::as_dominator_tree`] on the rare
 //! occasion the exit itself is the question.
 
-use crate::{
-    bitset::BitSet,
-    graph::{
-        NodeId,
-        algorithms::{
-            dominators::{DominatorTree, compute_dominance_frontiers, compute_dominators},
-            scc::strongly_connected_components,
-        },
-        traits::{GraphBase, Successors},
+use std::sync::OnceLock;
+
+use crate::graph::{
+    Adjacency, NodeId,
+    algorithms::{
+        dominators::{DominatorTree, compute_dominance_frontiers, compute_dominators},
+        scc::strongly_connected_components,
     },
+    traits::{GraphBase, Predecessors, Successors},
 };
 
 /// A control-flow graph reversed and rooted at a virtual exit.
@@ -68,12 +67,16 @@ use crate::{
 /// standing for "control left the function".
 #[derive(Debug, Clone)]
 pub struct ReverseGraph {
-    /// Reverse adjacency: `edges[n]` are the nodes `n` reaches *backwards*.
-    edges: Vec<Vec<NodeId>>,
+    /// Reverse adjacency: the row of `n` holds the nodes `n` reaches
+    /// *backwards*.
+    edges: Adjacency<NodeId>,
     /// The synthetic root, `graph.node_count()`.
     virtual_exit: NodeId,
     /// One node per terminal SCC, ascending; see [`ReverseGraph::exit_seeds`].
     exit_seeds: Vec<NodeId>,
+    /// The exact inverse of [`Self::edges`], worked out where a question
+    /// asks for it ([`compute_dominance_frontiers`] of the post-dominators).
+    predecessors: OnceLock<Adjacency>,
 }
 
 impl ReverseGraph {
@@ -86,17 +89,6 @@ impl ReverseGraph {
     pub fn new<G: Successors>(graph: &G) -> Self {
         let count = graph.node_count();
         let virtual_exit = NodeId::new(count);
-        let mut edges = vec![Vec::new(); count.saturating_add(1)];
-        for index in 0..count {
-            let node = NodeId::new(index);
-            for successor in graph.successors(node) {
-                if successor.index() < count
-                    && let Some(row) = edges.get_mut(successor.index())
-                {
-                    row.push(node);
-                }
-            }
-        }
         let components = strongly_connected_components(graph);
         let mut scc_of = vec![usize::MAX; count];
         for (index, component) in components.iter().enumerate() {
@@ -131,20 +123,31 @@ impl ReverseGraph {
                 *slot = true;
             }
         }
-        let mut seeds = Vec::new();
-        for (index, seed) in seeded.iter().enumerate() {
-            if *seed {
-                let node = NodeId::new(index);
-                seeds.push(node);
-                if let Some(row) = edges.get_mut(count) {
-                    row.push(node);
+        let seeds: Vec<NodeId> = seeded
+            .iter()
+            .enumerate()
+            .filter(|(_, seed)| **seed)
+            .map(|(index, _)| NodeId::new(index))
+            .collect();
+        // Each edge reversed, sources ascending, then the virtual exit's edge
+        // to each seed, in one buffer.
+        let edges = Adjacency::from_walk(count.saturating_add(1), virtual_exit, |visit| {
+            for index in 0..count {
+                for successor in graph.successors(NodeId::new(index)) {
+                    if successor.index() < count {
+                        visit(successor.index(), NodeId::new(index));
+                    }
                 }
             }
-        }
+            for seed in &seeds {
+                visit(count, *seed);
+            }
+        });
         Self {
             edges,
             virtual_exit,
             exit_seeds: seeds,
+            predecessors: OnceLock::new(),
         }
     }
 
@@ -208,16 +211,16 @@ impl ReverseGraph {
         // any real-node-width operand -- the same hazard one level down. The
         // copy is exact because the source rows provably hold no bit for the
         // virtual exit: a node enters a frontier row only when it has two or
-        // more predecessors, and the exit has none in the reversed graph.
-        let rows = frontiers
-            .iter()
-            .take(real)
-            .map(|row| {
-                let mut narrowed = BitSet::new(real);
-                for bit in row.iter().filter(|bit| *bit < real) {
-                    narrowed.insert_checked(bit);
-                }
-                narrowed
+        // more predecessors, or is the tree's entry and has one, and the exit
+        // is the entry and has none in the reversed graph.
+        let rows = (0..real)
+            .map(|node| {
+                frontiers
+                    .of(node)
+                    .iter()
+                    .copied()
+                    .filter(|controller| *controller < real)
+                    .collect()
             })
             .collect();
 
@@ -227,22 +230,28 @@ impl ReverseGraph {
 
 impl GraphBase for ReverseGraph {
     fn node_count(&self) -> usize {
-        self.edges.len()
+        self.edges.node_count()
     }
 
     fn node_ids(&self) -> impl Iterator<Item = NodeId> {
-        (0..self.edges.len()).map(NodeId::new)
+        (0..self.edges.node_count()).map(NodeId::new)
     }
 }
 
 impl Successors for ReverseGraph {
     fn successors(&self, node: NodeId) -> impl Iterator<Item = NodeId> {
-        self.edges
-            .get(node.index())
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.edges.row(node.index()).iter().copied()
+    }
+}
+
+impl Predecessors for ReverseGraph {
+    fn predecessors(&self, node: NodeId) -> impl Iterator<Item = NodeId> {
+        self.predecessors
+            .get_or_init(|| Adjacency::predecessors_of(self))
+            .row(node.index())
             .iter()
             .copied()
+            .map(NodeId::new)
     }
 }
 
@@ -325,11 +334,13 @@ impl PostDominatorTree {
 
 /// Control dependences over a graph's real nodes.
 ///
-/// Carries exactly `node_count` rows, each `node_count` bits wide.
+/// Carries exactly `node_count` rows, each the nodes controlling one,
+/// ascending: as large as the dependences are, where a bit per node for
+/// every node is the square of the graph.
 #[derive(Debug, Clone)]
 pub struct ControlDependences {
     /// One row per real node.
-    rows: Vec<BitSet>,
+    rows: Vec<Vec<usize>>,
 }
 
 impl ControlDependences {
@@ -339,17 +350,17 @@ impl ControlDependences {
         self.rows.len()
     }
 
-    /// The nodes whose branch decides whether `node` executes.
+    /// The nodes whose branch decides whether `node` executes, ascending.
     #[must_use]
-    pub fn controllers(&self, node: NodeId) -> Option<&BitSet> {
-        self.rows.get(node.index())
+    pub fn controllers(&self, node: NodeId) -> Option<&[usize]> {
+        self.rows.get(node.index()).map(Vec::as_slice)
     }
 
     /// Whether `node`'s execution is decided by a branch in `on`.
     #[must_use]
     pub fn is_control_dependent(&self, node: NodeId, on: NodeId) -> bool {
         self.controllers(node)
-            .is_some_and(|row| row.contains_checked(on.index()))
+            .is_some_and(|row| row.binary_search(&on.index()).is_ok())
     }
 
     /// Whether `node` is control dependent on itself.
@@ -371,14 +382,15 @@ impl ControlDependences {
     pub fn strict_controllers(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         self.controllers(node)
             .into_iter()
-            .flat_map(BitSet::iter)
+            .flatten()
+            .copied()
             .map(NodeId::new)
             .filter(move |controller| *controller != node)
     }
 
     /// Every row, indexed by node.
     #[must_use]
-    pub fn rows(&self) -> &[BitSet] {
+    pub fn rows(&self) -> &[Vec<usize>] {
         &self.rows
     }
 }
@@ -457,7 +469,8 @@ mod tests {
             "arm 2 is control dependent on the branch"
         );
         assert!(
-            cd.controllers(NodeId::new(3)).is_some_and(BitSet::is_empty),
+            cd.controllers(NodeId::new(3))
+                .is_some_and(<[usize]>::is_empty),
             "the join runs whenever the function does: {:?}",
             cd.controllers(NodeId::new(3))
         );
@@ -634,7 +647,7 @@ mod tests {
         assert!(
             control_dependences(&g)
                 .controllers(NodeId::new(0))
-                .is_some_and(BitSet::is_empty)
+                .is_some_and(<[usize]>::is_empty)
         );
     }
 
@@ -679,11 +692,10 @@ mod tests {
         assert_eq!(cd.node_count(), 4);
         assert_eq!(cd.rows().len(), 4);
         for row in cd.rows() {
-            // `union_with` asserts equal width, so this aborts outright if a
-            // row is still `node_count + 1` bits wide. That abort is the whole
-            // point of the assertion: it is what a caller would hit.
-            let mut real_width = BitSet::new(4);
-            real_width.union_with(row);
+            assert!(
+                row.iter().all(|controller| *controller < 4),
+                "a row names the virtual exit: {row:?}"
+            );
         }
     }
 

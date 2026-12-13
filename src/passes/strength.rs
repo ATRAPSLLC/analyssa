@@ -35,7 +35,7 @@
 
 use crate::{
     Result,
-    analysis::DefUseIndex,
+    analysis::{DefUseIndex, decide::IntShape},
     events::EventKind,
     ir::{
         function::{SsaEditOptions, SsaFunction},
@@ -44,7 +44,7 @@ use crate::{
         variable::SsaVarId,
         varstore::VarSet,
     },
-    passes::{decide::IntShape, utils::is_power_of_two},
+    passes::utils::is_power_of_two,
     scheduling::{FunctionPass, ModificationScope, PassEnv},
     target::Target,
 };
@@ -77,7 +77,7 @@ fn run_with_facts<T>(
 where
     T: Target,
 {
-    let index = DefUseIndex::<T>::build_with_ops(ssa);
+    let index = env.def_use_with_ops(ssa);
     let unmodified: &SsaFunction<T> = ssa;
     let candidates = find_candidates(unmodified, &index, &|var| is_non_negative(unmodified, var));
     apply_reductions(ssa, candidates, env)
@@ -140,22 +140,12 @@ impl<'a, T: Target> ReductionChecker<'a, T> {
         }
     }
 
-    /// Returns `true` when an op's `flags` definition can be discarded.
-    ///
-    /// `flags` is a real secondary definition (`SsaOp::defs()` yields it,
-    /// `SsaOp::ReadFlags` and `SsaOp::BranchFlags` consume it), and none of the
-    /// replacement ops reproduces it - nor could they correctly: `shl`'s CF/OF
-    /// are not `imul`'s, so forwarding the variable through would substitute one
-    /// instruction's flag semantics for another's.
-    ///
-    /// But *most* flag definitions are never read. A lifter emits flags for
-    /// nearly every arithmetic instruction while only a few feed a conditional
-    /// branch, so refusing every flag-producing op would disable this pass on
-    /// essentially all native code. When nothing reads the definition, dropping
-    /// it along with the op it belonged to is exactly what dead-code elimination
-    /// would do anyway.
-    fn flags_are_dead(&self, flags: Option<SsaVarId>) -> bool {
-        flags.is_none_or(|flags| self.index.use_count(flags) == 0)
+    /// Whether `op` sets flags something reads, which no replacement
+    /// reproduces: `shl`'s CF/OF are not `imul`'s, so forwarding the variable
+    /// through would substitute one instruction's flag semantics for
+    /// another's ([`SsaOp::sets_read_flags`]).
+    fn sets_read_flags(&self, op: &SsaOp<T>) -> bool {
+        op.sets_read_flags(|flags| self.index.use_count(flags) > 0)
     }
 
     /// Build a candidate rewriting `value * 2^n` into `value << n`.
@@ -390,8 +380,8 @@ fn find_candidates<T: Target>(
 /// Dispatch one instruction to the matching reduction check.
 ///
 /// Recognises `Mul`, unsigned/signed `Div`, and unsigned/signed `Rem`. Every
-/// arm binds `flags` explicitly and only proceeds when
-/// [`ReductionChecker::flags_are_dead`] holds, because the cheaper ops do not
+/// operation setting flags something reads is declined
+/// ([`ReductionChecker::sets_read_flags`]), because the cheaper ops do not
 /// reproduce the original instruction's flag semantics. Multiplication is
 /// commutative, so both operand orderings are tried as the potential
 /// power-of-two factor. The signed `Div`/`Rem` arms additionally require
@@ -414,17 +404,13 @@ fn check_reduction<T: Target>(
     checker: &ReductionChecker<'_, T>,
     is_non_negative: &dyn Fn(SsaVarId) -> bool,
 ) -> Option<ReductionCandidate<T>> {
+    if checker.sets_read_flags(op) {
+        return None;
+    }
     match op {
-        // Every arm binds `flags` explicitly rather than swallowing it with
-        // `..`, and declines when that definition is live - see
-        // `ReductionChecker::flags_are_dead` for why liveness rather than mere
-        // presence is the right condition.
         SsaOp::Mul {
-            dest,
-            left,
-            right,
-            flags,
-        } if checker.flags_are_dead(*flags) => {
+            dest, left, right, ..
+        } => {
             if let Some(candidate) = checker.try_mul_reduction(*dest, *left, *right, location) {
                 return Some(candidate);
             }
@@ -435,17 +421,15 @@ fn check_reduction<T: Target>(
             left,
             right,
             unsigned: true,
-            flags,
-        } if checker.flags_are_dead(*flags) => {
-            checker.try_div_reduction(*dest, *left, *right, true, location)
-        }
+            ..
+        } => checker.try_div_reduction(*dest, *left, *right, true, location),
         SsaOp::Div {
             dest,
             left,
             right,
             unsigned: false,
-            flags,
-        } if checker.flags_are_dead(*flags) => checker
+            ..
+        } => checker
             .try_div_reduction(*dest, *left, *right, false, location)
             .filter(|_| is_non_negative(*left)),
         SsaOp::Rem {
@@ -453,17 +437,15 @@ fn check_reduction<T: Target>(
             left,
             right,
             unsigned: true,
-            flags,
-        } if checker.flags_are_dead(*flags) => {
-            checker.try_rem_reduction(*dest, *left, *right, true, location)
-        }
+            ..
+        } => checker.try_rem_reduction(*dest, *left, *right, true, location),
         SsaOp::Rem {
             dest,
             left,
             right,
             unsigned: false,
-            flags,
-        } if checker.flags_are_dead(*flags) => checker
+            ..
+        } => checker
             .try_rem_reduction(*dest, *left, *right, false, location)
             .filter(|_| is_non_negative(*left)),
         _ => None,
@@ -476,10 +458,8 @@ fn check_reduction<T: Target>(
 /// (retyped to the exponent or mask) and the arithmetic op (replaced with the
 /// shift or `And`). Both target sites are re-checked for existence first,
 /// because an earlier candidate's edits may have shifted or removed them; a
-/// vanished site is skipped rather than mis-addressed. A failed edit under the
-/// `Never` rollback policy leaves the function mutated, so the error path
-/// reports `true` to force the enclosing transaction to verify and roll back
-/// rather than trusting damaged IR.
+/// vanished site is skipped rather than mis-addressed. An edit the verifier
+/// refuses is undone and recorded declined.
 ///
 /// # Arguments
 ///
@@ -489,7 +469,7 @@ fn check_reduction<T: Target>(
 ///
 /// # Returns
 ///
-/// `true` if any reduction was applied (or the edit failed mid-flight).
+/// `true` if any reduction was applied.
 fn apply_reductions<T>(
     ssa: &mut SsaFunction<T>,
     candidates: Vec<ReductionCandidate<T>>,
@@ -499,7 +479,7 @@ where
     T: Target,
 {
     let mut changed = false;
-    let result = ssa.edit(SsaEditOptions::new(), |editor| {
+    let result = env.edit(ssa, SsaEditOptions::new(), |editor| {
         for candidate in candidates {
             let const_exists = editor
                 .function()
@@ -538,14 +518,9 @@ where
         Ok(())
     });
 
-    if result.is_err() {
-        // The session runs under `SsaRollbackPolicy::Never`, so a failed edit or
-        // boundary repair leaves the edits applied - the function is mutated and
-        // possibly mid-repair. Reporting "unchanged" would make the pass-group
-        // transaction skip **both** verification and rollback, keeping damaged
-        // IR and keeping it unchecked. Report the change so the transaction
-        // verifies this function and rolls it back.
-        return true;
+    if let Err(error) = result {
+        env.declined("strength reductions", &error);
+        return false;
     }
 
     changed

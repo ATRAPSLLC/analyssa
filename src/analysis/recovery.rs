@@ -43,8 +43,9 @@ use thiserror::Error;
 use crate::{
     BitSet,
     analysis::{
+        cache::DefUseOf,
         cfg::SsaCfg,
-        defuse::DefUseIndex,
+        context::AnalysisContext,
         structure::{
             BlockSet, DEFAULT_MAX_DEPTH, HandlerFilter, ProtectedHandler, ProtectedHandlerKind,
             ProtectedRegion, StructureOptions, Structured, structure,
@@ -272,7 +273,7 @@ fn blocks_of(range: BlockRange, block_count: usize) -> BlockSet {
 pub fn condition_only_blocks<T: Target>(ssa: &SsaFunction<T>) -> BlockSet {
     let block_count = ssa.block_count();
     let mut set = BlockSet::new(block_count);
-    let defs = DefUseIndex::build(ssa);
+    let defs = DefUseOf::of(ssa, None);
 
     for (index, block) in ssa.iter_blocks() {
         if !block.has_no_phis() {
@@ -380,6 +381,9 @@ fn no_return_blocks<T: Target>(ssa: &SsaFunction<T>) -> BlockSet {
 /// would let a caller hand in one built any other way - a precondition with
 /// nothing to enforce it.
 ///
+/// `context`'s budget bounds the search and its interrupt stops it
+/// ([`StructureOptions::budget`], [`StructureOptions::interrupt`]).
+///
 /// Always succeeds. Recovery quality is a count on
 /// [`Structured::metrics`](crate::analysis::Structured), and clause loss is a
 /// list on the regions; neither is an error.
@@ -387,11 +391,14 @@ fn no_return_blocks<T: Target>(ssa: &SsaFunction<T>) -> BlockSet {
 /// # Examples
 ///
 /// ```rust
-/// use analyssa::{analysis::recovery::structure_ssa, testing::try_catch_fixture};
+/// use analyssa::{
+///     analysis::{AnalysisContext, recovery::structure_ssa},
+///     testing::{MACHINE, try_catch_fixture},
+/// };
 ///
 /// // B0 -> B1 (the protected body) -> B3; B2 is the handler, which no
 /// // terminator names.
-/// let recovered = structure_ssa(&try_catch_fixture());
+/// let recovered = structure_ssa(&try_catch_fixture(), &AnalysisContext::new(MACHINE));
 ///
 /// assert_eq!(recovered.regions.regions().len(), 1, "one try region");
 /// assert!(recovered.regions.rejected().is_empty(), "and nothing was lost");
@@ -401,7 +408,7 @@ fn no_return_blocks<T: Target>(ssa: &SsaFunction<T>) -> BlockSet {
 /// );
 /// ```
 #[must_use]
-pub fn structure_ssa<T: Target>(ssa: &SsaFunction<T>) -> Recovered {
+pub fn structure_ssa<T: Target>(ssa: &SsaFunction<T>, context: &AnalysisContext<'_>) -> Recovered {
     let regions = ProtectedRegions::from_function(ssa);
     let condition_only = condition_only_blocks(ssa);
     let cfg = SsaCfg::from_ssa(ssa);
@@ -438,6 +445,8 @@ pub fn structure_ssa<T: Target>(ssa: &SsaFunction<T>) -> Recovered {
             edge_blocks: BlockSet::new(ssa.block_count()),
             repeated_tests: BTreeMap::new(),
             threaded_tests: BTreeMap::new(),
+            budget: *context.budget(),
+            interrupt: context.probe(),
             // A block's rows, each a statement at most.
             statements: ssa
                 .blocks()
@@ -457,6 +466,8 @@ pub fn structure_ssa<T: Target>(ssa: &SsaFunction<T>) -> Recovered {
 mod tests {
     use super::*;
     use crate::{
+        analysis::budget::WorkBudget,
+        interrupt::Probe,
         ir::{
             SsaExceptionHandler,
             block::SsaBlock,
@@ -466,7 +477,7 @@ mod tests {
             value::ConstValue,
             variable::{DefSite, VariableOrigin},
         },
-        testing::{MockTarget, MockType, try_catch_fixture},
+        testing::{MACHINE, MockTarget, MockType, try_catch_fixture},
     };
 
     fn instr(op: SsaOp<MockTarget>) -> SsaInstruction<MockTarget> {
@@ -504,6 +515,7 @@ mod tests {
             handler_range: handler,
             filter_range: filter,
             selector: None,
+            guards_itself: false,
         }
     }
 
@@ -647,7 +659,7 @@ mod tests {
             None,
         )]);
 
-        let recovered = structure_ssa(&ssa);
+        let recovered = structure_ssa(&ssa, &AnalysisContext::new(MACHINE));
 
         assert!(
             recovered.regions.regions().is_empty(),
@@ -793,7 +805,7 @@ mod tests {
     /// two-way branch.
     #[test]
     fn structure_ssa_keeps_the_handler_out_of_the_control_flow() {
-        let recovered = structure_ssa(&try_catch_fixture());
+        let recovered = structure_ssa(&try_catch_fixture(), &AnalysisContext::new(MACHINE));
 
         assert_eq!(recovered.regions.regions().len(), 1);
         assert!(recovered.regions.rejected().is_empty());
@@ -817,7 +829,7 @@ mod tests {
             vec![SsaOp::returns(None)],
         ]);
 
-        let recovered = structure_ssa(&ssa);
+        let recovered = structure_ssa(&ssa, &AnalysisContext::new(MACHINE));
         assert!(recovered.regions.is_empty());
         assert!(recovered.regions.rejected().is_empty());
 
@@ -841,6 +853,8 @@ mod tests {
                 edge_blocks: BlockSet::new(ssa.block_count()),
                 repeated_tests: BTreeMap::new(),
                 threaded_tests: BTreeMap::new(),
+                budget: WorkBudget::DEFAULT,
+                interrupt: Probe::none(),
             },
         );
 

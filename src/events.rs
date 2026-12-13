@@ -34,12 +34,22 @@
 //! assert!(log.has(EventKind::ConstantFolded));
 //! ```
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt, mem,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use boxcar::{Iter as BoxcarIter, Vec as BoxcarVec};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{analysis::budget::Exhaustion, target::Target};
+use crate::{
+    budget::{Budget, Exhaustion, WorkBudget},
+    target::Target,
+};
 
 /// Categories of events that can be logged. Target-agnostic - labels are
 /// purely descriptive and carry no host types.
@@ -107,9 +117,95 @@ pub enum EventKind {
     /// A pass failed on a function and its change was rolled back: the
     /// function is as it was before the pass. The message says why.
     PassFailed,
+    /// A rewrite a pass found could not be applied and was undone: the
+    /// function is as it was before that edit, and the pass went on with the
+    /// rest. The message names the rewrite and why it was refused.
+    EditDeclined,
+    /// A loop counter every use of which added one constant was rebased by
+    /// it, so its uses read it as themselves.
+    InductionRebased,
+    /// An output nothing read was removed from an instruction that stays:
+    /// the flags beside a value the function still reads.
+    OutputRemoved,
 }
 
 impl EventKind {
+    /// Every kind, in declaration order: [`Self::index`] is a kind's
+    /// position here.
+    pub const ALL: [Self; 30] = [
+        Self::StringDecrypted,
+        Self::ConstantDecrypted,
+        Self::ConstantFolded,
+        Self::BranchSimplified,
+        Self::InstructionRemoved,
+        Self::BlockRemoved,
+        Self::MethodInlined,
+        Self::PhiSimplified,
+        Self::ValueResolved,
+        Self::MethodMarkedDead,
+        Self::ControlFlowRestructured,
+        Self::OpaquePredicateRemoved,
+        Self::CopyPropagated,
+        Self::ArrayDecrypted,
+        Self::StrengthReduced,
+        Self::VariablesCompacted,
+        Self::MethodBodyDecrypted,
+        Self::ResourceDecrypted,
+        Self::AntiTamperRemoved,
+        Self::ArtifactRemoved,
+        Self::CodeRegenerated,
+        Self::LoadForwarded,
+        Self::DeadStoreRemoved,
+        Self::ImageLoadFolded,
+        Self::BudgetExhausted,
+        Self::CodegenRefused,
+        Self::PassFailed,
+        Self::EditDeclined,
+        Self::InductionRebased,
+        Self::OutputRemoved,
+    ];
+
+    /// Returns the kind's position in [`Self::ALL`].
+    ///
+    /// A kind added to the enum takes the next position here, and its place
+    /// at the end of [`Self::ALL`]: the counts an event log keeps by kind
+    /// have a place for each kind listed there.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::StringDecrypted => 0,
+            Self::ConstantDecrypted => 1,
+            Self::ConstantFolded => 2,
+            Self::BranchSimplified => 3,
+            Self::InstructionRemoved => 4,
+            Self::BlockRemoved => 5,
+            Self::MethodInlined => 6,
+            Self::PhiSimplified => 7,
+            Self::ValueResolved => 8,
+            Self::MethodMarkedDead => 9,
+            Self::ControlFlowRestructured => 10,
+            Self::OpaquePredicateRemoved => 11,
+            Self::CopyPropagated => 12,
+            Self::ArrayDecrypted => 13,
+            Self::StrengthReduced => 14,
+            Self::VariablesCompacted => 15,
+            Self::MethodBodyDecrypted => 16,
+            Self::ResourceDecrypted => 17,
+            Self::AntiTamperRemoved => 18,
+            Self::ArtifactRemoved => 19,
+            Self::CodeRegenerated => 20,
+            Self::LoadForwarded => 21,
+            Self::DeadStoreRemoved => 22,
+            Self::ImageLoadFolded => 23,
+            Self::BudgetExhausted => 24,
+            Self::CodegenRefused => 25,
+            Self::PassFailed => 26,
+            Self::EditDeclined => 27,
+            Self::InductionRebased => 28,
+            Self::OutputRemoved => 29,
+        }
+    }
+
     /// Returns a human-readable description of this event kind.
     #[must_use]
     pub fn description(&self) -> &'static str {
@@ -120,6 +216,9 @@ impl EventKind {
             Self::BudgetExhausted => "budget exhausted",
             Self::CodegenRefused => "codegen refused",
             Self::PassFailed => "pass failed",
+            Self::EditDeclined => "edit declined",
+            Self::InductionRebased => "induction rebased",
+            Self::OutputRemoved => "output removed",
             Self::StringDecrypted => "string decrypted",
             Self::ConstantDecrypted => "constant decrypted",
             Self::ConstantFolded => "constant folded",
@@ -148,15 +247,15 @@ impl EventKind {
     ///
     /// Every kind counts as a transformation except [`Self::CodeRegenerated`],
     /// which merely records that output was re-emitted rather than that the IR
-    /// changed, and [`Self::CodegenRefused`] and [`Self::PassFailed`], which
-    /// record that something did not happen. Summaries and transformation
+    /// changed, and [`Self::CodegenRefused`], [`Self::PassFailed`] and
+    /// [`Self::EditDeclined`], which record that something did not happen. Summaries and transformation
     /// counts exclude them so a pure re-serialization is not reported as an
     /// optimization.
     #[must_use]
     pub fn is_transformation(&self) -> bool {
         !matches!(
             self,
-            Self::CodeRegenerated | Self::CodegenRefused | Self::PassFailed
+            Self::CodeRegenerated | Self::CodegenRefused | Self::PassFailed | Self::EditDeclined
         )
     }
 }
@@ -230,22 +329,14 @@ pub trait EventListener<T: Target> {
         true
     }
 
-    /// Number of events recorded so far.
+    /// Counts every event recorded so far, by kind.
     ///
-    /// Used as a snapshot marker so a caller can summarise what happened between
-    /// two points. Defaults to `0` for sinks that keep no history, which makes
-    /// [`Self::count_by_kind_since`] correctly report nothing.
-    fn recorded_count(&self) -> usize {
-        0
-    }
-
-    /// Counts events by kind recorded at or after `offset`.
-    ///
-    /// Defaults to empty for sinks that keep no history. Callers should treat an
-    /// empty result as "no detail available" rather than "nothing happened".
-    fn count_by_kind_since(&self, offset: usize) -> FxHashMap<EventKind, usize> {
-        let _ = offset;
-        FxHashMap::default()
+    /// Two counts taken around some work tell what it recorded
+    /// ([`EventCounts::since`]). Defaults to nothing for sinks that keep no
+    /// history: callers treat an empty count as "no detail available" rather
+    /// than "nothing happened".
+    fn counts(&self) -> EventCounts {
+        EventCounts::default()
     }
 
     /// Open a fluent builder for an event of `kind`. The event is appended
@@ -364,19 +455,72 @@ impl<T: Target, L: EventListener<T> + ?Sized> Drop for EventBuilder<'_, T, L> {
     }
 }
 
+/// How many events of each kind were recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventCounts {
+    /// The events of each kind, by [`EventKind::index`].
+    by_kind: [usize; EventKind::ALL.len()],
+}
+
+impl EventCounts {
+    /// Returns how many events of `kind` were recorded.
+    #[must_use]
+    pub fn of(&self, kind: EventKind) -> usize {
+        self.by_kind.get(kind.index()).copied().unwrap_or(0)
+    }
+
+    /// Returns whether no event was recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_kind.iter().all(|count| *count == 0)
+    }
+
+    /// Returns the events recorded since `earlier` was counted, by kind.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        let mut by_kind = self.by_kind;
+        for (count, before) in by_kind.iter_mut().zip(earlier.by_kind) {
+            *count = count.saturating_sub(before);
+        }
+        Self { by_kind }
+    }
+
+    /// Returns each kind with at least one event, and its count, in
+    /// [`EventKind::ALL`] order.
+    pub fn iter(&self) -> impl Iterator<Item = (EventKind, usize)> + '_ {
+        EventKind::ALL
+            .into_iter()
+            .zip(self.by_kind)
+            .filter(|(_, count)| *count > 0)
+    }
+}
+
 /// Concrete event sink storing events for later inspection, summary, and
 /// filtering. Thread-safe append: events can be recorded concurrently from
 /// multiple threads using shared references (`&self`) thanks to
 /// [`boxcar::Vec`].
+///
+/// The log keeps the events its [`Budget::RetainedEvents`] limit allows, and
+/// counts every event, kept or not, by kind: the counts, and the methods
+/// events name, stay exact however long the log runs, where only the events
+/// themselves stop being kept ([`Self::exhaustion`] says when).
 pub struct EventLog<T: Target> {
+    /// The events kept, in the order they were given their slots.
     events: BoxcarVec<Event<T>>,
+    /// The most events kept.
+    retained: usize,
+    /// The slots handed out to events pushed: one past `retained` is an
+    /// event not kept.
+    slots: AtomicUsize,
+    /// Every event pushed, by [`EventKind::index`].
+    by_kind: [AtomicUsize; EventKind::ALL.len()],
+    /// The methods named by events not kept.
+    unkept_methods: Mutex<FxHashSet<T::MethodRef>>,
 }
 
 impl<T: Target> Default for EventLog<T> {
     fn default() -> Self {
-        Self {
-            events: BoxcarVec::new(),
-        }
+        Self::within(&WorkBudget::DEFAULT)
     }
 }
 
@@ -384,39 +528,75 @@ impl<T: Target> fmt::Debug for EventLog<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventLog")
             .field("len", &self.len())
+            .field("kept", &self.events.count())
             .finish()
     }
 }
 
 impl<T: Target> Clone for EventLog<T> {
     fn clone(&self) -> Self {
-        let new_log = Self::new();
+        let events = BoxcarVec::new();
         for (_, event) in &self.events {
-            new_log.events.push(event.clone());
+            events.push(event.clone());
         }
-        new_log
+        Self {
+            events,
+            retained: self.retained,
+            slots: AtomicUsize::new(self.slots.load(Ordering::Relaxed)),
+            by_kind: self
+                .by_kind
+                .each_ref()
+                .map(|count| AtomicUsize::new(count.load(Ordering::Relaxed))),
+            unkept_methods: Mutex::new(self.unkept_methods_now()),
+        }
     }
 }
 
 impl<T: Target> EventListener<T> for EventLog<T> {
     fn push(&self, event: Event<T>) {
-        self.events.push(event);
+        if let Some(count) = self.by_kind.get(event.kind.index()) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        let slot = self.slots.fetch_add(1, Ordering::Relaxed);
+        if slot < self.retained {
+            self.events.push(event);
+        } else if let Some(method) = event.method {
+            self.unkept_methods
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(method);
+        }
     }
 
-    fn recorded_count(&self) -> usize {
-        self.len()
-    }
-
-    fn count_by_kind_since(&self, offset: usize) -> FxHashMap<EventKind, usize> {
-        Self::count_by_kind_since(self, offset)
+    fn counts(&self) -> EventCounts {
+        Self::counts(self)
     }
 }
 
 impl<T: Target> EventLog<T> {
-    /// Creates an empty event log.
+    /// Creates an empty event log, keeping as many events as the default
+    /// budget's [`Budget::RetainedEvents`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty event log, keeping as many events as `budget`'s
+    /// [`Budget::RetainedEvents`].
+    #[must_use]
+    pub fn within(budget: &WorkBudget) -> Self {
+        Self::keeping(budget.limit(Budget::RetainedEvents))
+    }
+
+    /// An empty log keeping at most `retained` events.
+    fn keeping(retained: usize) -> Self {
+        Self {
+            events: BoxcarVec::new(),
+            retained,
+            slots: AtomicUsize::new(0),
+            by_kind: [const { AtomicUsize::new(0) }; EventKind::ALL.len()],
+            unkept_methods: Mutex::new(FxHashSet::default()),
+        }
     }
 
     /// Open a fluent builder for an event of `kind`. Mirrors
@@ -430,75 +610,122 @@ impl<T: Target> EventLog<T> {
     /// Returns true if no events have been logged.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.events.count() == 0
+        self.len() == 0
     }
 
-    /// Returns the total number of events.
+    /// Returns the total number of events logged, kept or not.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.events.count()
+        self.by_kind.iter().fold(0usize, |total, count| {
+            total.saturating_add(count.load(Ordering::Relaxed))
+        })
     }
 
-    /// Merges another event log into this one.
-    pub fn merge(&self, other: &EventLog<T>) {
-        for (_, event) in &other.events {
-            self.events.push(event.clone());
+    /// Returns the [`Budget::RetainedEvents`] exhaustion once an event was
+    /// logged and not kept: the events kept as its limit, and the events
+    /// logged as its demand.
+    #[must_use]
+    pub fn exhaustion(&self) -> Option<Exhaustion> {
+        let exhaustion = Exhaustion {
+            budget: Budget::RetainedEvents,
+            limit: self.events.count(),
+            demand: self.len(),
+        };
+        exhaustion.is_exhausted().then_some(exhaustion)
+    }
+
+    /// Moves every event of `other` into this log, counted, and kept as far
+    /// as this log keeps events.
+    ///
+    /// The events `other` counted but did not keep are counted here too,
+    /// with the methods they named.
+    pub fn merge(&self, other: EventLog<T>) {
+        let EventLog {
+            events,
+            by_kind,
+            unkept_methods,
+            ..
+        } = other;
+        // What `other` counted and did not keep, by kind: its counts less
+        // the events it kept.
+        let mut unkept = by_kind.map(AtomicUsize::into_inner);
+        for event in events {
+            if let Some(count) = unkept.get_mut(event.kind.index()) {
+                *count = count.saturating_sub(1);
+            }
+            self.push(event);
+        }
+        for (count, more) in self.by_kind.iter().zip(unkept) {
+            count.fetch_add(more, Ordering::Relaxed);
+        }
+        let unkept_methods = unkept_methods
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !unkept_methods.is_empty() {
+            self.unkept_methods
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(unkept_methods);
         }
     }
 
-    /// Returns true if any event of the given kind exists.
+    /// Returns true if any event of the given kind was logged.
     #[must_use]
     pub fn has(&self, kind: EventKind) -> bool {
-        self.events.iter().any(|(_, e)| e.kind == kind)
+        self.count_kind(kind) > 0
     }
 
-    /// Returns true if any of the given event kinds exist.
+    /// Returns true if any event of the given kinds was logged.
     #[must_use]
     pub fn has_any(&self, kinds: &[EventKind]) -> bool {
-        self.events.iter().any(|(_, e)| kinds.contains(&e.kind))
+        kinds.iter().any(|kind| self.has(*kind))
     }
 
-    /// Counts events of the given kind.
+    /// Counts the events of the given kind logged, kept or not.
     #[must_use]
     pub fn count_kind(&self, kind: EventKind) -> usize {
-        self.events.iter().filter(|(_, e)| e.kind == kind).count()
+        self.by_kind
+            .get(kind.index())
+            .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 
-    /// Returns an iterator over all events.
+    /// Counts every event logged, kept or not, by kind.
+    #[must_use]
+    pub fn counts(&self) -> EventCounts {
+        EventCounts {
+            by_kind: self
+                .by_kind
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Returns an iterator over the events kept.
     pub fn iter(&self) -> impl Iterator<Item = &Event<T>> {
         self.events.iter().map(|(_, e)| e)
     }
 
-    /// Returns an iterator over events of a specific kind.
+    /// Returns an iterator over the events kept of a specific kind.
     pub fn filter_kind(&self, kind: EventKind) -> impl Iterator<Item = &Event<T>> + '_ {
         self.events
             .iter()
             .filter_map(move |(_, e)| if e.kind == kind { Some(e) } else { None })
     }
 
-    /// Takes ownership of the events by cloning into a new EventLog.
-    ///
-    /// This is useful when the context is being consumed and you need to
-    /// extract the events. Since `boxcar::Vec` is append-only and doesn't
-    /// support draining, this creates a clone.
+    /// Takes every event out of this log, leaving it empty, with its limit.
     #[must_use]
-    pub fn take(&self) -> EventLog<T> {
-        self.clone()
+    pub fn take(&mut self) -> EventLog<T> {
+        mem::replace(self, Self::keeping(self.retained))
     }
 
-    /// Consumes the log and returns its events, moving them out instead of
-    /// cloning.
-    ///
-    /// Prefer this over [`take`](Self::take) when the log is owned and no
-    /// longer needed: `take` must deep-clone every event (including its
-    /// `String` message) because `boxcar::Vec` is append-only, whereas this
-    /// drains the backing store by value.
+    /// Consumes the log and returns the events it kept, moving them out
+    /// instead of cloning.
     #[must_use]
     pub fn into_events(self) -> Vec<Event<T>> {
         self.events.into_iter().collect()
     }
 
-    /// Returns an iterator over events for a specific method.
+    /// Returns an iterator over the events kept for a specific method.
     pub fn filter_method<'a>(
         &'a self,
         method: &'a T::MethodRef,
@@ -512,7 +739,7 @@ impl<T: Target> EventLog<T> {
         })
     }
 
-    /// Returns an iterator over transformation events only.
+    /// Returns an iterator over the transformation events kept.
     pub fn transformations(&self) -> impl Iterator<Item = &Event<T>> + '_ {
         self.events.iter().filter_map(|(_, e)| {
             if e.kind.is_transformation() {
@@ -523,50 +750,35 @@ impl<T: Target> EventLog<T> {
         })
     }
 
-    /// Counts events grouped by kind.
+    /// Counts every event logged, kept or not, grouped by kind.
     #[must_use]
     pub fn count_by_kind(&self) -> FxHashMap<EventKind, usize> {
-        let mut counts: FxHashMap<EventKind, usize> = FxHashMap::default();
-        for (_, event) in &self.events {
-            let entry = counts.entry(event.kind).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-        counts
+        self.counts().iter().collect()
     }
 
-    /// Counts events grouped by kind, starting from the given offset.
-    ///
-    /// Used by the scheduler to compute per-pass event deltas without
-    /// iterating the entire log.
-    #[must_use]
-    pub fn count_by_kind_since(&self, offset: usize) -> FxHashMap<EventKind, usize> {
-        let mut counts: FxHashMap<EventKind, usize> = FxHashMap::default();
-        for (idx, event) in &self.events {
-            if idx >= offset {
-                let entry = counts.entry(event.kind).or_insert(0);
-                *entry = entry.saturating_add(1);
-            }
-        }
-        counts
-    }
-
-    /// Returns the number of transformation events.
+    /// Returns the number of transformation events logged, kept or not.
     #[must_use]
     pub fn transformation_count(&self) -> usize {
-        self.events
+        self.counts()
             .iter()
-            .filter(|(_, e)| e.kind.is_transformation())
-            .count()
+            .filter(|(kind, _)| kind.is_transformation())
+            .fold(0usize, |total, (_, count)| total.saturating_add(count))
     }
 
-    /// Returns the number of unique methods with events.
+    /// Returns the number of distinct methods events named, kept or not.
     #[must_use]
     pub fn methods_affected(&self) -> usize {
-        self.events
-            .iter()
-            .filter_map(|(_, e)| e.method.as_ref())
-            .collect::<FxHashSet<_>>()
-            .len()
+        let mut methods = self.unkept_methods_now();
+        methods.extend(self.events.iter().filter_map(|(_, e)| e.method.clone()));
+        methods.len()
+    }
+
+    /// The methods named by events not kept, as they stand.
+    fn unkept_methods_now(&self) -> FxHashSet<T::MethodRef> {
+        self.unkept_methods
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Generates a human-readable summary of all events.
@@ -629,7 +841,7 @@ impl<'a, T: Target> IntoIterator for &'a EventLog<T> {
 impl<T: Target> Extend<Event<T>> for EventLog<T> {
     fn extend<I: IntoIterator<Item = Event<T>>>(&mut self, iter: I) {
         for event in iter {
-            self.events.push(event);
+            self.push(event);
         }
     }
 }
@@ -638,7 +850,7 @@ impl<T: Target> FromIterator<Event<T>> for EventLog<T> {
     fn from_iter<I: IntoIterator<Item = Event<T>>>(iter: I) -> Self {
         let log = Self::new();
         for event in iter {
-            log.events.push(event);
+            log.push(event);
         }
         log
     }
@@ -871,9 +1083,9 @@ mod tests {
     use std::{sync::Arc, thread};
 
     use super::*;
-    use crate::testing::MockTarget;
+    use crate::{target::TargetTypes, testing::MockTarget};
 
-    type Method = <MockTarget as Target>::MethodRef;
+    type Method = <MockTarget as TargetTypes>::MethodRef;
 
     fn method(id: u32) -> Method {
         id
@@ -962,7 +1174,7 @@ mod tests {
         log1.record(EventKind::StringDecrypted).at(m, 0x10);
         log2.record(EventKind::ConstantFolded).at(m, 0x20);
 
-        log1.merge(&log2);
+        log1.merge(log2);
 
         assert_eq!(log1.len(), 2);
         assert!(log1.has(EventKind::StringDecrypted));
@@ -1000,29 +1212,133 @@ mod tests {
         assert_eq!(counts.get(&EventKind::BlockRemoved), None);
     }
 
-    /// `count_by_kind_since` counts only events at or after the offset.
+    /// **Two counts tell what was logged between them.**
     #[test]
-    fn count_by_kind_since() {
+    fn counts_since_an_earlier_count_are_what_was_logged_between() {
         let log: EventLog<MockTarget> = EventLog::new();
         let m = method(0x06000001);
 
         log.record(EventKind::StringDecrypted).at(m, 0x10);
         log.record(EventKind::StringDecrypted).at(m, 0x20);
 
-        let offset = log.len();
+        let before = log.counts();
 
         log.record(EventKind::ConstantFolded).at(m, 0x30);
         log.record(EventKind::ConstantFolded).at(m, 0x40);
         log.record(EventKind::StringDecrypted).at(m, 0x50);
 
-        let counts = log.count_by_kind_since(offset);
-        assert_eq!(counts.get(&EventKind::ConstantFolded), Some(&2));
-        assert_eq!(counts.get(&EventKind::StringDecrypted), Some(&1));
-        assert_eq!(counts.get(&EventKind::BlockRemoved), None);
+        let between = log.counts().since(&before);
+        assert_eq!(between.of(EventKind::ConstantFolded), 2);
+        assert_eq!(between.of(EventKind::StringDecrypted), 1);
+        assert_eq!(between.of(EventKind::BlockRemoved), 0);
+        assert_eq!(
+            between.iter().collect::<Vec<_>>(),
+            [
+                (EventKind::StringDecrypted, 1),
+                (EventKind::ConstantFolded, 2)
+            ]
+        );
 
-        let all = log.count_by_kind_since(0);
-        assert_eq!(all.get(&EventKind::StringDecrypted), Some(&3));
-        assert_eq!(all.get(&EventKind::ConstantFolded), Some(&2));
+        let all = log.counts().since(&EventCounts::default());
+        assert_eq!(all.of(EventKind::StringDecrypted), 3);
+        assert_eq!(all.of(EventKind::ConstantFolded), 2);
+    }
+
+    /// **A log past what it keeps still counts every event by kind, and the
+    /// methods they name.** Of five events across three methods, a log
+    /// keeping two keeps the first two, and says it ran out.
+    #[test]
+    fn a_log_past_what_it_keeps_counts_every_event_by_kind() {
+        let budget = WorkBudget::DEFAULT.with_limit(Budget::RetainedEvents, 2);
+        let log: EventLog<MockTarget> = EventLog::within(&budget);
+        log.record(EventKind::StringDecrypted).at(method(1), 0x10);
+        log.record(EventKind::ConstantFolded).at(method(1), 0x20);
+        log.record(EventKind::ConstantFolded).at(method(2), 0x30);
+        log.record(EventKind::BlockRemoved).at(method(3), 0x40);
+        log.record(EventKind::ConstantFolded).at(method(2), 0x50);
+
+        assert_eq!(log.len(), 5);
+        assert_eq!(log.iter().count(), 2, "the first two are kept");
+        assert_eq!(log.count_kind(EventKind::ConstantFolded), 3);
+        assert_eq!(log.count_kind(EventKind::BlockRemoved), 1);
+        assert_eq!(log.transformation_count(), 5);
+        assert_eq!(log.methods_affected(), 3);
+        assert_eq!(
+            log.exhaustion(),
+            Some(Exhaustion {
+                budget: Budget::RetainedEvents,
+                limit: 2,
+                demand: 5,
+            })
+        );
+        let stats = DerivedStats::from_log(&log);
+        assert_eq!(stats.constants_folded, 3);
+        assert_eq!(stats.methods_transformed, 3);
+    }
+
+    /// **A log within what it keeps has run out of nothing.**
+    #[test]
+    fn a_log_within_what_it_keeps_has_no_exhaustion() {
+        let log: EventLog<MockTarget> = EventLog::new();
+        log.record(EventKind::StringDecrypted).at(method(1), 0x10);
+        assert_eq!(log.exhaustion(), None);
+        assert_eq!(log.iter().count(), 1);
+    }
+
+    /// **Merging a log that kept only part of its events carries what it
+    /// counted.** The two it kept are moved, the one it did not is counted
+    /// with the method it named.
+    #[test]
+    fn merging_a_log_that_kept_part_carries_what_it_counted() {
+        let budget = WorkBudget::DEFAULT.with_limit(Budget::RetainedEvents, 2);
+        let partial: EventLog<MockTarget> = EventLog::within(&budget);
+        partial
+            .record(EventKind::StringDecrypted)
+            .at(method(1), 0x10);
+        partial
+            .record(EventKind::ConstantFolded)
+            .at(method(1), 0x20);
+        partial
+            .record(EventKind::ConstantFolded)
+            .at(method(7), 0x30);
+
+        let log: EventLog<MockTarget> = EventLog::new();
+        log.record(EventKind::BlockRemoved).at(method(2), 0x40);
+        log.merge(partial);
+
+        assert_eq!(log.len(), 4);
+        assert_eq!(log.iter().count(), 3);
+        assert_eq!(log.count_kind(EventKind::ConstantFolded), 2);
+        assert_eq!(log.count_kind(EventKind::StringDecrypted), 1);
+        assert_eq!(log.methods_affected(), 3);
+    }
+
+    /// **Taking a log's events leaves it empty, keeping as many as before.**
+    #[test]
+    fn taking_the_events_leaves_the_log_empty_with_its_limit() {
+        let budget = WorkBudget::DEFAULT.with_limit(Budget::RetainedEvents, 1);
+        let mut log: EventLog<MockTarget> = EventLog::within(&budget);
+        log.record(EventKind::StringDecrypted).at(method(1), 0x10);
+        log.record(EventKind::StringDecrypted).at(method(1), 0x20);
+
+        let taken = log.take();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken.iter().count(), 1);
+        assert!(log.is_empty());
+        assert_eq!(log.methods_affected(), 0);
+
+        log.record(EventKind::ConstantFolded).at(method(2), 0x30);
+        log.record(EventKind::ConstantFolded).at(method(2), 0x40);
+        assert_eq!(log.iter().count(), 1, "the limit stays");
+        assert_eq!(log.len(), 2);
+    }
+
+    /// **Each kind's index is its position among all kinds.**
+    #[test]
+    fn each_kind_is_indexed_by_its_position() {
+        for (position, kind) in EventKind::ALL.into_iter().enumerate() {
+            assert_eq!(kind.index(), position, "{kind:?}");
+        }
     }
 
     /// `DerivedStats::from_log` counts distinct methods and per-kind totals.

@@ -96,6 +96,8 @@ pub struct Computation {
     pub lanes: Option<LaneControl>,
 }
 
+crate::heap_free!(Computation);
+
 #[cfg(feature = "serde")]
 pub fn flag_absent(value: &bool) -> bool {
     !*value
@@ -471,7 +473,7 @@ impl Computation {
             // A random draw reads nothing a value states.
             Kernel::Random { .. } => 0,
             Kernel::PointerAuth(kind) => kind.input_count(),
-            Kernel::FloatToIntModular => 1,
+            Kernel::FloatToIntModular | Kernel::DecimalToFloat | Kernel::FloatToDecimal => 1,
             // The address, the exclusion mask (`irg`'s register, zero where it
             // names none) or the address and tag offsets (`addg`), and the
             // exclusion register GCR_EL1; a random tag reads the generator's
@@ -597,6 +599,16 @@ impl Computation {
                 None => true,
             },
         };
+        // A kernel fixing its float format computes on that float alone.
+        if let Some(format) = self.kernel.fixed_float_format()
+            && (!matches!(self.element.kind, VectorElementKind::Float)
+                || self.element.bits != format.bits()
+                || self.element.signed.is_some()
+                || !matches!(self.rounding, VectorRounding::None)
+                || !matches!(self.status, VectorStatus::None))
+        {
+            return false;
+        }
         let states_integer = matches!(self.kernel, Kernel::Random { .. })
             || self.kernel.fixed_integer_bits().is_some();
         if !integer_bits
